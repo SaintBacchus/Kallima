@@ -1,0 +1,634 @@
+"""Kallima — Embedded, Object-Storage-Native Serverless Hybrid Search & Agent Memory Engine.
+
+Quickstart::
+
+    import kallima
+
+    # Local zero-config embedded DB (or "oss://your-bucket", "s3://your-bucket", "memory://")
+    db = kallima.open("./my_memory_db")
+
+    db.upsert("agent_alice", [
+        {
+            "id": "mem_1",
+            "text": "Alice prefers oat milk cortado in the morning 爱丽丝早上喝燕麦奶拿铁",
+            "vector": [0.1, 0.9, 0.0, 0.0],
+            "attributes": {"category": "preference", "importance": 5},
+            "ttl_secs": 30 * 86400,
+        }
+    ])
+
+    hits = db.query(
+        "agent_alice",
+        text="早上喝什么咖啡",
+        vector=[0.1, 0.9, 0.0, 0.0],
+        filter={"category": "preference", "importance": {"$gte": 4}},
+        top_k=5,
+    )
+    for doc in hits:
+        print(doc.id, doc.score, doc.text)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+
+from ._kallima import (
+    CompactionReport,
+    QueryResponse,
+    ScoredDoc,
+    WriteResult,
+    _NativeEngine,
+)
+
+__all__ = [
+    "open",
+    "KallimaClient",
+    "OpenAIEmbedder",
+    "BailianEmbedder",
+    "parse_filter",
+    "ScoredDoc",
+    "QueryResponse",
+    "WriteResult",
+    "CompactionReport",
+]
+
+__version__ = "0.1.0"
+
+EmbedFn = Callable[[Sequence[str]], Sequence[Sequence[float]]]
+
+_RAW_FILTER_OPS = {"eq", "ne", "gt", "gte", "lt", "lte", "in", "and", "or", "not"}
+_FIELD_OP_MAP = {
+    "$eq": "eq",
+    "$ne": "ne",
+    "$gt": "gt",
+    "$gte": "gte",
+    "$lt": "lt",
+    "$lte": "lte",
+    "$in": "in",
+}
+
+
+def _check_scalar_attr(val: Any) -> Any:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float, str)):
+        return val
+    raise TypeError(f"Filter scalar value must be bool, int, float, or str; got {type(val).__name__}")
+
+
+def parse_filter(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Compiles a MongoDB/Chroma-style Python dict filter into Kallima's Filter AST.
+
+    Supported syntax examples::
+
+        {"category": "preference", "verified": True}
+        {"importance": {"$gte": 4}, "category": {"$in": ["preference", "fact"]}}
+        {"$or": [{"category": "preference"}, {"importance": {"$gt": 3}}]}
+        {"$not": {"category": "archived"}}
+    """
+    if spec is None:
+        return None
+    if not isinstance(spec, Mapping):
+        raise TypeError("filter must be a dict or None")
+    if not spec:
+        return None
+
+    # Pass through if already in canonical kallima-core externally-tagged serde AST format.
+    if (
+        len(spec) == 1
+        and next(iter(spec)) in _RAW_FILTER_OPS
+        and isinstance(next(iter(spec.values())), (Mapping, list))
+    ):
+        only_key = next(iter(spec))
+        only_val = spec[only_key]
+        if only_key in {"and", "or", "not"} or (
+            isinstance(only_val, Mapping)
+            and "field" in only_val
+            and not any(str(k).startswith("$") for k in only_val)
+        ):
+            return dict(spec)
+
+    clauses: list[dict[str, Any]] = []
+    for key, val in spec.items():
+        if key == "$and":
+            if not isinstance(val, Sequence) or isinstance(val, (str, bytes)):
+                raise ValueError("$and requires a list of filter dicts")
+            sub = [c for item in val if (c := parse_filter(item)) is not None]
+            if sub:
+                clauses.append(sub[0] if len(sub) == 1 else {"and": sub})
+        elif key == "$or":
+            if not isinstance(val, Sequence) or isinstance(val, (str, bytes)):
+                raise ValueError("$or requires a list of filter dicts")
+            sub = [c for item in val if (c := parse_filter(item)) is not None]
+            if sub:
+                clauses.append(sub[0] if len(sub) == 1 else {"or": sub})
+        elif key == "$not":
+            inner = parse_filter(val)
+            if inner is None:
+                raise ValueError("$not requires a non-empty filter dict")
+            clauses.append({"not": inner})
+        elif str(key).startswith("$"):
+            raise ValueError(f"Unsupported top-level filter operator: {key!r}")
+        elif isinstance(val, Mapping):
+            if not val:
+                raise ValueError(f"Empty operator dict for field {key!r}")
+            for op_key, op_val in val.items():
+                mapped = _FIELD_OP_MAP.get(op_key)
+                if mapped is None:
+                    raise ValueError(f"Unsupported field operator {op_key!r} on field {key!r}")
+                if mapped == "in":
+                    if not isinstance(op_val, Sequence) or isinstance(op_val, (str, bytes)):
+                        raise ValueError(f"$in on field {key!r} requires a list of values")
+                    clauses.append(
+                        {
+                            "in": {
+                                "field": str(key),
+                                "values": [_check_scalar_attr(x) for x in op_val],
+                            }
+                        }
+                    )
+                else:
+                    clauses.append(
+                        {mapped: {"field": str(key), "value": _check_scalar_attr(op_val)}}
+                    )
+        else:
+            clauses.append({"eq": {"field": str(key), "value": _check_scalar_attr(val)}})
+
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"and": clauses}
+
+
+class OpenAIEmbedder:
+    """Zero-extra-dependency OpenAI-compatible text embedder (works with OpenAI, Aliyun Bailian, vLLM, Ollama).
+
+    Includes automatic chunk batching (default `batch_size=10` for Aliyun Bailian `text-embedding-v4`
+    compatibility), L2 normalization, retry backoff on HTTP 429/5xx, and a strict cumulative budget cap.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "text-embedding-3-small",
+        base_url: str = "https://api.openai.com/v1",
+        api_key: str | None = None,
+        dimensions: int | None = None,
+        batch_size: int = 10,
+        timeout_secs: float = 30.0,
+        normalize: bool = True,
+        price_rmb_per_million_tokens: float = 0.52,
+        max_budget_rmb: float | None = 10.0,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.api_key = (
+            api_key
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("DASHSCOPE_API_KEY")
+            or ""
+        )
+        self.dimensions = dimensions
+        self.batch_size = max(1, int(batch_size))
+        self.timeout_secs = timeout_secs
+        self.normalize = normalize
+        self.price_rmb_per_million_tokens = price_rmb_per_million_tokens
+        self.max_budget_rmb = max_budget_rmb
+        self.total_tokens: int = 0
+
+    @property
+    def estimated_cost_rmb(self) -> float:
+        return (self.total_tokens * self.price_rmb_per_million_tokens) / 1_000_000.0
+
+    def estimate_batch_tokens(self, texts: Sequence[str]) -> int:
+        est = 0.0
+        for t in texts:
+            for ch in t:
+                est += 0.35 if ord(ch) < 128 else 1.5
+        return max(1, math.ceil(est))
+
+    def __call__(self, texts: Sequence[str]) -> list[list[float]]:
+        return self.embed(texts)
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if not self.api_key:
+            raise ValueError(
+                "Embedding API key is missing: pass api_key=... or set DASHSCOPE_API_KEY / OPENAI_API_KEY"
+            )
+
+        if self.max_budget_rmb is not None:
+            est_next_tokens = self.total_tokens + self.estimate_batch_tokens(texts)
+            est_next_rmb = (est_next_tokens * self.price_rmb_per_million_tokens) / 1_000_000.0
+            if est_next_rmb > self.max_budget_rmb:
+                raise RuntimeError(
+                    f"Embedding budget cap exceeded: projected ¥{est_next_rmb:.4f} > max_budget_rmb ¥{self.max_budget_rmb:.2f}"
+                )
+
+        url = f"{self.base_url}/embeddings"
+        out_vectors: list[list[float]] = []
+
+        for start in range(0, len(texts), self.batch_size):
+            chunk = list(texts[start : start + self.batch_size])
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "input": chunk,
+                "encoding_format": "float",
+            }
+            if self.dimensions is not None:
+                payload["dimensions"] = int(self.dimensions)
+
+            raw_body = json.dumps(payload).encode("utf-8")
+            last_err: Exception | None = None
+            parsed_body: dict[str, Any] | None = None
+
+            for attempt in range(4):
+                req = urllib.request.Request(
+                    url,
+                    data=raw_body,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                        parsed_body = json.loads(resp.read().decode("utf-8"))
+                        break
+                except urllib.error.HTTPError as e:
+                    detail = e.read().decode("utf-8", errors="replace")
+                    last_err = RuntimeError(f"Embedding HTTP {e.code}: {detail}")
+                    if e.code == 429 or e.code >= 500:
+                        time.sleep(0.25 * (2**attempt))
+                        continue
+                    raise last_err from None
+                except Exception as e:
+                    last_err = e
+                    time.sleep(0.25 * (2**attempt))
+
+            if parsed_body is None:
+                raise RuntimeError(f"Embedding request failed: {last_err}")
+
+            usage = parsed_body.get("usage") or {}
+            used = max(int(usage.get("total_tokens", 0)), int(usage.get("prompt_tokens", 0)))
+            self.total_tokens += used
+
+            if self.max_budget_rmb is not None and self.estimated_cost_rmb > self.max_budget_rmb:
+                raise RuntimeError(
+                    f"Embedding budget cap exceeded mid-batch: ¥{self.estimated_cost_rmb:.4f} > ¥{self.max_budget_rmb:.2f}"
+                )
+
+            items = sorted(parsed_body["data"], key=lambda d: int(d["index"]))
+            for item in items:
+                vec = [float(x) for x in item["embedding"]]
+                if self.normalize:
+                    norm = math.sqrt(sum(x * x for x in vec))
+                    if norm > 0.0:
+                        vec = [x / norm for x in vec]
+                out_vectors.append(vec)
+
+        return out_vectors
+
+
+class BailianEmbedder(OpenAIEmbedder):
+    """Pre-configured Alibaba Cloud Bailian (Model Studio / DashScope) OpenAI-compatible embedder.
+
+    Supports `region="intl"` / `"ap-southeast-1"` (Singapore), `"cn-beijing"` (China Mainland),
+    and `"cn-hongkong"`, or an explicit workspace `base_url`.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "text-embedding-v4",
+        dimensions: int = 1024,
+        region: str = "intl",
+        base_url: str | None = None,
+        api_key: str | None = None,
+        batch_size: int = 10,
+        max_budget_rmb: float | None = 10.0,
+    ) -> None:
+        if base_url is None:
+            r = region.lower().strip()
+            if r in ("intl", "singapore", "sg", "ap-southeast-1", "oss-ap-southeast-1"):
+                resolved_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+            elif r in ("hk", "hongkong", "cn-hongkong", "oss-cn-hongkong"):
+                resolved_url = "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1"
+            else:
+                resolved_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        else:
+            resolved_url = base_url
+
+        super().__init__(
+            model=model,
+            base_url=resolved_url,
+            api_key=api_key or os.environ.get("DASHSCOPE_API_KEY"),
+            dimensions=dimensions,
+            batch_size=min(10, max(1, batch_size)),
+            price_rmb_per_million_tokens=0.52,
+            max_budget_rmb=max_budget_rmb,
+        )
+
+
+class KallimaClient:
+    """Ergonomic in-process Python handle to an embedded `KallimaEngine`."""
+
+    def __init__(
+        self,
+        native: _NativeEngine,
+        *,
+        embedder: EmbedFn | None = None,
+        temp_cache_dir: tempfile.TemporaryDirectory[str] | None = None,
+    ) -> None:
+        self._native = native
+        self.embedder = embedder
+        self._temp_cache_dir = temp_cache_dir
+
+    def upsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
+        """Upserts a batch of memory documents into `namespace` via lock-free Conditional Put WAL.
+
+        If an `embedder` was provided to `kallima.open(...)`, any document containing `"text"`
+        without an explicit `"vector"` is automatically embedded in batch!
+        """
+        doc_list = [dict(d) for d in docs]
+        if self.embedder is not None:
+            need_idx: list[int] = []
+            need_texts: list[str] = []
+            for i, d in enumerate(doc_list):
+                if d.get("vector") is None and d.get("text"):
+                    need_idx.append(i)
+                    need_texts.append(str(d["text"]))
+            if need_texts:
+                vectors = self.embedder(need_texts)
+                for idx, vec in zip(need_idx, vectors):
+                    doc_list[idx]["vector"] = list(vec)
+
+        return self._native.upsert(namespace, doc_list)
+
+    def delete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
+        """Deletes documents by ID in `namespace` via lock-free WAL tombstones."""
+        return self._native.delete(namespace, list(ids))
+
+    def query(
+        self,
+        namespace: str,
+        *,
+        text: str | None = None,
+        vector: Sequence[float] | None = None,
+        filter: Mapping[str, Any] | None = None,
+        top_k: int = 10,
+        mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
+        rrf_k: float = 60.0,
+        bm25_weight: float = 1.0,
+        vector_weight: float = 1.0,
+        time_decay_half_life_secs: float | None = None,
+        time_decay_weight: float = 0.35,
+        consistency: Literal["strong", "eventual"] = "strong",
+        include_attributes: bool = True,
+        include_vectors: bool = False,
+    ) -> QueryResponse:
+        """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
+
+        - `mode="auto"` (default): if `text` is passed without `vector` and an `embedder` is configured,
+          automatically embeds `text` and runs full BM25 + Vector RRF hybrid search!
+        - `mode="bm25"`: lexical BM25 + scalar filter only (skips embedder call, 0 tokens).
+        - `mode="vector"`: vector search + scalar pre-filter only (embeds `text` if `vector` is None).
+        """
+        q_text = text
+        q_vec = list(vector) if vector is not None else None
+
+        if mode == "bm25":
+            q_vec = None
+        elif mode == "vector":
+            if q_vec is None and q_text and self.embedder is not None:
+                q_vec = list(self.embedder([q_text])[0])
+            q_text = None
+        else:
+            # "auto" or "hybrid"
+            if q_vec is None and q_text and self.embedder is not None:
+                q_vec = list(self.embedder([q_text])[0])
+
+        compiled_filter = parse_filter(filter)
+        filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+
+        return self._native.query(
+            namespace,
+            text=q_text,
+            vector=q_vec,
+            top_k=top_k,
+            filter_json=filter_json,
+            rrf_k=rrf_k,
+            bm25_weight=bm25_weight,
+            vector_weight=vector_weight,
+            time_decay_half_life_secs=time_decay_half_life_secs,
+            time_decay_weight=time_decay_weight,
+            consistency=consistency,
+            include_attributes=include_attributes,
+            include_vectors=include_vectors,
+        )
+
+    def compact(self, namespace: str) -> CompactionReport:
+        """Compacts incremental WALs into an immutable `.kseg` segment and purges TTL-expired docs."""
+        return self._native.compact(namespace)
+
+    def list_namespaces(self, prefix: str | None = None) -> list[str]:
+        """Lists active namespaces in object storage (optionally filtered by prefix)."""
+        return self._native.list_namespaces(prefix)
+
+    def delete_namespace(self, namespace: str) -> int:
+        """Permanently deletes `namespace` from local cache and remote object storage (0 leftovers)."""
+        return self._native.delete_namespace(namespace)
+
+    def evict_idle_hot(self) -> int:
+        """Unloads idle Hot namespaces exceeding `idle_unload_secs` back to Warm disk cache."""
+        return self._native.evict_idle_hot_namespaces()
+
+    def unload_all_hot(self) -> int:
+        """Immediately unloads all Hot namespace readers from RAM (Scale-to-Zero)."""
+        return self._native.unload_all_hot_namespaces()
+
+    def metrics(self) -> dict[str, Any]:
+        """Returns live Cache, Storage, and Compaction metrics."""
+        return self._native.metrics()
+
+    # --- Asyncio Helpers (run over GIL-releasing Rust methods via asyncio.to_thread) ---
+
+    async def aupsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
+        return await asyncio.to_thread(self.upsert, namespace, list(docs))
+
+    async def adelete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
+        return await asyncio.to_thread(self.delete, namespace, list(ids))
+
+    async def aquery(self, namespace: str, **kwargs: Any) -> QueryResponse:
+        return await asyncio.to_thread(self.query, namespace, **kwargs)
+
+    async def acompact(self, namespace: str) -> CompactionReport:
+        return await asyncio.to_thread(self.compact, namespace)
+
+    async def alist_namespaces(self, prefix: str | None = None) -> list[str]:
+        return await asyncio.to_thread(self.list_namespaces, prefix)
+
+    async def adelete_namespace(self, namespace: str) -> int:
+        return await asyncio.to_thread(self.delete_namespace, namespace)
+
+
+def _split_bucket_and_prefix(rest: str, explicit_prefix: str | None) -> tuple[str, str | None]:
+    cleaned = rest.strip("/")
+    if not cleaned:
+        raise ValueError("Object-storage URI must include a bucket name, e.g. 'oss://my-bucket'")
+    parts = cleaned.split("/", 1)
+    bucket = parts[0]
+    uri_prefix = parts[1].strip("/") if len(parts) > 1 and parts[1].strip("/") else None
+    if explicit_prefix and uri_prefix:
+        prefix: str | None = f"{uri_prefix}/{explicit_prefix.strip('/')}"
+    else:
+        prefix = explicit_prefix.strip("/") if explicit_prefix else uri_prefix
+    return bucket, prefix
+
+
+def open(
+    uri: str | os.PathLike[str] = "./data/kallima",
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    region: str | None = None,
+    endpoint: str | None = None,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    prefix: str | None = None,
+    allow_http: bool = False,
+    virtual_hosted_style: bool = False,
+    max_hot_namespaces: int = 64,
+    max_disk_bytes: int = 2 * 1024 * 1024 * 1024,
+    idle_unload_secs: int = 45,
+    eventual_window_ms: int = 5000,
+    compaction_concurrency: int = 1,
+    writer_memory_bytes: int = 15 * 1024 * 1024,
+    wal_count_threshold: int = 16,
+    wal_bytes_threshold: int = 4 * 1024 * 1024,
+    gc_grace_period_secs: int = 300,
+    fulltext_engine: str = "tantivy-split-v1",
+    vector_engine: str = "flat-sq8-v1",
+    worker_threads: int = 2,
+    embedder: EmbedFn | None = None,
+) -> KallimaClient:
+    """Opens an in-process embedded `KallimaClient`.
+
+    Supported `uri` formats:
+    - Local directory: `"./my_db"`, `"/var/lib/kallima"`, or `"local://./my_db"`
+    - Ephemeral in-memory store: `"memory://"`
+    - Aliyun OSS (native atomic `x-oss-forbid-overwrite`): `"oss://bucket"` or `"oss://bucket/prefix"`
+    - Tencent COS (native atomic `x-cos-forbid-overwrite`): `"cos://bucket"` or `"cos://bucket/prefix"`
+    - AWS S3 / Cloudflare R2 / MinIO (`If-None-Match: *`): `"s3://bucket"` or `"s3://bucket/prefix"`
+    """
+    if config_path is not None:
+        native = _NativeEngine.open_from_toml(os.fspath(config_path), worker_threads)
+        return KallimaClient(native, embedder=embedder)
+
+    uri_str = os.fspath(uri)
+    temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+
+    if uri_str == "memory://":
+        storage_cfg: dict[str, Any] = {"backend": "memory"}
+        if cache_dir is None:
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix="kallima_mem_cache_")
+            resolved_cache_dir = temp_dir_obj.name
+        else:
+            resolved_cache_dir = os.fspath(cache_dir)
+    elif uri_str.startswith("oss://"):
+        bucket, merged_prefix = _split_bucket_and_prefix(uri_str[len("oss://") :], prefix)
+        reg = region or os.environ.get("KALLIMA_OSS_REGION") or "oss-cn-hangzhou"
+        norm_reg = reg if reg.startswith("oss-") else f"oss-{reg}"
+        ep = endpoint or os.environ.get("KALLIMA_OSS_ENDPOINT") or f"https://{norm_reg}.aliyuncs.com"
+        storage_cfg = {
+            "backend": "oss",
+            "bucket": bucket,
+            "endpoint": ep,
+            "access_key_id": access_key_id,
+            "access_key_secret": secret_access_key,
+            "prefix": merged_prefix,
+        }
+        if cache_dir is None:
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix=f"kallima_oss_{bucket}_")
+            resolved_cache_dir = temp_dir_obj.name
+        else:
+            resolved_cache_dir = os.fspath(cache_dir)
+    elif uri_str.startswith("cos://"):
+        bucket, merged_prefix = _split_bucket_and_prefix(uri_str[len("cos://") :], prefix)
+        reg = region or os.environ.get("KALLIMA_COS_REGION") or "ap-guangzhou"
+        ep = endpoint or os.environ.get("KALLIMA_COS_ENDPOINT") or f"https://cos.{reg}.myqcloud.com"
+        storage_cfg = {
+            "backend": "cos",
+            "bucket": bucket,
+            "endpoint": ep,
+            "secret_id": access_key_id,
+            "secret_key": secret_access_key,
+            "prefix": merged_prefix,
+        }
+        if cache_dir is None:
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix=f"kallima_cos_{bucket}_")
+            resolved_cache_dir = temp_dir_obj.name
+        else:
+            resolved_cache_dir = os.fspath(cache_dir)
+    elif uri_str.startswith("s3://"):
+        bucket, merged_prefix = _split_bucket_and_prefix(uri_str[len("s3://") :], prefix)
+        storage_cfg = {
+            "backend": "s3",
+            "bucket": bucket,
+            "region": region or os.environ.get("AWS_REGION") or "us-east-1",
+            "endpoint": endpoint,
+            "access_key_id": access_key_id,
+            "secret_access_key": secret_access_key,
+            "allow_http": allow_http or bool(endpoint and endpoint.startswith("http://")),
+            "virtual_hosted_style": virtual_hosted_style,
+            "prefix": merged_prefix,
+        }
+        if cache_dir is None:
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix=f"kallima_s3_{bucket}_")
+            resolved_cache_dir = temp_dir_obj.name
+        else:
+            resolved_cache_dir = os.fspath(cache_dir)
+    else:
+        local_base = Path(uri_str[len("local://") :] if uri_str.startswith("local://") else uri_str)
+        storage_cfg = {
+            "backend": "local",
+            "local_root": str(local_base / "objects"),
+        }
+        resolved_cache_dir = (
+            os.fspath(cache_dir) if cache_dir is not None else str(local_base / "cache")
+        )
+
+    engine_cfg = {
+        "storage": storage_cfg,
+        "cache": {
+            "dir": resolved_cache_dir,
+            "max_disk_bytes": int(max_disk_bytes),
+            "max_hot_namespaces": int(max_hot_namespaces),
+            "idle_unload_secs": int(idle_unload_secs),
+            "eventual_window_ms": int(eventual_window_ms),
+        },
+        "compaction": {
+            "concurrency": int(compaction_concurrency),
+            "writer_memory_bytes": int(writer_memory_bytes),
+            "wal_count_threshold": int(wal_count_threshold),
+            "wal_bytes_threshold": int(wal_bytes_threshold),
+            "gc_grace_period_secs": int(gc_grace_period_secs),
+        },
+        "default_fulltext_engine": fulltext_engine,
+        "default_vector_engine": vector_engine,
+    }
+
+    native = _NativeEngine.open_from_json(json.dumps(engine_cfg), worker_threads)
+    return KallimaClient(native, embedder=embedder, temp_cache_dir=temp_dir_obj)

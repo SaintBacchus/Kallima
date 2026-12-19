@@ -10,10 +10,14 @@ default = []
 ann-usearch = ["kallima-core/ann-usearch"]
 
 [dependencies]
+bytes.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
 kallima-core = { path = "../kallima-core" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 ulid.workspace = true
+zstd.workspace = true

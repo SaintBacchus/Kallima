@@ -10,3 +10,11 @@ Cargo.lock
 .env.*
 *.env
 config.local.toml
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/

@@ -225,22 +225,94 @@ impl IvfSq8VectorReader {
         if mmap.len() < HEADER_SIZE || &mmap[0..4] != MAGIC {
             return Err(KallimaError::CorruptArtifact("invalid KIVF header".into()));
         }
+        use crate::index::vector::flat::{le_u32, le_u64};
+
         let metric = metric_from_tag(mmap[6])?;
-        let dim = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
-        let k = u32::from_le_bytes(mmap[16..20].try_into().unwrap()) as usize;
-        let entry_stride = u32::from_le_bytes(mmap[20..24].try_into().unwrap()) as usize;
-        let centroids_offset = u64::from_le_bytes(mmap[24..32].try_into().unwrap()) as usize;
-        let cluster_offsets_pos = u64::from_le_bytes(mmap[32..40].try_into().unwrap()) as usize;
-        let postings_pos = u64::from_le_bytes(mmap[40..48].try_into().unwrap()) as usize;
-        let slot_index_pos = cluster_offsets_pos + (k + 1) * 8;
+        let dim = le_u32(&mmap, 8) as usize;
+        let count = le_u32(&mmap, 12) as usize;
+        let k = le_u32(&mmap, 16) as usize;
+        let entry_stride = le_u32(&mmap, 20) as usize;
+        let centroids_offset = le_u64(&mmap, 24) as usize;
+        let cluster_offsets_pos = le_u64(&mmap, 32) as usize;
+        let postings_pos = le_u64(&mmap, 40) as usize;
+
+        if dim == 0 || entry_stride < 12 + dim {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KIVF dim or entry_stride".into(),
+            ));
+        }
 
         let id_offsets_start = HEADER_SIZE;
-        let id_bytes_start = id_offsets_start + (count + 1) * 4;
+        let id_bytes_start = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|sz| id_offsets_start.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KIVF id_offsets overflow".into()))?;
+        let centroids_end = k
+            .checked_mul(dim)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|sz| centroids_offset.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KIVF centroids overflow".into()))?;
+        let slot_index_pos = k
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|sz| cluster_offsets_pos.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KIVF cluster_offsets overflow".into()))?;
+        let slot_index_end = count
+            .checked_mul(4)
+            .and_then(|sz| slot_index_pos.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KIVF slot_index overflow".into()))?;
+        let postings_end = count
+            .checked_mul(entry_stride)
+            .and_then(|sz| postings_pos.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KIVF postings overflow".into()))?;
+
+        if id_bytes_start > centroids_offset
+            || centroids_end > cluster_offsets_pos
+            || slot_index_end > postings_pos
+            || postings_end > mmap.len()
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "corrupt or truncated KIVF layout offsets".into(),
+            ));
+        }
+
+        let max_id_bytes = centroids_offset - id_bytes_start;
         let mut id_to_slot = HashMap::with_capacity(count);
         for i in 0..count {
-            let s = read_id(&mmap, id_offsets_start, id_bytes_start, i);
+            let o0 = id_offsets_start + i * 4;
+            let start = le_u32(&mmap, o0) as usize;
+            let end = le_u32(&mmap, o0 + 4) as usize;
+            if start > end || end > max_id_bytes {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "corrupt KIVF id_offsets at slot {i}"
+                )));
+            }
+            let s = std::str::from_utf8(&mmap[id_bytes_start + start..id_bytes_start + end])
+                .map_err(|e| {
+                    KallimaError::CorruptArtifact(format!("invalid KIVF UTF-8 doc_id: {e}"))
+                })?;
             id_to_slot.insert(s.to_string(), i);
+        }
+
+        for c in 0..k {
+            let o0 = cluster_offsets_pos + c * 8;
+            let start = le_u64(&mmap, o0) as usize;
+            let end = le_u64(&mmap, o0 + 8) as usize;
+            if start > end || end > count {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "corrupt KIVF cluster_offsets at cluster {c}"
+                )));
+            }
+        }
+        for i in 0..count {
+            let pidx = le_u32(&mmap, slot_index_pos + i * 4) as usize;
+            let p_slot = le_u32(&mmap, postings_pos + i * entry_stride) as usize;
+            if pidx >= count || p_slot >= count {
+                return Err(KallimaError::CorruptArtifact(
+                    "corrupt KIVF slot_index or posting slot".into(),
+                ));
+            }
         }
 
         let nprobe = ((k as f32 * nprobe_ratio).ceil() as usize).clamp(1, k.max(1));
@@ -270,10 +342,11 @@ impl IvfSq8VectorReader {
 
     #[inline]
     fn score_posting_entry(&self, posting_idx: usize, q: &[f32], q_sum: f32) -> (usize, f32) {
+        use crate::index::vector::flat::{le_f32, le_u32};
         let base = self.postings_pos + posting_idx * self.entry_stride;
-        let slot = u32::from_le_bytes(self.mmap[base..base + 4].try_into().unwrap()) as usize;
-        let min_v = f32::from_le_bytes(self.mmap[base + 4..base + 8].try_into().unwrap());
-        let scale = f32::from_le_bytes(self.mmap[base + 8..base + 12].try_into().unwrap());
+        let slot = le_u32(&self.mmap, base) as usize;
+        let min_v = le_f32(&self.mmap, base + 4);
+        let scale = le_f32(&self.mmap, base + 8);
         let codes = &self.mmap[base + 12..base + 12 + self.dim];
         let score = match self.metric {
             DistanceMetric::Cosine | DistanceMetric::Dot => dot_sq8(q, q_sum, min_v, scale, codes),
@@ -306,6 +379,8 @@ impl VectorReader for IvfSq8VectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>> {
+        use crate::index::vector::flat::{le_f32, le_u32, le_u64};
+
         if query.len() != self.dim {
             return Err(KallimaError::DimensionMismatch {
                 expected: self.dim,
@@ -334,9 +409,7 @@ impl VectorReader for IvfSq8VectorReader {
                 for id in allow_set {
                     if let Some(&slot) = self.id_to_slot.get(id) {
                         let p_off = self.slot_index_pos + slot * 4;
-                        let pidx = u32::from_le_bytes(
-                            self.mmap[p_off..p_off + 4].try_into().unwrap(),
-                        ) as usize;
+                        let pidx = le_u32(&self.mmap, p_off) as usize;
                         let (s, score) = self.score_posting_entry(pidx, q, q_sum);
                         push_top_k(&mut heap, top_k, score, s);
                     }
@@ -357,8 +430,7 @@ impl VectorReader for IvfSq8VectorReader {
                 DistanceMetric::L2 => {
                     let mut sum = 0.0f32;
                     for (i, &qv) in q.iter().enumerate() {
-                        let b = i * 4;
-                        let d = qv - f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap());
+                        let d = qv - le_f32(bytes, i * 4);
                         sum += d * d;
                     }
                     -sum
@@ -370,12 +442,11 @@ impl VectorReader for IvfSq8VectorReader {
 
         for &(c, _) in c_scores.iter().take(self.nprobe) {
             let o0 = self.cluster_offsets_pos + c * 8;
-            let start = u64::from_le_bytes(self.mmap[o0..o0 + 8].try_into().unwrap()) as usize;
-            let end = u64::from_le_bytes(self.mmap[o0 + 8..o0 + 16].try_into().unwrap()) as usize;
+            let start = le_u64(&self.mmap, o0) as usize;
+            let end = le_u64(&self.mmap, o0 + 8) as usize;
             for pidx in start..end {
                 let base = self.postings_pos + pidx * self.entry_stride;
-                let slot =
-                    u32::from_le_bytes(self.mmap[base..base + 4].try_into().unwrap()) as usize;
+                let slot = le_u32(&self.mmap, base) as usize;
                 if let Some(pred) = filter {
                     if !pred.allows(self.doc_id(slot)) {
                         continue;
@@ -391,9 +462,10 @@ impl VectorReader for IvfSq8VectorReader {
 }
 
 fn read_id(mmap: &[u8], offsets_start: usize, bytes_start: usize, slot: usize) -> &str {
+    use crate::index::vector::flat::le_u32;
     let o0 = offsets_start + slot * 4;
-    let start = u32::from_le_bytes(mmap[o0..o0 + 4].try_into().unwrap()) as usize;
-    let end = u32::from_le_bytes(mmap[o0 + 4..o0 + 8].try_into().unwrap()) as usize;
+    let start = le_u32(mmap, o0) as usize;
+    let end = le_u32(mmap, o0 + 4) as usize;
     std::str::from_utf8(&mmap[bytes_start + start..bytes_start + end]).unwrap_or("")
 }
 

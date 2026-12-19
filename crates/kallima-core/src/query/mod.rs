@@ -48,7 +48,10 @@ pub struct FusedHit {
     pub vector_score: Option<f32>,
 }
 
-/// Fuses BM25 and vector hits via RRF, preserving single-branch scores when only one branch is present.
+/// Fuses BM25 and vector hits via Score-Calibrated RRF:
+/// - Preserves RRF rank stability (`1 / (k + rank)`) while calibrating each branch by score confidence
+///   and intra-branch relative strength so weak lexical stopword tail hits cannot outrank a sharp
+///   cross-lingual semantic Rank-1 match, and exact rare-identifier BM25 hits outrank template distractors.
 pub fn rrf_fuse(
     bm25_hits: &[TextHit],
     vec_hits: &[VectorHit],
@@ -61,20 +64,47 @@ pub fn rrf_fuse(
 
     let mut acc: HashMap<&str, (f32, Option<f32>, Option<f32>)> = HashMap::new();
 
-    for (idx, h) in bm25_hits.iter().enumerate() {
-        let rank = (idx + 1) as f32;
-        let contrib = cfg.bm25_weight / (cfg.k + rank);
-        let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
-        entry.0 += contrib;
-        entry.1 = Some(h.score);
+    if let Some(first_bm25) = bm25_hits.first() {
+        let max_bm25 = first_bm25.score.max(1e-6);
+        const BM25_SATURATION_PIVOT: f32 = 8.0;
+        for (idx, h) in bm25_hits.iter().enumerate() {
+            let rank = (idx + 1) as f32;
+            let s = h.score.max(0.0);
+            let sat_conf = s / (s + BM25_SATURATION_PIVOT);
+            let rel = s / max_bm25;
+            let rel_sq = rel * rel;
+            let contrib = cfg.bm25_weight * sat_conf * rel_sq / (cfg.k + rank);
+            let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
+            entry.0 += contrib;
+            entry.1 = Some(h.score);
+        }
     }
 
-    for (idx, h) in vec_hits.iter().enumerate() {
-        let rank = (idx + 1) as f32;
-        let contrib = cfg.vector_weight / (cfg.k + rank);
-        let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
-        entry.0 += contrib;
-        entry.2 = Some(h.score);
+    if let Some(first_vec) = vec_hits.first() {
+        let max_vec = first_vec.score;
+        let min_vec = vec_hits.last().map_or(max_vec, |h| h.score);
+        let is_cosine_range = max_vec > 0.0 && max_vec <= 1.05;
+        let floor = if is_cosine_range {
+            min_vec.min(0.30)
+        } else {
+            min_vec
+        };
+        let span = (max_vec - floor).max(1e-6);
+        let branch_conf = if is_cosine_range {
+            ((max_vec - 0.15) / 0.45).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+
+        for (idx, h) in vec_hits.iter().enumerate() {
+            let rank = (idx + 1) as f32;
+            let rel = ((h.score - floor) / span).clamp(0.0, 1.0);
+            let calibrated = branch_conf * (0.20 + 0.80 * rel * rel);
+            let contrib = cfg.vector_weight * calibrated / (cfg.k + rank);
+            let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
+            entry.0 += contrib;
+            entry.2 = Some(h.score);
+        }
     }
 
     let mut out: Vec<FusedHit> = acc
@@ -144,15 +174,39 @@ mod tests {
             TextHit { doc_id: "b".into(), score: 4.0 },
         ];
         let vec = vec![
-            TextHit { doc_id: "c".into(), score: 0.99 },
-            TextHit { doc_id: "b".into(), score: 0.95 },
-        ]
-        .into_iter()
-        .map(|h| VectorHit { doc_id: h.doc_id, score: h.score })
-        .collect::<Vec<_>>();
+            VectorHit { doc_id: "c".into(), score: 0.99 },
+            VectorHit { doc_id: "b".into(), score: 0.95 },
+        ];
 
         let fused = rrf_fuse(&bm25, &vec, RrfConfig::default(), 3);
         assert_eq!(fused[0].doc_id, "b");
         assert!(fused[0].bm25_score.is_some() && fused[0].vector_score.is_some());
+    }
+
+    #[test]
+    fn test_rrf_fuse_cross_lingual_and_exact_id_dominance() {
+        // 1. Cross-lingual: sharp Rank-1 vector match (absent from BM25) beats weak BM25 + weak Vec noise
+        let noise_bm25 = vec![
+            TextHit { doc_id: "bg_noise".into(), score: 1.4 },
+            TextHit { doc_id: "bg_noise_2".into(), score: 1.2 },
+        ];
+        let semantic_vec = vec![
+            VectorHit { doc_id: "en_target".into(), score: 0.72 },
+            VectorHit { doc_id: "bg_noise".into(), score: 0.28 },
+        ];
+        let fused_a = rrf_fuse(&noise_bm25, &semantic_vec, RrfConfig::default(), 3);
+        assert_eq!(fused_a[0].doc_id, "en_target");
+
+        // 2. Exact identifier: strong BM25 exact-code match beats near-identical template vector distractor
+        let id_bm25 = vec![
+            TextHit { doc_id: "inc_8472".into(), score: 18.0 },
+            TextHit { doc_id: "inc_8472_alt1".into(), score: 2.0 },
+        ];
+        let template_vec = vec![
+            VectorHit { doc_id: "inc_8472_alt1".into(), score: 0.75 },
+            VectorHit { doc_id: "inc_8472".into(), score: 0.72 },
+        ];
+        let fused_b = rrf_fuse(&id_bm25, &template_vec, RrfConfig::default(), 3);
+        assert_eq!(fused_b[0].doc_id, "inc_8472");
     }
 }

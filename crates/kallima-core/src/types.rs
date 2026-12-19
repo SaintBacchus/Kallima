@@ -150,49 +150,154 @@ pub struct VectorHit {
 
 /// Lightweight bilingual tokenizer shared across delta/SQLite/Tantivy adapters:
 /// - Splits ASCII alphanumeric words (lowercased)
-/// - Emits CJK unigrams and overlapping bigrams so Chinese/Japanese/Korean phrases work
-///   without bundling large external dictionaries.
+/// - Emits CJK bigrams and non-stopword unigrams so Chinese/Japanese/Korean phrases work
+///   without bundling large external dictionaries, while suppressing stopword noise in hybrid RRF.
 pub fn tokenize_bilingual(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+    let mut raw_tokens = Vec::new();
+    let mut filtered_tokens = Vec::new();
     let mut ascii_buf = String::new();
     let mut cjk_run: Vec<char> = Vec::new();
 
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+    let flush_ascii = |buf: &mut String, raw: &mut Vec<String>, filtered: &mut Vec<String>| {
         if !buf.is_empty() {
-            out.push(std::mem::take(buf));
+            let tok = std::mem::take(buf);
+            if !is_en_stopword(&tok) {
+                filtered.push(tok.clone());
+            }
+            raw.push(tok);
         }
     };
-    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+    let flush_cjk = |run: &mut Vec<char>, raw: &mut Vec<String>, filtered: &mut Vec<String>| {
         if run.is_empty() {
             return;
         }
+        // Fallback `raw` retains full unigrams + bigrams if input consists solely of stopchars.
         for &ch in run.iter() {
-            out.push(ch.to_string());
+            raw.push(ch.to_string());
         }
         for w in run.windows(2) {
-            let mut bigram = String::with_capacity(8);
-            bigram.push(w[0]);
-            bigram.push(w[1]);
-            out.push(bigram);
+            let mut bg = String::with_capacity(8);
+            bg.push(w[0]);
+            bg.push(w[1]);
+            raw.push(bg);
+        }
+
+        // Partition around CJK stopchars into content spans:
+        // - 1-char content span (e.g. "猫" in "我的猫") emits a unigram
+        // - >=2-char content span emits overlapping bigrams ONLY, eliminating noisy single-char collisions
+        let mut span_start: Option<usize> = None;
+        for idx in 0..=run.len() {
+            let is_content = idx < run.len() && !is_cjk_stopchar(run[idx]);
+            match (span_start, is_content) {
+                (None, true) => span_start = Some(idx),
+                (Some(s), false) => {
+                    let sub = &run[s..idx];
+                    if sub.len() == 1 {
+                        filtered.push(sub[0].to_string());
+                    } else {
+                        for w in sub.windows(2) {
+                            let mut bigram = String::with_capacity(8);
+                            bigram.push(w[0]);
+                            bigram.push(w[1]);
+                            filtered.push(bigram);
+                        }
+                    }
+                    span_start = None;
+                }
+                _ => {}
+            }
         }
         run.clear();
     };
 
     for ch in input.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
-            flush_cjk(&mut cjk_run, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut raw_tokens, &mut filtered_tokens);
             ascii_buf.push(ch.to_ascii_lowercase());
         } else if is_cjk(ch) {
-            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_ascii(&mut ascii_buf, &mut raw_tokens, &mut filtered_tokens);
             cjk_run.push(ch);
         } else {
-            flush_ascii(&mut ascii_buf, &mut tokens);
-            flush_cjk(&mut cjk_run, &mut tokens);
+            flush_ascii(&mut ascii_buf, &mut raw_tokens, &mut filtered_tokens);
+            flush_cjk(&mut cjk_run, &mut raw_tokens, &mut filtered_tokens);
         }
     }
-    flush_ascii(&mut ascii_buf, &mut tokens);
-    flush_cjk(&mut cjk_run, &mut tokens);
-    tokens
+    flush_ascii(&mut ascii_buf, &mut raw_tokens, &mut filtered_tokens);
+    flush_cjk(&mut cjk_run, &mut raw_tokens, &mut filtered_tokens);
+
+    if filtered_tokens.is_empty() {
+        raw_tokens
+    } else {
+        filtered_tokens
+    }
+}
+
+#[inline]
+fn is_en_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "a"
+            | "an"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "for"
+            | "at"
+            | "by"
+            | "with"
+            | "and"
+            | "or"
+            | "as"
+            | "it"
+            | "its"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "what"
+            | "when"
+            | "where"
+            | "why"
+            | "how"
+            | "who"
+            | "which"
+            | "does"
+            | "do"
+            | "did"
+            | "can"
+            | "will"
+            | "would"
+            | "should"
+            | "could"
+            | "has"
+            | "have"
+            | "had"
+            | "not"
+            | "from"
+            | "into"
+            | "about"
+    )
+}
+
+#[inline]
+fn is_cjk_stopchar(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '有' | '吗' | '呢' | '啊' | '吧' | '着'
+            | '过' | '什' | '么' | '哪' | '些' | '这' | '那' | '个' | '为' | '对' | '把' | '被'
+            | '给' | '让' | '从' | '到' | '中' | '上' | '下' | '不' | '也' | '都' | '就' | '而'
+            | '及' | '以' | '之' | '于' | '要' | '会' | '能' | '可' | '并' | '将' | '已' | '如'
+            | '何' | '请' | '问'
+    )
 }
 
 #[inline]

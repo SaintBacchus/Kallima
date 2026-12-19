@@ -231,26 +231,61 @@ impl FlatVectorReader {
         }
         let quant = FlatQuant::from_tag(mmap[6])?;
         let metric = metric_from_tag(mmap[7])?;
-        let dim = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
-        let id_bytes_len = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
-        let vec_offset = u64::from_le_bytes(mmap[24..32].try_into().unwrap()) as usize;
-
-        let id_offsets_start = HEADER_SIZE;
-        let id_bytes_start = id_offsets_start + (count + 1) * 4;
-        let stride = match quant {
-            FlatQuant::F32 => dim * 4,
-            FlatQuant::F16 => dim * 2,
-            FlatQuant::Sq8 => 8 + dim,
-        };
-        let expected_vec_end = vec_offset.saturating_add(count.saturating_mul(stride));
-        if id_bytes_start + id_bytes_len > vec_offset || expected_vec_end > mmap.len() {
-            return Err(KallimaError::CorruptArtifact("invalid or truncated KVEC payload".into()));
+        let dim = le_u32(&mmap, 8) as usize;
+        let count = le_u32(&mmap, 12) as usize;
+        let id_bytes_len = le_u64(&mmap, 16) as usize;
+        let vec_offset = le_u64(&mmap, 24) as usize;
+        if dim == 0 {
+            return Err(KallimaError::CorruptArtifact("KVEC dim cannot be 0".into()));
         }
 
+        let id_offsets_start = HEADER_SIZE;
+        let id_table_len = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KVEC count overflow".into()))?;
+        let id_bytes_start = id_offsets_start
+            .checked_add(id_table_len)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KVEC offset overflow".into()))?;
+        let id_bytes_end = id_bytes_start
+            .checked_add(id_bytes_len)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KVEC id_bytes overflow".into()))?;
+
+        let stride = match quant {
+            FlatQuant::F32 => dim.checked_mul(4),
+            FlatQuant::F16 => dim.checked_mul(2),
+            FlatQuant::Sq8 => dim.checked_add(8),
+        }
+        .ok_or_else(|| KallimaError::CorruptArtifact("KVEC stride overflow".into()))?;
+
+        let expected_vec_end = count
+            .checked_mul(stride)
+            .and_then(|sz| vec_offset.checked_add(sz))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KVEC payload size overflow".into()))?;
+
+        if id_bytes_end > vec_offset || expected_vec_end > mmap.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid or truncated KVEC payload".into(),
+            ));
+        }
+
+        // Validate every doc_id offset & UTF-8 slice up front so hot search never panics on corrupt artifacts.
         let mut id_to_slot = HashMap::with_capacity(count);
         for i in 0..count {
-            let s = read_doc_id(&mmap, id_offsets_start, id_bytes_start, i);
+            let o0 = id_offsets_start + i * 4;
+            let start = le_u32(&mmap, o0) as usize;
+            let end = le_u32(&mmap, o0 + 4) as usize;
+            if start > end || end > id_bytes_len {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "corrupt KVEC id_offsets at slot {i}: {start}..{end} (len {id_bytes_len})"
+                )));
+            }
+            let s = std::str::from_utf8(&mmap[id_bytes_start + start..id_bytes_start + end])
+                .map_err(|e| {
+                    KallimaError::CorruptArtifact(format!(
+                        "invalid UTF-8 doc_id in KVEC slot {i}: {e}"
+                    ))
+                })?;
             id_to_slot.insert(s.to_string(), i);
         }
 
@@ -296,8 +331,8 @@ impl FlatVectorReader {
             FlatQuant::Sq8 => {
                 let stride = 8 + self.dim;
                 let base = self.vec_offset + slot * stride;
-                let min_v = f32::from_le_bytes(self.mmap[base..base + 4].try_into().unwrap());
-                let scale = f32::from_le_bytes(self.mmap[base + 4..base + 8].try_into().unwrap());
+                let min_v = le_f32(&self.mmap, base);
+                let scale = le_f32(&self.mmap, base + 4);
                 let codes = &self.mmap[base + 8..base + stride];
                 match self.metric {
                     DistanceMetric::Cosine | DistanceMetric::Dot => {
@@ -386,10 +421,34 @@ impl VectorReader for FlatVectorReader {
 }
 
 #[inline]
+pub(crate) fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+pub(crate) fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline]
+pub(crate) fn le_f32(b: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
 fn read_doc_id(mmap: &[u8], offsets_start: usize, bytes_start: usize, slot: usize) -> &str {
     let o0 = offsets_start + slot * 4;
-    let start = u32::from_le_bytes(mmap[o0..o0 + 4].try_into().unwrap()) as usize;
-    let end = u32::from_le_bytes(mmap[o0 + 4..o0 + 8].try_into().unwrap()) as usize;
+    let start = le_u32(mmap, o0) as usize;
+    let end = le_u32(mmap, o0 + 4) as usize;
     std::str::from_utf8(&mmap[bytes_start + start..bytes_start + end]).unwrap_or("")
 }
 
@@ -447,10 +506,10 @@ pub(crate) fn dot_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
     for i in 0..chunks {
         let idx = i * 4;
         let b = idx * 4;
-        let v0 = f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap());
-        let v1 = f32::from_le_bytes(bytes[b + 4..b + 8].try_into().unwrap());
-        let v2 = f32::from_le_bytes(bytes[b + 8..b + 12].try_into().unwrap());
-        let v3 = f32::from_le_bytes(bytes[b + 12..b + 16].try_into().unwrap());
+        let v0 = le_f32(bytes, b);
+        let v1 = le_f32(bytes, b + 4);
+        let v2 = le_f32(bytes, b + 8);
+        let v3 = le_f32(bytes, b + 12);
         s0 += q[idx] * v0;
         s1 += q[idx + 1] * v1;
         s2 += q[idx + 2] * v2;
@@ -459,7 +518,7 @@ pub(crate) fn dot_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
     let mut sum = (s0 + s1) + (s2 + s3);
     for idx in (chunks * 4)..q.len() {
         let b = idx * 4;
-        sum += q[idx] * f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap());
+        sum += q[idx] * le_f32(bytes, b);
     }
     sum
 }
@@ -469,7 +528,7 @@ fn l2_sq_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
     let mut sum = 0.0f32;
     for (idx, &qv) in q.iter().enumerate() {
         let b = idx * 4;
-        let d = qv - f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap());
+        let d = qv - le_f32(bytes, b);
         sum += d * d;
     }
     sum

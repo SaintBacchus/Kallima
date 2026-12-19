@@ -132,15 +132,26 @@ impl VectorBackend for UsearchVectorBackend {
         if buf.len() < 9 {
             return Err(KallimaError::CorruptArtifact("usearch meta too small".into()));
         }
-        let dim = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let dim = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let metric = byte_to_metric(buf[4])?;
-        let count = u32::from_le_bytes(buf[5..9].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
 
         let mut pos = 9usize;
         let mut doc_ids = Vec::with_capacity(count);
         for _ in 0..count {
-            let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            if pos.checked_add(4).is_none_or(|end| end > buf.len()) {
+                return Err(KallimaError::CorruptArtifact(
+                    "truncated usearch meta.bin length prefix".into(),
+                ));
+            }
+            let len =
+                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             pos += 4;
+            if pos.checked_add(len).is_none_or(|end| end > buf.len()) {
+                return Err(KallimaError::CorruptArtifact(
+                    "truncated usearch meta.bin doc_id".into(),
+                ));
+            }
             let id = String::from_utf8(buf[pos..pos + len].to_vec())
                 .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
             pos += len;

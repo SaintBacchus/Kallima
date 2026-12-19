@@ -189,16 +189,34 @@ impl KallimaEngine {
             clock.clone(),
         ));
 
-        Ok(Self {
-            inner: Arc::new(EngineInner {
-                cfg,
-                storage,
-                cache,
-                compactor,
-                clock,
-                bg_compacting: Mutex::new(HashSet::new()),
-            }),
-        })
+        let idle_unload_secs = cfg.cache.idle_unload_secs;
+        let inner = Arc::new(EngineInner {
+            cfg,
+            storage,
+            cache,
+            compactor,
+            clock,
+            bg_compacting: Mutex::new(HashSet::new()),
+        });
+
+        // Spawn a Weak-backed background idle reaper when running inside a Tokio runtime so
+        // Hot handles automatically demote to Warm after `idle_unload_secs` and exit cleanly on Drop.
+        if idle_unload_secs > 0 && tokio::runtime::Handle::try_current().is_ok() {
+            let weak = Arc::downgrade(&inner);
+            let tick_secs = (idle_unload_secs / 2).clamp(1, 15);
+            tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(tick_secs);
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(strong) = weak.upgrade() else {
+                        break;
+                    };
+                    let _ = strong.cache.evict_idle_hot();
+                }
+            });
+        }
+
+        Ok(Self { inner })
     }
 
     pub fn metrics(&self) -> EngineMetrics {
@@ -250,6 +268,9 @@ impl KallimaEngine {
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
         let _wguard = handle.write_lock.lock().await;
+        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
         let affected_count = docs.len();
 
         for _attempt in 0..MAX_OCC_RETRIES {
@@ -335,7 +356,7 @@ impl KallimaEngine {
                 Err(KallimaError::AlreadyExists(_)) => {
                     // Another writer committed `next_seq`; jitter briefly to break lockstep, sync, and retry!
                     occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
-                    self.inner.cache.refresh_if_needed(&handle, true).await?;
+                    self.inner.cache.refresh_while_write_locked(&handle).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -360,6 +381,9 @@ impl KallimaEngine {
         };
 
         let _wguard = handle.write_lock.lock().await;
+        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
         let affected_count = ids.len();
 
         for _attempt in 0..MAX_OCC_RETRIES {
@@ -398,7 +422,7 @@ impl KallimaEngine {
                 }
                 Err(KallimaError::AlreadyExists(_)) => {
                     occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
-                    self.inner.cache.refresh_if_needed(&handle, true).await?;
+                    self.inner.cache.refresh_while_write_locked(&handle).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -594,7 +618,7 @@ impl KallimaEngine {
             let doc_opt = if let Some(d) = delta.upserts.get(&c.doc_id) {
                 Some(d.clone())
             } else if let Some(ref b) = base {
-                b.docs.load_doc(&c.doc_id)?
+                b.docs.load_doc_with_vector(&c.doc_id, req.include_vectors)?
             } else {
                 None
             };
@@ -646,11 +670,21 @@ impl KallimaEngine {
     }
 
     /// Permanently deletes an entire namespace:
-    /// 1. Writes `tombstone.json` to block concurrent access immediately;
-    /// 2. Evicts local Hot handle & Warm disk cache directory;
-    /// 3. Purges all objects under `ns/{ns}/` (including tombstone) leaving 0 leaked objects.
+    /// 1. Locks any active local HotNamespace `write_lock` & marks `deleted = true` to block in-flight local writers;
+    /// 2. Writes `tombstone.json` to block concurrent access immediately;
+    /// 3. Evicts local Hot handle & Warm disk cache directory;
+    /// 4. Purges all objects under `ns/{ns}/` (including tombstone) leaving 0 leaked objects.
     pub async fn delete_namespace(&self, ns: &str) -> Result<usize> {
         validate_namespace_id(ns)?;
+        let hot_handle = self.inner.cache.peek_hot(ns);
+        let _wguard = match hot_handle.as_ref() {
+            Some(h) => {
+                let g = h.write_lock.lock().await;
+                h.deleted.store(true, std::sync::atomic::Ordering::Release);
+                Some(g)
+            }
+            None => None,
+        };
         let now_ms = self.inner.clock.now_ms();
         write_tombstone(&self.inner.storage, ns, now_ms).await?;
         self.inner.cache.purge_local(ns);

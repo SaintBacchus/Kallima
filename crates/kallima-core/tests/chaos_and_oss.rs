@@ -875,3 +875,133 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
 
     cold_engine.delete_namespace(&ns).await.unwrap();
 }
+
+#[tokio::test]
+async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
+    use kallima_core::index::spi::BuildBudget;
+    use kallima_core::types::{DistanceMetric, Document, VectorRecord};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let reg = default_registry();
+    let budget = BuildBudget::default();
+
+    // 1. Corrupt `id_offsets` in KVEC (flat-sq8-v1) & KIVF (ivf-sq8-v1) must return CorruptArtifact, never panic!
+    let records = vec![
+        VectorRecord {
+            doc_id: "doc_alpha".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+        },
+        VectorRecord {
+            doc_id: "doc_beta".into(),
+            vector: vec![0.0, 1.0, 0.0, 0.0],
+        },
+    ];
+
+    for (id, offset_pos) in [("flat-sq8-v1", 32usize), ("ivf-sq8-v1", 64usize)] {
+        let backend = reg.get_vector(id).unwrap();
+        let art_path = tmp.path().join(format!("{id}_corrupt.bin"));
+        backend
+            .build(&records, 4, DistanceMetric::Cosine, &art_path, &budget)
+            .unwrap();
+        let mut bytes = std::fs::read(&art_path).unwrap();
+        // Inject huge bogus u32 offset (0x7FFF_FFFF) into slot 0 start offset
+        bytes[offset_pos..offset_pos + 4].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        std::fs::write(&art_path, &bytes).unwrap();
+        let err = match backend.open(&art_path) {
+            Ok(_) => panic!("expected CorruptArtifact for {id}, but open() succeeded"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, KallimaError::CorruptArtifact(_)),
+            "expected CorruptArtifact for {id}, got {err:?}"
+        );
+    }
+
+    // 2. Corrupt KSPL footer entry bounds in tantivy-split-v1 must return CorruptArtifact!
+    let ft_backend = reg.get_fulltext("tantivy-split-v1").unwrap();
+    let ft_path = tmp.path().join("split_corrupt.bin");
+    ft_backend
+        .build(
+            &[Document {
+                id: "d1".into(),
+                text: Some("corrupt split test".into()),
+                vector: None,
+                attributes: BTreeMap::new(),
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                expires_at_ms: None,
+            }],
+            &ft_path,
+            &budget,
+        )
+        .unwrap();
+    let mut ft_bytes = std::fs::read(&ft_path).unwrap();
+    // Corrupt footer_len (8 bytes before trailing "KSPL") to exceed file size
+    let fl_pos = ft_bytes.len() - 12;
+    ft_bytes[fl_pos..fl_pos + 8].copy_from_slice(&999_999_999u64.to_le_bytes());
+    std::fs::write(&ft_path, &ft_bytes).unwrap();
+    let ft_err = match ft_backend.open(&ft_path) {
+        Ok(_) => panic!("expected CorruptArtifact for tantivy-split-v1"),
+        Err(e) => e,
+    };
+    assert!(matches!(ft_err, KallimaError::CorruptArtifact(_)));
+
+    // 3. Non-contiguous WAL gap (`seq=1` and `seq=3`, missing `seq=2`) MUST abort compaction before GC!
+    let obj_dir = tmp.path().join("obj_gap");
+    let cfg = EngineConfig {
+        storage: StorageConfig::Local {
+            local_root: obj_dir.clone(),
+        },
+        cache: CacheConfig {
+            dir: tmp.path().join("cache_gap"),
+            max_disk_bytes: 32 * 1024 * 1024,
+            max_hot_namespaces: 8,
+            idle_unload_secs: 0,
+            eventual_window_ms: 5_000,
+        },
+        compaction: CompactionConfig {
+            concurrency: 1,
+            writer_memory_bytes: 15 * 1024 * 1024,
+            wal_count_threshold: 0,
+            wal_bytes_threshold: 0,
+            gc_grace_period_secs: 0,
+        },
+        ..EngineConfig::default()
+    };
+    let engine = KallimaEngine::open(cfg).unwrap();
+    for i in 1..=3usize {
+        engine
+            .upsert(
+                "wal_gap_ns",
+                vec![UpsertDoc {
+                    id: format!("g{i}"),
+                    text: Some(format!("gap doc {i}")),
+                    vector: None,
+                    attributes: BTreeMap::new(),
+                    ttl_secs: None,
+                    created_at_ms: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    // Simulate accidental external deletion of WAL seq=2
+    let raw_store = StorageClient::from_config(&StorageConfig::Local {
+        local_root: obj_dir,
+    })
+    .unwrap();
+    raw_store
+        .delete_key(&raw_store.wal_key("wal_gap_ns", 2))
+        .await
+        .unwrap();
+
+    let comp_err = engine.compact("wal_gap_ns").await;
+    assert!(
+        matches!(comp_err, Err(KallimaError::CorruptArtifact(_))),
+        "expected CorruptArtifact on WAL sequence gap, got {comp_err:?}"
+    );
+    // Remaining WALs (1 and 3) must NOT have been deleted by GC!
+    assert!(raw_store.exists(&raw_store.wal_key("wal_gap_ns", 1)).await.unwrap());
+    assert!(raw_store.exists(&raw_store.wal_key("wal_gap_ns", 3)).await.unwrap());
+}
+

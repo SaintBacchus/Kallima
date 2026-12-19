@@ -629,20 +629,35 @@ impl SplitDirectory {
         if mmap.len() < 12 || &mmap[mmap.len() - 4..] != SPLIT_MAGIC {
             return Err(KallimaError::CorruptArtifact("invalid KSPL split file".into()));
         }
-        let footer_len = u64::from_le_bytes(
-            mmap[mmap.len() - 12..mmap.len() - 4].try_into().unwrap(),
-        ) as usize;
-        if footer_len + 12 > mmap.len() {
+        let fl_off = mmap.len() - 12;
+        let footer_len = u64::from_le_bytes([
+            mmap[fl_off],
+            mmap[fl_off + 1],
+            mmap[fl_off + 2],
+            mmap[fl_off + 3],
+            mmap[fl_off + 4],
+            mmap[fl_off + 5],
+            mmap[fl_off + 6],
+            mmap[fl_off + 7],
+        ]) as usize;
+        if footer_len.checked_add(12).is_none_or(|n| n > mmap.len()) {
             return Err(KallimaError::CorruptArtifact("invalid KSPL footer len".into()));
         }
         let footer_start = mmap.len() - 12 - footer_len;
-        let footer: SplitFooter = serde_json::from_slice(&mmap[footer_start..footer_start + footer_len])
-            .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
-        let entries: HashMap<String, (usize, usize)> = footer
-            .entries
-            .into_iter()
-            .map(|(k, (off, len))| (k, (off as usize, len as usize)))
-            .collect();
+        let footer: SplitFooter =
+            serde_json::from_slice(&mmap[footer_start..footer_start + footer_len])
+                .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
+        let mut entries = HashMap::with_capacity(footer.entries.len());
+        for (k, (off, len)) in footer.entries {
+            let o = off as usize;
+            let l = len as usize;
+            if o.checked_add(l).is_none_or(|end| end > footer_start) {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "corrupt KSPL entry '{k}' bounds {o}+{l} > {footer_start}"
+                )));
+            }
+            entries.insert(k, (o, l));
+        }
         Ok(Self {
             mmap: Arc::new(mmap),
             entries: Arc::new(entries),

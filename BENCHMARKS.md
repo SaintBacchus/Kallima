@@ -271,4 +271,54 @@ export KALLIMA_OSS_SECRET_ACCESS_KEY="..."
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 ```
 
+---
 
+## 8. Suite 4 真云实测记录：新加坡百炼 `text-embedding-v4` (`1024d`) + 阿里云 `oss://kallima-sg`
+
+> 测试命令：
+> ```bash
+> KALLIMA_OSS_BUCKET=kallima-sg KALLIMA_OSS_REGION=oss-ap-southeast-1 \
+>   CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --max-budget-rmb 1.0
+> ```
+> - **真实嵌入模型**：阿里云百炼（新加坡 `dashscope-intl`）`text-embedding-v4`（`1024` 维），首次编码 `1,000` 条中英双语 Agent 记忆语料 + `50` 条标注查询仅消耗 **`45,172 tokens`（约 `¥0.0235 RMB`）**，压缩向量夹具自动持久化至 `oss://kallima-sg/bench-fixtures/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst`（`5.04 MiB`），后续复跑 **`0 tokens / ¥0.00`**。
+> - **真实对象存储**：阿里云新加坡 `oss://kallima-sg`（`https://oss-ap-southeast-1.aliyuncs.com`，关闭版本控制，启用原生 `x-oss-forbid-overwrite: true` 条件写）。
+> - **全程峰值进程内存（`VmHWM`）**：**`266.8 MiB`**（仅占 2C2G `512 MiB` 预算红线的 **52.1%**）。
+
+### 8.1 Suite 4A-1：真实语义向量量化精度对比（`1,000 × 1024d` vs 精确 `f32` Oracle）
+
+| Engine | Size MiB | Build ms | Open ms | 无过滤 P99 | 无过滤 Rec@10 | 10% 过滤 P99 / R | 1% 过滤 P99 / R |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flat-f32-v1` | 3.92 | 5.8 | 0.14 | 3.61 ms | 1.000 | 0.24 ms / 1.00 | 0.05 ms / 1.00 |
+| `flat-f16-v1` | 1.97 | 7.0 | 0.16 | 5.10 ms | 0.998 | 0.75 ms / 1.00 | 0.15 ms / 1.00 |
+| **`flat-sq8-v1`（默认）** | **1.00** | **9.7** | **0.17** | **2.99 ms** | **0.962** | **0.26 ms / 0.99** | **0.17 ms / 1.00** |
+| **`ivf-sq8-v1`（大租户备选）** | **1.13** | 385.3 | 0.30 | **0.54 ms** | **0.952** | **0.18 ms / 0.99** | **0.04 ms / 1.00** |
+
+> **关键发现**：不同于第 6.2 节的高噪声合成数据，在真实 `text-embedding-v4` 语义流形上，`flat-sq8-v1` 以 **1/4 体积**达到 **`0.962` 无过滤召回 / `0.99–1.00` 过滤召回**，同时纯 Rust `ivf-sq8-v1` 也达到 **`0.952` 无过滤召回**且将无过滤 P99 延迟压至 **`0.54 ms`**，验证了大租户平滑升级 `ivf-sq8-v1` 的可行性。
+
+### 8.2 Suite 4A-2：端到端双语混合检索质量（50 条真值标注 Agent 记忆查询）
+
+| 查询分组 | 检索模式 | Hit@1 | MRR@10 | Recall@10 |
+| :--- | :--- | ---: | ---: | ---: |
+| **A. 跨语言 / 零词面重叠改写（15 题，如英文搜中文记忆）** | BM25 Only (`tantivy-split-v1`) | 0.0% | 0.000 | 0.0% |
+| **A. 跨语言 / 零词面重叠改写（15 题）** | Vector Only (`flat-sq8-v1` 1024d) | 66.7% | 0.744 | 86.7% |
+| **A. 跨语言 / 零词面重叠改写（15 题）** | **Hybrid RRF (Score-Calibrated)** | **60.0%** | **0.680** | **86.7%** |
+| **B. 精确故障单号 / 错误码 / 版本号（15 题，含同模板干扰项）** | BM25 Only (`tantivy-split-v1`) | 100.0% | 1.000 | 100.0% |
+| **B. 精确故障单号 / 错误码 / 版本号（15 题）** | Vector Only (`flat-sq8-v1` 1024d) | 40.0% | 0.539 | 93.3% |
+| **B. 精确故障单号 / 错误码 / 版本号（15 题）** | **Hybrid RRF (Score-Calibrated)** | **100.0%** | **1.000** | **100.0%** |
+| **C. 双语自然问答 + 标量前置过滤（20 题）** | BM25 / Vector / **Hybrid RRF** | **100.0%** | **1.000** | **100.0%** |
+| **全量 50 题汇总** | BM25 Only (`tantivy-split-v1`) | 70.0% | 0.700 | 70.0% |
+| **全量 50 题汇总** | Vector Only (`flat-sq8-v1` 1024d) | 72.0% | 0.785 | 94.0% |
+| **全量 50 题汇总** | **Hybrid RRF (BM25 + Vector)** | **88.0%** | **0.904** | **96.0%** |
+
+### 8.3 Suite 4B：阿里云新加坡 `oss://kallima-sg` 真云冷启动、Single-Flight 与并发 OCC
+
+| 评测项 | 实测结果 | 详细说明 |
+| :--- | ---: | :--- |
+| **`1k × 1024d` 远端 `.kseg` Compaction** | **`450.6 ms`** | 上传压缩段 `4,667.6 KiB`（含二进制无损 `docs_vec.bin`） |
+| **`1k × 1024d` 64 并发 Single-Flight 冷唤醒** | **P50 `151.3 ms` / P99 `221.2 ms`** | 64 路并发打向同一沉睡租户，实测仅触发 **`1 LIST + 2 GETs`** |
+| **`1k × 1024d` Warm 温唤醒 / Hot 混合查询 P99** | **`19.0 ms` / `2.61 ms`** | Hot P50 `2.42 ms` |
+| **`10k × 1024d` 远端 `.kseg` Compaction** | **`3,194.6 ms`** | 上传压缩段 `45.29 MiB` |
+| **`10k × 1024d` 阿里云 OSS 冷唤醒 / Warm 温唤醒** | **`345.1 ms` / `61.3 ms`** | 拆分二进制 `docs_vec.bin` 后冷启动提速 **6.1×**、温唤醒提速 **7.5×** |
+| **`10k × 1024d` Hot 混合查询（全量 / 1% 过滤）P99** | **`26.03 ms` / `0.97 ms`** | 1% 标量过滤下 P50 仅 **`0.87 ms`** |
+| **4 实例并发抢写同一 OSS Namespace（40 批 WAL）** | **`824.4 ms`** | 真实触发 **`20` 次 HTTP 409** 冲突并自动重放收敛，**0 丢失** |
+| **压测后临时 Namespace 物理清理** | **`0` 残留对象** | `ns/bench_cloud_*` 全部清空，保留共享 `bench-fixtures/` |

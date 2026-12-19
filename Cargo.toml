@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/kallima-core",
     "crates/kallima-bench",
+    "crates/kallima-py",
 ]
 
 [workspace.package]
@@ -21,6 +22,8 @@ memmap2 = "0.9"
 object_store = { version = "0.12", features = ["fs", "aws"] }
 object_store_opendal = "0.55"
 opendal = { version = "0.55", default-features = false, features = ["services-oss", "services-cos"] }
+pyo3 = { version = "0.23" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

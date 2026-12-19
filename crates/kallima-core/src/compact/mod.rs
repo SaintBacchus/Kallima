@@ -236,30 +236,60 @@ impl Compactor {
             });
         }
 
-        // Replay incremental WALs in sequence order and accumulate commutative Setsum.
+        // Replay incremental WALs in strict contiguous sequence order and verify commutative Setsum.
         let mut target_wal_seq = base_manifest.compacted_wal_seq;
         let mut delta_setsum = Setsum::default();
         let mut inferred_dim = base_manifest.vector_dim;
 
-        for &seq in &uncompacted_seqs {
-            if let Some((batch, _, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                delta_setsum.insert(Setsum::from_wal(batch.seq, batch.ops.len(), crc));
-                for op in batch.ops {
-                    match op {
-                        WalOp::Upsert { document } => {
-                            if inferred_dim.is_none() {
-                                if let Some(ref v) = document.vector {
-                                    inferred_dim = Some(v.len());
-                                }
+        for (idx, &seq) in uncompacted_seqs.iter().enumerate() {
+            let expected_seq = base_manifest.compacted_wal_seq + (idx as u64) + 1;
+            if seq != expected_seq {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "non-contiguous WAL sequence for namespace '{ns}': expected {expected_seq}, found {seq}"
+                )));
+            }
+            let (batch, _, crc) = read_wal_batch(&self.storage, ns, seq).await?.ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing WAL object seq {seq} during compaction of namespace '{ns}'"
+                ))
+            })?;
+            if batch.seq != seq {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "WAL header seq {} does not match key seq {seq} in '{ns}'",
+                    batch.seq
+                )));
+            }
+            delta_setsum.insert(Setsum::from_wal(batch.seq, batch.ops.len(), crc));
+            for op in batch.ops {
+                match op {
+                    WalOp::Upsert { document } => {
+                        if inferred_dim.is_none() {
+                            if let Some(ref v) = document.vector {
+                                inferred_dim = Some(v.len());
                             }
-                            doc_map.insert(document.id.clone(), document);
                         }
-                        WalOp::Delete { id } => {
-                            doc_map.remove(&id);
-                        }
+                        doc_map.insert(document.id.clone(), document);
+                    }
+                    WalOp::Delete { id } => {
+                        doc_map.remove(&id);
                     }
                 }
-                target_wal_seq = seq;
+            }
+            target_wal_seq = seq;
+        }
+
+        // Cross-verify commutative Setsum against Hot DeltaOverlay (when at the exact same epoch & wal_seq)
+        // so corrupted or mismatched WAL sets are caught BEFORE scheduling any WAL for GC!
+        if let Some(hot_handle) = self.cache.peek_hot(ns) {
+            let st = hot_handle.state.read().unwrap_or_else(|e| e.into_inner());
+            if st.manifest.epoch == base_manifest.epoch
+                && st.delta.latest_wal_seq == target_wal_seq
+                && st.delta.uncompacted_setsum != delta_setsum
+            {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "WAL Setsum mismatch for namespace '{ns}' at seq {target_wal_seq}: expected {:?}, got {:?}",
+                    st.delta.uncompacted_setsum, delta_setsum
+                )));
             }
         }
 

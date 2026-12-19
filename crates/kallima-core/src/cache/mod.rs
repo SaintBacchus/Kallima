@@ -4,7 +4,7 @@ pub mod doc_store;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub struct HotNamespace {
     pub write_lock: tokio::sync::Mutex<()>,
     pub state: RwLock<NamespaceState>,
     pub last_access_ms: AtomicI64,
+    /// Set once `delete_namespace` acquires `write_lock` so in-flight writers abort immediately.
+    pub deleted: AtomicBool,
 }
 
 impl HotNamespace {
@@ -258,6 +260,7 @@ impl NamespaceCacheManager {
                     last_sync_ms: now,
                 }),
                 last_access_ms: AtomicI64::new(now),
+                deleted: AtomicBool::new(false),
             });
             self.insert_hot_with_lru(ns, handle.clone());
             self.hits_cold.fetch_add(1, Ordering::Relaxed);
@@ -328,15 +331,26 @@ impl NamespaceCacheManager {
                 last_sync_ms: now,
             }),
             last_access_ms: AtomicI64::new(now),
+            deleted: AtomicBool::new(false),
         });
 
         self.insert_hot_with_lru(ns, handle.clone());
         Ok(Some((handle, tier)))
     }
 
+    /// Returns the currently Hot handle for `ns` without hydrating or altering LRU state.
+    pub fn peek_hot(&self, ns: &str) -> Option<Arc<HotNamespace>> {
+        self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(ns).cloned()
+    }
+
     /// Synchronizes an already-Hot namespace against remote object storage when Strong consistency
     /// is requested (or when the Eventual consistency window expires).
+    /// Fast path (no remote change) is lock-free; slow path serializes via `handle.write_lock`
+    /// so concurrent local `upsert`/`delete` updates are never clobbered.
     pub async fn refresh_if_needed(&self, handle: &HotNamespace, strong: bool) -> Result<()> {
+        if handle.deleted.load(Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
+        }
         let now = self.clock.now_ms();
         if !strong {
             let last_sync = handle.state.read().unwrap_or_else(|e| e.into_inner()).last_sync_ms;
@@ -346,8 +360,62 @@ impl NamespaceCacheManager {
         }
 
         let ns = &handle.namespace_id;
-        let listing = self.storage.inspect_namespace(ns).await?;
+        let pre_listing = self.storage.inspect_namespace(ns).await?;
+        if pre_listing.has_tombstone {
+            self.purge_local(ns);
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+
+        let (pre_epoch, pre_wal_seq) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.manifest.epoch, st.delta.latest_wal_seq)
+        };
+
+        let remote_epoch = pre_listing.latest_manifest_epoch;
+        let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);
+
+        // Lock-free fast path: remote has nothing newer than local state!
+        if remote_epoch.unwrap_or(0) <= pre_epoch && remote_max_wal <= pre_wal_seq {
+            handle.state.write().unwrap_or_else(|e| e.into_inner()).last_sync_ms = now;
+            return Ok(());
+        }
+
+        // Slow path: acquire `write_lock` so we never overwrite a concurrent local writer's delta!
+        let _wguard = handle.write_lock.lock().await;
+        if handle.deleted.load(Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+        let (locked_epoch, locked_wal_seq) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.manifest.epoch, st.delta.latest_wal_seq)
+        };
+        let listing = if locked_epoch != pre_epoch || locked_wal_seq != pre_wal_seq {
+            self.storage.inspect_namespace(ns).await?
+        } else {
+            pre_listing
+        };
+        self.apply_remote_listing_locked(handle, listing).await
+    }
+
+    /// Refreshes remote WALs / Manifest while the caller ALREADY holds `handle.write_lock`
+    /// (used on OCC `AlreadyExists` retry inside `upsert` and `delete`).
+    pub async fn refresh_while_write_locked(&self, handle: &HotNamespace) -> Result<()> {
+        if handle.deleted.load(Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
+        }
+        let listing = self.storage.inspect_namespace(&handle.namespace_id).await?;
+        self.apply_remote_listing_locked(handle, listing).await
+    }
+
+    async fn apply_remote_listing_locked(
+        &self,
+        handle: &HotNamespace,
+        listing: crate::storage::NamespaceRemoteListing,
+    ) -> Result<()> {
+        let now = self.clock.now_ms();
+        let ns = &handle.namespace_id;
         if listing.has_tombstone {
+            handle.deleted.store(true, Ordering::Release);
             self.purge_local(ns);
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
@@ -360,13 +428,11 @@ impl NamespaceCacheManager {
         let remote_epoch = listing.latest_manifest_epoch;
         let remote_max_wal = listing.wal_seqs.last().copied().unwrap_or(0);
 
-        // Fast path: nothing new on object storage!
-        if remote_epoch.unwrap_or(0) == cur_epoch && remote_max_wal <= cur_wal_seq {
+        if remote_epoch.unwrap_or(0) <= cur_epoch && remote_max_wal <= cur_wal_seq {
             handle.state.write().unwrap_or_else(|e| e.into_inner()).last_sync_ms = now;
             return Ok(());
         }
 
-        // Reload manifest if a newer epoch appeared (e.g. compacted by another instance).
         if let Some(ep) = remote_epoch {
             if ep > cur_epoch {
                 if let Some(new_manifest) = load_manifest_epoch(&self.storage, ns, ep).await? {
@@ -397,7 +463,6 @@ impl NamespaceCacheManager {
             }
         }
 
-        // Same epoch, just replay newly appended WALs > cur_wal_seq.
         let mut new_batches = Vec::new();
         for &seq in &listing.wal_seqs {
             if seq > cur_wal_seq {

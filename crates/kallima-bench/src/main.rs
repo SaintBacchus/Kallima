@@ -1,4 +1,5 @@
 mod dataset;
+mod real_cloud;
 mod scale_and_oss;
 
 use std::collections::HashSet;
@@ -12,6 +13,7 @@ use kallima_core::types::{AttrValue, DistanceMetric, Filter};
 use serde::Serialize;
 
 use dataset::{generate_clustered_vectors, generate_documents, BASE_NOW_MS};
+use real_cloud::{run_real_cloud_suite, RealCloudOptions};
 use scale_and_oss::{run_oss_smoke_suite, run_scale_suite, ScaleBenchReport};
 
 pub(crate) const SEED: u64 = 2026_1219;
@@ -32,6 +34,8 @@ enum Suite {
     Scale,
     /// Live Aliyun OSS / S3 / COS end-to-end verification & latency report
     OssSmoke,
+    /// Suite 4: Real Embedding (Bailian text-embedding-v4) + Live Cloud OSS benchmark (cached on OSS)
+    RealCloud,
     /// Run both Suite 1 (component) and Suite 3 (scale)
     All,
 }
@@ -56,9 +60,32 @@ struct Args {
     #[arg(long, default_value_t = 48)]
     sim_s3_ttfb_ms: u64,
 
-    /// Optional TOML configuration file path for `--suite oss-smoke` (falls back to `KALLIMA_OSS_*` env vars)
+    /// Optional TOML configuration file path for `--suite oss-smoke` / `real-cloud`
     #[arg(long)]
     config: Option<String>,
+
+    /// OpenAI-compatible Embedding API base URL for `--suite real-cloud`
+    #[arg(
+        long,
+        default_value = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    )]
+    embed_base_url: String,
+
+    /// Embedding model name for `--suite real-cloud`
+    #[arg(long, default_value = "text-embedding-v4")]
+    embed_model: String,
+
+    /// Embedding vector dimension for `--suite real-cloud`
+    #[arg(long, default_value_t = 1024)]
+    embed_dim: usize,
+
+    /// Hard safety budget cap in RMB for embedding API calls (hard clamped <= ¥10.0)
+    #[arg(long, default_value_t = 1.0)]
+    max_budget_rmb: f64,
+
+    /// Skip live OSS scale tests inside `--suite real-cloud` (run local semantic eval only)
+    #[arg(long, default_value_t = false)]
+    skip_live_oss: bool,
 
     /// Optional path to write JSON report
     #[arg(long)]
@@ -117,6 +144,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.suite == Suite::OssSmoke {
         let rep = run_oss_smoke_suite(args.config.as_deref()).await?;
+        if let Some(ref path) = args.json_out {
+            fs::write(path, serde_json::to_string_pretty(&rep)?)?;
+            println!("Saved JSON report to {path}");
+        }
+        return Ok(());
+    }
+
+    if args.suite == Suite::RealCloud {
+        let rep = run_real_cloud_suite(RealCloudOptions {
+            config_path: args.config,
+            embed_base_url: args.embed_base_url,
+            embed_model: args.embed_model,
+            embed_dim: args.embed_dim,
+            max_budget_rmb: args.max_budget_rmb,
+            skip_live_oss: args.skip_live_oss,
+        })
+        .await?;
         if let Some(ref path) = args.json_out {
             fs::write(path, serde_json::to_string_pretty(&rep)?)?;
             println!("Saved JSON report to {path}");
@@ -413,7 +457,7 @@ fn bench_vector(
     })
 }
 
-fn exact_ground_truth(
+pub(crate) fn exact_ground_truth(
     records: &[kallima_core::types::VectorRecord],
     queries: &[Vec<f32>],
     allow: Option<&HashSet<String>>,
@@ -440,7 +484,7 @@ fn exact_ground_truth(
         .collect()
 }
 
-fn recall_at_k(hits: &[kallima_core::types::VectorHit], gt: &HashSet<String>, k: usize) -> f64 {
+pub(crate) fn recall_at_k(hits: &[kallima_core::types::VectorHit], gt: &HashSet<String>, k: usize) -> f64 {
     if gt.is_empty() {
         return 1.0;
     }

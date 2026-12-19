@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kallima"
+version = "0.1.0"
+description = "Embedded, Object-Storage-Native Serverless Hybrid Search & Agent Memory Engine"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = ["vector-search", "bm25", "hybrid-search", "agent-memory", "object-storage", "serverless"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+manifest-path = "crates/kallima-py/Cargo.toml"
+python-source = "python"
+module-name = "kallima._kallima"
+features = ["extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

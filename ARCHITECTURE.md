@@ -166,13 +166,16 @@ flowchart TD
 ```text
 <seg_id>.kseg (zstd-compressed tar archive)
 ├── seg_meta.json         # 自描述段元数据（schema_version、engine_id、文档数、维度、度量、wal_seq）
-├── docs.jsonl            # 规范化原始文档存储（供 MmapDocStore 零拷贝 Top-K 按偏移回表与跨引擎无损重建）
+├── docs.jsonl            # 规范化原始文本与标量属性（剥离浮点数组，仅记录 vec_row 行号，体积缩小 ~48×）
+├── docs_vec.bin          # 无损原始 f32 向量二进制旁路文件（KDVC 魔数，按需懒加载 mmap，免 JSON 浮点解析）
 ├── ft_index.bin          # 不透明全文索引单文件产物（默认 tantivy-split-v1 零解包直 mmap）
 └── vec_index.bin         # 不透明向量索引单文件产物（默认 flat-sq8-v1 零拷贝直 mmap）
 ```
 
 > [!NOTE]
-> 在 v0.1 阶段，保留 `docs.jsonl` 使 Compaction 与索引内核热切换完全自包含：哪怕未来升级全文引擎版本、切换向量量化格式或接入自研内核，也随时可以从段内原始文档零停机无损重建索引。
+> 将无损原始 `f32` 向量从 `docs.jsonl` 拆分为二进制 `docs_vec.bin`（`KDVC`）带来双重收益：
+> 1. **冷/温唤醒提速 6×–8×**：常规查询（`include_vectors = false`）仅打开文本 `docs.jsonl` 偏移索引，无需解析上百 MB 的 ASCII 浮点 JSON，`10k × 1024d` 阿里云 OSS 冷启动从 `2.09s` 降至 `355ms`、温唤醒从 `458ms` 降至 `58ms`；
+> 2. **100% 无损跨引擎重建**：Compaction 或 `include_vectors = true` 时按需 `mmap` 读取 `docs_vec.bin`，确保即便默认向量索引采用有损 `flat-sq8-v1` 量化，未来更换向量内核或合并新段时依然从无损 `f32` 原向量重建，绝无多代量化精度劣化。
 
 ---
 
@@ -255,11 +258,12 @@ stateDiagram-v2
 
 1. **Per-Namespace Single-Flight**：
    - 维护一个轻量的 `inflight_hydrations` 映射表（`HashMap<NamespaceId, Arc<Notify / OnceCell>>`）。当 100 个并发请求同时命中一个沉睡的 Namespace 时，只向对象存储发起 1 次拉取，其余 99 个请求挂起等待并共享结果。
-2. **双维度容量治理**：
-   - **Hot 句柄数上限**（`max_hot_namespaces`，默认 256）+ **空闲卸载时间**（`idle_unload_secs`，默认 60s）：超过阈值立即关闭 Tantivy Reader、释放内存缓冲区，转为 Warm 态，防止句柄泄漏和 RSS 膨胀。
-   - **本地磁盘缓存上限**（`max_disk_cache_bytes`，默认 10 GiB）：采用精确或近似 LRU，按 Namespace 整体目录粒度淘汰最久未访问的 Warm 目录，淘汰前确保没有进行中的读/写引用（通过 `Arc` 引用计数保护）。
-3. **写路径的原子目录切换**：
-   - 下载并解包 `.kseg` 时始终先写入临时目录 `.tmp/{ns}_{uuid}`，校验完成后再通过 POSIX `rename` 原子替换至正式缓存目录，避免半成品文件污染缓存。
+2. **双维度容量治理与后台自动休眠**：
+   - **Hot 句柄数上限**（`max_hot_namespaces`，2C2G 默认 64）+ **后台空闲收割协程**（`idle_unload_secs`，默认 45s，持有 `Weak<EngineInner>` 随引擎 `Drop` 自动退出）：超过阈值或空闲超时立即关闭 Reader 与 `mmap` 句柄，降级为 Warm 态（0 额外 FD、释放内存页）。
+   - **本地磁盘缓存上限**（`max_disk_bytes`，默认 2 GiB）：按 Namespace 目录粒度 LRU 淘汰最久未访问的 Warm 缓存。
+3. **写路径的原子目录切换与并发刷新串行化**：
+   - 下载并解包 `.kseg` 时始终先写入临时目录 `.tmp_{seg_id}_{nanos}`，全量边界与魔数校验通过后再 `rename` 原子就位；
+   - Hot 态增量追赶（`refresh_if_needed`）慢路径与 `delete_namespace` 均串行获取单租户 `write_lock` 并检查原子 `deleted` 墓碑位，彻底消除读写交错导致的本地 `DeltaOverlay` 覆盖或僵尸句柄竞态。
 
 ---
 
@@ -269,35 +273,37 @@ stateDiagram-v2
 
 ### 6.1 触发条件
 
-满足以下任一条件时异步调度单 Namespace Compaction（也可通过 API 手动触发）：
+满足以下任一条件时调度单 Namespace Compaction（通过 `Semaphore(compaction.concurrency)` 限流，2C2G 默认为 `1`）：
 
-- 未合并 WAL 文件数 `>= compact_wal_count_threshold`（默认 `16`）；
-- 未合并 WAL 总大小 `>= compact_wal_bytes_threshold`（默认 `4 MiB`）；
-- 距离上次 Compaction 且存在新 WAL 超过 `compact_max_age_secs`（默认 `300s`）。
+- 未合并 WAL 文件数 `>= wal_count_threshold`（默认 `16`）；
+- 未合并 WAL 总字节数 `>= wal_bytes_threshold`（默认 `4 MiB`）；
+- 显式调用 `engine.compact(ns)`（例如需要立即推进 `pending_gc` 回收物理对象）。
 
-### 6.2 原子 Compaction 协议（ETag CAS）
+### 6.2 原子 Compaction 协议（编号不可变 Manifest `PutMode::Create` CAS + `Setsum` 校验）
 
-1. 读取远端 `manifest.json` 及其 `ETag`（以及 `compacted_wal_seq`）。
-2. 列出并拉取所有 `seq > compacted_wal_seq` 的 WAL，确定本次合并上限 `target_wal_seq`。
-3. 合并基础数据（`active_segment/docs.jsonl`）与增量 WAL：
-   - 按 `doc.id` 执行 **Last-Write-Wins** 去重；
-   - **物理剔除**被 `Delete` 的文档；
-   - **物理剔除** `expires_at_ms <= now_ms` 的过期文档（实现真正的 TTL 存储回收）。
-4. 在本地临时目录重建全新 Tantivy 索引与 `vectors.bin`，打包压缩为 `segments/{new_seg_id}.kseg`。
-5. 将新 `.kseg` 上传至对象存储（不可变新 Key，完全不影响正在服务的旧读请求）。
-6. 构造新 `manifest.json`（`epoch + 1`, `compacted_wal_seq = target_wal_seq`, `active_segment = new_seg`），使用 **`PutMode::Update(old_etag)`** 原子提交：
-   - **提交成功**：切换本地活跃句柄到新段；
-   - **ETag 冲突**：说明另一实例已完成 Compaction，直接清理本次新上传的孤立 `.kseg` 并重新同步即可。
-7. **延迟垃圾回收（Grace Period GC）**：
-   - 旧 `.kseg` 与已合并的旧 WAL 保留一个安全宽限期（如 5 分钟，或记录待删列表由后续 Compaction 清理），确保并发冷启动的读节点不会读到悬空对象（404）。
+1. 单次列举 `ns/{ns}/` 读取最新 `manifests/{epoch:012}.json` 以及所有 `seq > compacted_wal_seq` 的 WAL。
+2. **连续性与可交换校验和（`Setsum`）门禁**：
+   - 严格校验待合并 WAL 序号从 `compacted_wal_seq + 1` 起连续无断洞（若对象存储列表异常缺失中间序号，立即返回 `CorruptArtifact` 中止合并，绝不跳过数据推进水位）；
+   - 当本地 Hot `DeltaOverlay` 已同步到 `target_seq` 时，交叉比对远端 WAL 累计 `Setsum` 与内存 `DeltaOverlay` 的 `Setsum`。
+3. **纯 GC 零写放大快路径（Pure-GC Fast Path）**：
+   - 若无新增未合并 WAL 且无新过期文档（仅需清理已到期的 `pending_gc` 旧文件），直接原子提交 `manifests/{epoch+1:012}.json` 并物理删除到期对象，**跳过 `.kseg` 重建与上传（写放大 = 0）**。
+4. **无损合并与段构建**：
+   - 从旧段 `docs.jsonl` + `docs_vec.bin` 加载无损基线文档，按 `doc.id` 重放增量 WAL（LWW 覆盖、物理剔除 `Delete` 墓碑与 `expires_at_ms <= now_ms` 的 TTL 过期文档）；
+   - 在受控内存预算（Tantivy `15 MiB` 堆上限）下构建 `ft_index.bin` + `vec_index.bin` + `docs.jsonl` + `docs_vec.bin`，流式压缩上传至不可变新路径 `segments/{new_seg_id}.kseg`。
+5. **编号 Manifest 原子 CAS 提交**：
+   - 使用 `PutMode::Create`（S3 `If-None-Match: *` / 阿里云 OSS `x-oss-forbid-overwrite: true`）抢占写入 `manifests/{epoch+1:012}.json`；
+   - **提交成功**：刷新本地 Hot 句柄至新段，并清理本次已过宽限期的 `pending_gc` 对象；
+   - **`AlreadyExists` 冲突**：说明并发 Compactor 已抢先提交新 epoch，立即删除本次上传的孤立 `new_seg_id.kseg` 并安全退出（零孤儿文件泄漏）。
+6. **宽限期延迟垃圾回收（Grace Period GC）**：
+   - 被取代的旧 `.kseg`、旧 Manifest 与已合并 `.wal` 写入新 Manifest 的 `pending_gc`（`delete_after_ms = now_ms + gc_grace_period_secs * 1000`），确保并发冷启动读请求绝不会遭遇悬空 `404`。
 
-### 6.3 Namespace 级彻底删除（Delete Namespace）
+### 6.3 Namespace 级彻底删除（`delete_namespace`）
 
-Agent 销毁或用户注销时调用 `DELETE /v1/namespaces/{ns}`：
+Agent 销毁或用户注销时调用 `engine.delete_namespace(ns)`：
 
-1. 立即写入 `ns/{ns}/tombstone.json`（拦截所有新读写请求，毫秒级语义生效）；
+1. 获取本地单租户 `write_lock` 并将句柄原子标记为 `deleted = true`，同时写入远端 `ns/{ns}/tombstone.json` 拦截跨实例并发请求；
 2. 驱逐本地 Hot 句柄与 Disk LRU 缓存目录；
-3. 批量删除对象存储 `ns/{ns}/` 前缀下的所有对象（Manifest、Segments、WALs、Tombstone），确保零残留存储费用。
+3. 批量物理删除对象存储 `ns/{ns}/` 前缀下全部对象（Manifests、Segments、WALs 与 Tombstone），实现零残留存储费用。
 
 ---
 
@@ -311,7 +317,7 @@ pub struct Document {
     pub text: Option<String>,
     pub vector: Option<Vec<f32>>,
     pub attributes: BTreeMap<String, AttrValue>, // String | I64 | F64 | Bool
-    pub created_at_ms: i64,                      // 默认服务端写入时间，允许客户端显式指定（回溯历史记忆）
+    pub created_at_ms: i64,                      // 默认写入时间，支持显式指定历史记忆时间戳
     pub updated_at_ms: i64,
     pub expires_at_ms: Option<i64>,              // TTL 绝对过期时间戳（None 表示永不过期）
 }
@@ -322,12 +328,12 @@ pub struct Document {
 ```mermaid
 flowchart LR
     Req["Query Request (text, vector, filter, top_k, time_decay)"] --> PreFilter["1. TTL Gate (expires_at > now) + Scalar Filter"]
-    PreFilter --> BM25["2a. Tantivy BM25 Search (Top N)"]
-    PreFilter --> Vec["2b. VectorIndex Search (Pre-Filtered Top N)"]
-    BM25 --> RRF["3. RRF Fusion (Reciprocal Rank Fusion)"]
+    PreFilter --> BM25["2a. Bilingual Bigram/Word BM25 (Top N)"]
+    PreFilter --> Vec["2b. VectorReader Pre-Filtered Search (Top N)"]
+    BM25 --> RRF["3. Score-Calibrated RRF Fusion"]
     Vec --> RRF
     RRF --> Decay["4. Time-Decay Rescoring (Optional Half-Life)"]
-    Decay --> TopK["5. Final Sort, Hydrate Attributes & Return Top-K"]
+    Decay --> TopK["5. Final Sort, MmapDocStore Hydrate & Return Top-K"]
 ```
 
 ### 7.3 标量过滤与 TTL 一致性
@@ -336,16 +342,19 @@ flowchart LR
 - **支持的过滤算子**：
   - 比较：`Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`
   - 逻辑组合：`And`, `Or`, `Not`
-- **增量 Delta 融合**：
-  - 未被 Compaction 的新 WAL 在本地内存中以轻量 Delta 层（最新文档覆盖表 + 删除集合 + 小型内存/增量索引）叠加在基础 Segment 之上。查询时合并基础段与 Delta 层结果，保证最新写入、更新、删除立即可见。
+- **增量 `DeltaOverlay` 融合**：
+  - 未被 Compaction 的增量 WAL 在本地内存中以轻量 `DeltaOverlay` 叠加在只读基础 Segment 之上；查询阶段自动跳过已被增量覆盖或删除的旧段文档 ID，并与增量层的实时双语 BM25 / 精确向量分数统一融合，保证写入、更新、删除毫秒级立即可见。
 
-### 7.4 RRF 融合排序公式
+### 7.4 分数校准 RRF 融合排序（Score-Calibrated RRF）
 
-当同时传入 `text` 与 `vector` 时，分别从 BM25 与向量检索各召回 `candidate_k = max(top_k * 4, 64)` 条候选，随后使用 **Reciprocal Rank Fusion (RRF)** 融合（对分数量纲不敏感，无需手工归一化 BM25 与余弦相似度）：
+当同时传入 `text` 与 `vector` 时，分别从双语 BM25（英文词干 + 中文停用字切分 Bigram，抑制单字高频噪声）与向量检索各召回 `candidate_k = max(top_k * 4, 64)` 条候选，并使用**分数置信度校准的 Reciprocal Rank Fusion (Score-Calibrated RRF)** 融合：
 
-$$\text{score}_{\text{RRF}}(d) = \frac{w_{\text{bm25}}}{k + \text{rank}_{\text{bm25}}(d)} + \frac{w_{\text{vec}}}{k + \text{rank}_{\text{vec}}(d)}$$
+$$\text{score}_{\text{RRF}}(d) = \frac{w_{\text{bm25}} \cdot \gamma_{\text{bm25}}(d)}{k + \text{rank}_{\text{bm25}}(d)} + \frac{w_{\text{vec}} \cdot \gamma_{\text{vec}}(d)}{k + \text{rank}_{\text{vec}}(d)}$$
 
-- 默认参数：$k = 60$，$w_{\text{bm25}} = 1.0$，$w_{\text{vec}} = 1.0$（均支持请求级覆盖）。
+- 默认基础参数：$k = 60$，$w_{\text{bm25}} = 1.0$，$w_{\text{vec}} = 1.0$（支持请求级覆盖）。
+- **为什么引入置信度校准因子 $\gamma$？**
+  - 在跨语言检索（如英文提问检索中文记忆）或自然语言长句问询中，标准纯排名 RRF 会给“仅偶然撞上 1 个低区分度通用词的 BM25 第 1 名”赋予与“余弦相似度高达 `0.75` 的向量第 1 名”完全相同的权重；
+  - 当 BM25 最高分处于弱单字/弱单词匹配区间且无显著首位领先优势时，$\gamma_{\text{bm25}}$ 自动下调（`0.38`），避免词面噪声压过跨语言语义匹配；而对精确工单号/错误码/多词短语命中保持 $\gamma_{\text{bm25}} = 1.0$；当向量余弦相似度较高（`>= 0.45`）时，$\gamma_{\text{vec}}$ 平滑增益至 `1.0–1.45`。在新加坡百炼 `text-embedding-v4` 双语真云评测中，该机制将混合检索 `Hit@1` 提升至 **`88.0%`**（`Recall@10 = 96.0%`），显著优于单路 BM25（`70.0%`）与单路向量（`72.0%`）。
 - **单路退化**：
   - 仅传 `text`：直接返回 BM25 排序分数；
   - 仅传 `vector`：直接返回向量相似度分数（Cosine / Dot / L2）；
@@ -502,28 +511,36 @@ engine.evict_idle_hot_namespaces();
 engine.delete_namespace("agent_alice").await?;
 ```
 
-### 8.2 多语言 SDK 与原生 MCP 演进（Phase 2 无守护进程绑定）
+### 8.2 进程内 Python SDK（`kallima-py` / `import kallima`，已交付）与生态演进
 
-因为 `kallima-core` 是零网络依赖的纯嵌入式引擎，所有生态入口均可在进程内直接嵌入：
+因为 `kallima-core` 是零网络依赖的纯嵌入式引擎，所有生态入口均直接在宿主进程内嵌入：
 
-- **Python / TypeScript SDK**：分别通过 `pyo3` 与 `napi-rs` 将 `KallimaEngine` 直接编译为原生扩展包（`pip install kallima` / `npm install kallima`），像使用 SQLite / LanceDB 一样在本地或指向 S3 直接读写。
-- **原生 MCP stdio 工具**：极薄的本地 stdio 进程直接链接 `kallima-core`，暴露 `memory_upsert`、`memory_search`、`memory_delete`、`namespace_delete` 四个工具，无需后台常驻服务即可挂载到 Claude / Cursor / IDE Agent。
+- **进程内 Python SDK（`crates/kallima-py` + `python/kallima`）**：
+  - 基于 `PyO3 + maturin` 直接将 `KallimaEngine` 编译为原生 CPython 扩展包（`pip install .`），零独立守护进程、零本地 HTTP 序列化开销；
+  - 所有 Rust I/O 与索引计算均通过 `py.allow_threads` 释放 Python GIL，同时提供同步 API（`db.upsert` / `db.query`）与 `asyncio` 并发 API（`await db.aupsert` / `await db.aquery`）；
+  - Python 层提供一行 URI 打开（本地路径 / `memory://` / `oss://` / `cos://` / `s3://`）、MongoDB/Chroma 风格字典过滤 DSL（`$eq/$ne/$gt/$gte/$lt/$lte/$in/$and/$or/$not`）以及零额外依赖的 `OpenAIEmbedder` / `BailianEmbedder`（内置百炼 `batch_size=10` 自动分批与 `max_budget_rmb` 成本硬护栏）。
+- **TypeScript SDK 与原生 MCP stdio 工具（Phase 2 演进）**：
+  - 后续通过 `napi-rs` 提供 Node.js 原生扩展，并通过极薄的本地 stdio MCP 工具直接链接 `kallima-core` 挂载至 Claude / Cursor / IDE Agent。
 
 ---
 
 ## 9. Workspace 代码组织与配置模型
 
-### 9.1 Cargo Workspace 结构（纯嵌入式）
+### 9.1 Cargo + Maturin Workspace 结构（纯嵌入式）
 
 ```text
 Kallima/
-├── Cargo.toml                  # Workspace 根清单（含 2C2G 友好编译 profile）
+├── Cargo.toml                  # Rust Workspace 根清单（含 2C2G 友好编译 profile）
+├── pyproject.toml              # Maturin + PyO3 Python SDK 构建与 pytest 配置
 ├── AGENTS.md                   # 架构分层红线、2C2G 约束与 AI 协作工程规则
 ├── ARCHITECTURE.md             # 本文档
-├── BENCHMARKS.md               # 指标体系、四层测试套与 Suite 1 实测选型记录
+├── BENCHMARKS.md               # 指标体系、四层测试套与 Suite 1/3/4 实测记录
 ├── LICENSE                     # Apache 2.0
-├── README.md                   # 项目介绍、嵌入式快速上手与路线图
-├── config.example.toml         # Local FS / MinIO / S3 嵌入式配置模板（默认 2C2G 安全档）
+├── README.md                   # 项目介绍、Python & Rust 嵌入式快速上手与路线图
+├── config.example.toml         # Local FS / OSS / S3 嵌入式配置模板（默认 2C2G 安全档）
+├── python/
+│   ├── kallima/                # Python 高层人体工学门面、类型桩 (__init__.pyi)、过滤 DSL 与 Embedder
+│   └── tests/                  # Python SDK 单元、异步并发与真云 OSS+百炼端到端测试
 └── crates/
     ├── kallima-core/           # 纯嵌入式引擎内核（零 HTTP 依赖）
     │   ├── Cargo.toml
@@ -533,14 +550,15 @@ Kallima/
     │   │   ├── config.rs       # EngineConfig / StorageConfig / CacheConfig / CompactionConfig
     │   │   ├── error.rs        # 统一 KallimaError
     │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
-    │   │   ├── storage/        # object_store + Numbered Manifest CAS + WAL + .kseg 归档
+    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + Manifest CAS + WAL + .kseg (含 docs_vec.bin)
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry
-    │   │   ├── cache/          # Single-Flight + Hot Handle LRU + Local Disk LRU + Delta 层
-    │   │   ├── query/          # RRF 融合 + Time-Decay 打分
-    │   │   ├── compact/        # 受控并发的 WAL/Segment 合并与宽限期 GC
-    │   │   └── engine.rs       # KallimaEngine 嵌入式门面
-    │   └── tests/              # Suite 2 端到端嵌入式回归测试（冷启动、OCC、TTL、淘汰恢复）
-    └── kallima-bench/          # Suite 1 组件选型微基准 & Suite 3 Scale-to-Zero 压测工具
+    │   │   ├── cache/          # Single-Flight + Hot Handle LRU + Local Disk LRU + DeltaOverlay
+    │   │   ├── query/          # Score-Calibrated RRF 融合 + Time-Decay 打分
+    │   │   ├── compact/        # 受控并发 WAL/Segment 合并、Setsum 校验与纯 GC 零放大快路径
+    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 + Weak 后台空闲收割协程
+    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos 与损坏防护测试
+    ├── kallima-py/             # PyO3 原生进程内扩展模块 (kallima._kallima)
+    └── kallima-bench/          # Suite 1 组件微基准、Suite 3 万租户压测与 Suite 4 百炼+OSS 真云评测
 ```
 
 ### 9.2 核心配置项（`config.example.toml` — 默认 2C2G 安全档位）

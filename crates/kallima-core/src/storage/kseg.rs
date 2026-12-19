@@ -11,6 +11,8 @@ use crate::types::{DistanceMetric, Document};
 pub const KSEG_SCHEMA_VERSION: u32 = 1;
 pub const SEG_META_FILE: &str = "seg_meta.json";
 pub const DOCS_JSONL_FILE: &str = "docs.jsonl";
+pub const DOCS_VEC_FILE: &str = "docs_vec.bin";
+pub const DOCS_VEC_MAGIC: &[u8; 4] = b"KDVC";
 pub const FT_ARTIFACT_FILE: &str = "ft.idx";
 pub const VEC_ARTIFACT_FILE: &str = "vec.idx";
 
@@ -31,8 +33,21 @@ pub struct SegmentMeta {
     pub built_at_ms: i64,
 }
 
-/// Packs `seg_meta.json`, canonical `docs.jsonl`, and optional opaque FT/Vector artifacts
-/// into a single zstd-compressed `.kseg` archive file.
+/// Canonical JSONL projection without the inline `vector` float array (stored losslessly in `docs_vec.bin`).
+#[derive(Serialize)]
+struct DocJsonlRecord<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    attributes: &'a std::collections::BTreeMap<String, crate::types::AttrValue>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<i64>,
+}
+
+/// Packs `seg_meta.json`, compact text/metadata `docs.jsonl`, lossless binary `docs_vec.bin`,
+/// and optional opaque FT/Vector artifacts into a single zstd-compressed `.kseg` archive file.
 pub fn pack_kseg(
     meta: &SegmentMeta,
     docs: &[Document],
@@ -54,16 +69,60 @@ pub fn pack_kseg(
             .map_err(|e| KallimaError::Serialization(e.to_string()))?;
         fs::write(&meta_path, meta_bytes)?;
 
-        // 2. Write canonical docs.jsonl (enables lossless rebuild on engine swap)
+        // 2. Write lightweight `docs.jsonl` (without ASCII float arrays) + lossless binary `docs_vec.bin`
         let docs_path = tmp_dir.join(DOCS_JSONL_FILE);
+        let mut vec_slots: Vec<i32> = Vec::with_capacity(docs.len());
+        let mut vec_dim: Option<usize> = meta.vector_dim;
+        let mut vec_count: u32 = 0;
+
         {
             let mut w = BufWriter::with_capacity(64 * 1024, File::create(&docs_path)?);
             for doc in docs {
-                serde_json::to_writer(&mut w, doc)
+                if let Some(ref v) = doc.vector {
+                    if vec_dim.is_none() {
+                        vec_dim = Some(v.len());
+                    }
+                    vec_slots.push(vec_count as i32);
+                    vec_count += 1;
+                } else {
+                    vec_slots.push(-1);
+                }
+                let rec = DocJsonlRecord {
+                    id: &doc.id,
+                    text: doc.text.as_deref(),
+                    attributes: &doc.attributes,
+                    created_at_ms: doc.created_at_ms,
+                    updated_at_ms: doc.updated_at_ms,
+                    expires_at_ms: doc.expires_at_ms,
+                };
+                serde_json::to_writer(&mut w, &rec)
                     .map_err(|e| KallimaError::Serialization(e.to_string()))?;
                 w.write_all(b"\n")?;
             }
             w.flush()?;
+        }
+
+        let vec_bin_path = tmp_dir.join(DOCS_VEC_FILE);
+        let has_vec_bin = vec_count > 0 && vec_dim.unwrap_or(0) > 0;
+        if has_vec_bin {
+            let dim = vec_dim.unwrap_or(0) as u32;
+            let mut vw = BufWriter::with_capacity(64 * 1024, File::create(&vec_bin_path)?);
+            vw.write_all(DOCS_VEC_MAGIC)?;
+            vw.write_all(&1u32.to_le_bytes())?;
+            vw.write_all(&dim.to_le_bytes())?;
+            vw.write_all(&(docs.len() as u32).to_le_bytes())?;
+            vw.write_all(&vec_count.to_le_bytes())?;
+            for &slot in &vec_slots {
+                vw.write_all(&slot.to_le_bytes())?;
+            }
+            for doc in docs {
+                if let Some(ref v) = doc.vector {
+                    for &f in v {
+                        vw.write_all(&f.to_le_bytes())?;
+                    }
+                }
+            }
+            vw.flush()?;
         }
 
         // 3. Stream everything into a single zstd-compressed tar archive.
@@ -73,6 +132,9 @@ pub fn pack_kseg(
 
         tar_builder.append_path_with_name(&meta_path, SEG_META_FILE)?;
         tar_builder.append_path_with_name(&docs_path, DOCS_JSONL_FILE)?;
+        if has_vec_bin {
+            tar_builder.append_path_with_name(&vec_bin_path, DOCS_VEC_FILE)?;
+        }
 
         if let Some(ft_path) = ft_artifact {
             if ft_path.is_file() {
@@ -166,6 +228,8 @@ pub fn read_segment_meta(seg_dir: &Path) -> Result<SegmentMeta> {
         .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt seg_meta.json: {e}")))
 }
 
+/// Reads all canonical `Document` records from `seg_dir`, transparently re-attaching lossless
+/// `f32` vectors from `docs_vec.bin` (while remaining backward-compatible with inline JSON vectors).
 pub fn read_docs_jsonl(seg_dir: &Path) -> Result<Vec<Document>> {
     let path = seg_dir.join(DOCS_JSONL_FILE);
     if !path.exists() {
@@ -182,6 +246,49 @@ pub fn read_docs_jsonl(seg_dir: &Path) -> Result<Vec<Document>> {
             .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt docs.jsonl line: {e}")))?;
         docs.push(doc);
     }
+
+    let vec_path = seg_dir.join(DOCS_VEC_FILE);
+    if vec_path.exists() {
+        let raw = fs::read(&vec_path)?;
+        if raw.len() < 20 || &raw[0..4] != DOCS_VEC_MAGIC {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid docs_vec.bin header".into(),
+            ));
+        }
+        let dim = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let num_docs = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        let num_vecs = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        let slots_end = 20 + num_docs * 4;
+        let expected_len = slots_end + num_vecs * dim * 4;
+        if raw.len() < expected_len {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated docs_vec.bin payload".into(),
+            ));
+        }
+        for (doc_idx, doc) in docs.iter_mut().enumerate().take(num_docs) {
+            if doc.vector.is_some() {
+                continue;
+            }
+            let so = 20 + doc_idx * 4;
+            let slot = i32::from_le_bytes([raw[so], raw[so + 1], raw[so + 2], raw[so + 3]]);
+            if slot >= 0 {
+                let s = slot as usize;
+                let base = slots_end + s * dim * 4;
+                let mut v = Vec::with_capacity(dim);
+                for d in 0..dim {
+                    let fo = base + d * 4;
+                    v.push(f32::from_le_bytes([
+                        raw[fo],
+                        raw[fo + 1],
+                        raw[fo + 2],
+                        raw[fo + 3],
+                    ]));
+                }
+                doc.vector = Some(v);
+            }
+        }
+    }
+
     Ok(docs)
 }
 

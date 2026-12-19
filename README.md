@@ -18,6 +18,58 @@
 
 ---
 
+## Python SDK Quickstart (In-Process, Zero Daemon)
+
+Install directly from source via `pip` / `maturin` (compiles `kallima-core` into an in-process CPython wheel — no server to start):
+
+```bash
+CARGO_BUILD_JOBS=2 pip install .
+```
+
+```python
+import kallima
+
+# 1. Local directory (zero config) — or switch one URI to Aliyun OSS / AWS S3 / R2 / COS:
+#    embedder = kallima.BailianEmbedder(model="text-embedding-v4", dimensions=1024, region="intl")
+#    db = kallima.open("oss://your-bucket/prod", region="oss-ap-southeast-1", embedder=embedder)
+db = kallima.open("./my_agent_memory")
+
+# 2. Upsert Agent memories (if `embedder=` is set, `text` is embedded automatically!)
+db.upsert(
+    "agent_alice",
+    [
+        {
+            "id": "mem_001",
+            "text": "Alice orders oat milk cortado before the 9am standup 爱丽丝早上喝燕麦奶短笛咖啡",
+            "vector": [0.12, -0.44, 0.89, 0.05],
+            "attributes": {"category": "preference", "importance": 5, "verified": True},
+            "ttl_secs": 30 * 86400,
+        }
+    ],
+)
+
+# 3. Hybrid Search: Bilingual BM25 + Vector + Dict Filter DSL + Score-Calibrated RRF + Time-Decay
+hits = db.query(
+    "agent_alice",
+    text="燕麦奶咖啡",
+    vector=[0.10, -0.40, 0.90, 0.04],
+    filter={
+        "category": {"$in": ["preference", "fact"]},
+        "importance": {"$gte": 4},
+        "verified": True,
+    },
+    time_decay_half_life_secs=7 * 86400,
+    top_k=5,
+)
+
+for h in hits:
+    print(f"[{h.score:.4f}] {h.id}: {h.text} (tier={hits.cache_status}, {hits.took_ms:.2f}ms)")
+```
+
+Asyncio (`await db.aupsert(...)`, `await db.aquery(...)`) and built-in `OpenAIEmbedder` / `BailianEmbedder` (with automatic batching and `max_budget_rmb` spend cap) are included out of the box.
+
+---
+
 ## Embedded Rust Quickstart
 
 ```rust
@@ -79,8 +131,8 @@ async fn main() -> kallima_core::Result<()> {
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, immutable object layout, `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, and pluggable SPI contracts.
-- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, 4-tier test suite, and empirical **Suite 1** component selection results.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, immutable object layout (`docs_vec.bin` binary sidecar), `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and in-process Python SDK.
+- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `345 ms` 10k OSS cold wake).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
@@ -88,34 +140,38 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
-# 1. Run all 18 unit, SPI parity, OSS wire-protocol emulator, OCC/CAS chaos, TTL & Scale-to-Zero tests
+# 1. Run all 20 Rust unit, SPI parity, OSS wire-protocol emulator, OCC/CAS chaos & corruption tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
-# 2. Run Suite 1 component micro-benchmarks (Full-text & Vector SPI backends)
+# 2. Build & test the in-process Python SDK
+CARGO_BUILD_JOBS=2 maturin build --release --out target/wheels
+pip install --force-reinstall target/wheels/kallima-*.whl
+pytest -v
+
+# 3. Run Suite 1 component micro-benchmarks (Full-text & Vector SPI backends)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
 
-# 3. Run Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
+# 4. Run Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --profile lite
 
-# 4. Live Aliyun OSS / S3 / COS verification (Keep Bucket Versioning DISABLED on OSS/COS!)
-#    Uses native `x-oss-forbid-overwrite: true` atomic conditional PUT via OpenDAL.
+# 5. Live Aliyun OSS / S3 / COS smoke & Suite 4 real-embedding benchmark (Keep Bucket Versioning DISABLED!)
 export KALLIMA_OSS_BUCKET="your-kallima-bucket"
-export KALLIMA_OSS_REGION="oss-cn-hangzhou" # or KALLIMA_OSS_ENDPOINT="https://oss-cn-hangzhou-internal.aliyuncs.com"
+export KALLIMA_OSS_REGION="oss-ap-southeast-1"
 export KALLIMA_OSS_ACCESS_KEY_ID="LTAI..."
 export KALLIMA_OSS_SECRET_ACCESS_KEY="..."
+export DASHSCOPE_API_KEY="sk-..." # Optional once fixture is cached on OSS
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
-# Or via a git-ignored local config file:
-# cp config.example.toml config.local.toml && CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke --config config.local.toml
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --max-budget-rmb 1.0
 ```
 
 ---
 
 ## Roadmap
 
-- **Phase 1 (v0.1 — Completed)**: Pure embedded `kallima-core` engine (Local/Memory/S3 + native Aliyun OSS & Tencent COS atomic conditional PUT, WAL + Numbered Manifest CAS + `.kseg` Compaction, `tantivy-split-v1` + `flat-sq8-v1` SPI, Hybrid Search + RRF + Time-Decay + TTL, Single-Flight + Hot/Disk LRU) & `kallima-bench` (Suite 1 + Suite 3 10k-namespace Scale-to-Zero + `oss-smoke`).
-- **Phase 2 (v0.2)**: Multi-tenant metering & quotas, in-process Python (`pyo3`) / TypeScript (`napi-rs`) SDK bindings, zero-daemon stdio MCP tool, and 100k+ namespace stress suite.
+- **Phase 1 (v0.1 — Completed)**: Pure embedded `kallima-core` engine (Local/Memory/S3 + native Aliyun OSS & Tencent COS atomic conditional PUT, WAL + Numbered Manifest CAS + `.kseg` with binary `docs_vec.bin`, `tantivy-split-v1` + `flat-sq8-v1` SPI, Score-Calibrated Hybrid RRF + Time-Decay + TTL, Single-Flight + Hot/Disk LRU + background idle reaper), **in-process Python SDK (`kallima-py` / `import kallima`)**, and `kallima-bench` (Suites 1, 3, `oss-smoke`, and live Bailian+OSS Suite 4).
+- **Phase 2 (v0.2)**: Multi-tenant metering & quotas, TypeScript (`napi-rs`) SDK, zero-daemon stdio MCP tool, and 100k+ namespace stress suite.
 - **Phase 3 (v0.3)**: Interactive Playground & cost/token dashboard, OpenAI-compatible memory extraction plugin.
-- **Phase 4 (v1.0-rc)**: Full benchmark comparison report and release automation.
+- **Phase 4 (v1.0-rc)**: Full benchmark comparison report and PyPI / crates.io release automation.
 
 ## License
 
