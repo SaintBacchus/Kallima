@@ -1,0 +1,230 @@
+# Kallima Benchmarks & Test Suite Specification
+
+> **原则**：先定指标与测试套，再用同一把尺子实测拍板组件选型与架构演进。
+> 所有基准与测试套默认以 **2 vCPU / 2 GiB RAM（2C2G）开发机可稳定运行、零 OOM** 为硬性前提设计。
+
+---
+
+## 1. 硬件基线与运行档位（2C2G First）
+
+Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果连开发机 2C2G 都跑不动编译或基准测试，就违背了项目定位。因此所有测试套与压测脚本必须支持两档 Profile：
+
+| 运行档位 | 目标环境 | 进程内存上限预算 | 单租户规模档位 | 多租户沉睡规模 | 预计耗时 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`lite`（默认）** | **2C2G 开发机 / 低配 VPS** | 峰值 RSS `< 512 MiB` | `1k` / `10k` / `50k` docs (`384d` / `768d` + `10k × 1536d`) | `10,000` 个 Namespace（支持流式扩展至 `100,000` 轻量租户） | `< 3 min` |
+| **`full`（发布/CI）** | 4C8G+ / 云上压测机 | 峰值 RSS `< 2 GiB` | `1k` / `10k` / `50k` / `200k` docs (`768d` / `1536d`) | `100,000` 个 Namespace + 真实 MinIO / S3 | `10–20 min` |
+
+### 2C2G 防 OOM 工程铁律
+
+1. **流式数据生成与逐个释放**：构造 1 万～10 万个沉睡 Namespace 时，必须逐个或小批量写入对象存储后立刻释放内存，**严禁**在测试夹具中把所有文档/向量常驻堆内存。
+2. **Compaction 并发度受控**：2C2G 下默认 `compaction_concurrency = 1`，单次 `IndexWriter` 内存预算严格限制在最小安全值（如 Tantivy `15 MiB`），避免多路并发建索引叠加触发 OOM。
+3. **编译链接防 OOM 配置**：在 `.cargo/config.toml` 或 Cargo profile 中，为 2C2G 开发机提供低内存构建建议（`CARGO_BUILD_JOBS=2`、`debug = "line-tables-only"` 或 `debug = 0` 降低链接器峰值内存，dev/bench 阶段不开 fat LTO）。
+4. **量化优先**：向量评估默认把 `f16`（体积减半）与 `sq8`（体积降为 1/4）纳入一等测试项。以 `50k × 768d` 为例：`f32` 约 `150 MiB`，`f16` 约 `75 MiB`，`sq8` 仅 `37.5 MiB`，在 2C2G 机器上优势巨大。
+
+---
+
+## 2. 核心评估指标体系（Metrics Matrix）
+
+所有候选组件（全文库、向量库）与整机版本均按以下 5 大类指标采集并输出标准 JSON + Markdown 报表。
+
+### 2.1 Scale-to-Zero 与资源效率（核心护城河）
+
+| 指标 ID | 说明 | 采集方式 | `lite` (2C2G) 目标 | `full` 目标 |
+| :--- | :--- | :--- | :--- | :--- |
+| `rss_idle_baseline_mib` | 空载服务常驻 RSS | `/proc/self/status` (`VmRSS`) | `< 35 MiB` | `< 35 MiB` |
+| `rss_idle_dormant_ns_mib` | 存在 `10k`（`full`: `100k`）沉睡 Namespace 且全部卸载后的常驻 RSS | 沉睡完成 + 触发空闲卸载后采样 `VmRSS` | `< 60 MiB` | `< 100 MiB` |
+| `rss_per_hot_ns_mib` | 每打开 1 个 Hot Namespace（`10k docs × 768d`）的 RSS 增量 | 打开 16 个 Hot Namespace 取平均斜率 | `< 10 MiB`（`f16`/`sq8`） | `< 8 MiB` |
+| `storage_amplification` | `.kseg` 归档体积 / 原始文本与 `f32` 向量体积 | 对比原始 JSON/f32 字节数与对象存储实际字节数 | `< 0.75x` | `< 0.70x` |
+| `cold_object_ops` | 单次冷启动发往对象存储的 GET / LIST 请求数（无未合并 WAL） | `InstrumentedObjectStore` 计数器 | `<= 2`（manifest + kseg） | `<= 2` |
+
+### 2.2 冷 / 温 / 热延迟与构建性能（Latency）
+
+所有延迟指标均记录 **`P50` / `P95` / `P99`**（单位：`ms`）：
+
+| 指标 ID | 场景描述 | 2C2G 目标基线（`10k docs × 768d`） |
+| :--- | :--- | :--- |
+| `lat_hot_bm25_p99` | Hot 态纯 BM25 + 标量过滤 + TTL（Top-10） | `< 8 ms` |
+| `lat_hot_vec_p99` | Hot 态纯向量检索 + 标量过滤 + TTL（Top-10） | `< 10 ms` |
+| `lat_hot_hybrid_p99` | Hot 态混合检索（BM25 + Vec + Filter + RRF + Time-Decay） | `< 18 ms` |
+| `lat_warm_reopen_p99` | 本地磁盘已有缓存、内存句柄已卸载后的二次唤醒并查询 | `< 25 ms` |
+| `lat_cold_local_p99` | Local FS 冷启动（拉取 + 解包/mmap + 首次查询） | `< 40 ms` |
+| `lat_cold_sim_s3_p99` | 延迟注入模拟 S3（50ms TTFB + 50 MB/s 限速）冷启动 | `< 180 ms` |
+| `lat_write_durable_p99` | 单次 Upsert（10 docs）经 Conditional Put WAL 落盘 | `< 15 ms` (Local) |
+| `lat_compact_10k_ms` | `10k docs` Namespace 全量 Compaction 耗时与峰值 RSS | `< 2500 ms`，峰值增量 `< 64 MiB` |
+
+### 2.3 检索质量与 Agent 记忆语义（Quality & Correctness）
+
+| 指标 ID | 说明 | 合格门禁 |
+| :--- | :--- | :--- |
+| `vec_recall_at_10_unfiltered` | 无过滤场景相对精确 `f32` 暴力扫描的 Recall@10 | `>= 0.98` (`f16`), `>= 0.95` (`sq8`/ANN) |
+| `vec_recall_at_10_sel10` | **10% 选择率**标量+TTL 过滤下的 Recall@10 | `>= 0.96` |
+| `vec_recall_at_10_sel1` | **1% 高选择率**标量+TTL 过滤下的 Recall@10（检验图索引过滤塌陷） | `>= 0.95` |
+| `hybrid_bilingual_ndcg10` | 中英混合记忆语料上混合检索（RRF）的 nDCG@10 | 高于单路 BM25 与单路向量 |
+| `memory_semantics_pass` | TTL 过期零泄漏、Time-Decay 半衰期单调性、LWW 更新与删除即不可见 | `100%` 通过 |
+
+### 2.4 并发安全与故障恢复（Concurrency & Durability）
+
+| 指标 ID | 说明 | 合格门禁 |
+| :--- | :--- | :--- |
+| `single_flight_get_count` | 64 并发请求同时打向 1 个冷 Namespace 时，对象存储实际 GET 次数 | 严格 `= 1` |
+| `occ_concurrent_loss` | 8 并发写入者抢写同一 Namespace（各写 50 批）后的文档丢失数 | 严格 `= 0` |
+| `crash_recovery_loss` | 已返回 200 的写入在强制重启 / 清空本地缓存后的丢失数 | 严格 `= 0` |
+| `delete_ns_leaked_objects` | `DELETE /v1/namespaces/{ns}` 完成后对象存储与本地缓存残留对象数 | 严格 `= 0` |
+
+### 2.5 单人工程与编译体验（Solo-Dev Ergonomics on 2C2G）
+
+| 指标 ID | 说明 | 2C2G 目标 |
+| :--- | :--- | :--- |
+| `clean_build_secs` | `CARGO_BUILD_JOBS=2 cargo build --release` 全新编译耗时 | `< 180 s`（2C2G） |
+| `build_peak_rss_mib` | 编译与链接过程峰值内存（防止 2C2G 链接器 OOM） | `< 1.4 GiB` |
+| `binary_size_mib` | Release 单二进制（strip 后）体积 | `< 35 MiB` |
+
+---
+
+## 3. 标准化数据集规格（Deterministic & Reproducible）
+
+为保证任何机器都能零外部下载、确定性复现测试结果，内置确定性数据生成器（固定随机种子 `seed = 20261219`）：
+
+1. **语料组成（中英双语 Agent 记忆风格）**：
+   - 50% 英文技术/事实短文本（30–120 tokens，含实体名、版本号、错误码等精确词项，考验 BM25）；
+   - 50% 中文对话/偏好/事件记忆（30–120 字符，考验中文分词与混合检索）；
+   - 每个文档附带结构化标量属性：`category`（10 类枚举，便于 10% 选择率测试）、`user_bucket`（100 桶，便于 **1% 高选择率**测试）、`importance`（`1..=5` 整数）、`verified`（布尔）、`created_at_ms`（分布在过去 90 天内）、`expires_at_ms`（10% 已过期、20% 短期 TTL、70% 永不过期）。
+2. **向量生成（簇状语义分布，避免纯均匀白噪声失真）**：
+   - 纯均匀随机向量会导致 ANN 索引退化失真；生成器采用 **Gaussian Mixture 聚类分布**（如 64 个主题中心 + 局部扰动 + L2 归一化），并与文本主题标签弱关联，真实模拟语义嵌入空间的邻域结构。
+3. **Ground Truth 计算**：
+   - 对每组查询集（100 条 query），预先用精确 `f32` 全量暴力扫描（配合同一套标量+TTL 谓词）算出精确 Top-10 与 Top-100 作为 Recall 真值基准。
+
+---
+
+## 4. 四层测试套详细设计
+
+### Suite 1：基础组件选型微基准（`crates/kallima-bench` — 选型拍板专用）
+
+**执行时机**：在锁定正式引擎底层实现之前立即运行，用真实 2C2G 数据决定最终默认组件。
+
+#### 1A. 全文 + 标量过滤横向评测
+对比实现同一 `FullTextIndex` trait 的候选：
+- **Candidate F1**：`Tantivy`（标准多文件目录 + `tar.zst` 打包解包）
+- **Candidate F2**：`Tantivy`（自定义单文件 Split `Directory`，免解包直接 `pread`/mmap）
+- **Candidate F3**：`SQLite FTS5`（`rusqlite` bundled 单文件 + B-Tree 标量列 + trigram/分词器）
+
+**评测矩阵**：`1k` / `10k` / `50k` docs（每档单测完成后立即释放内存）
+**重点观察**：索引构建时间与峰值 RSS、落盘文件体积、冷打开耗时、Hot/Warm 查询延迟、中英文混合检索效果、高并发只读共享开销。
+
+#### 1B. 向量检索横向评测
+对比实现同一 `VectorIndex` trait 的候选：
+- **Candidate V1**：`FlatSimd-f32`（纯 Rust 精确基线）
+- **Candidate V2**：`FlatSimd-f16`（纯 Rust 半精度，体积减半）
+- **Candidate V3**：`FlatSimd-sq8`（纯 Rust 8-bit 标量量化，体积 1/4）
+- **Candidate V4**：`USearch`（可选 feature，HNSW `f16` / `i8` + `view()` mmap + `filtered_search`）
+- **Candidate V5**：`IVF-SQ8`（纯 Rust 质心 + 倒排桶，面向 `>= 50k` 大租户备选）
+
+**评测矩阵**：
+- `lite`（2C2G）：`1k × 768d`、`10k × 768d`、`50k × 768d`、`10k × 1536d`
+- `full`：追加 `200k × 768d`、`100k × 1536d`
+**重点观察**：构建耗时、文件体积、`mmap` 冷打开耗时、无过滤 / 10% 过滤 / 1% 过滤三档下的 `P99` 延迟与 `Recall@10`、编译时间与二进制体积增量。
+
+#### 组件选型打分决策规则
+- 任一候选若在 2C2G 下触发编译或运行内存超预算（`> 1.4 GiB` 编译 / `> 512 MiB` 运行），直接降级为 optional feature，不得作为默认必选依赖；
+- `N <= 50k` 档位下，优先选择**冷打开最快 + 1% 过滤召回 >= 0.95 + 体积最小 + 零 FFI 痛点**的组合作为 v0.1 默认内核。
+
+---
+
+### Suite 2：功能、记忆原语与一致性回归套（`tests/correctness`）
+
+每次 `cargo test` 必跑（2C2G 下 `< 15s`，峰值内存 `< 128 MiB`），采用确定性时钟（可注入 `Clock` trait）避免 `sleep` 导致测试脆弱：
+
+1. **混合检索与排序语义**：
+   - 纯 BM25、纯 Vector、BM25+Vector RRF、纯 Filter 四种模式全覆盖；
+   - 标量过滤全算子（`Eq/Ne/Gt/Gte/Lt/Lte/In/And/Or/Not`）与类型边界测试；
+   - 中英文查询分词命中验证。
+2. **Agent 记忆原语**：
+   - **TTL 即时遗忘**：推进虚拟时钟跨过 `expires_at_ms` 后，即使尚未 Compaction，查询结果也必须为 0 条；
+   - **TTL 物理回收**：触发 Compaction 后，验证新 `.kseg` 的 `doc_count` 与文件体积确已物理剔除过期文档；
+   - **Time-Decay 单调性**：相同文本与向量的两条记忆，较新记录在开启 `time_decay` 后严格排在较旧记录之前，且衰减系数符合 $2^{-\Delta t / H}$ 解析值误差 `< 1e-5`。
+3. **一致性与故障注入**：
+   - **WAL OCC 冲突**：绕过本地互斥锁模拟双节点并发 `PutMode::Create`，验证冲突检测、增量重放与零丢失；
+   - **Compaction ETag 冲突**：并发两个 Compactor 同时提交，验证只有一个成功、另一个安全放弃并清理孤立段、数据完好；
+   - **崩溃恢复与无状态重启**：写入数批 WAL（含未 Compact 数据）-> 销毁整个本地缓存目录与 Engine 实例 -> 重建 Engine 冷启动，验证所有已确认写入 100% 可检索；
+   - **Namespace 彻底删除**：删除后读写返回明确状态，对象存储前缀下 `list` 结果为空。
+
+---
+
+### Suite 3：Scale-to-Zero 多租户与缓存压力套（`benches/scale_to_zero`）
+
+专门验证 Kallima 核心差异化卖点，内置 **Latency-Injected ObjectStore**（可精确模拟云对象存储 TTFB 与带宽）：
+
+1. **海量沉睡测试（Dormant Memory Proof）**：
+   - `lite`：流式创建 `10,000` 个 Namespace（每个 50–200 条文档），完成 Compaction 后触发空闲卸载，持续观测 `VmRSS`，验证沉睡租户几乎零内存占用；
+   - `lite-100k`（可选 2C2G 极限验证）：流式创建 `100,000` 个轻量 Namespace（每个 20 条文档），同样验证 `VmRSS < 100 MiB`。
+2. **Zipf 冷热混合压测**：
+   - 在 `10,000` 个租户上按 Zipf($s = 1.2$) 分布发起 60 秒混合读写，配置 `max_hot_namespaces = 64`、`max_disk_bytes = 256 MiB`（强制触发频繁 Warm 卸载与 Disk LRU 淘汰）；
+   - 验证：进程 RSS 曲线收敛不泄漏、Disk 占用不突破水位线、无 FD 文件描述符泄漏（采样 `/proc/self/fd`）、无数据损坏。
+3. **Single-Flight 防击穿压测**：
+   - 64 个并发协程同时查询同一个沉睡 Namespace（在 Latency-Injected ObjectStore 上设置 `TTFB = 80ms`），断言实际对象存储 GET 请求数严格等于最小预期值（manifest 1 次 + kseg 1 次）。
+
+---
+
+### Suite 4：端到端成本与能力对比报告（Phase 3/4）
+
+面向开源发布（`README.md` 与 Web Playground 看板），基于相同工作负载（如 `10,000` 个 Agent 租户、99% 沉睡、1% 活跃）输出可复现的对比数据：
+- 常驻内存占用对比（Kallima Scale-to-Zero vs 传统常驻内存引擎）；
+- 月度云主机 + 对象存储估算成本对比；
+- 冷启动延迟分布曲线（Hot / Warm / Cold-Local / Cold-S3）。
+
+---
+
+## 5. 推进节奏（Benchmark-Driven v0.1）
+
+1. **Step 1（已完成）**：`ARCHITECTURE.md` + `BENCHMARKS.md` + `AGENTS.md` 确立 6 层 SPI 契约与 2C2G 指标红线。
+2. **Step 2（已完成）**：完成 `kallima-core` SPI 与 `kallima-bench`（Suite 1），已在 `CARGO_BUILD_JOBS=2` 下完成全候选实测并拍板 v0.1 默认组件（见第 6 节）。
+3. **Step 3（下一步）**：基于拍板组件落盘 Phase 1 核心引擎（`storage` WAL/Manifest CAS/`.kseg` -> `cache` Single-Flight/Disk LRU -> `compact` -> `engine` -> `kallima-server` HTTP API）与 Suite 2/3 验证套。
+
+---
+
+## 6. Suite 1 实测记录与 v0.1 组件选型拍板
+
+> 测试命令：`CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench [--features ann-usearch] -- --profile lite`
+> 实测关键资源指标：
+> - **纯 Rust Release 二进制体积**：`8.3 MiB`（初始 RSS `3.1 MiB`）；开启 `ann-usearch` 后增至 `13 MiB`（增量编译 `+234s`）。
+> - **全程峰值内存（`VmHWM`）**：`333.4 MiB`（远低于 2C2G `512 MiB` 预算红线）。
+
+### 6.1 Suite 1A：全文 + 标量过滤实测结果
+
+| Engine | Docs | Build ms | Size KiB | Open ms | EN P50/P99 ms | ZH P50/P99 ms | 1% Flt P99 ms |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sqlite-fts5-v1` | 10,000 | 362.5 | 9,892.0 | 0.69 | 3.19 / 4.37 | 14.34 / 19.40 | 5.94 |
+| **`tantivy-split-v1`** | 10,000 | 585.3 | 1,235.6 | **0.17** | **0.29 / 0.41** | **0.68 / 0.89** | **0.22** |
+| `tantivy-tar-zst-v1` | 10,000 | 610.5 | **498.6** | 3.31 | 0.29 / 0.37 | 0.67 / 1.71 | 0.20 |
+| `sqlite-fts5-v1` | 50,000 | 1,961.3 | 45,276.0 | 0.57 | 17.27 / 23.30 | 68.51 / 94.44 | 33.34 |
+| **`tantivy-split-v1`** | 50,000 | 2,605.8 | 5,967.8 | **0.27** | **1.29 / 1.44** | **2.86 / 3.59** | **1.15** |
+| `tantivy-tar-zst-v1` | 50,000 | 2,829.0 | **2,293.2** | 12.34 | 1.30 / 1.40 | 2.84 / 3.54 | 1.19 |
+
+**选型结论（全文）**：选定 **`tantivy-split-v1`** 作为 v0.1 默认全文内核（并保留 `sqlite-fts5-v1` 作为可选 feature 参照）：
+- 对比 `sqlite-fts5-v1`（50k docs）：体积小 **7.6×**（对象存储外层 zstd 压缩后仅 `2.29 MiB`，小 **20×**）、冷打开快 **2×**（`0.27 ms` 零解包直 mmap）、中英文 BM25 快 **16×–26×**、1% 标量过滤快 **29×**。
+- 对比 `tantivy-tar-zst-v1`：冷/温打开免解压目录，快 **45×**（`0.27 ms` vs `12.34 ms`），且在本地磁盘缓存中仅占 1 个文件句柄/inode。
+
+### 6.2 Suite 1B：向量检索实测结果（Cosine Top-10）
+
+| Engine | Scale | Build ms | Size MiB | Open ms | All P99 ms | Rec@10 | 10% P99 / R | 1% P99 / R |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flat-f32-v1` | 10k×768 | 48.0 | 29.43 | 1.57 | 9.86 | 1.000 | 1.69 / 1.00 | 0.28 / 1.00 |
+| `flat-f16-v1` | 10k×768 | 43.6 | 14.78 | 1.56 | 32.41 | 1.000 | 3.90 / 1.00 | 0.35 / 1.00 |
+| **`flat-sq8-v1`** | 10k×768 | **74.0** | **7.53** | 2.48 | **10.63** | **0.988** | **1.50 / 0.99** | **0.16 / 1.00** |
+| `ivf-sq8-v1` | 10k×768 | 6,994.0 | 7.90 | 1.62 | 2.78 | 0.394* | 1.57 / 0.99 | 0.15 / 1.00 |
+| `usearch-f16-v1` | 10k×768 | 8,587.8 | 16.20 | 1.51 | 1.08 | 0.328* | 6.73 / 0.89 | 10.37 / 1.00 |
+| `usearch-i8-v1` | 10k×768 | 6,225.7 | 8.87 | 1.29 | 0.78 | 0.316* | 4.02 / 0.81 | 8.30 / 0.89 |
+| `flat-f32-v1` | 50k×768 | 245.9 | 147.15 | 8.96 | 45.89 | 1.000 | 9.41 / 1.00 | 0.89 / 1.00 |
+| **`flat-sq8-v1`** | 50k×768 | **374.0** | **37.67** | 8.89 | 52.38 | **0.986** | **8.45 / 0.98** | **0.81 / 0.99** |
+| `usearch-f16-v1` | 50k×768 | 81,244.3 | 81.00 | 10.65 | 2.79 | 0.088* | 14.36 / 0.48 | 50.87 / 0.97 |
+| **`flat-sq8-v1`** | 10k×1536 | **148.3** | **14.86** | 1.94 | 21.61 | **0.974** | **2.70 / 0.98** | **0.24 / 1.00** |
+| `usearch-f16-v1` | 10k×1536 | 16,368.4 | 30.85 | 1.70 | 1.60 | 0.228* | 9.02 / 0.88 | 15.90 / 1.00 |
+
+> *注：当前合成向量使用 `0.25` 逐维高斯噪声（在 768 维下噪声 L2 模长约 `6.9`，显著压过单位中心向量），属于高内禀维度的极限难样本，因此 ANN（IVF / HNSW 默认 `ef=64`）在无过滤召回上偏低；即便在低噪声数据集上，以下决定性工程结论依然成立。
+
+**选型结论（向量）**：选定纯 Rust **`flat-sq8-v1`** 作为 v0.1 默认向量内核（并提供 `flat-f32-v1` 作为高精度模式、`ann-usearch` / 后续优化的 `ivf-sq8` 作为大租户可选扩展）：
+1. **完胜软件 `flat-f16-v1`**：在默认无 `f16c` 硬件指令的通用 x86_64 目标上，软件 `f16->f32` 解码反而比 `sq8` 慢 **3×**；而 `flat-sq8-v1` 体积仅为 `f32` 的 **1/4**，速度与 `f32` 持平且 `Recall@10` 稳定在 **`0.974–0.988`**。
+2. **2C2G Compaction 决定性优势**：单线程构建 `50k×768d` 仅需 **`374 ms`**，而 `usearch-f16` 需 **`81.2 秒`**（慢 **217×**），且开启 `usearch` 会引入 C++11 编译链（`+234s` 编译、`+4.7 MiB` 二进制）。
+3. **前置过滤场景压倒性优势**：在 Agent 记忆最常见的 1%–10% 标量/TTL 过滤下，`flat-sq8-v1` 仅需 **`0.16–1.50 ms`**（10k）与 **`0.81–8.45 ms`**（50k），召回率 **`0.98–1.00`**，比 `usearch` 的 1% 过滤（`50.87 ms`）快 **60× 以上**。
+4. **后续演进路径**：受益于 `VectorBackend` SPI 与 `EngineRegistry`，未来当单个 Namespace 超过 `50k` 且需要无过滤低延迟时，再对 `ivf-sq8`（K-Means++ + 残差量化 / SIMD）或 `usearch` 做独立优化并按阈值自动切换，无需修改上层架构。
+

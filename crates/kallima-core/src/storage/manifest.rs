@@ -1,0 +1,175 @@
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{KallimaError, Result};
+use crate::storage::wal::Setsum;
+use crate::storage::StorageClient;
+use crate::types::DistanceMetric;
+
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Reference to the active immutable `.kseg` bundle for a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentRef {
+    pub seg_id: String,
+    pub fulltext_engine: String,
+    pub vector_engine: String,
+    pub size_bytes: u64,
+    pub doc_count: usize,
+}
+
+/// Deferred garbage-collection entry recorded in Manifest so superseded objects are only
+/// deleted after `delete_after_ms` (preventing concurrent cold-reader 404 windows).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingGcObject {
+    /// Relative key under the storage client root, e.g. `ns/foo/wal/000000000001.wal`.
+    pub rel_key: String,
+    pub delete_after_ms: i64,
+}
+
+/// Authoritative per-namespace metadata stored as numbered immutable files at
+/// `ns/{ns}/manifests/{epoch:012}.json` (SlateDB pattern).
+///
+/// Using numbered immutable manifests committed via `PutMode::Create` (`If-None-Match: *`)
+/// works identically across LocalFileSystem, InMemory, AWS S3, Cloudflare R2, MinIO, OSS, and COS,
+/// avoiding `PutMode::Update` incompatibilities on local filesystems and S3 clones.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub namespace_id: String,
+    pub epoch: u64,
+    pub compacted_wal_seq: u64,
+    pub active_segment: Option<SegmentRef>,
+    pub vector_dim: Option<usize>,
+    pub distance_metric: DistanceMetric,
+    /// Commutative checksum over compacted WALs (inspired by Chroma wal3 Setsum).
+    #[serde(default)]
+    pub compacted_setsum: Setsum,
+    #[serde(default)]
+    pub pending_gc: Vec<PendingGcObject>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl Manifest {
+    pub fn new_empty(namespace_id: &str, now_ms: i64) -> Self {
+        Self {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            namespace_id: namespace_id.to_string(),
+            epoch: 0,
+            compacted_wal_seq: 0,
+            active_segment: None,
+            vector_dim: None,
+            distance_metric: DistanceMetric::Cosine,
+            compacted_setsum: Setsum::default(),
+            pending_gc: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub namespace_id: String,
+    pub deleted_at_ms: i64,
+}
+
+/// Lists all manifest epochs present for `ns`, sorted ascending.
+pub async fn list_manifest_epochs(store: &StorageClient, ns: &str) -> Result<Vec<u64>> {
+    let prefix = store.manifests_prefix(ns);
+    let keys = store.list_prefix(&prefix).await?;
+    let mut epochs = Vec::new();
+    for k in keys {
+        if let Some(fname) = k.filename() {
+            if let Some(stem) = fname.strip_suffix(".json") {
+                if let Ok(ep) = stem.parse::<u64>() {
+                    epochs.push(ep);
+                }
+            }
+        }
+    }
+    epochs.sort_unstable();
+    Ok(epochs)
+}
+
+/// Loads a specific manifest epoch.
+pub async fn load_manifest_epoch(
+    store: &StorageClient,
+    ns: &str,
+    epoch: u64,
+) -> Result<Option<Manifest>> {
+    let key = store.manifest_epoch_key(ns, epoch);
+    let Some(bytes) = store.get_bytes(&key).await? else {
+        return Ok(None);
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
+        KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
+    })?;
+    Ok(Some(manifest))
+}
+
+/// Loads the highest-epoch manifest for `ns`, retrying once if a concurrent GC removed an old epoch.
+pub async fn load_latest_manifest(store: &StorageClient, ns: &str) -> Result<Option<Manifest>> {
+    let epochs = list_manifest_epochs(store, ns).await?;
+    for &ep in epochs.iter().rev() {
+        if let Some(m) = load_manifest_epoch(store, ns, ep).await? {
+            return Ok(Some(m));
+        }
+    }
+    Ok(None)
+}
+
+/// Creates the initial epoch-0 manifest via `PutMode::Create` (`If-None-Match: *`).
+pub async fn create_initial_manifest(store: &StorageClient, ns: &str, manifest: &Manifest) -> Result<Manifest> {
+    if manifest.epoch != 0 {
+        return Err(KallimaError::InvalidArgument(
+            "initial manifest must have epoch 0".into(),
+        ));
+    }
+    let key = store.manifest_epoch_key(ns, 0);
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let _ = store.put_create(&key, Bytes::from(bytes)).await?;
+    Ok(manifest.clone())
+}
+
+/// Atomically commits the next manifest epoch (`expected_prev_epoch + 1`) using `PutMode::Create`.
+/// If another writer or compactor already committed that epoch, returns `KallimaError::PreconditionFailed`.
+pub async fn commit_next_manifest(
+    store: &StorageClient,
+    ns: &str,
+    next_manifest: &Manifest,
+    expected_prev_epoch: u64,
+) -> Result<Manifest> {
+    let target_epoch = expected_prev_epoch + 1;
+    if next_manifest.epoch != target_epoch {
+        return Err(KallimaError::InvalidArgument(format!(
+            "next manifest epoch must be {target_epoch}, got {}",
+            next_manifest.epoch
+        )));
+    }
+    let key = store.manifest_epoch_key(ns, target_epoch);
+    let bytes = serde_json::to_vec_pretty(next_manifest)
+        .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    match store.put_create(&key, Bytes::from(bytes)).await {
+        Ok(_) => Ok(next_manifest.clone()),
+        Err(KallimaError::AlreadyExists(p)) => Err(KallimaError::PreconditionFailed(p)),
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Result<()> {
+    let key = store.tombstone_key(ns);
+    let tomb = Tombstone {
+        namespace_id: ns.to_string(),
+        deleted_at_ms: now_ms,
+    };
+    let bytes = serde_json::to_vec(&tomb).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let _ = store.put_overwrite(&key, Bytes::from(bytes)).await?;
+    Ok(())
+}
+
+pub async fn has_tombstone(store: &StorageClient, ns: &str) -> Result<bool> {
+    store.exists(&store.tombstone_key(ns)).await
+}

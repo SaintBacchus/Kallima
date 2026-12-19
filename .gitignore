@@ -1,0 +1,8 @@
+/target
+/data
+Cargo.lock
+*.kseg
+*.wal
+*.sqlite
+*.db
+.DS_Store

@@ -1,0 +1,29 @@
+# Kallima Embedded Engine Configuration (2C2G Safe Defaults)
+default_fulltext_engine = "tantivy-split-v1"
+default_vector_engine = "flat-sq8-v1"
+
+[storage]
+# Supported backends: "local", "s3", or "memory"
+backend = "local"
+local_root = "./data/object_store"
+
+# S3-compatible example (MinIO / AWS S3 / Cloudflare R2 / Aliyun OSS / Tencent COS)
+# backend = "s3"
+# bucket = "kallima-prod"
+# region = "auto"
+# endpoint = "https://<account>.r2.cloudflarestorage.com"
+# prefix = "kallima"
+
+[cache]
+dir = "./data/cache"
+max_disk_bytes = 2147483648    # 2 GiB local disk LRU cap
+max_hot_namespaces = 64        # Max concurrently open hot namespace readers
+idle_unload_secs = 45          # Unload handles back to Warm state after 45s idle
+eventual_window_ms = 5000      # Eventual-consistency zero-RTT freshness window
+
+[compaction]
+concurrency = 1                # Keep serial on 2C2G to prevent writer RAM spikes
+writer_memory_bytes = 15728640 # 15 MiB per index build budget
+wal_count_threshold = 16
+wal_bytes_threshold = 4194304  # 4 MiB
+gc_grace_period_secs = 300

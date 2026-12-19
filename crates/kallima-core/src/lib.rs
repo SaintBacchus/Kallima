@@ -1,0 +1,27 @@
+//! Kallima Core — Embedded, Object-Storage-Native Hybrid Search & Agent Memory Engine.
+//!
+//! Strict 5-layer embedded architecture (modeled after SlateDB / LanceDB Embedded / Vortex / Chroma `wal3`):
+//! - Layer 0 (`clock`, `config`, `error`, `types`): Pure domain contracts & deterministic clock.
+//! - Layer 1 (`storage`): `object_store` abstraction, numbered immutable Manifest CAS, Conditional Put WAL, `.kseg`.
+//! - Layer 2 (`index`): Pluggable `FullTextBackend` / `VectorBackend` SPI & `EngineRegistry`.
+//! - Layer 3 (`cache`): Single-Flight, Hot Handle LRU, Local Disk LRU, zero-copy `MmapDocStore` & `DeltaOverlay`.
+//! - Layer 4 (`query`, `compact`, `engine`): RRF + Time-Decay + TTL hybrid pipeline, bounded `Compactor`, and `KallimaEngine`.
+
+pub mod cache;
+pub mod clock;
+pub mod compact;
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod index;
+pub mod query;
+pub mod storage;
+pub mod types;
+
+pub use config::{CacheConfig, CompactionConfig, EngineConfig, StorageConfig};
+pub use engine::{
+    ConsistencyLevel, EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScoredDoc,
+    UpsertDoc, WriteResult,
+};
+pub use error::{KallimaError, Result};
+pub use types::{AttrValue, DistanceMetric, Document, Filter};

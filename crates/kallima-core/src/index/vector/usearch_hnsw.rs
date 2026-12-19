@@ -1,0 +1,282 @@
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
+
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+
+use crate::error::{KallimaError, Result};
+use crate::index::spi::{BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend, VectorReader};
+use crate::types::{DistanceMetric, VectorHit, VectorRecord};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsearchQuant {
+    F16,
+    I8,
+}
+
+impl UsearchQuant {
+    pub fn engine_id(self) -> &'static str {
+        match self {
+            UsearchQuant::F16 => "usearch-f16-v1",
+            UsearchQuant::I8 => "usearch-i8-v1",
+        }
+    }
+
+    fn scalar_kind(self) -> ScalarKind {
+        match self {
+            UsearchQuant::F16 => ScalarKind::F16,
+            UsearchQuant::I8 => ScalarKind::I8,
+        }
+    }
+}
+
+/// Optional C++11 HNSW backend via `usearch` (mmap `view()` + `filtered_search`).
+/// Enabled only with `--features ann-usearch`.
+pub struct UsearchVectorBackend {
+    quant: UsearchQuant,
+}
+
+impl UsearchVectorBackend {
+    pub fn new(quant: UsearchQuant) -> Self {
+        Self { quant }
+    }
+}
+
+impl VectorBackend for UsearchVectorBackend {
+    fn engine_id(&self) -> &'static str {
+        self.quant.engine_id()
+    }
+
+    fn build(
+        &self,
+        records: &[VectorRecord],
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+    ) -> Result<IndexArtifact> {
+        fs::create_dir_all(output_path)?;
+        let idx_file = output_path.join("index.usearch");
+        let meta_file = output_path.join("meta.bin");
+
+        let mut opts = IndexOptions::default();
+        opts.dimensions = dim;
+        opts.metric = to_usearch_metric(metric);
+        opts.quantization = self.quant.scalar_kind();
+        opts.connectivity = 16;
+        opts.expansion_add = 64;
+        opts.expansion_search = 64;
+
+        let index = Index::new(&opts).map_err(|e| KallimaError::Backend {
+            engine: self.engine_id(),
+            message: e.to_string(),
+        })?;
+        index
+            .reserve_capacity_and_threads(records.len(), budget.num_threads.max(1))
+            .map_err(|e| KallimaError::Backend {
+                engine: self.engine_id(),
+                message: e.to_string(),
+            })?;
+
+        for (i, rec) in records.iter().enumerate() {
+            if rec.vector.len() != dim {
+                return Err(KallimaError::DimensionMismatch {
+                    expected: dim,
+                    actual: rec.vector.len(),
+                });
+            }
+            index
+                .add(i as u64, &rec.vector)
+                .map_err(|e| KallimaError::Backend {
+                    engine: self.engine_id(),
+                    message: e.to_string(),
+                })?;
+        }
+
+        index
+            .save(idx_file.to_str().ok_or_else(|| {
+                KallimaError::InvalidArgument("non-utf8 path for usearch".into())
+            })?)
+            .map_err(|e| KallimaError::Backend {
+                engine: self.engine_id(),
+                message: e.to_string(),
+            })?;
+
+        // Write compact sidecar metadata + doc_ids.
+        let mut w = BufWriter::new(File::create(&meta_file)?);
+        w.write_all(&(dim as u32).to_le_bytes())?;
+        w.write_all(&[metric_to_byte(metric)])?;
+        w.write_all(&(records.len() as u32).to_le_bytes())?;
+        for rec in records {
+            let b = rec.doc_id.as_bytes();
+            w.write_all(&(b.len() as u32).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+        w.flush()?;
+
+        let size_bytes = fs::metadata(&idx_file)?.len() + fs::metadata(&meta_file)?.len();
+        Ok(IndexArtifact {
+            engine_id: self.engine_id().to_string(),
+            path: output_path.to_path_buf(),
+            size_bytes,
+            doc_count: records.len(),
+        })
+    }
+
+    fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>> {
+        let idx_file = artifact_path.join("index.usearch");
+        let meta_file = artifact_path.join("meta.bin");
+
+        let mut buf = Vec::new();
+        File::open(&meta_file)?.read_to_end(&mut buf)?;
+        if buf.len() < 9 {
+            return Err(KallimaError::CorruptArtifact("usearch meta too small".into()));
+        }
+        let dim = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let metric = byte_to_metric(buf[4])?;
+        let count = u32::from_le_bytes(buf[5..9].try_into().unwrap()) as usize;
+
+        let mut pos = 9usize;
+        let mut doc_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let id = String::from_utf8(buf[pos..pos + len].to_vec())
+                .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
+            pos += len;
+            doc_ids.push(id);
+        }
+
+        let mut opts = IndexOptions::default();
+        opts.dimensions = dim;
+        opts.metric = to_usearch_metric(metric);
+        opts.quantization = self.quant.scalar_kind();
+
+        let index = Index::new(&opts).map_err(|e| KallimaError::Backend {
+            engine: self.engine_id(),
+            message: e.to_string(),
+        })?;
+        // Zero-copy mmap view!
+        index
+            .view(idx_file.to_str().ok_or_else(|| {
+                KallimaError::InvalidArgument("non-utf8 path for usearch".into())
+            })?)
+            .map_err(|e| KallimaError::Backend {
+                engine: self.engine_id(),
+                message: e.to_string(),
+            })?;
+
+        Ok(Box::new(UsearchVectorReader {
+            engine_id: self.engine_id(),
+            index,
+            dim,
+            metric,
+            doc_ids,
+        }))
+    }
+}
+
+pub struct UsearchVectorReader {
+    engine_id: &'static str,
+    index: Index,
+    dim: usize,
+    metric: DistanceMetric,
+    doc_ids: Vec<String>,
+}
+
+impl VectorReader for UsearchVectorReader {
+    fn engine_id(&self) -> &'static str {
+        self.engine_id
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn metric(&self) -> DistanceMetric {
+        self.metric
+    }
+
+    fn len(&self) -> usize {
+        self.doc_ids.len()
+    }
+
+    fn search(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        filter: Option<&dyn DocIdPredicate>,
+    ) -> Result<Vec<VectorHit>> {
+        if query.len() != self.dim {
+            return Err(KallimaError::DimensionMismatch {
+                expected: self.dim,
+                actual: query.len(),
+            });
+        }
+        if top_k == 0 || self.doc_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let matches = match filter {
+            Some(pred) => self
+                .index
+                .filtered_search(query, top_k, |key| {
+                    self.doc_ids
+                        .get(key as usize)
+                        .is_some_and(|id| pred.allows(id))
+                })
+                .map_err(|e| KallimaError::Backend {
+                    engine: self.engine_id,
+                    message: e.to_string(),
+                })?,
+            None => self
+                .index
+                .search(query, top_k)
+                .map_err(|e| KallimaError::Backend {
+                    engine: self.engine_id,
+                    message: e.to_string(),
+                })?,
+        };
+
+        let mut hits = Vec::with_capacity(matches.keys.len());
+        for (key, dist) in matches.keys.into_iter().zip(matches.distances.into_iter()) {
+            if let Some(id) = self.doc_ids.get(key as usize) {
+                let score = match self.metric {
+                    DistanceMetric::Cosine => 1.0 - dist,
+                    DistanceMetric::Dot => -dist,
+                    DistanceMetric::L2 => -dist,
+                };
+                hits.push(VectorHit {
+                    doc_id: id.clone(),
+                    score,
+                });
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn to_usearch_metric(m: DistanceMetric) -> MetricKind {
+    match m {
+        DistanceMetric::Cosine => MetricKind::Cos,
+        DistanceMetric::Dot => MetricKind::IP,
+        DistanceMetric::L2 => MetricKind::L2sq,
+    }
+}
+
+fn metric_to_byte(m: DistanceMetric) -> u8 {
+    match m {
+        DistanceMetric::Cosine => 1,
+        DistanceMetric::Dot => 2,
+        DistanceMetric::L2 => 3,
+    }
+}
+
+fn byte_to_metric(b: u8) -> Result<DistanceMetric> {
+    match b {
+        1 => Ok(DistanceMetric::Cosine),
+        2 => Ok(DistanceMetric::Dot),
+        3 => Ok(DistanceMetric::L2),
+        _ => Err(KallimaError::CorruptArtifact("invalid metric byte".into())),
+    }
+}

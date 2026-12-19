@@ -1,0 +1,17 @@
+[package]
+name = "kallima-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+ann-usearch = ["kallima-core/ann-usearch"]
+
+[dependencies]
+clap.workspace = true
+kallima-core = { path = "../kallima-core" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
