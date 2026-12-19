@@ -262,6 +262,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             },
             default_fulltext_engine: "tantivy-split-v1".into(),
             default_vector_engine: "flat-sq8-v1".into(),
+            ..EngineConfig::default()
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         (
@@ -619,6 +620,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
             },
             default_fulltext_engine: "tantivy-split-v1".into(),
             default_vector_engine: "flat-sq8-v1".into(),
+            ..EngineConfig::default()
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         (

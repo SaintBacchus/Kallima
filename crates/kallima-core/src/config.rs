@@ -11,6 +11,8 @@ pub struct EngineConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub compaction: CompactionConfig,
+    #[serde(default)]
+    pub write: WriteConfig,
     #[serde(default = "default_fulltext_engine")]
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
@@ -31,6 +33,7 @@ impl Default for EngineConfig {
             storage: StorageConfig::default(),
             cache: CacheConfig::default(),
             compaction: CompactionConfig::default(),
+            write: WriteConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
         }
@@ -213,6 +216,58 @@ impl Default for CompactionConfig {
     }
 }
 
+/// Write-path coalescing (Group Commit) and `DeltaOverlay` memory backpressure settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteConfig {
+    /// Micro-batch coalescing window in milliseconds (`0` = immediate direct write).
+    /// When `> 0`, concurrent `upsert` / `patch` / `delete` calls on the same namespace coalesce
+    /// into a single Conditional Put WAL object (reducing object-store PUT fees & OCC retries).
+    #[serde(default)]
+    pub group_commit_ms: u64,
+    /// Flush a coalescing group immediately once queued operations reach this count (default: 256).
+    #[serde(default = "default_group_commit_max_ops")]
+    pub group_commit_max_ops: usize,
+    /// Flush a coalescing group immediately once queued estimated bytes reach this cap (default: 1 MiB).
+    #[serde(default = "default_group_commit_max_bytes")]
+    pub group_commit_max_bytes: usize,
+    /// Per-namespace `DeltaOverlay` heap soft limit in bytes (2C2G default: 16 MiB; `0` disables).
+    /// When exceeded with uncompacted WALs present, triggers synchronous compaction backpressure.
+    #[serde(default = "default_max_delta_bytes_per_ns")]
+    pub max_delta_bytes_per_ns: usize,
+    /// Global `DeltaOverlay` heap cap across all Hot namespaces (2C2G default: 64 MiB; `0` disables).
+    /// When exceeded, synchronously compacts the heaviest uncompacted namespace to bound RAM.
+    #[serde(default = "default_max_total_delta_bytes")]
+    pub max_total_delta_bytes: usize,
+}
+
+fn default_group_commit_max_ops() -> usize {
+    256
+}
+
+fn default_group_commit_max_bytes() -> usize {
+    1024 * 1024 // 1 MiB
+}
+
+fn default_max_delta_bytes_per_ns() -> usize {
+    16 * 1024 * 1024 // 16 MiB
+}
+
+fn default_max_total_delta_bytes() -> usize {
+    64 * 1024 * 1024 // 64 MiB
+}
+
+impl Default for WriteConfig {
+    fn default() -> Self {
+        Self {
+            group_commit_ms: 0,
+            group_commit_max_ops: default_group_commit_max_ops(),
+            group_commit_max_bytes: default_group_commit_max_bytes(),
+            max_delta_bytes_per_ns: default_max_delta_bytes_per_ns(),
+            max_total_delta_bytes: default_max_total_delta_bytes(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +281,8 @@ mod tests {
         assert_eq!(cfg.default_vector_engine, "flat-sq8-v1");
         assert_eq!(cfg.cache.max_hot_namespaces, 64);
         assert_eq!(cfg.compaction.concurrency, 1);
+        assert_eq!(cfg.write.group_commit_ms, 0);
+        assert_eq!(cfg.write.max_delta_bytes_per_ns, 16 * 1024 * 1024);
+        assert_eq!(cfg.write.max_total_delta_bytes, 64 * 1024 * 1024);
     }
 }

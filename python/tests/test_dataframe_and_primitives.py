@@ -316,3 +316,66 @@ def test_multi_segment_lsm_deletion_bitmaps_and_orphan_sweeper_python_sdk(tmp_pa
     assert sweep.orphan_bytes_reclaimed == 2048
     assert not orphan_file.exists()
     assert db.count("py_lsm") == 98
+
+
+def test_group_commit_coalescing_and_delta_backpressure_python_sdk(tmp_path):
+    import asyncio
+
+    # 1. Group Commit: 20 concurrent asyncio `aupsert` calls coalesce into <= 3 WAL PUTs!
+    db = kallima.open(
+        tmp_path / "gc_py",
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+        group_commit_ms=25,
+        group_commit_max_ops=64,
+    )
+
+    async def _run_burst():
+        tasks = [
+            db.aupsert(
+                "py_gc",
+                [
+                    {
+                        "id": f"gc_{i:02d}",
+                        "text": f"python group commit doc {i}",
+                        "vector": [1.0, 0.0, 0.0, 0.0],
+                    }
+                ],
+            )
+            for i in range(20)
+        ]
+        return await asyncio.gather(*tasks)
+
+    results = asyncio.run(_run_burst())
+    assert len(results) == 20
+    assert db.count("py_gc") == 20
+    m = db.metrics()
+    assert m["storage"]["puts"] <= 4
+    assert m["group_commit_batches"] >= 1
+    assert m["group_commit_coalesced_requests"] == 20
+
+    # 2. DeltaOverlay Backpressure: strict 10 KiB per-namespace cap auto-compacts synchronously!
+    db_bp = kallima.open(
+        tmp_path / "bp_py",
+        wal_count_threshold=0,
+        wal_bytes_threshold=0,
+        gc_grace_period_secs=0,
+        max_delta_bytes_per_ns=10 * 1024,
+        max_total_delta_bytes=0,
+    )
+    for r in range(8):
+        batch = [
+            {
+                "id": f"bp_{r}_{j}",
+                "text": f"backpressure doc {r} {j}",
+                "vector": [0.1] * 128,
+            }
+            for j in range(6)
+        ]
+        db_bp.upsert("py_bp", batch)
+        assert db_bp.metrics()["cache"]["delta_heap_bytes"] <= 10 * 1024
+
+    mb = db_bp.metrics()
+    assert mb["backpressure_stalls"] >= 3
+    assert mb["compactions_completed"] >= 3
+    assert db_bp.count("py_bp") == 48

@@ -141,6 +141,7 @@ pub struct CacheMetrics {
     pub hot_namespaces: usize,
     pub warm_namespaces: usize,
     pub disk_cache_bytes: u64,
+    pub delta_heap_bytes: u64,
     pub hits_hot: u64,
     pub hits_warm: u64,
     pub hits_cold: u64,
@@ -240,11 +241,33 @@ impl NamespaceCacheManager {
         self.cfg.dir.join(".tmp").join(tag)
     }
 
+    /// Returns `(total_delta_heap_bytes, heaviest_uncompacted_ns)` across all currently Hot namespaces.
+    pub fn delta_memory_snapshot(&self) -> (usize, Option<(String, usize)>) {
+        let handles: Vec<(String, Arc<HotNamespace>)> = {
+            let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            hot.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut total = 0usize;
+        let mut heaviest: Option<(String, usize)> = None;
+        for (ns, h) in handles {
+            let st = h.state.read().unwrap_or_else(|e| e.into_inner());
+            let bytes = st.delta.estimated_heap_bytes;
+            total = total.saturating_add(bytes);
+            if st.delta.uncompacted_wal_count > 0 && bytes > 0 {
+                if heaviest.as_ref().is_none_or(|(_, best)| bytes > *best) {
+                    heaviest = Some((ns, bytes));
+                }
+            }
+        }
+        (total, heaviest)
+    }
+
     pub fn metrics(&self) -> CacheMetrics {
-        let hot_len = self.hot.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let (delta_heap_bytes, _) = self.delta_memory_snapshot();
         let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
         let total_disk: u64 = disk.values().map(|e| e.size_bytes).sum();
         let hot_guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        let hot_len = hot_guard.len();
         let warm_count = disk
             .keys()
             .filter(|ns| !hot_guard.contains_key(*ns))
@@ -255,6 +278,7 @@ impl NamespaceCacheManager {
             hot_namespaces: hot_len,
             warm_namespaces: warm_count,
             disk_cache_bytes: total_disk,
+            delta_heap_bytes: delta_heap_bytes as u64,
             hits_hot: self.hits_hot.load(Ordering::Relaxed),
             hits_warm: self.hits_warm.load(Ordering::Relaxed),
             hits_cold: self.hits_cold.load(Ordering::Relaxed),

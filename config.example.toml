@@ -38,3 +38,10 @@ wal_bytes_threshold = 4194304  # 4 MiB
 gc_grace_period_secs = 300
 max_segments = 4               # Max tiered LSM segments per namespace
 tier_size_ratio = 4            # Keep older base segment untouched when >= 4x newer delta size
+
+[write]
+group_commit_ms = 0            # Micro-batch coalescing window in ms (0 = immediate; set 5-20 for high-QPS bursts)
+group_commit_max_ops = 256     # Flush group immediately once queued ops reach 256
+group_commit_max_bytes = 1048576 # 1 MiB immediate group flush threshold
+max_delta_bytes_per_ns = 16777216 # 16 MiB per-namespace DeltaOverlay backpressure cap
+max_total_delta_bytes = 67108864  # 64 MiB global DeltaOverlay backpressure cap across all hot namespaces

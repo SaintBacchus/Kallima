@@ -3,7 +3,42 @@ use std::collections::{HashMap, HashSet};
 use crate::cache::ActiveSegment;
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
-use crate::types::{tokenize_bilingual, DistanceMetric, Document, Filter, TextHit, VectorHit};
+use crate::types::{
+    tokenize_bilingual, AttrValue, DistanceMetric, Document, Filter, TextHit, VectorHit,
+};
+
+/// Estimates heap RAM consumed by an attribute value (beyond inline enum storage).
+#[inline]
+pub fn estimate_attr_heap_bytes(val: &AttrValue) -> usize {
+    match val {
+        AttrValue::Bool(_) | AttrValue::I64(_) | AttrValue::F64(_) => 0,
+        AttrValue::String(s) => s.len(),
+        AttrValue::StringList(items) => {
+            items.len() * std::mem::size_of::<String>()
+                + items.iter().map(String::len).sum::<usize>()
+        }
+    }
+}
+
+/// Estimates heap RAM consumed by a single `Document` resident inside `DeltaOverlay::upserts`.
+pub fn estimate_document_heap_bytes(doc: &Document) -> usize {
+    let mut bytes = std::mem::size_of::<Document>() + 64 + doc.id.len();
+    if let Some(ref t) = doc.text {
+        bytes += t.len();
+    }
+    if let Some(ref v) = doc.vector {
+        bytes += v.len() * std::mem::size_of::<f32>();
+    }
+    for (k, v) in &doc.attributes {
+        bytes += k.len() + 48 + estimate_attr_heap_bytes(v);
+    }
+    bytes
+}
+
+#[inline]
+fn estimate_tombstone_heap_bytes(id: &str) -> usize {
+    std::mem::size_of::<String>() + 32 + id.len()
+}
 
 /// Lightweight in-memory overlay for uncompacted WAL operations.
 /// Eliminates the need to keep a heavy 15 MiB `Tantivy::IndexWriter` resident per hot namespace!
@@ -14,6 +49,8 @@ pub struct DeltaOverlay {
     pub latest_wal_seq: u64,
     pub uncompacted_wal_count: usize,
     pub uncompacted_wal_bytes: usize,
+    /// Exact incrementally maintained heap estimate of `upserts` + `deleted_ids` (for backpressure).
+    pub estimated_heap_bytes: usize,
     pub uncompacted_setsum: Setsum,
 }
 
@@ -23,6 +60,20 @@ impl DeltaOverlay {
             latest_wal_seq: compacted_wal_seq,
             ..Self::default()
         }
+    }
+
+    pub fn recompute_heap_bytes(&self) -> usize {
+        let up: usize = self
+            .upserts
+            .values()
+            .map(estimate_document_heap_bytes)
+            .sum();
+        let del: usize = self
+            .deleted_ids
+            .iter()
+            .map(|id| estimate_tombstone_heap_bytes(id))
+            .sum();
+        up.saturating_add(del)
     }
 
     pub fn apply_wal_batch(
@@ -38,8 +89,18 @@ impl DeltaOverlay {
         for op in &batch.ops {
             match op {
                 WalOp::Upsert { document } => {
-                    self.deleted_ids.remove(&document.id);
-                    self.upserts.insert(document.id.clone(), document.clone());
+                    if self.deleted_ids.remove(&document.id) {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_sub(estimate_tombstone_heap_bytes(&document.id));
+                    }
+                    let new_sz = estimate_document_heap_bytes(document);
+                    if let Some(old) = self.upserts.insert(document.id.clone(), document.clone()) {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_sub(estimate_document_heap_bytes(&old));
+                    }
+                    self.estimated_heap_bytes = self.estimated_heap_bytes.saturating_add(new_sz);
                 }
                 WalOp::Patch { patch } => {
                     if self.deleted_ids.contains(&patch.id) {
@@ -47,7 +108,13 @@ impl DeltaOverlay {
                     }
                     if let Some(doc) = self.upserts.get_mut(&patch.id) {
                         if doc.is_alive(batch.written_at_ms) {
+                            let old_sz = estimate_document_heap_bytes(doc);
                             patch.apply_to(doc, batch.written_at_ms);
+                            let new_sz = estimate_document_heap_bytes(doc);
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_sub(old_sz)
+                                .saturating_add(new_sz);
                         }
                     } else {
                         // Search LSM segments newest -> oldest for the latest unmasked live version.
@@ -61,7 +128,10 @@ impl DeltaOverlay {
                                 {
                                     if doc.is_alive(batch.written_at_ms) {
                                         patch.apply_to(&mut doc, batch.written_at_ms);
+                                        let new_sz = estimate_document_heap_bytes(&doc);
                                         self.upserts.insert(doc.id.clone(), doc);
+                                        self.estimated_heap_bytes =
+                                            self.estimated_heap_bytes.saturating_add(new_sz);
                                     }
                                 }
                                 break;
@@ -70,8 +140,16 @@ impl DeltaOverlay {
                     }
                 }
                 WalOp::Delete { id } => {
-                    self.upserts.remove(id);
-                    self.deleted_ids.insert(id.clone());
+                    if let Some(old) = self.upserts.remove(id) {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_sub(estimate_document_heap_bytes(&old));
+                    }
+                    if self.deleted_ids.insert(id.clone()) {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_add(estimate_tombstone_heap_bytes(id));
+                    }
                 }
             }
         }
@@ -336,5 +414,95 @@ impl DocIdPredicate for SegmentPlusDeltaPredicate<'_> {
 
     fn exact_allow_set(&self) -> Option<&HashSet<String>> {
         self.filtered_allow_cache.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{PatchDoc, PatchTtl};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn test_delta_overlay_heap_accounting_exactness() {
+        let mut delta = DeltaOverlay::new(0);
+        assert_eq!(delta.estimated_heap_bytes, 0);
+
+        let b1 = WalBatch {
+            seq: 1,
+            written_at_ms: 1000,
+            ops: vec![
+                WalOp::Upsert {
+                    document: Document {
+                        id: "d1".into(),
+                        text: Some("hello world".into()),
+                        vector: Some(vec![1.0; 128]),
+                        attributes: BTreeMap::from([(
+                            "tags".into(),
+                            AttrValue::StringList(vec!["a".into(), "bb".into()]),
+                        )]),
+                        created_at_ms: 1000,
+                        updated_at_ms: 1000,
+                        expires_at_ms: None,
+                    },
+                },
+                WalOp::Upsert {
+                    document: Document {
+                        id: "d2".into(),
+                        text: Some("second".into()),
+                        vector: None,
+                        attributes: BTreeMap::new(),
+                        created_at_ms: 1000,
+                        updated_at_ms: 1000,
+                        expires_at_ms: None,
+                    },
+                },
+            ],
+        };
+        delta.apply_wal_batch(&b1, 100, 1, &[]);
+        assert_eq!(delta.estimated_heap_bytes, delta.recompute_heap_bytes());
+        assert!(delta.estimated_heap_bytes > 512);
+
+        // Overwrite d1, patch d2, delete d1, re-upsert d1 -> incremental MUST stay exact!
+        let b2 = WalBatch {
+            seq: 2,
+            written_at_ms: 2000,
+            ops: vec![
+                WalOp::Patch {
+                    patch: PatchDoc {
+                        id: "d2".into(),
+                        text: Some("patched longer text for d2".into()),
+                        set_attributes: BTreeMap::from([(
+                            "k".into(),
+                            AttrValue::String("value_123456".into()),
+                        )]),
+                        unset_attributes: Vec::new(),
+                        ttl: PatchTtl::Keep,
+                    },
+                },
+                WalOp::Delete { id: "d1".into() },
+                WalOp::Delete { id: "d1".into() }, // idempotent delete
+            ],
+        };
+        delta.apply_wal_batch(&b2, 50, 2, &[]);
+        assert_eq!(delta.estimated_heap_bytes, delta.recompute_heap_bytes());
+
+        let b3 = WalBatch {
+            seq: 3,
+            written_at_ms: 3000,
+            ops: vec![WalOp::Upsert {
+                document: Document {
+                    id: "d1".into(),
+                    text: Some("reborn".into()),
+                    vector: Some(vec![0.5; 4]),
+                    attributes: BTreeMap::new(),
+                    created_at_ms: 3000,
+                    updated_at_ms: 3000,
+                    expires_at_ms: None,
+                },
+            }],
+        };
+        delta.apply_wal_batch(&b3, 30, 3, &[]);
+        assert_eq!(delta.estimated_heap_bytes, delta.recompute_heap_bytes());
     }
 }

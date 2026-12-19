@@ -201,6 +201,7 @@ pub async fn run_scale_suite(
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     };
 
     let rss_before_seed_mib = read_rss_mib();
@@ -605,6 +606,7 @@ pub async fn run_oss_smoke_suite(
         },
         default_fulltext_engine: base_cfg.default_fulltext_engine.clone(),
         default_vector_engine: base_cfg.default_vector_engine.clone(),
+        ..EngineConfig::default()
     };
 
     // Step 2: 4-Writer Concurrent OCC Contention (12 docs total)

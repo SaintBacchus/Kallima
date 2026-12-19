@@ -233,12 +233,16 @@ sequenceDiagram
 1. **单节点内串行、跨节点 OCC 兜底**：
    - 同一计算节点内，每个活跃 Namespace 持有轻量级异步写锁（`tokio::sync::Mutex`），避免本机并发写入产生无谓的对象存储冲突；
    - 即使网关发生路由漂移导致两个节点短暂同时写入同一 Namespace，Conditional Put 也能严格保证 WAL 序号线性化、**绝不覆盖丢数据**。
-2. **微批合并（Group Commit，可选优化）**：
-   - 当同一 Namespace 短时间内出现高频单条写入时，可在内存中等待极短窗口（如 5–20ms，默认 0ms 直写）合并为单个 WAL 对象，显著降低对象存储 PUT 请求次数与费用。
-3. **一致性级别（Query Consistency）**：
-   - **`strong`（默认）**：查询前检查本地状态；若处于多节点或跨请求强一致要求下，通过轻量级 `LIST wal/`（带 `start_after = local_latest_seq`）确认无更新 WAL 后执行查询，保证严格的 **Read-After-Write**。
+2. **异构微批合并（Group Commit，`[write].group_commit_ms`）**：
+   - 当配置 `group_commit_ms > 0`（如 `5–20 ms`，默认 `0 ms` 直写）时，同一 Namespace 在窗口期内并发到达的 `upsert`、`patch` 与 `delete` 自动通过**按需派生、空队列自动退出的无常驻协程（Ephemeral Flusher，沉睡租户 0 协程/0 内存）**合并为单次对象存储 Conditional Put WAL（触发 `group_commit_max_ops` 默认 256 或 `group_commit_max_bytes` 默认 `1 MiB` 时提前刷盘），可将高频写入的对象存储 `PUT` 费用与 OCC 冲突降低 `10×–256×`；
+   - **单调用方校验隔离与取消安全**：合并批内维护线性化状态叠层，单个异常请求（如 `DimensionMismatch`）仅向该调用方返回错误，绝不污染同批健康写入；单个调用方提前 cancel 亦不会阻塞同批其他等待者；`delete_namespace` 立即唤醒休眠中的 Flusher 快速失败。
+3. **`DeltaOverlay` 堆内存精确计量与同步背压（Memory Backpressure）**：
+   - `DeltaOverlay` 在每次 `Upsert` / `Patch`（含向量加载）/ `Delete` 上以 $O(1)$ 精确维护 `estimated_heap_bytes`（并在 `metrics().cache.delta_heap_bytes` 实时暴露）；
+   - 写入落盘前（在持有 `write_lock` 之外，彻底杜绝与 Compactor 死锁）校验单租户上限 `max_delta_bytes_per_ns`（2C2G 默认 `16 MiB`）与全局上限 `max_total_delta_bytes`（默认 `64 MiB`），超限时同步 Compaction 刷盘当前或最重未合并租户，严格守住 2C2G 堆内存红线。
+4. **一致性级别（Query Consistency）**：
+   - **`strong`（默认）**：查询前检查本地状态；若处于多节点或跨请求强一致要求下，通过轻量级单次 `LIST` 确认无更新 WAL / Manifest 后执行查询，保证严格的 **Read-After-Write**。
    - **`eventual`（低延迟模式）**：在可配置窗口（如 5 秒）内直接信任本地缓存执行查询，**零对象存储网络 RTT**，适合高频对话读取场景。
-4. **崩溃恢复与幂等性**：
+5. **崩溃恢复与幂等性**：
    - 写入 API 仅在对象存储 `PUT wal/...` 返回成功后才向客户端确认成功；
    - WAL 对象一旦写入即不可变，节点崩溃重启不会损坏已提交数据。
 

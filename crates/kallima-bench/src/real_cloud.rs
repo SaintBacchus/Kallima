@@ -668,6 +668,7 @@ async fn run_retrieval_relevance_bench(
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     };
     let engine = KallimaEngine::open(cfg)?;
     let upserts = to_upsert_docs(docs, &fixture.doc_vectors);
@@ -795,6 +796,7 @@ async fn run_live_oss_scale_bench(
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     };
 
     // 1. 1,000-doc × 1024d real namespace -> Compact -> 64-Way Single-Flight Cold Wake on live OSS

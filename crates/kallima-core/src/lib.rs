@@ -19,7 +19,7 @@ pub mod storage;
 pub mod types;
 
 pub use compact::{CompactionReport, OrphanSweepReport};
-pub use config::{CacheConfig, CompactionConfig, EngineConfig, StorageConfig};
+pub use config::{CacheConfig, CompactionConfig, EngineConfig, StorageConfig, WriteConfig};
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
     EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScanRequest, ScanResponse,

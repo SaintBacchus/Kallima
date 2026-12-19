@@ -1485,6 +1485,7 @@ impl NativeEngine {
         cache.set_item("hot_namespaces", m.cache.hot_namespaces)?;
         cache.set_item("warm_namespaces", m.cache.warm_namespaces)?;
         cache.set_item("disk_cache_bytes", m.cache.disk_cache_bytes)?;
+        cache.set_item("delta_heap_bytes", m.cache.delta_heap_bytes)?;
         cache.set_item("hits_hot", m.cache.hits_hot)?;
         cache.set_item("hits_warm", m.cache.hits_warm)?;
         cache.set_item("hits_cold", m.cache.hits_cold)?;
@@ -1503,6 +1504,12 @@ impl NativeEngine {
         root.set_item("compactions_completed", m.compactions_completed)?;
         root.set_item("compaction_conflicts", m.compaction_conflicts)?;
         root.set_item("ttl_purged_docs", m.ttl_purged_docs)?;
+        root.set_item("group_commit_batches", m.group_commit_batches)?;
+        root.set_item(
+            "group_commit_coalesced_requests",
+            m.group_commit_coalesced_requests,
+        )?;
+        root.set_item("backpressure_stalls", m.backpressure_stalls)?;
         Ok(root)
     }
 }

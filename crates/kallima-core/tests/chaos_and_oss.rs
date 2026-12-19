@@ -473,6 +473,7 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     };
 
     // 1. 4 concurrent stateless writers contending on the same Aliyun OSS namespace!
@@ -615,6 +616,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
             },
             default_fulltext_engine: "tantivy-split-v1".into(),
             default_vector_engine: "flat-sq8-v1".into(),
+            ..EngineConfig::default()
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store).unwrap()
@@ -829,6 +831,7 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     };
 
     let engine = KallimaEngine::open(make_cfg("cache_writer")).unwrap();

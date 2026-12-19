@@ -36,6 +36,7 @@ fn test_config(obj_dir: &std::path::Path, cache_dir: &std::path::Path) -> Engine
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        ..EngineConfig::default()
     }
 }
 

@@ -425,6 +425,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                 gc_grace_period_secs: 0,
                 ..CompactionConfig::default()
             },
+            ..EngineConfig::default()
         };
 
         let storage = Arc::new(

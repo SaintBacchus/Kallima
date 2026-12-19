@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, Notify};
 
-use crate::cache::delta::{DeltaOverlay, SegmentPlusDeltaPredicate};
+use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
     ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
 };
@@ -20,7 +22,7 @@ use crate::storage::manifest::{
 };
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use crate::storage::{validate_namespace_id, StorageClient, StorageMetrics};
-use crate::types::{AttrValue, Document, Filter, PatchDoc, TextHit, VectorHit};
+use crate::types::{AttrValue, Document, Filter, PatchDoc, PatchTtl, TextHit, VectorHit};
 
 const MAX_OCC_RETRIES: usize = 32;
 
@@ -242,6 +244,106 @@ pub struct EngineMetrics {
     pub compactions_completed: u64,
     pub compaction_conflicts: u64,
     pub ttl_purged_docs: u64,
+    pub group_commit_batches: u64,
+    pub group_commit_coalesced_requests: u64,
+    pub backpressure_stalls: u64,
+}
+
+enum WriteReqKind {
+    Upsert(Vec<UpsertDoc>),
+    Patch(Vec<PatchDoc>),
+    Delete(Vec<String>),
+}
+
+impl WriteReqKind {
+    fn op_count(&self) -> usize {
+        match self {
+            WriteReqKind::Upsert(v) => v.len(),
+            WriteReqKind::Patch(v) => v.len(),
+            WriteReqKind::Delete(v) => v.len(),
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            WriteReqKind::Upsert(docs) => docs
+                .iter()
+                .map(|d| {
+                    let mut b = std::mem::size_of::<Document>() + 64 + d.id.len();
+                    if let Some(ref t) = d.text {
+                        b += t.len();
+                    }
+                    if let Some(ref v) = d.vector {
+                        b += v.len() * std::mem::size_of::<f32>();
+                    }
+                    for (k, v) in &d.attributes {
+                        b += k.len() + 48 + estimate_attr_heap_bytes(v);
+                    }
+                    b
+                })
+                .sum(),
+            WriteReqKind::Patch(patches) => patches
+                .iter()
+                .map(|p| {
+                    let mut b = 512 + p.id.len();
+                    if let Some(ref t) = p.text {
+                        b += t.len();
+                    }
+                    for (k, v) in &p.set_attributes {
+                        b += k.len() + 48 + estimate_attr_heap_bytes(v);
+                    }
+                    b
+                })
+                .sum(),
+            WriteReqKind::Delete(ids) => ids
+                .iter()
+                .map(|id| std::mem::size_of::<String>() + 32 + id.len())
+                .sum(),
+        }
+    }
+}
+
+struct QueuedWrite {
+    req: WriteReqKind,
+    op_count: usize,
+    est_bytes: usize,
+    handle: Arc<HotNamespace>,
+    resp_tx: oneshot::Sender<Result<WriteResult>>,
+}
+
+struct WriteQueueState {
+    pending: VecDeque<QueuedWrite>,
+    queued_ops: usize,
+    queued_bytes: usize,
+    flusher_active: bool,
+}
+
+struct NamespaceWriteQueue {
+    inner: Mutex<WriteQueueState>,
+    notify: Notify,
+}
+
+impl NamespaceWriteQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(WriteQueueState {
+                pending: VecDeque::new(),
+                queued_ops: 0,
+                queued_bytes: 0,
+                flusher_active: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchDocState {
+    Alive {
+        created_at_ms: i64,
+        expires_at_ms: Option<i64>,
+    },
+    Dead,
 }
 
 struct EngineInner {
@@ -251,6 +353,10 @@ struct EngineInner {
     compactor: Arc<Compactor>,
     clock: Arc<dyn Clock>,
     bg_compacting: Mutex<HashSet<String>>,
+    write_queues: Mutex<HashMap<String, Arc<NamespaceWriteQueue>>>,
+    group_commit_batches: AtomicU64,
+    group_commit_coalesced_requests: AtomicU64,
+    backpressure_stalls: AtomicU64,
 }
 
 /// Primary embedded facade for Kallima (`Layer 4`).
@@ -306,6 +412,10 @@ impl KallimaEngine {
             compactor,
             clock,
             bg_compacting: Mutex::new(HashSet::new()),
+            write_queues: Mutex::new(HashMap::new()),
+            group_commit_batches: AtomicU64::new(0),
+            group_commit_coalesced_requests: AtomicU64::new(0),
+            backpressure_stalls: AtomicU64::new(0),
         });
 
         // Spawn a Weak-backed background idle reaper when running inside a Tokio runtime so
@@ -314,7 +424,7 @@ impl KallimaEngine {
             let weak = Arc::downgrade(&inner);
             let tick_secs = (idle_unload_secs / 2).clamp(1, 15);
             tokio::spawn(async move {
-                let interval = std::time::Duration::from_secs(tick_secs);
+                let interval = Duration::from_secs(tick_secs);
                 loop {
                     tokio::time::sleep(interval).await;
                     let Some(strong) = weak.upgrade() else {
@@ -337,6 +447,12 @@ impl KallimaEngine {
             compactions_completed,
             compaction_conflicts,
             ttl_purged_docs,
+            group_commit_batches: self.inner.group_commit_batches.load(Ordering::Relaxed),
+            group_commit_coalesced_requests: self
+                .inner
+                .group_commit_coalesced_requests
+                .load(Ordering::Relaxed),
+            backpressure_stalls: self.inner.backpressure_stalls.load(Ordering::Relaxed),
         }
     }
 
@@ -376,125 +492,8 @@ impl KallimaEngine {
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
-        let _wguard = handle.write_lock.lock().await;
-        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-        }
-        let affected_count = docs.len();
-
-        for _attempt in 0..MAX_OCC_RETRIES {
-            let now_ms = self.inner.clock.now_ms();
-            let (next_seq, expected_dim, material_docs) = {
-                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                let mut dim = st.manifest.vector_dim;
-                let mut out_docs = Vec::with_capacity(docs.len());
-
-                for ud in &docs {
-                    if let Some(ref v) = ud.vector {
-                        match dim {
-                            Some(exp) if exp != v.len() => {
-                                return Err(KallimaError::DimensionMismatch {
-                                    expected: exp,
-                                    actual: v.len(),
-                                });
-                            }
-                            None => dim = Some(v.len()),
-                            _ => {}
-                        }
-                    }
-
-                    // Preserve original created_at_ms ONLY when updating a currently alive document
-                    // (never resurrect created_at_ms across a delta Delete tombstone, segment `.del` mask, or expired TTL!).
-                    let prev_created = if let Some(explicit) = ud.created_at_ms {
-                        explicit
-                    } else if st.delta.deleted_ids.contains(&ud.id) {
-                        now_ms
-                    } else if let Some(d) = st.delta.upserts.get(&ud.id) {
-                        if d.is_alive(now_ms) {
-                            d.created_at_ms
-                        } else {
-                            now_ms
-                        }
-                    } else {
-                        let mut found = None;
-                        for seg in st.segments.iter().rev() {
-                            if let Some(m) = seg.reader.docs.get_meta(&ud.id) {
-                                if seg.is_idx_deleted(m.doc_idx) {
-                                    continue;
-                                }
-                                if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
-                                    found = Some(m.created_at_ms);
-                                } else {
-                                    found = Some(now_ms);
-                                }
-                                break;
-                            }
-                        }
-                        found.unwrap_or(now_ms)
-                    };
-
-                    let expires_at_ms = ud
-                        .ttl_secs
-                        .map(|secs| now_ms.saturating_add((secs as i64).saturating_mul(1000)));
-
-                    out_docs.push(Document {
-                        id: ud.id.clone(),
-                        text: ud.text.clone(),
-                        vector: ud.vector.clone(),
-                        attributes: ud.attributes.clone(),
-                        created_at_ms: prev_created,
-                        updated_at_ms: now_ms,
-                        expires_at_ms,
-                    });
-                }
-
-                (st.delta.latest_wal_seq + 1, dim, out_docs)
-            };
-
-            let batch = WalBatch {
-                seq: next_seq,
-                written_at_ms: now_ms,
-                ops: material_docs
-                    .into_iter()
-                    .map(|document| WalOp::Upsert { document })
-                    .collect(),
-            };
-
-            match append_wal_conditional(&self.inner.storage, ns, &batch).await {
-                Ok((encoded_len, crc)) => {
-                    let should_compact = {
-                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        if st.manifest.vector_dim.is_none() {
-                            st.manifest.vector_dim = expected_dim;
-                        }
-                        let segs_clone = st.segments.clone();
-                        st.delta
-                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
-                        st.last_sync_ms = now_ms;
-                        self.should_auto_compact(&st.delta)
-                    };
-                    drop(_wguard);
-                    if should_compact {
-                        self.spawn_background_compaction(ns);
-                    }
-                    return Ok(WriteResult {
-                        namespace: ns.to_string(),
-                        wal_seq: next_seq,
-                        affected_count,
-                    });
-                }
-                Err(KallimaError::AlreadyExists(_)) => {
-                    // Another writer committed `next_seq`; jitter briefly to break lockstep, sync, and retry!
-                    occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
-                    self.inner.cache.refresh_while_write_locked(&handle).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err(KallimaError::ConflictExhausted(format!(
-            "exceeded {MAX_OCC_RETRIES} conditional WAL retries for namespace '{ns}'"
-        )))
+        self.submit_write(ns, handle, WriteReqKind::Upsert(docs))
+            .await
     }
 
     /// Partially updates attributes, optional text, and optional TTL of existing live documents
@@ -519,65 +518,8 @@ impl KallimaEngine {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
-        let _wguard = handle.write_lock.lock().await;
-        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-        }
-
-        for _attempt in 0..MAX_OCC_RETRIES {
-            let now_ms = self.inner.clock.now_ms();
-            let (next_seq, affected_count) = {
-                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                let mut alive_targets = HashSet::new();
-                for p in &patches {
-                    if is_candidate_alive(&p.id, &st.segments, &st.delta, now_ms) {
-                        alive_targets.insert(p.id.as_str());
-                    }
-                }
-                (st.delta.latest_wal_seq + 1, alive_targets.len())
-            };
-
-            let batch = WalBatch {
-                seq: next_seq,
-                written_at_ms: now_ms,
-                ops: patches
-                    .iter()
-                    .cloned()
-                    .map(|patch| WalOp::Patch { patch })
-                    .collect(),
-            };
-
-            match append_wal_conditional(&self.inner.storage, ns, &batch).await {
-                Ok((encoded_len, crc)) => {
-                    let should_compact = {
-                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        let segs_clone = st.segments.clone();
-                        st.delta
-                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
-                        st.last_sync_ms = now_ms;
-                        self.should_auto_compact(&st.delta)
-                    };
-                    drop(_wguard);
-                    if should_compact {
-                        self.spawn_background_compaction(ns);
-                    }
-                    return Ok(WriteResult {
-                        namespace: ns.to_string(),
-                        wal_seq: next_seq,
-                        affected_count,
-                    });
-                }
-                Err(KallimaError::AlreadyExists(_)) => {
-                    occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
-                    self.inner.cache.refresh_while_write_locked(&handle).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err(KallimaError::ConflictExhausted(format!(
-            "exceeded {MAX_OCC_RETRIES} conditional WAL patch retries for namespace '{ns}'"
-        )))
+        self.submit_write(ns, handle, WriteReqKind::Patch(patches))
+            .await
     }
 
     /// Deletes documents by ID via Conditional Put WAL tombstones.
@@ -593,59 +535,92 @@ impl KallimaEngine {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
-        let _wguard = handle.write_lock.lock().await;
-        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
+        self.submit_write(ns, handle, WriteReqKind::Delete(ids))
+            .await
+    }
+
+    async fn submit_write(
+        &self,
+        ns: &str,
+        handle: Arc<HotNamespace>,
+        req: WriteReqKind,
+    ) -> Result<WriteResult> {
+        if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
-        let affected_count = ids.len();
 
-        for _attempt in 0..MAX_OCC_RETRIES {
-            let now_ms = self.inner.clock.now_ms();
-            let next_seq = handle
-                .state
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .delta
-                .latest_wal_seq
-                + 1;
-
-            let batch = WalBatch {
-                seq: next_seq,
-                written_at_ms: now_ms,
-                ops: ids.iter().cloned().map(|id| WalOp::Delete { id }).collect(),
+        let window_ms = self.inner.cfg.write.group_commit_ms;
+        if window_ms == 0 {
+            let est_bytes = req.estimated_bytes();
+            let (tx, rx) = oneshot::channel();
+            let item = QueuedWrite {
+                op_count: req.op_count(),
+                est_bytes,
+                req,
+                handle: handle.clone(),
+                resp_tx: tx,
             };
-
-            match append_wal_conditional(&self.inner.storage, ns, &batch).await {
-                Ok((encoded_len, crc)) => {
-                    let should_compact = {
-                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        let segs_clone = st.segments.clone();
-                        st.delta
-                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
-                        st.last_sync_ms = now_ms;
-                        self.should_auto_compact(&st.delta)
-                    };
-                    drop(_wguard);
-                    if should_compact {
-                        self.spawn_background_compaction(ns);
-                    }
-                    return Ok(WriteResult {
-                        namespace: ns.to_string(),
-                        wal_seq: next_seq,
-                        affected_count,
-                    });
-                }
-                Err(KallimaError::AlreadyExists(_)) => {
-                    occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
-                    self.inner.cache.refresh_while_write_locked(&handle).await?;
-                }
-                Err(e) => return Err(e),
-            }
+            commit_coalesced_writes(&self.inner, ns, handle, vec![item], false).await;
+            return rx.await.unwrap_or_else(|_| {
+                Err(KallimaError::Storage("write response channel closed".into()))
+            });
         }
 
-        Err(KallimaError::ConflictExhausted(format!(
-            "exceeded {MAX_OCC_RETRIES} conditional WAL delete retries for namespace '{ns}'"
-        )))
+        let op_count = req.op_count();
+        let est_bytes = req.estimated_bytes();
+        let max_ops = self.inner.cfg.write.group_commit_max_ops;
+        let max_bytes = self.inner.cfg.write.group_commit_max_bytes;
+        let (tx, rx) = oneshot::channel();
+        let item = QueuedWrite {
+            req,
+            op_count,
+            est_bytes,
+            handle,
+            resp_tx: tx,
+        };
+
+        // Strict lock order: `write_queues` -> `queue.inner` (matched identically on flusher exit).
+        let (queue, should_spawn, wake_now) = {
+            let mut map = self
+                .inner
+                .write_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let q = map
+                .entry(ns.to_string())
+                .or_insert_with(|| Arc::new(NamespaceWriteQueue::new()))
+                .clone();
+            let mut qst = q.inner.lock().unwrap_or_else(|e| e.into_inner());
+            qst.pending.push_back(item);
+            qst.queued_ops = qst.queued_ops.saturating_add(op_count);
+            qst.queued_bytes = qst.queued_bytes.saturating_add(est_bytes);
+            let spawn = !qst.flusher_active;
+            if spawn {
+                qst.flusher_active = true;
+            }
+            let wake = (max_ops > 0 && qst.queued_ops >= max_ops)
+                || (max_bytes > 0 && qst.queued_bytes >= max_bytes);
+            drop(qst);
+            (q, spawn, wake)
+        };
+
+        if wake_now {
+            queue.notify.notify_one();
+        }
+        if should_spawn {
+            let inner = self.inner.clone();
+            let ns_owned = ns.to_string();
+            let q_clone = queue.clone();
+            tokio::spawn(async move {
+                run_group_commit_flusher(inner, ns_owned, q_clone).await;
+            });
+        }
+
+        rx.await.unwrap_or_else(|_| {
+            Err(KallimaError::Storage(
+                "group commit response channel closed".into(),
+            ))
+        })
     }
 
     /// Executes Hybrid Search (BM25 + Vector + Scalar Filter + RRF + Time-Decay + mandatory TTL gate).
@@ -1321,45 +1296,504 @@ impl KallimaEngine {
         let _wguard = match hot_handle.as_ref() {
             Some(h) => {
                 let g = h.write_lock.lock().await;
-                h.deleted.store(true, std::sync::atomic::Ordering::Release);
+                h.deleted.store(true, Ordering::Release);
                 Some(g)
             }
             None => None,
         };
+        // Immediately wake any sleeping Group Commit flusher so queued writers fail fast with NamespaceDeleted.
+        if let Some(q) = self
+            .inner
+            .write_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ns)
+            .cloned()
+        {
+            q.notify.notify_one();
+        }
         let now_ms = self.inner.clock.now_ms();
         write_tombstone(&self.inner.storage, ns, now_ms).await?;
         self.inner.cache.purge_local(ns);
         let purged = self.inner.storage.purge_namespace_objects(ns).await?;
         Ok(purged)
     }
+}
 
-    fn should_auto_compact(&self, delta: &DeltaOverlay) -> bool {
-        let c = &self.inner.cfg.compaction;
-        (c.wal_count_threshold > 0 && delta.uncompacted_wal_count >= c.wal_count_threshold)
-            || (c.wal_bytes_threshold > 0 && delta.uncompacted_wal_bytes >= c.wal_bytes_threshold)
+fn should_auto_compact_inner(inner: &EngineInner, delta: &DeltaOverlay) -> bool {
+    let c = &inner.cfg.compaction;
+    let w = &inner.cfg.write;
+    (c.wal_count_threshold > 0 && delta.uncompacted_wal_count >= c.wal_count_threshold)
+        || (c.wal_bytes_threshold > 0 && delta.uncompacted_wal_bytes >= c.wal_bytes_threshold)
+        || (w.max_delta_bytes_per_ns > 0 && delta.estimated_heap_bytes > w.max_delta_bytes_per_ns)
+}
+
+fn spawn_background_compaction_inner(inner: &Arc<EngineInner>, ns: &str) {
+    {
+        let mut active = inner
+            .bg_compacting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(ns.to_string()) {
+            return;
+        }
     }
+    let inner_cloned = inner.clone();
+    let ns_owned = ns.to_string();
+    tokio::spawn(async move {
+        let _ = inner_cloned.compactor.compact_namespace(&ns_owned).await;
+        inner_cloned
+            .bg_compacting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ns_owned);
+    });
+}
 
-    fn spawn_background_compaction(&self, ns: &str) {
-        {
-            let mut active = self
-                .inner
-                .bg_compacting
+/// Ephemeral per-namespace Group Commit flusher:
+/// - Spawned ONLY while `queue` has pending writes; exits completely when empty (0 idle tasks!)
+/// - Waits up to `group_commit_ms` or flushes early when `max_ops` / `max_bytes` / `deleted` triggers
+/// - Pipelined double-buffering: drains current batch and releases queue mutex before remote PUT!
+async fn run_group_commit_flusher(
+    inner: Arc<EngineInner>,
+    ns: String,
+    queue: Arc<NamespaceWriteQueue>,
+) {
+    let window_ms = inner.cfg.write.group_commit_ms;
+    let max_ops = inner.cfg.write.group_commit_max_ops;
+    let max_bytes = inner.cfg.write.group_commit_max_bytes;
+
+    loop {
+        // 1. Wait up to `window_ms` (breaking early on threshold hit or namespace deletion).
+        if window_ms > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(window_ms);
+            loop {
+                let notified = queue.notify.notified();
+                let ready = {
+                    let qst = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let hit_ops = max_ops > 0 && qst.queued_ops >= max_ops;
+                    let hit_bytes = max_bytes > 0 && qst.queued_bytes >= max_bytes;
+                    let deleted = qst
+                        .pending
+                        .front()
+                        .is_some_and(|w| w.handle.deleted.load(Ordering::Acquire));
+                    hit_ops || hit_bytes || deleted || qst.pending.is_empty()
+                };
+                if ready {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        // 2. Drain one bounded batch (always taking at least 1 caller request to preserve atomicity).
+        let batch: Vec<QueuedWrite> = {
+            let mut qst = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = Vec::new();
+            let mut drained_ops = 0usize;
+            let mut drained_bytes = 0usize;
+            while let Some(front) = qst.pending.front() {
+                if !drained.is_empty() {
+                    if max_ops > 0 && drained_ops.saturating_add(front.op_count) > max_ops {
+                        break;
+                    }
+                    if max_bytes > 0 && drained_bytes.saturating_add(front.est_bytes) > max_bytes {
+                        break;
+                    }
+                }
+                if let Some(item) = qst.pending.pop_front() {
+                    qst.queued_ops = qst.queued_ops.saturating_sub(item.op_count);
+                    qst.queued_bytes = qst.queued_bytes.saturating_sub(item.est_bytes);
+                    drained_ops = drained_ops.saturating_add(item.op_count);
+                    drained_bytes = drained_bytes.saturating_add(item.est_bytes);
+                    drained.push(item);
+                }
+            }
+            drained
+        };
+
+        if !batch.is_empty() {
+            let handle = inner
+                .cache
+                .peek_hot(&ns)
+                .unwrap_or_else(|| batch[0].handle.clone());
+            commit_coalesced_writes(&inner, &ns, handle, batch, true).await;
+        }
+
+        // 3. Atomically exit & remove from `write_queues` iff no new writes arrived while flushing.
+        //    Lock order (`write_queues` -> `queue.inner`) matches enqueue identically -> zero races!
+        let done = {
+            let mut map = inner
+                .write_queues
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !active.insert(ns.to_string()) {
+            let mut qst = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if qst.pending.is_empty() {
+                qst.flusher_active = false;
+                if map.get(&ns).is_some_and(|cur| Arc::ptr_eq(cur, &queue)) {
+                    map.remove(&ns);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if done {
+            break;
+        }
+    }
+}
+
+/// Enforces per-namespace and global `DeltaOverlay` heap limits via synchronous compaction backpressure.
+/// Always called WITHOUT holding `handle.write_lock` so Compactor Step 11 can never deadlock!
+async fn enforce_delta_backpressure(
+    inner: &Arc<EngineInner>,
+    ns: &str,
+    handle: &Arc<HotNamespace>,
+    incoming_bytes: usize,
+) -> Result<()> {
+    let max_per_ns = inner.cfg.write.max_delta_bytes_per_ns;
+    let max_total = inner.cfg.write.max_total_delta_bytes;
+    if max_per_ns == 0 && max_total == 0 {
+        return Ok(());
+    }
+
+    if max_per_ns > 0 {
+        let (cur_bytes, cur_wals) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.delta.estimated_heap_bytes, st.delta.uncompacted_wal_count)
+        };
+        if cur_wals > 0 && cur_bytes.saturating_add(incoming_bytes) > max_per_ns {
+            inner.backpressure_stalls.fetch_add(1, Ordering::Relaxed);
+            match inner.compactor.compact_namespace(ns).await {
+                Ok(_) => {}
+                Err(KallimaError::PreconditionFailed(_)) => {
+                    let _ = inner.cache.refresh_if_needed(handle, true).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    if max_total > 0 {
+        for _ in 0..4 {
+            let (total_bytes, heaviest) = inner.cache.delta_memory_snapshot();
+            if total_bytes.saturating_add(incoming_bytes) <= max_total {
+                break;
+            }
+            let Some((victim_ns, victim_bytes)) = heaviest else {
+                break;
+            };
+            if victim_bytes == 0 {
+                break;
+            }
+            inner.backpressure_stalls.fetch_add(1, Ordering::Relaxed);
+            match inner.compactor.compact_namespace(&victim_ns).await {
+                Ok(rep) => {
+                    if !rep.performed {
+                        if let Some(vh) = inner.cache.peek_hot(&victim_ns) {
+                            let _ = inner.cache.refresh_if_needed(&vh, true).await;
+                        }
+                        break;
+                    }
+                }
+                Err(KallimaError::PreconditionFailed(_)) => {
+                    if let Some(vh) = inner.cache.peek_hot(&victim_ns) {
+                        let _ = inner.cache.refresh_if_needed(&vh, true).await;
+                    }
+                }
+                Err(KallimaError::NamespaceDeleted(_) | KallimaError::NamespaceNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Linearizably commits 1 or more queued write requests (`Upsert` / `Patch` / `Delete`)
+/// into a SINGLE Conditional Put WAL object with per-caller validation error isolation.
+async fn commit_coalesced_writes(
+    inner: &Arc<EngineInner>,
+    ns: &str,
+    handle: Arc<HotNamespace>,
+    mut requests: Vec<QueuedWrite>,
+    from_group_commit: bool,
+) {
+    if requests.is_empty() {
+        return;
+    }
+
+    if handle.deleted.load(Ordering::Acquire) {
+        for r in requests {
+            let _ = r
+                .resp_tx
+                .send(Err(KallimaError::NamespaceDeleted(ns.to_string())));
+        }
+        return;
+    }
+
+    // 1. Enforce DeltaOverlay memory backpressure BEFORE acquiring `handle.write_lock`.
+    let total_incoming_bytes: usize = requests.iter().map(|r| r.est_bytes).sum();
+    if let Err(err) = enforce_delta_backpressure(inner, ns, &handle, total_incoming_bytes).await {
+        let msg = err.to_string();
+        for r in requests {
+            let _ = r.resp_tx.send(Err(KallimaError::Storage(msg.clone())));
+        }
+        return;
+    }
+
+    let _wguard = handle.write_lock.lock().await;
+    if handle.deleted.load(Ordering::Acquire) {
+        for r in requests {
+            let _ = r
+                .resp_tx
+                .send(Err(KallimaError::NamespaceDeleted(ns.to_string())));
+        }
+        return;
+    }
+
+    for attempt in 0..MAX_OCC_RETRIES {
+        let now_ms = inner.clock.now_ms();
+        let (next_seq, expected_dim, wal_ops, per_req_outcomes) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut dim = st.manifest.vector_dim;
+            let mut batch_overlay: HashMap<String, BatchDocState> = HashMap::new();
+            let mut ops: Vec<WalOp> = Vec::new();
+            let mut outcomes: Vec<Result<usize>> = Vec::with_capacity(requests.len());
+
+            let lookup_alive =
+                |id: &str, overlay: &HashMap<String, BatchDocState>| -> Option<(i64, Option<i64>)> {
+                    if let Some(&bstate) = overlay.get(id) {
+                        return match bstate {
+                            BatchDocState::Dead => None,
+                            BatchDocState::Alive {
+                                created_at_ms,
+                                expires_at_ms,
+                            } => {
+                                if expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                                    Some((created_at_ms, expires_at_ms))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                    }
+                    if st.delta.deleted_ids.contains(id) {
+                        return None;
+                    }
+                    if let Some(d) = st.delta.upserts.get(id) {
+                        return if d.is_alive(now_ms) {
+                            Some((d.created_at_ms, d.expires_at_ms))
+                        } else {
+                            None
+                        };
+                    }
+                    for seg in st.segments.iter().rev() {
+                        if let Some(m) = seg.reader.docs.get_meta(id) {
+                            if seg.is_idx_deleted(m.doc_idx) {
+                                continue;
+                            }
+                            return if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                                Some((m.created_at_ms, m.expires_at_ms))
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    None
+                };
+
+            for item in &requests {
+                match &item.req {
+                    WriteReqKind::Upsert(docs) => {
+                        // Validate all vectors in this caller's request atomically before mutating `dim`/`ops`.
+                        let mut req_dim = dim;
+                        let mut dim_err = None;
+                        for ud in docs {
+                            if let Some(ref v) = ud.vector {
+                                match req_dim {
+                                    Some(exp) if exp != v.len() => {
+                                        dim_err = Some(KallimaError::DimensionMismatch {
+                                            expected: exp,
+                                            actual: v.len(),
+                                        });
+                                        break;
+                                    }
+                                    None => req_dim = Some(v.len()),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(e) = dim_err {
+                            outcomes.push(Err(e));
+                            continue;
+                        }
+                        dim = req_dim;
+                        for ud in docs {
+                            let prev_created = ud.created_at_ms.unwrap_or_else(|| {
+                                lookup_alive(&ud.id, &batch_overlay)
+                                    .map_or(now_ms, |(created, _)| created)
+                            });
+                            let expires_at_ms = ud.ttl_secs.map(|secs| {
+                                now_ms.saturating_add((secs as i64).saturating_mul(1000))
+                            });
+                            ops.push(WalOp::Upsert {
+                                document: Document {
+                                    id: ud.id.clone(),
+                                    text: ud.text.clone(),
+                                    vector: ud.vector.clone(),
+                                    attributes: ud.attributes.clone(),
+                                    created_at_ms: prev_created,
+                                    updated_at_ms: now_ms,
+                                    expires_at_ms,
+                                },
+                            });
+                            batch_overlay.insert(
+                                ud.id.clone(),
+                                BatchDocState::Alive {
+                                    created_at_ms: prev_created,
+                                    expires_at_ms,
+                                },
+                            );
+                        }
+                        outcomes.push(Ok(docs.len()));
+                    }
+                    WriteReqKind::Patch(patches) => {
+                        let mut alive_targets = HashSet::new();
+                        for p in patches {
+                            if let Some((created_at_ms, mut exp)) =
+                                lookup_alive(&p.id, &batch_overlay)
+                            {
+                                alive_targets.insert(p.id.as_str());
+                                match p.ttl {
+                                    PatchTtl::Keep => {}
+                                    PatchTtl::Clear => exp = None,
+                                    PatchTtl::SetSecs(secs) => {
+                                        exp = Some(
+                                            now_ms.saturating_add(
+                                                (secs as i64).saturating_mul(1000),
+                                            ),
+                                        );
+                                    }
+                                }
+                                batch_overlay.insert(
+                                    p.id.clone(),
+                                    BatchDocState::Alive {
+                                        created_at_ms,
+                                        expires_at_ms: exp,
+                                    },
+                                );
+                            }
+                            ops.push(WalOp::Patch { patch: p.clone() });
+                        }
+                        outcomes.push(Ok(alive_targets.len()));
+                    }
+                    WriteReqKind::Delete(ids) => {
+                        for id in ids {
+                            batch_overlay.insert(id.clone(), BatchDocState::Dead);
+                            ops.push(WalOp::Delete { id: id.clone() });
+                        }
+                        outcomes.push(Ok(ids.len()));
+                    }
+                }
+            }
+
+            (st.delta.latest_wal_seq + 1, dim, ops, outcomes)
+        };
+
+        // If every queued request failed validation (e.g., all DimensionMismatch), skip remote PUT completely!
+        if wal_ops.is_empty() {
+            for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
+                let res = match outcome {
+                    Ok(affected_count) => Ok(WriteResult {
+                        namespace: ns.to_string(),
+                        wal_seq: next_seq.saturating_sub(1),
+                        affected_count,
+                    }),
+                    Err(e) => Err(e),
+                };
+                let _ = item.resp_tx.send(res);
+            }
+            return;
+        }
+
+        let batch = WalBatch {
+            seq: next_seq,
+            written_at_ms: now_ms,
+            ops: wal_ops,
+        };
+
+        match append_wal_conditional(&inner.storage, ns, &batch).await {
+            Ok((encoded_len, crc)) => {
+                let should_compact = {
+                    let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                    if st.manifest.vector_dim.is_none() {
+                        st.manifest.vector_dim = expected_dim;
+                    }
+                    let segs_clone = st.segments.clone();
+                    st.delta
+                        .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
+                    st.last_sync_ms = now_ms;
+                    should_auto_compact_inner(inner, &st.delta)
+                };
+                drop(_wguard);
+
+                if from_group_commit {
+                    inner.group_commit_batches.fetch_add(1, Ordering::Relaxed);
+                    inner
+                        .group_commit_coalesced_requests
+                        .fetch_add(requests.len() as u64, Ordering::Relaxed);
+                }
+
+                if should_compact {
+                    spawn_background_compaction_inner(inner, ns);
+                }
+
+                for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
+                    let res = outcome.map(|affected_count| WriteResult {
+                        namespace: ns.to_string(),
+                        wal_seq: next_seq,
+                        affected_count,
+                    });
+                    let _ = item.resp_tx.send(res);
+                }
+                return;
+            }
+            Err(KallimaError::AlreadyExists(_)) => {
+                occ_conflict_backoff(attempt, Arc::as_ptr(inner) as usize).await;
+                if let Err(e) = inner.cache.refresh_while_write_locked(&handle).await {
+                    let msg = e.to_string();
+                    let is_deleted = matches!(e, KallimaError::NamespaceDeleted(_));
+                    for item in requests.drain(..) {
+                        let err = if is_deleted {
+                            KallimaError::NamespaceDeleted(ns.to_string())
+                        } else {
+                            KallimaError::Storage(msg.clone())
+                        };
+                        let _ = item.resp_tx.send(Err(err));
+                    }
+                    return;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for item in requests.drain(..) {
+                    let _ = item.resp_tx.send(Err(KallimaError::Storage(msg.clone())));
+                }
                 return;
             }
         }
-        let inner = self.inner.clone();
-        let ns_owned = ns.to_string();
-        tokio::spawn(async move {
-            let _ = inner.compactor.compact_namespace(&ns_owned).await;
-            inner
-                .bg_compacting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&ns_owned);
-        });
+    }
+
+    let err_msg =
+        format!("exceeded {MAX_OCC_RETRIES} conditional WAL retries for namespace '{ns}'");
+    for item in requests {
+        let _ = item
+            .resp_tx
+            .send(Err(KallimaError::ConflictExhausted(err_msg.clone())));
     }
 }
 
