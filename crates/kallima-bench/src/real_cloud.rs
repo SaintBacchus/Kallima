@@ -657,6 +657,7 @@ async fn run_retrieval_relevance_bench(
             max_hot_namespaces: 16,
             idle_unload_secs: 60,
             eventual_window_ms: 60_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -725,6 +726,7 @@ async fn run_retrieval_relevance_bench(
                             include_vectors: false,
                             rerank_exact: true,
                             fulltext_options: Default::default(),
+                            as_of: None,
                         },
                     )
                     .await?;
@@ -787,6 +789,7 @@ async fn run_live_oss_scale_bench(
             max_hot_namespaces: 32,
             idle_unload_secs: 60,
             eventual_window_ms: 10_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,

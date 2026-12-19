@@ -190,6 +190,7 @@ pub async fn run_scale_suite(
             max_hot_namespaces: max_hot,
             idle_unload_secs: 30,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -595,6 +596,7 @@ pub async fn run_oss_smoke_suite(
             max_hot_namespaces: 32,
             idle_unload_secs: 45,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,

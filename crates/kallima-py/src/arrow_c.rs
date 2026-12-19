@@ -856,6 +856,7 @@ impl StreamSource {
                         include_attributes: true,
                         attribute_projection: attr_projection.clone(),
                         consistency: *consistency,
+                        as_of: None,
                     };
                     let resp = rt
                         .block_on(engine.scan(namespace, req))
@@ -1158,6 +1159,7 @@ impl PyArrowStream {
                     include_attributes: true,
                     attribute_projection: columns.clone(),
                     consistency: *consistency,
+                    as_of: None,
                 };
                 let first_resp = py
                     .allow_threads(move || rt_cl.block_on(eng_cl.scan(&ns_cl, req)))

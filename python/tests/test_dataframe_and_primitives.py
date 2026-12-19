@@ -762,3 +762,105 @@ def test_slice8_quotas_usage_fsck_and_prometheus_python_sdk(tmp_path):
         prom = db.prometheus_metrics()
         assert "# HELP kallima_quota_rejections_total" in prom
         assert "kallima_quota_rejections_total 1" in prom
+
+
+def test_slice9_time_travel_restore_occ_and_schema_python_sdk(tmp_path):
+    with kallima.open(str(tmp_path / "s9_db"), gc_grace_period_secs=0, wal_count_threshold=0) as db:
+        db.upsert(
+            "tt",
+            [
+                {
+                    "id": "d1",
+                    "text": "initial baseline architecture",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"score": 5, "owner": "alice"},
+                },
+                {
+                    "id": "d2",
+                    "text": "secondary storage node",
+                    "vector": [0.0, 1.0, 0.0, 0.0],
+                    "attributes": {"score": 3, "owner": "bob"},
+                },
+            ],
+        )
+        c1 = db.compact("tt", force_full=True)
+        pin = db.pin_snapshot("tt", "v1")
+        assert pin["name"] == "v1"
+        assert pin["epoch"] == c1.new_epoch
+
+        # Mutate & compact_full (aggressive gc_grace_period_secs=0 must NOT delete pinned v1!)
+        db.delete("tt", ["d1"])
+        db.upsert(
+            "tt",
+            [
+                {
+                    "id": "d3",
+                    "text": "mutated v2 memory",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                    "attributes": {"score": 9, "owner": "carol"},
+                }
+            ],
+        )
+        db.compact("tt", force_full=True)
+        assert db.count("tt") == 2
+        assert db.count("tt", as_of="v1") == 2
+
+        q_v1 = db.query("tt", text="baseline architecture", as_of="v1")
+        assert len(q_v1) == 1 and q_v1[0].id == "d1"
+
+        snaps = db.list_snapshots("tt")
+        assert any(s["epoch"] == pin["epoch"] and "v1" in s["pinned_names"] for s in snaps)
+
+        # Zero-rebuild restore back to "v1"
+        restored = db.restore("tt", "v1")
+        assert restored["live_docs"] == 2
+        assert db.count("tt") == 2
+        got_d1 = db.get("tt", ["d1"])
+        assert len(got_d1) == 1 and got_d1[0].id == "d1"
+
+        # Conditional OCC patch: matching updated_at_ms succeeds; stale timestamp raises PreconditionFailedError
+        ts = got_d1[0].updated_at_ms
+        db.patch("tt", [{"id": "d1", "set": {"owner": "alice_v2"}}], if_updated_at_ms=ts)
+        with pytest.raises(kallima.PreconditionFailedError):
+            db.patch("tt", [{"id": "d1", "set": {"owner": "stale_loser"}}], if_updated_at_ms=ts)
+        assert db.get("tt", ["d1"])[0].attributes["owner"] == "alice_v2"
+
+        # Optional Strict Schema + zero-rewrite default value projection + I64->F64 widening
+        db.set_schema(
+            "tt",
+            {
+                "mode": "strict",
+                "fields": {
+                    "owner": {"type": "string", "nullable": False, "default": "unknown"},
+                    "score": {"type": "f64", "nullable": False, "default": 1.0},
+                    "tier": {"type": "string", "nullable": True, "default": "silver"},
+                },
+            },
+        )
+        schema = db.get_schema("tt")
+        assert schema is not None and schema["mode"] == "strict"
+
+        # Legacy segment doc receives default_value & widening with 0 rewrite
+        d2_doc = db.get("tt", ["d2"])[0]
+        assert d2_doc.attributes["tier"] == "silver"
+        assert isinstance(d2_doc.attributes["score"], float) and d2_doc.attributes["score"] == 3.0
+
+        # Unknown field or wrong type rejected with ValueError
+        with pytest.raises(ValueError):
+            db.upsert("tt", [{"id": "bad", "text": "x", "attributes": {"unknown": 1}}])
+        with pytest.raises(ValueError):
+            db.upsert("tt", [{"id": "bad2", "text": "x", "attributes": {"score": "not_float"}}])
+
+        # Safe I64 -> F64 widening accepted on write
+        db.upsert(
+            "tt",
+            [{"id": "d4", "text": "strict ok", "vector": [0.0, 0.0, 0.0, 1.0], "attributes": {"owner": "dan", "score": 7}}],
+        )
+        d4_doc = db.get("tt", ["d4"])[0]
+        assert isinstance(d4_doc.attributes["score"], float) and d4_doc.attributes["score"] == 7.0
+        assert d4_doc.attributes["tier"] == "silver"
+
+        # Unpin & GC cleanly
+        assert db.unpin_snapshot("tt", "v1") is True
+        db.compact("tt")
+        assert db.verify_namespace("tt")["healthy"] is True

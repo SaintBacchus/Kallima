@@ -245,6 +245,23 @@ impl HotNamespace {
     }
 }
 
+/// Read-only immutable historical snapshot handle cached separately from live Hot namespaces
+/// so `as_of` time-travel queries never pollute or evict live `DeltaOverlay` state.
+pub struct SnapshotHandle {
+    pub namespace_id: String,
+    pub epoch: u64,
+    pub manifest: Manifest,
+    /// Ordered OLDEST -> NEWEST, paired with each segment's historical `.del` bitmap.
+    pub segments: RwLock<Vec<ActiveSegment>>,
+    pub last_access_ms: AtomicI64,
+}
+
+impl SnapshotHandle {
+    pub fn touch(&self, now_ms: i64) {
+        self.last_access_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiskCacheEntry {
     size_bytes: u64,
@@ -268,6 +285,7 @@ pub struct CacheMetrics {
 /// - Dormant namespaces consume **0 bytes** in RAM and **0 bytes** on local disk
 /// - Cancellation-safe Per-Namespace Single-Flight prevents cold-start stampedes
 /// - Hot Handle LRU bounds open readers (`max_hot_namespaces`, default 64 on 2C2G)
+/// - Bounded read-only Snapshot Handle LRU (`max_snapshot_handles`, default 16) isolates `as_of` queries
 /// - Local Disk LRU bounds unpacked segment directories (`max_disk_bytes`, default 2 GiB on 2C2G)
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
@@ -277,6 +295,8 @@ pub struct NamespaceCacheManager {
 
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
+    snapshot_inflight: Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>,
     disk_lru: Mutex<HashMap<String, DiskCacheEntry>>,
 
     hits_hot: AtomicU64,
@@ -301,6 +321,8 @@ impl NamespaceCacheManager {
             clock,
             hot: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+            snapshot_inflight: Mutex::new(HashMap::new()),
             disk_lru: Mutex::new(HashMap::new()),
             hits_hot: AtomicU64::new(0),
             hits_warm: AtomicU64::new(0),
@@ -1259,6 +1281,182 @@ impl NamespaceCacheManager {
         })
     }
 
+    /// Opens (or retrieves from the bounded read-only snapshot LRU) an immutable historical snapshot
+    /// for `(ns, manifest.epoch)` without polluting or evicting live Hot `DeltaOverlay` handles.
+    pub async fn get_or_open_snapshot(
+        &self,
+        ns: &str,
+        manifest: Manifest,
+        needs: SegmentNeeds,
+    ) -> Result<(Arc<SnapshotHandle>, CacheStatus)> {
+        let key = (ns.to_string(), manifest.epoch);
+        let now = self.clock.now_ms();
+
+        // 1. Fast path: already open in bounded snapshot LRU with all requested components.
+        let fast_hit = {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        if let Some(handle) = fast_hit {
+            let satisfied = {
+                let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
+                segs.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok((handle, CacheStatus::Hot));
+            }
+        }
+
+        // 2. Per-(ns, epoch) Single-Flight hydration lock.
+        let flight_lock = {
+            let mut map = self
+                .snapshot_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, w| w.strong_count() > 0);
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _guard = flight_lock.lock().await;
+
+        let now = self.clock.now_ms();
+        let locked_hit = {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        if let Some(handle) = locked_hit {
+            let satisfied = {
+                let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
+                segs.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok((handle, CacheStatus::Hot));
+            }
+            let all_warm = self.upgrade_snapshot_segments(&handle, needs).await?;
+            handle.touch(now);
+            self.touch_disk_lru(ns, now);
+            let tier = if all_warm {
+                self.hits_warm.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Warm
+            } else {
+                self.hits_cold.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Cold
+            };
+            return Ok((handle, tier));
+        }
+
+        // 3. Reuse immutable `Arc<OpenedSegment>` handles already open in live Hot state (if any).
+        let reuse_pool: Vec<ActiveSegment> = self
+            .peek_hot(ns)
+            .map(|h| {
+                h.state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .segments
+                    .clone()
+            })
+            .unwrap_or_default();
+
+        let (segments, all_warm) = self
+            .open_manifest_segments_with(ns, &manifest.segments, &reuse_pool, needs)
+            .await?;
+        let tier = if !segments.is_empty() && all_warm {
+            self.hits_warm.fetch_add(1, Ordering::Relaxed);
+            CacheStatus::Warm
+        } else {
+            self.hits_cold.fetch_add(1, Ordering::Relaxed);
+            CacheStatus::Cold
+        };
+
+        let handle = Arc::new(SnapshotHandle {
+            namespace_id: ns.to_string(),
+            epoch: manifest.epoch,
+            manifest,
+            segments: RwLock::new(segments),
+            last_access_ms: AtomicI64::new(now),
+        });
+        self.insert_snapshot_with_lru(key, handle.clone());
+        Ok((handle, tier))
+    }
+
+    async fn upgrade_snapshot_segments(
+        &self,
+        handle: &SnapshotHandle,
+        needs: SegmentNeeds,
+    ) -> Result<bool> {
+        let ns = &handle.namespace_id;
+        let cur_segs = handle
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let mut upgraded_map: HashMap<String, Arc<OpenedSegment>> = HashMap::new();
+        let mut all_warm = true;
+
+        for seg_ref in &handle.manifest.segments {
+            let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
+            let combined_needs = match existing {
+                Some(a) if a.reader.satisfies(needs) => continue,
+                Some(a) => a.reader.loaded_needs().union(needs),
+                None => needs,
+            };
+            let (opened, w) = self
+                .load_or_open_segment_with(ns, seg_ref, combined_needs)
+                .await?;
+            if !w {
+                all_warm = false;
+            }
+            upgraded_map.insert(seg_ref.seg_id.clone(), Arc::new(opened));
+        }
+
+        if !upgraded_map.is_empty() {
+            let mut segs = handle.segments.write().unwrap_or_else(|e| e.into_inner());
+            for active in segs.iter_mut() {
+                if let Some(new_reader) = upgraded_map.get(&active.reader.seg_id) {
+                    active.reader = new_reader.clone();
+                }
+            }
+        }
+        Ok(all_warm)
+    }
+
+    fn insert_snapshot_with_lru(&self, key: (String, u64), handle: Arc<SnapshotHandle>) {
+        let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        snaps.insert(key.clone(), handle);
+
+        let cap = self.cfg.max_snapshot_handles.max(1);
+        while snaps.len() > cap {
+            let victim = snaps
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            if let Some(v) = victim {
+                snaps.remove(&v);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn insert_hot_with_lru(&self, ns: &str, handle: Arc<HotNamespace>) {
         let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
         hot.insert(ns.to_string(), handle);
@@ -1282,26 +1480,40 @@ impl NamespaceCacheManager {
     pub fn evict_idle_hot(&self) -> usize {
         let now = self.clock.now_ms();
         let idle_ms = (self.cfg.idle_unload_secs as i64) * 1000;
-        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-        let victims: Vec<String> = hot
-            .iter()
-            .filter(|(_, h)| now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let count = victims.len();
-        for v in victims {
-            hot.remove(&v);
-            self.hot_evictions.fetch_add(1, Ordering::Relaxed);
+        let count = {
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let victims: Vec<String> = hot
+                .iter()
+                .filter(|(_, h)| now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let c = victims.len();
+            for v in victims {
+                hot.remove(&v);
+                self.hot_evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            c
+        };
+        {
+            let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            snaps.retain(|_, h| now - h.last_access_ms.load(Ordering::Relaxed) < idle_ms);
         }
         count
     }
 
     pub fn unload_all_hot(&self) -> usize {
-        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-        let count = hot.len();
-        hot.clear();
-        self.hot_evictions
-            .fetch_add(count as u64, Ordering::Relaxed);
+        let count = {
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let c = hot.len();
+            hot.clear();
+            self.hot_evictions
+                .fetch_add(c as u64, Ordering::Relaxed);
+            c
+        };
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         count
     }
 
@@ -1333,17 +1545,32 @@ impl NamespaceCacheManager {
     }
 
     /// Cleans up obsolete unpacked `seg_*` directories and old `del_*` bitmap files under `{cache.dir}/ns/{ns}/`.
+    /// Preserves any segment or deletion bitmap currently open in the bounded snapshot cache for `ns`.
     pub fn prune_local_old_segments(&self, ns: &str, keep_segs: &[SegmentRef]) {
         let ns_dir = self.ns_cache_dir(ns);
-        let keep_dirs: HashSet<String> = keep_segs
+        let mut keep_dirs: HashSet<String> = keep_segs
             .iter()
             .map(|s| format!("seg_{}", s.seg_id))
             .collect();
-        let keep_dels: HashSet<String> = keep_segs
+        let mut keep_dels: HashSet<String> = keep_segs
             .iter()
             .filter(|s| s.del_gen > 0)
             .map(|s| format!("del_{}_{:06}.bin", s.seg_id, s.del_gen))
             .collect();
+
+        {
+            let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            for ((snap_ns, _), handle) in snaps.iter() {
+                if snap_ns == ns {
+                    for s in &handle.manifest.segments {
+                        keep_dirs.insert(format!("seg_{}", s.seg_id));
+                        if s.del_gen > 0 {
+                            keep_dels.insert(format!("del_{}_{:06}.bin", s.seg_id, s.del_gen));
+                        }
+                    }
+                }
+            }
+        }
 
         if let Ok(entries) = fs::read_dir(&ns_dir) {
             for entry in entries.flatten() {
@@ -1363,6 +1590,7 @@ impl NamespaceCacheManager {
         loop {
             let victim = {
                 let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+                let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
                 let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
                 let total: u64 = disk.values().map(|e| e.size_bytes).sum();
                 if total <= self.cfg.max_disk_bytes {
@@ -1370,7 +1598,9 @@ impl NamespaceCacheManager {
                 } else {
                     disk.iter()
                         .filter(|(k, _)| {
-                            !hot.contains_key(*k) && protected_ns != Some(k.as_str())
+                            !hot.contains_key(*k)
+                                && !snaps.keys().any(|(s_ns, _)| s_ns == *k)
+                                && protected_ns != Some(k.as_str())
                         })
                         .min_by_key(|(_, e)| e.last_access_ms)
                         .map(|(k, _)| k.clone())
@@ -1388,6 +1618,10 @@ impl NamespaceCacheManager {
 
     pub fn purge_local(&self, ns: &str) {
         self.hot.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s_ns, _), _| s_ns != ns);
         self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
     }

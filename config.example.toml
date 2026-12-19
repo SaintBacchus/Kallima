@@ -39,6 +39,7 @@ max_disk_bytes = 2147483648    # 2 GiB local disk LRU cap
 max_hot_namespaces = 64        # Max concurrently open hot namespace readers
 idle_unload_secs = 45          # Unload handles back to Warm state after 45s idle
 eventual_window_ms = 5000      # Eventual-consistency zero-RTT freshness window
+max_snapshot_handles = 16      # Bounded read-only cache for historical `as_of` snapshot handles
 
 [compaction]
 concurrency = 1                # Keep serial on 2C2G to prevent writer RAM spikes

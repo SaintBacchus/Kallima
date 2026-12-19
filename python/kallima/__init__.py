@@ -48,6 +48,7 @@ from ._kallima import (
     CompactionReport,
     Document,
     OrphanSweepReport,
+    PreconditionFailedError,
     QueryResponse,
     QuotaExceededError,
     ScanResponse,
@@ -63,6 +64,7 @@ __all__ = [
     "BailianEmbedder",
     "parse_filter",
     "QuotaExceededError",
+    "PreconditionFailedError",
     "Document",
     "ScoredDoc",
     "QueryResponse",
@@ -448,11 +450,22 @@ class KallimaClient:
         self.embedder = embedder
         self._temp_cache_dir = temp_cache_dir
 
-    def upsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
+    def upsert(
+        self,
+        namespace: str,
+        docs: Iterable[Mapping[str, Any]],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult:
         """Upserts a batch of memory documents into `namespace` via lock-free Conditional Put WAL.
 
         If an `embedder` was provided to `kallima.open(...)`, any document containing `"text"`
         without an explicit `"vector"` is automatically embedded in batch!
+        Optional OCC guards (`if_manifest_epoch`, `if_updated_at_ms`, `if_absent`, `if_doc_id`)
+        fail atomically with `PreconditionFailedError` if violated.
         """
         doc_list = [dict(d) for d in docs]
         if self.embedder is not None:
@@ -467,7 +480,14 @@ class KallimaClient:
                 for idx, vec in zip(need_idx, vectors):
                     doc_list[idx]["vector"] = list(vec)
 
-        return self._native.upsert(namespace, doc_list)
+        return self._native.upsert(
+            namespace,
+            doc_list,
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
 
     def upsert_columns(
         self,
@@ -592,24 +612,50 @@ class KallimaClient:
             "'__arrow_c_stream__' (Polars, PyArrow, Pandas, DuckDB, Kallima ArrowStream) or a columnar dict"
         )
 
-    def patch(self, namespace: str, patches: Iterable[Mapping[str, Any]]) -> WriteResult:
+    def patch(
+        self,
+        namespace: str,
+        patches: Iterable[Mapping[str, Any]],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult:
         """Partially updates attributes, optional text, and optional TTL of live documents WITHOUT
         re-sending or losing their existing vectors!
 
-        Example patch dict::
-
-            {
-                "id": "mem_1",
-                "set": {"importance": 5, "tags": ["rust", "verified"]},
-                "unset": ["draft_note"],
-                "ttl_secs": 86400, # or "clear" / clear_ttl=True to remove TTL
-            }
+        Optional OCC guards (`if_updated_at_ms`, `if_manifest_epoch`, `if_doc_id`, `if_absent`)
+        fail atomically with `PreconditionFailedError` if violated.
         """
-        return self._native.patch(namespace, [dict(p) for p in patches])
+        return self._native.patch(
+            namespace,
+            [dict(p) for p in patches],
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
 
-    def delete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
+    def delete(
+        self,
+        namespace: str,
+        ids: Sequence[str],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult:
         """Deletes documents by ID in `namespace` via lock-free WAL tombstones."""
-        return self._native.delete(namespace, list(ids))
+        return self._native.delete(
+            namespace,
+            list(ids),
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
 
     def get(
         self,
@@ -618,6 +664,7 @@ class KallimaClient:
         *,
         include_vectors: bool = False,
         consistency: Literal["strong", "eventual"] = "strong",
+        as_of: int | str | Mapping[str, Any] | None = None,
     ) -> list[Document]:
         """Direct $O(|ids|)$ lookup by document ID (enforces TTL and merges uncompacted WAL delta)."""
         return self._native.get(
@@ -625,6 +672,7 @@ class KallimaClient:
             list(ids),
             include_vectors=include_vectors,
             consistency=consistency,
+            as_of=as_of,
         )
 
     def count(
@@ -633,11 +681,17 @@ class KallimaClient:
         *,
         filter: Mapping[str, Any] | None = None,
         consistency: Literal["strong", "eventual"] = "strong",
+        as_of: int | str | Mapping[str, Any] | None = None,
     ) -> int:
         """Exact count of alive documents in `namespace` matching optional `filter`."""
         compiled = parse_filter(filter)
         filter_json = json.dumps(compiled) if compiled is not None else None
-        return self._native.count(namespace, filter_json=filter_json, consistency=consistency)
+        return self._native.count(
+            namespace,
+            filter_json=filter_json,
+            consistency=consistency,
+            as_of=as_of,
+        )
 
     def aggregate(
         self,
@@ -648,6 +702,7 @@ class KallimaClient:
         unwind_list: bool = False,
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
+        as_of: int | str | Mapping[str, Any] | None = None,
     ) -> AggregateResponse:
         """Turbopuffer-style grouped `Count` aggregation over live filtered documents."""
         compiled = parse_filter(filter)
@@ -665,6 +720,7 @@ class KallimaClient:
             unwind_list=unwind_list,
             limit=limit,
             consistency=consistency,
+            as_of=as_of,
         )
 
     def scan(
@@ -679,6 +735,7 @@ class KallimaClient:
         include_attributes: bool = True,
         columns: Sequence[str] | None = None,
         consistency: Literal["strong", "eventual"] = "strong",
+        as_of: int | str | Mapping[str, Any] | None = None,
     ) -> ScanResponse:
         """Keyset-paginated (`after_id`) & column-projected scan over live matching documents."""
         compiled = parse_filter(filter)
@@ -694,6 +751,7 @@ class KallimaClient:
             include_attributes=include_attributes,
             columns=cols,
             consistency=consistency,
+            as_of=as_of,
         )
 
     def scan_arrow(
@@ -768,6 +826,7 @@ class KallimaClient:
         field_boosts: Mapping[str, float] | None = None,
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
+        as_of: int | str | Mapping[str, Any] | None = None,
     ) -> QueryResponse:
         """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
 
@@ -778,6 +837,7 @@ class KallimaClient:
         - `fulltext_mode`: `"standard"` | `"phrase"` (with `phrase_slop`) | `"prefix"` | `"fuzzy"` (with `fuzzy_distance`).
         - `field_boosts`: optional per-attribute BM25 weights, e.g. `{"title": 3.0}`.
         - `include_snippets=True`: returns UTF-8 safe `<em>...</em>` snippets in `ScoredDoc.snippet`.
+        - `as_of`: optional point-in-time snapshot (`epoch: int`, `tag: str`, or `{"epoch"|"timestamp_ms"|"tag": ...}`).
         - `rerank_exact=True` (default): rescores quantized Stage-1 vector hits losslessly against
           `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
@@ -824,6 +884,7 @@ class KallimaClient:
             field_boosts=boosts_dict,
             include_snippets=bool(include_snippets),
             snippet_max_chars=int(snippet_max_chars),
+            as_of=as_of,
         )
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
@@ -912,11 +973,80 @@ class KallimaClient:
             detect_orphans=bool(detect_orphans),
         )
 
+    def pin_snapshot(
+        self,
+        namespace: str,
+        name: str,
+        *,
+        ttl_secs: int | None = None,
+    ) -> dict[str, Any]:
+        """Creates or updates a named immutable snapshot tag protected from GC and orphan sweeping."""
+        return self._native.pin_snapshot(
+            namespace,
+            name,
+            ttl_secs=int(ttl_secs) if ttl_secs is not None else None,
+        )
+
+    def unpin_snapshot(self, namespace: str, name: str) -> bool:
+        """Removes a named snapshot pin, allowing GC to reclaim its superseded artifacts."""
+        return bool(self._native.unpin_snapshot(namespace, name))
+
+    def list_snapshots(self, namespace: str) -> list[dict[str, Any]]:
+        """Lists retained historical manifest epochs and any active pinned snapshot tags."""
+        return self._native.list_snapshots(namespace)
+
+    def restore(
+        self,
+        namespace: str,
+        target: int | str | Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """O(1) zero-rebuild restore of `namespace` to a historical epoch, tag, or timestamp."""
+        return self._native.restore_namespace(namespace, target)
+
+    def set_retention(self, namespace: str, retention_ms: int | None) -> int:
+        """Sets (or clears when None) the per-namespace time-travel history retention window in ms."""
+        return int(
+            self._native.set_namespace_retention(
+                namespace,
+                int(retention_ms) if retention_ms is not None else None,
+            )
+        )
+
+    def get_retention(self, namespace: str) -> int | None:
+        """Reads the per-namespace time-travel retention window in ms (or None if unset)."""
+        return self._native.get_namespace_retention(namespace)
+
+    def set_schema(self, namespace: str, schema: Mapping[str, Any] | None) -> int:
+        """Sets (or clears when None) the optional per-namespace schema (`flexible` / `strict`)."""
+        return int(self._native.set_namespace_schema(namespace, dict(schema) if schema is not None else None))
+
+    def get_schema(self, namespace: str) -> dict[str, Any] | None:
+        """Reads the durable per-namespace attribute schema from the latest Manifest."""
+        return self._native.get_namespace_schema(namespace)
+
     async def aset_quota(self, namespace: str, **kwargs: Any) -> int:
         return await asyncio.to_thread(self.set_quota, namespace, **kwargs)
 
     async def averify_namespace(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self.verify_namespace, namespace, **kwargs)
+
+    async def apin_snapshot(self, namespace: str, name: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.pin_snapshot, namespace, name, **kwargs)
+
+    async def aunpin_snapshot(self, namespace: str, name: str) -> bool:
+        return await asyncio.to_thread(self.unpin_snapshot, namespace, name)
+
+    async def alist_snapshots(self, namespace: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_snapshots, namespace)
+
+    async def arestore(self, namespace: str, target: int | str | Mapping[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(self.restore, namespace, target)
+
+    async def aset_retention(self, namespace: str, retention_ms: int | None) -> int:
+        return await asyncio.to_thread(self.set_retention, namespace, retention_ms)
+
+    async def aset_schema(self, namespace: str, schema: Mapping[str, Any] | None) -> int:
+        return await asyncio.to_thread(self.set_schema, namespace, schema)
 
     def close(self) -> None:
         """Gracefully shuts down background tasks and drains queued writes. Idempotent."""
@@ -943,8 +1073,10 @@ class KallimaClient:
 
     # --- Asyncio Helpers (run over GIL-releasing Rust methods via asyncio.to_thread) ---
 
-    async def aupsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
-        return await asyncio.to_thread(self.upsert, namespace, list(docs))
+    async def aupsert(
+        self, namespace: str, docs: Iterable[Mapping[str, Any]], **kwargs: Any
+    ) -> WriteResult:
+        return await asyncio.to_thread(self.upsert, namespace, list(docs), **kwargs)
 
     async def aupsert_columns(self, namespace: str, **kwargs: Any) -> WriteResult:
         return await asyncio.to_thread(self.upsert_columns, namespace, **kwargs)
@@ -952,11 +1084,13 @@ class KallimaClient:
     async def aupsert_df(self, namespace: str, df: Any, **kwargs: Any) -> WriteResult:
         return await asyncio.to_thread(self.upsert_df, namespace, df, **kwargs)
 
-    async def apatch(self, namespace: str, patches: Iterable[Mapping[str, Any]]) -> WriteResult:
-        return await asyncio.to_thread(self.patch, namespace, list(patches))
+    async def apatch(
+        self, namespace: str, patches: Iterable[Mapping[str, Any]], **kwargs: Any
+    ) -> WriteResult:
+        return await asyncio.to_thread(self.patch, namespace, list(patches), **kwargs)
 
-    async def adelete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
-        return await asyncio.to_thread(self.delete, namespace, list(ids))
+    async def adelete(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> WriteResult:
+        return await asyncio.to_thread(self.delete, namespace, list(ids), **kwargs)
 
     async def aget(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> list[Document]:
         return await asyncio.to_thread(self.get, namespace, list(ids), **kwargs)
@@ -1022,6 +1156,7 @@ def open(
     max_disk_bytes: int = 2 * 1024 * 1024 * 1024,
     idle_unload_secs: int = 45,
     eventual_window_ms: int = 5000,
+    max_snapshot_handles: int = 16,
     compaction_concurrency: int = 1,
     writer_memory_bytes: int = 15 * 1024 * 1024,
     wal_count_threshold: int = 16,
@@ -1139,6 +1274,7 @@ def open(
             "max_hot_namespaces": int(max_hot_namespaces),
             "idle_unload_secs": int(idle_unload_secs),
             "eventual_window_ms": int(eventual_window_ms),
+            "max_snapshot_handles": int(max_snapshot_handles),
         },
         "compaction": {
             "concurrency": int(compaction_concurrency),

@@ -103,6 +103,7 @@ async fn assert_namespaces_equivalent(
                     unwind_list: unwind,
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
+                    as_of: None,
                 },
             )
             .await
@@ -116,6 +117,7 @@ async fn assert_namespaces_equivalent(
                     unwind_list: unwind,
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
+                    as_of: None,
                 },
             )
             .await
@@ -250,6 +252,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
                 max_hot_namespaces: 16,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,
@@ -607,6 +610,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
                 max_hot_namespaces: 16,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,

@@ -486,6 +486,16 @@ pub async fn verify_namespace_storage(
     ns: &str,
     opts: VerifyOptions,
 ) -> Result<VerifyReport> {
+    verify_namespace_storage_at(storage, ns, opts, crate::clock::Clock::now_ms(&crate::clock::SystemClock)).await
+}
+
+/// Deterministic clock-aware variant of [`verify_namespace_storage`].
+pub async fn verify_namespace_storage_at(
+    storage: &StorageClient,
+    ns: &str,
+    opts: VerifyOptions,
+    now_ms: i64,
+) -> Result<VerifyReport> {
     let metas = storage.list_ns_object_metas(ns).await?;
     let mut manifest_epochs: Vec<u64> = Vec::new();
     let mut wal_seqs: Vec<(u64, String)> = Vec::new();
@@ -532,16 +542,6 @@ pub async fn verify_namespace_storage(
         });
     }
 
-    // 1. Manifest epoch monotonicity check
-    for win in manifest_epochs.windows(2) {
-        if win[1] != win[0].saturating_add(1) {
-            issues.push(VerifyIssue::ManifestEpochGap {
-                expected: win[0].saturating_add(1),
-                found: win[1],
-            });
-        }
-    }
-
     let latest_epoch = manifest_epochs[manifest_epochs.len() - 1];
     let latest_key = storage.manifest_epoch_key(ns, latest_epoch);
     let latest_manifest = match storage.get_bytes(&latest_key).await? {
@@ -586,9 +586,36 @@ pub async fn verify_namespace_storage(
         });
     };
 
+    // 1. Manifest epoch monotonicity check (older pinned snapshot epochs legally survive
+    //    after intermediate unpinned epochs have been garbage-collected).
+    let pinned_epochs: HashSet<u64> = manifest
+        .pinned_snapshots
+        .values()
+        .filter(|p| p.is_active(now_ms))
+        .map(|p| p.epoch)
+        .collect();
+    for win in manifest_epochs.windows(2) {
+        if win[1] != win[0].saturating_add(1) && !pinned_epochs.contains(&win[0]) {
+            issues.push(VerifyIssue::ManifestEpochGap {
+                expected: win[0].saturating_add(1),
+                found: win[1],
+            });
+        }
+    }
+
     let mut reachable: HashSet<String> = HashSet::new();
+    let manifest_prefix = format!("ns/{ns}/manifests/");
+    let mut extra_manifest_epochs: Vec<u64> = Vec::new();
     for g in &manifest.pending_gc {
         reachable.insert(g.rel_key.clone());
+        if let Some(ep) = g
+            .rel_key
+            .strip_prefix(&manifest_prefix)
+            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|stem| stem.parse::<u64>().ok())
+        {
+            extra_manifest_epochs.push(ep);
+        }
     }
 
     // 2. Check uncompacted WAL continuity & CRC32
@@ -636,24 +663,82 @@ pub async fn verify_namespace_storage(
         }
     }
 
-    // 3. Check every referenced `.kseg` segment & `.del` deletion bitmap
+    // 3. Check every referenced `.kseg` segment & `.del` deletion bitmap (latest + active pinned snapshots).
     let mut checked_segments = 0usize;
     let mut checked_del_bitmaps = 0usize;
-    for seg in &manifest.segments {
+    let mut verified_segs: HashSet<String> = HashSet::new();
+    let mut verified_dels: HashSet<(String, u64)> = HashSet::new();
+
+    let mut segs_to_verify: Vec<crate::storage::manifest::SegmentRef> = manifest.segments.clone();
+    let mut checked_pin_epochs: HashSet<u64> = HashSet::new();
+    for snap in manifest.pinned_snapshots.values() {
+        if !snap.is_active(now_ms) {
+            continue;
+        }
+        if snap.epoch == manifest.epoch || !checked_pin_epochs.insert(snap.epoch) {
+            continue;
+        }
+        let pin_key = storage.manifest_epoch_key(ns, snap.epoch);
+        match storage.get_bytes(&pin_key).await? {
+            None => issues.push(VerifyIssue::CorruptManifest {
+                epoch: snap.epoch,
+                message: format!(
+                    "pinned snapshot '{}' references missing manifest epoch {}",
+                    snap.name, snap.epoch
+                ),
+            }),
+            Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
+                Ok(mut pm) => {
+                    pm.normalize();
+                    segs_to_verify.extend(pm.segments);
+                }
+                Err(e) => issues.push(VerifyIssue::CorruptManifest {
+                    epoch: snap.epoch,
+                    message: format!("corrupt pinned snapshot '{}': {e}", snap.name),
+                }),
+            },
+        }
+    }
+
+    // Grace-period manifests still in `pending_gc` also keep their segments reachable.
+    for ep in extra_manifest_epochs {
+        if ep == manifest.epoch || checked_pin_epochs.contains(&ep) {
+            continue;
+        }
+        let key = storage.manifest_epoch_key(ns, ep);
+        if let Some(bytes) = storage.get_bytes(&key).await? {
+            if let Ok(mut gm) = serde_json::from_slice::<Manifest>(&bytes) {
+                gm.normalize();
+                for s in &gm.segments {
+                    reachable.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
+                    if s.del_gen > 0 {
+                        reachable.insert(StorageClient::del_bitmap_rel_key(
+                            ns,
+                            &s.seg_id,
+                            s.del_gen,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for seg in &segs_to_verify {
         let seg_rel = StorageClient::segment_rel_key(ns, &seg.seg_id);
         reachable.insert(seg_rel);
-        checked_segments += 1;
-
-        let seg_key = storage.segment_key(ns, &seg.seg_id);
-        match storage.get_bytes(&seg_key).await? {
-            None => {
-                issues.push(VerifyIssue::MissingSegment {
-                    seg_id: seg.seg_id.clone(),
-                });
-            }
-            Some(bytes) => {
-                if opts.verify_checksums {
-                    verify_kseg_bytes(&seg.seg_id, seg.doc_count, &bytes, &mut issues);
+        if verified_segs.insert(seg.seg_id.clone()) {
+            checked_segments += 1;
+            let seg_key = storage.segment_key(ns, &seg.seg_id);
+            match storage.get_bytes(&seg_key).await? {
+                None => {
+                    issues.push(VerifyIssue::MissingSegment {
+                        seg_id: seg.seg_id.clone(),
+                    });
+                }
+                Some(bytes) => {
+                    if opts.verify_checksums {
+                        verify_kseg_bytes(&seg.seg_id, seg.doc_count, &bytes, &mut issues);
+                    }
                 }
             }
         }
@@ -661,37 +746,38 @@ pub async fn verify_namespace_storage(
         if seg.del_gen > 0 {
             let del_rel = StorageClient::del_bitmap_rel_key(ns, &seg.seg_id, seg.del_gen);
             reachable.insert(del_rel);
-            checked_del_bitmaps += 1;
-
-            let del_key = storage.del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
-            match storage.get_bytes(&del_key).await? {
-                None => {
-                    issues.push(VerifyIssue::MissingDelBitmap {
-                        seg_id: seg.seg_id.clone(),
-                        del_gen: seg.del_gen,
-                    });
-                }
-                Some(bytes) => match DeletionBitmap::decode(&bytes) {
-                    Err(e) => {
-                        issues.push(VerifyIssue::CorruptDelBitmap {
+            if verified_dels.insert((seg.seg_id.clone(), seg.del_gen)) {
+                checked_del_bitmaps += 1;
+                let del_key = storage.del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
+                match storage.get_bytes(&del_key).await? {
+                    None => {
+                        issues.push(VerifyIssue::MissingDelBitmap {
                             seg_id: seg.seg_id.clone(),
                             del_gen: seg.del_gen,
-                            message: e.to_string(),
                         });
                     }
-                    Ok(bm) => {
-                        if let Some(max_row_id) = bm.iter().max() {
-                            if (max_row_id as usize) >= seg.doc_count {
-                                issues.push(VerifyIssue::DelBitmapOutOfBounds {
-                                    seg_id: seg.seg_id.clone(),
-                                    del_gen: seg.del_gen,
-                                    max_row_id,
-                                    doc_count: seg.doc_count,
-                                });
+                    Some(bytes) => match DeletionBitmap::decode(&bytes) {
+                        Err(e) => {
+                            issues.push(VerifyIssue::CorruptDelBitmap {
+                                seg_id: seg.seg_id.clone(),
+                                del_gen: seg.del_gen,
+                                message: e.to_string(),
+                            });
+                        }
+                        Ok(bm) => {
+                            if let Some(max_row_id) = bm.iter().max() {
+                                if (max_row_id as usize) >= seg.doc_count {
+                                    issues.push(VerifyIssue::DelBitmapOutOfBounds {
+                                        seg_id: seg.seg_id.clone(),
+                                        del_gen: seg.del_gen,
+                                        max_row_id,
+                                        doc_count: seg.doc_count,
+                                    });
+                                }
                             }
                         }
-                    }
-                },
+                    },
+                }
             }
         }
     }

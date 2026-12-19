@@ -16,6 +16,7 @@ pub mod error;
 pub mod governance;
 pub mod index;
 pub mod query;
+pub mod schema;
 pub mod simd;
 pub mod storage;
 pub mod types;
@@ -33,6 +34,10 @@ pub use engine::{
 pub use error::{KallimaError, Result};
 pub use governance::{
     NamespaceQuota, NamespaceUsageSnapshot, UsageSink, VerifyIssue, VerifyOptions, VerifyReport,
+};
+pub use schema::{
+    FieldSpec, FieldType, NamespaceSchema, PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef,
+    WriteCondition,
 };
 pub use types::{
     AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,

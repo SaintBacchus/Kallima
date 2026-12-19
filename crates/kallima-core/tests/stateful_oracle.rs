@@ -345,6 +345,7 @@ async fn verify_against_oracle(
                         include_attributes: true,
                         attribute_projection: None,
                         consistency: ConsistencyLevel::Strong,
+                        as_of: None,
                     },
                 )
                 .await
@@ -380,6 +381,7 @@ async fn verify_against_oracle(
                 include_attributes: true,
                 attribute_projection: Some(vec!["category".into()]),
                 consistency: ConsistencyLevel::Strong,
+                as_of: None,
             },
         )
         .await
@@ -404,6 +406,7 @@ async fn verify_against_oracle(
                     unwind_list: unwind,
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
+                    as_of: None,
                 },
             )
             .await
@@ -437,6 +440,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                 max_hot_namespaces: 16,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,

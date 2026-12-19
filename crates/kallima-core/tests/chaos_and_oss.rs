@@ -462,6 +462,7 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
             max_hot_namespaces: 16,
             idle_unload_secs: 30,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -605,6 +606,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                 max_hot_namespaces: 16,
                 idle_unload_secs: 30,
                 eventual_window_ms: 5_000,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,
@@ -820,6 +822,7 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
             max_hot_namespaces: 16,
             idle_unload_secs: 30,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -964,6 +967,7 @@ async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
             max_hot_namespaces: 8,
             idle_unload_secs: 0,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
