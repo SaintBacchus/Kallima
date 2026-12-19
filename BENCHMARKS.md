@@ -297,20 +297,20 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 > KALLIMA_OSS_BUCKET=kallima-sg KALLIMA_OSS_REGION=oss-ap-southeast-1 \
 >   CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --max-budget-rmb 1.0
 > ```
-> - **真实嵌入模型**：阿里云百炼（新加坡 `dashscope-intl`）`text-embedding-v4`（`1024` 维），首次编码 `1,000` 条中英双语 Agent 记忆语料 + `50` 条标注查询仅消耗 **`45,172 tokens`（约 `¥0.0235 RMB`）**，压缩向量夹具自动持久化至 `oss://kallima-sg/bench-fixtures/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst`（`5.04 MiB`），后续复跑 **`0 tokens / ¥0.00`**。
-> - **真实对象存储**：阿里云新加坡 `oss://kallima-sg`（`https://oss-ap-southeast-1.aliyuncs.com`，关闭版本控制，启用原生 `x-oss-forbid-overwrite: true` 条件写）。
-> - **全程峰值进程内存（`VmHWM`）**：**`266.8 MiB`**（仅占 2C2G `512 MiB` 预算红线的 **52.1%**）。
+> - **真实嵌入模型**：阿里云百炼（新加坡 `dashscope-intl`）`text-embedding-v4`（`1024` 维），首次编码 `1,000` 条中英双语 Agent 记忆语料 + `50` 条标注查询仅消耗 **`45,172 tokens`（约 `¥0.0235 RMB`）**，压缩向量夹具自动持久化至 `oss://kallima-sg/bench-fixtures/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst`（`5.04 MiB`），本次 Slice 1–5 复跑 **`0 tokens / ¥0.00`**。
+> - **真实对象存储**：阿里云新加坡 `oss://kallima-sg`（`https://oss-ap-southeast-1.aliyuncs.com`，关闭版本控制，启用原生 `x-oss-forbid-overwrite: true` 条件写与 HTTP `Range` 部分拉取）。
+> - **全程峰值进程内存（`VmHWM`）**：**`299.3 MiB`**（远低于 2C2G `512 MiB` 预算红线）。
 
-### 8.1 Suite 4A-1：真实语义向量量化精度对比（`1,000 × 1024d` vs 精确 `f32` Oracle）
+### 8.1 Suite 4A-1：真实语义向量量化精度对比（`1,000 × 1024d` vs 精确 `f32` Oracle，`avx2+fma+f16c`）
 
 | Engine | Size MiB | Build ms | Open ms | 无过滤 P99 | 无过滤 Rec@10 | 10% 过滤 P99 / R | 1% 过滤 P99 / R |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `flat-f32-v1` | 3.92 | 5.8 | 0.14 | 3.61 ms | 1.000 | 0.24 ms / 1.00 | 0.05 ms / 1.00 |
-| `flat-f16-v1` | 1.97 | 7.0 | 0.16 | 5.10 ms | 0.998 | 0.75 ms / 1.00 | 0.15 ms / 1.00 |
-| **`flat-sq8-v1`（默认）** | **1.00** | **9.7** | **0.17** | **2.99 ms** | **0.962** | **0.26 ms / 0.99** | **0.17 ms / 1.00** |
-| **`ivf-sq8-v1`（大租户备选）** | **1.13** | 385.3 | 0.30 | **0.54 ms** | **0.952** | **0.18 ms / 0.99** | **0.04 ms / 1.00** |
+| `flat-f32-v1` | 3.92 | 8.3 | 0.13 | **0.23 ms** *(v0.1: 3.61ms)* | 1.000 | **0.06 ms** / 1.00 | **0.03 ms** / 1.00 |
+| `flat-f16-v1` | 1.97 | 8.6 | 0.16 | **0.16 ms** *(v0.1: 5.10ms)* | 0.998 | **0.05 ms** / 1.00 | **0.01 ms** / 1.00 |
+| **`flat-sq8-v1`（默认）** | **1.00** | **9.4** | **0.16** | **0.19 ms** *(v0.1: 2.99ms)* | **0.962** | **0.05 ms** / 0.99 | **0.01 ms** / 1.00 |
+| **`ivf-sq8-v1`（K-Means++）** | **1.13** | **38.4** *(v0.1: 385ms)* | **0.24** | **0.08 ms** *(v0.1: 0.54ms)* | **0.954** | **0.05 ms** / 0.99 | **0.03 ms** / 1.00 |
 
-> **关键发现**：在真实 `text-embedding-v4` (`1024d`) 语义流形上，单级 `flat-sq8-v1` 以 **1/4 体积**达到 `0.962` 无过滤召回 / `0.99–1.00` 过滤召回；在 Slice 4 启用默认两阶段 **`docs_vec.bin` 无损 `f32` SIMD 重排（`rerank_exact = true`）** 后，**`flat-sq8-v1` 与 `ivf-sq8-v1` 的真实百炼 `1,000 × 1024d` 召回均跃升至 `1.0000`（`max_f32_err = 1.79e-7`）**，在享受 1/4 索引体积与亚毫秒粗排速度的同时做到零精度损失。
+> **关键发现**：在真实 `text-embedding-v4` (`1024d`) 语义流形上，Slice 4 硬件 SIMD（`avx2+fma+f16c`）将单级无过滤 P99 压缩至 **`0.08–0.23 ms`**（较 v0.1 提速 **6.8×–31.9×**），K-Means++ `ivf-sq8-v1` 构建提速 **10.0×**（`385.3 ms -> 38.4 ms`）；启用默认两阶段 **`docs_vec.bin` 无损 `f32` SIMD 重排（`rerank_exact = true`）** 后，**`flat-sq8-v1` 与 `ivf-sq8-v1` 的真实百炼 `1,000 × 1024d` 召回均跃升至 `1.0000`（`max_f32_err = 1.79e-7`）**。
 
 ### 8.2 Suite 4A-2：端到端双语混合检索质量（50 条真值标注 Agent 记忆查询）
 
@@ -327,15 +327,31 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **全量 50 题汇总** | Vector Only (`flat-sq8-v1` 1024d) | 72.0% | 0.785 | 94.0% |
 | **全量 50 题汇总** | **Hybrid RRF (BM25 + Vector)** | **88.0%** | **0.904** | **96.0%** |
 
-### 8.3 Suite 4B：阿里云新加坡 `oss://kallima-sg` 真云冷启动、Single-Flight 与并发 OCC
+### 8.3 Suite 4B：阿里云新加坡 `oss://kallima-sg` 真云冷启动、Single-Flight 与并发 OCC（Slice 1–5 复测）
 
-| 评测项 | 实测结果 | 详细说明 |
-| :--- | ---: | :--- |
-| **`1k × 1024d` 远端 `.kseg` Compaction** | **`450.6 ms`** | 上传压缩段 `4,667.6 KiB`（含二进制无损 `docs_vec.bin`） |
-| **`1k × 1024d` 64 并发 Single-Flight 冷唤醒** | **P50 `151.3 ms` / P99 `221.2 ms`** | 64 路并发打向同一沉睡租户，实测仅触发 **`1 LIST + 2 GETs`** |
-| **`1k × 1024d` Warm 温唤醒 / Hot 混合查询 P99** | **`19.0 ms` / `2.61 ms`** | Hot P50 `2.42 ms` |
-| **`10k × 1024d` 远端 `.kseg` Compaction** | **`3,194.6 ms`** | 上传压缩段 `45.29 MiB` |
-| **`10k × 1024d` 阿里云 OSS 冷唤醒 / Warm 温唤醒** | **`345.1 ms` / `61.3 ms`** | 拆分二进制 `docs_vec.bin` 后冷启动提速 **6.1×**、温唤醒提速 **7.5×** |
-| **`10k × 1024d` Hot 混合查询（全量 / 1% 过滤）P99** | **`26.03 ms` / `0.97 ms`** | 1% 标量过滤下 P50 仅 **`0.87 ms`** |
-| **4 实例并发抢写同一 OSS Namespace（40 批 WAL）** | **`824.4 ms`** | 真实触发 **`20` 次 HTTP 409** 冲突并自动重放收敛，**0 丢失** |
-| **压测后临时 Namespace 物理清理** | **`0` 残留对象** | `ns/bench_cloud_*` 全部清空，保留共享 `bench-fixtures/` |
+| 评测项 | Slice 1–5 实测 | 对比 v0.1 基线 | 详细说明 |
+| :--- | ---: | ---: | :--- |
+| **`1k × 1024d` 远端 `.kseg v2` Compaction** | **`443.1 ms`** | `450.6 ms` | 上传 `4,673.8 KiB` 索引容器（含 `docs.kcol` + `docs_vec.bin`） |
+| **`1k × 1024d` 64 并发 Single-Flight 冷唤醒** | **P50 `91.9 ms` / P99 `115.7 ms`** | `151.3 / 221.2 ms` | 64 路并发实测仅触发 **`1 LIST + 2 GETs`**（完整混合查询零额外 RTT） |
+| **`1k × 1024d` Warm 温唤醒 / Hot 混合查询 P99** | **`20.5 ms` / `1.25 ms`** | `19.0 ms / 2.61 ms` | Hot P50 `1.15 ms`（较 v0.1 提速 **2.1×**，且含无损 `f32` 重排） |
+| **`10k × 1024d` 远端 `.kseg v2` Compaction** | **`431.7 ms`** | `3,194.6 ms` (**7.4× 快**) | `.kseg v2` 免对高熵 `40 MiB` `docs_vec.bin` 做无效 zstd，体积仅 `+0.5%` (`45.52 MiB`) |
+| **`10k × 1024d` 阿里云 OSS 冷唤醒 / Warm 温唤醒** | **`291.3 ms` / `29.3 ms`** | `345.1 / 61.3 ms` (**2.1× 快**) | `docs.kcol` O(1) `mmap` 彻底消除 10k 文档 JSON 解析 |
+| **`10k × 1024d` Hot 混合查询（全量 / 1% 过滤）P99** | **`5.06 ms` / `2.00 ms`** | `26.03 / 0.97 ms` (**5.1× 快**) | 全量 P50 `4.37 ms` / 1% 过滤 P50 `1.21 ms`（含默认两阶段无损 `f32` 重排） |
+| **4 实例并发抢写同一 OSS Namespace（40 批 WAL）** | **`926.8 ms`** | `824.4 ms` | 真实触发 **`27` 次 HTTP 409** 冲突并自动重放收敛，**0 丢失** |
+| **压测后临时 Namespace 物理清理** | **`0` 残留对象** | `0` 残留 | `ns/bench_cloud_*` 全部清空，保留共享 `bench-fixtures/` |
+
+### 8.4 阿里云新加坡 `oss://kallima-sg` Slice 1–5 端到端功能矩阵实测
+
+基于真实 `oss://kallima-sg` 与 `400 × 1024d` 真实百炼嵌入（单 `.kseg v2` 体积 **`1,865 KiB`**）及 Python SDK（`Polars` + `DuckDB` + 实时百炼 `text-embedding-v4`）全链路验收结果（见 [columnar_and_range_cold.rs](crates/kallima-core/tests/columnar_and_range_cold.rs)、[test_dataframe_and_primitives.py](python/tests/test_dataframe_and_primitives.py) 与 `kallima-bench --suite oss-smoke`）：
+
+| 真云验收项（`oss://kallima-sg`） | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **冷态 `count` / `aggregate(tags, unwind)` / 列裁剪 `scan`** | 仅下载 **`10 KiB / 1,865 KiB` (`0.55%`)**，`2` 次 HTTP `Range` | 真实 OSS 下行流量节省 **`99.45%`** |
+| **冷态纯 `BM25` 全文检索** | 仅下载 **`17 KiB / 1,865 KiB` (`0.96%`)**，`2` 次合并 `Range` | 真实 OSS 下行流量节省 **`99.04%`** |
+| **冷态带过滤量化向量检索 (`rerank_exact=false`)** | 仅下载 **`383 KiB / 1,865 KiB` (`20.56%`)**，`2` 次 `Range` | 真实 OSS 下行流量节省 **`79.44%`**；同句柄升级 `rerank_exact=true` 按需拉取 `docs_vec.bin` 误差 `< 1e-5` |
+| **增量 `patch`（保向量）+ `delete` + L0 分层 LSM Compaction** | `segments: 1 -> 2, merged=0, del_bitmaps=1`，仅写 **`7 KiB`**（vs `S_0 = 1,865 KiB`） | 真云 Compaction 写放大降低 **`266×`** |
+| **Group Commit 并发合并写 (`group_commit_ms=60`)** | 12 路并发 `upsert` 合并为 **`1` 次真实 OSS `x-oss-forbid-overwrite` PUT** | `12×` 降低云对象存储 PUT 请求费用与 HTTP 409 冲突 |
+| **跨租户克隆 `branch_namespace` & 孤儿文件巡检 `sweep_orphans`** | 零重建克隆多段 + `.del`（`398` docs）；真实解析 OSS XML `LastModified` 精准回收 `1` 个孤儿段 | 真实云端崩溃自愈与零成本 Agent 记忆分支 |
+| **Python SDK 端到端（`Polars` + `DuckDB` + 实时百炼 `v4`）** | `oss://kallima-sg` 冷态 `Polars`/`DuckDB` 下行 `< 10%`；实时百炼 E2E 仅 `< 200 tokens`（`< ¥0.0001`） | 端到端零拷贝分析与实时向量化全链路通过 |
+| **`kallima-bench --suite oss-smoke`（7 项全检）** | **7/7 PASS**（Cold `36.96 ms` / Warm `19.80 ms` / Hot P50 `0.48 ms`，Peak RSS **`22.1 MiB`**） | 清理后桶内测试命名空间 **`0` 残留对象** |
+

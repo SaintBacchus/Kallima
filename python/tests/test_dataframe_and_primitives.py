@@ -520,3 +520,106 @@ def test_columnar_kcol_and_kseg_v2_range_cold_query_python_sdk(tmp_path):
     assert st["bytes_downloaded"] < seg_bytes * 0.15
 
 
+def test_live_oss_python_sdk_slices_1_to_5_if_env_present(tmp_path):
+    """Live Aliyun OSS E2E for Python SDK: Polars + DuckDB + HTTP Range Cold + Patch + L0 LSM + Branch."""
+    import os
+    import time
+    import duckdb
+    import numpy as np
+
+    bucket = os.environ.get("KALLIMA_OSS_BUCKET")
+    region = os.environ.get("KALLIMA_OSS_REGION")
+    if not bucket or not region or not os.environ.get("KALLIMA_OSS_ACCESS_KEY_ID"):
+        pytest.skip("KALLIMA_OSS_* env vars not set; skipping live OSS Python Slices 1-5 E2E")
+
+    uri = f"oss://{bucket}/py_sdk_slices_ci"
+    tag = int(time.time() * 1000)
+    ns = f"py_oss_s5_{tag}"
+    branch_ns = f"py_oss_s5_br_{tag}"
+
+    rng = np.random.default_rng(20260519)
+    n, dim = 300, 512
+    vecs = rng.standard_normal((n, dim), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    cats = ["infra", "memory", "agent"]
+    tags_pool = ["rust", "oss", "kcol", "simd", "vip"]
+
+    writer = kallima.open(
+        uri,
+        region=region,
+        cache_dir=tmp_path / "oss_writer_cache",
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+    )
+    try:
+        writer.upsert_columns(
+            ns,
+            ids=[f"p_{i:04d}" for i in range(n)],
+            texts=[f"live aliyun oss python kcol doc {i}" for i in range(n)],
+            vectors=vecs,
+            attributes=[
+                {
+                    "category": cats[i % len(cats)],
+                    "priority": i % 30,
+                    "tags": [tags_pool[i % len(tags_pool)], tags_pool[(i + 2) % len(tags_pool)]],
+                }
+                for i in range(n)
+            ],
+        )
+        rep = writer.compact(ns)
+        assert rep.performed
+        seg_bytes = rep.segment_size_bytes
+        assert seg_bytes > 500 * 1024
+
+        # Cold Python client: count + aggregate + Polars + DuckDB SQL over live Aliyun OSS Range GETs!
+        cold = kallima.open(
+            uri,
+            region=region,
+            cache_dir=tmp_path / "oss_cold_cache",
+            wal_count_threshold=0,
+            gc_grace_period_secs=0,
+        )
+        assert cold.count(ns, filter={"category": "infra", "priority": {"$gte": 15}}) == 50
+        agg = cold.aggregate(ns, group_by=["tags"], unwind_list=True)
+        assert agg.total_matched == n and len(agg.groups) == 5
+
+        df = cold.to_polars(
+            ns,
+            filter={"tags": {"$contains": "vip"}},
+            include_text=False,
+            include_vectors=False,
+            columns=["category", "priority"],
+        )
+        assert len(df) == 120
+
+        rel = cold.scan_arrow(ns, include_text=False, include_vectors=False)
+        rows = duckdb.sql(
+            "SELECT category, COUNT(*) AS cnt FROM rel GROUP BY category ORDER BY category"
+        ).fetchall()
+        assert rows == [("agent", 100), ("infra", 100), ("memory", 100)]
+
+        st = cold.metrics()["storage"]
+        assert st["range_gets"] >= 2
+        assert st["bytes_downloaded"] < seg_bytes * 0.10, (
+            f"Expected <10% OSS egress for Python cold analytics, got {st['bytes_downloaded']} / {seg_bytes}"
+        )
+
+        # Exact Stage-2 f32 rerank vector query on the same Hot handle (upgrades via Range GET of docs_vec.bin)
+        q_resp = cold.query(ns, vector=vecs[42].tolist(), top_k=3, rerank_exact=True)
+        assert q_resp[0].id == "p_0042"
+        assert abs(q_resp[0].vector_score - 1.0) < 1e-4
+
+        # Patch (vector-preserving) + L0 Tiered LSM + branch_namespace on live OSS
+        writer.patch(ns, [{"id": "p_0042", "set_attributes": {"vip_patched": True}}])
+        rep_l0 = writer.compact(ns)
+        assert rep_l0.segments_after == 2 and rep_l0.merged_segments == 0
+        assert rep_l0.updated_del_bitmaps == 1
+
+        br = writer.branch_namespace(ns, branch_ns)
+        assert br.copied_segment_count == 2
+        assert writer.count(branch_ns, filter={"vip_patched": True}) == 1
+    finally:
+        try:
+            writer.delete_namespace(ns)
+        finally:
+            writer.delete_namespace(branch_ns)

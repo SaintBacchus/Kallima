@@ -160,7 +160,7 @@ async fn main() -> kallima_core::Result<()> {
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, multi-segment Tiered LSM + `KDEL` deletion bitmaps, `docs_vec.bin` binary sidecar, `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and zero-copy Arrow/Python SDK.
-- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `345 ms` 10k OSS cold wake).
+- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `291 ms` 10k OSS cold wake, `432 ms` 10k `.kseg v2` compaction, and **`99.0%–99.45%`** real OSS egress savings via HTTP `Range`).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
@@ -168,7 +168,7 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
-# 1. Run all 34 Rust unit, docs.kcol/Range cold, SIMD/IVF/rerank, Tiered LSM, Group Commit, Oracle & chaos tests
+# 1. Run all 35 Rust unit, docs.kcol/Range cold, SIMD/IVF/rerank, Tiered LSM, Group Commit, Oracle, live OSS & chaos tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
 # 2. Build & test the in-process Python SDK (including zero-copy NumPy / PyArrow / Polars / DuckDB SQL)

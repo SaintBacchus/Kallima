@@ -638,3 +638,431 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
     assert!(m2.range_gets >= 2);
     assert!(m2.bytes_downloaded * 5 < upg.segment_size_bytes);
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct CachedBailianFixture {
+    doc_ids: Vec<String>,
+    doc_vectors: Vec<Vec<f32>>,
+}
+
+#[tokio::test]
+async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
+    let Ok(bucket) = std::env::var("KALLIMA_OSS_BUCKET") else {
+        return;
+    };
+    if std::env::var("KALLIMA_OSS_ACCESS_KEY_ID").is_err()
+        || std::env::var("KALLIMA_OSS_SECRET_ACCESS_KEY").is_err()
+    {
+        return;
+    }
+
+    let region =
+        std::env::var("KALLIMA_OSS_REGION").unwrap_or_else(|_| "oss-ap-southeast-1".into());
+    let norm_region = if region.starts_with("oss-") {
+        region.clone()
+    } else {
+        format!("oss-{region}")
+    };
+    let endpoint = std::env::var("KALLIMA_OSS_ENDPOINT")
+        .unwrap_or_else(|_| format!("https://{norm_region}.aliyuncs.com"));
+
+    let run_id = ulid::Ulid::new().to_string().to_lowercase();
+    let ns = format!("s15_live_{run_id}");
+    let branch_ns = format!("s15_branch_{run_id}");
+    let gc_ns = format!("s15_gc_{run_id}");
+    let prefix = Some("kallima_ci_slices_1_to_5".to_string());
+
+    let oss_storage = StorageConfig::Oss {
+        bucket: bucket.clone(),
+        endpoint: endpoint.clone(),
+        access_key_id: None,
+        access_key_secret: None,
+        prefix: prefix.clone(),
+    };
+
+    let tmp = tempdir().unwrap();
+    let make_cfg = |sub: &str, group_commit_ms: u64| {
+        let mut cfg = EngineConfig::default();
+        cfg.storage = oss_storage.clone();
+        cfg.cache.dir = tmp.path().join(sub);
+        cfg.compaction.wal_count_threshold = 999;
+        cfg.compaction.wal_bytes_threshold = 0;
+        cfg.compaction.gc_grace_period_secs = 0;
+        cfg.write.group_commit_ms = group_commit_ms;
+        cfg.write.group_commit_max_ops = 32;
+        cfg
+    };
+
+    // Load 400 real 1024d Bailian vectors from local cached fixture (¥0.00 API cost) if present,
+    // else fall back to deterministic 512d unit vectors.
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst");
+    let (dim, sample_vecs): (usize, Vec<Vec<f32>>) = if fixture_path.exists() {
+        let comp = fs::read(&fixture_path).unwrap();
+        let raw = zstd::stream::decode_all(&comp[..]).unwrap();
+        let fix: CachedBailianFixture = serde_json::from_slice(&raw).unwrap();
+        let vecs: Vec<Vec<f32>> = fix.doc_vectors.into_iter().take(400).collect();
+        let d = vecs[0].len();
+        let _ = fix.doc_ids.len();
+        (d, vecs)
+    } else {
+        (512, (0..400).map(|i| make_unit_vec(i + 11, 512)).collect())
+    };
+
+    let raw_store = StorageClient::from_config(&oss_storage).unwrap();
+
+    // Run full Slice 1-5 verification and always clean up remote OSS test prefixes afterwards!
+    let outcome: std::result::Result<(), String> = async {
+        let cats = ["infra", "memory", "agent", "storage"];
+        let tags_pool = ["rust", "oss", "kcol", "simd", "vip"];
+        let mut docs = Vec::with_capacity(sample_vecs.len());
+        let mut vec_map: HashMap<String, Vec<f32>> = HashMap::new();
+        for (i, v) in sample_vecs.iter().enumerate() {
+            let id = format!("oss_doc_{i:04}");
+            vec_map.insert(id.clone(), v.clone());
+            docs.push(UpsertDoc {
+                id,
+                text: Some(if i % 8 == 0 {
+                    format!("阿里云新加坡 OSS 对象存储冷启动 Range 读取实测 #{i}")
+                } else {
+                    format!("serverless agent long-term memory entry #{i} multi-tenant")
+                }),
+                vector: Some(v.clone()),
+                attributes: BTreeMap::from([
+                    ("category".into(), AttrValue::String(cats[i % cats.len()].into())),
+                    ("priority".into(), AttrValue::I64((i % 40) as i64)),
+                    (
+                        "tags".into(),
+                        AttrValue::StringList(vec![
+                            tags_pool[i % tags_pool.len()].into(),
+                            tags_pool[(i + 2) % tags_pool.len()].into(),
+                        ]),
+                    ),
+                ]),
+                created_at_ms: None,
+                ttl_secs: None,
+            });
+        }
+
+        // 1. Seed 400 x 1024d docs (~1.7+ MiB `.kseg v2`) on REAL Aliyun OSS!
+        let writer = KallimaEngine::open(make_cfg("oss_writer", 0)).map_err(|e| e.to_string())?;
+        writer.upsert(&ns, docs).await.map_err(|e| e.to_string())?;
+        let rep0 = writer.compact(&ns).await.map_err(|e| e.to_string())?;
+        if !rep0.performed || rep0.live_docs != 400 || rep0.segment_size_bytes < 500 * 1024 {
+            return Err(format!("unexpected initial compact report: {rep0:?}"));
+        }
+        let seg_bytes = rep0.segment_size_bytes;
+        eprintln!(
+            "[LiveOSS] Seeded 400x{dim}d `.kseg v2` on oss://{bucket}/{ns}: {} KiB",
+            seg_bytes / 1024
+        );
+
+        // 2. Slice 5 on REAL Aliyun OSS: Cold DOCS_ONLY (`count` + `aggregate` + projected `scan` + `get`)!
+        let cold_a = KallimaEngine::open(make_cfg("oss_cold_a", 0)).map_err(|e| e.to_string())?;
+        let cnt = cold_a
+            .count(
+                &ns,
+                Some(Filter::And(vec![
+                    Filter::Eq {
+                        field: "category".into(),
+                        value: AttrValue::String("infra".into()),
+                    },
+                    Filter::Gte {
+                        field: "priority".into(),
+                        value: AttrValue::I64(20),
+                    },
+                ])),
+                ConsistencyLevel::Strong,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if cnt != 50 {
+            return Err(format!("expected filtered count 50, got {cnt}"));
+        }
+        let agg = cold_a
+            .aggregate(
+                &ns,
+                AggregateRequest {
+                    group_by: vec!["tags".into()],
+                    unwind_list: true,
+                    ..AggregateRequest::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if agg.total_matched != 400 || agg.groups.len() != 5 {
+            return Err(format!("unexpected tag aggregate: {agg:?}"));
+        }
+        let scan = cold_a
+            .scan(
+                &ns,
+                ScanRequest {
+                    limit: 10,
+                    include_text: false,
+                    include_vectors: false,
+                    include_attributes: true,
+                    attribute_projection: Some(vec!["category".into()]),
+                    ..ScanRequest::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if scan.documents.len() != 10
+            || scan.documents.iter().any(|d| d.text.is_some() || d.vector.is_some())
+        {
+            return Err("projected scan leaked text or vector".into());
+        }
+        let m_a = cold_a.metrics().storage;
+        let pct_a = (m_a.bytes_downloaded as f64 / seg_bytes as f64) * 100.0;
+        eprintln!(
+            "[LiveOSS Cold DOCS_ONLY] downloaded={} KiB / {} KiB ({pct_a:.2}%), range_gets={}",
+            m_a.bytes_downloaded / 1024,
+            seg_bytes / 1024,
+            m_a.range_gets
+        );
+        if m_a.range_gets < 2 || m_a.bytes_downloaded * 15 >= seg_bytes {
+            return Err(format!(
+                "Live OSS cold DOCS_ONLY did not achieve >93% egress reduction: {} / {} bytes (range_gets={})",
+                m_a.bytes_downloaded, seg_bytes, m_a.range_gets
+            ));
+        }
+
+        // 3. Slice 5 on REAL Aliyun OSS: Cold pure BM25 (coalesced Range GET for docs.kcol + ft.idx)
+        let cold_b = KallimaEngine::open(make_cfg("oss_cold_b", 0)).map_err(|e| e.to_string())?;
+        let bm25_res = cold_b
+            .query(
+                &ns,
+                QueryRequest {
+                    text: Some("新加坡 Range 读取实测".into()),
+                    top_k: 5,
+                    ..QueryRequest::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if bm25_res.results.len() != 5 {
+            return Err(format!("expected 5 BM25 hits on live OSS, got {}", bm25_res.results.len()));
+        }
+        let m_b = cold_b.metrics().storage;
+        let pct_b = (m_b.bytes_downloaded as f64 / seg_bytes as f64) * 100.0;
+        eprintln!(
+            "[LiveOSS Cold BM25] downloaded={} KiB / {} KiB ({pct_b:.2}%), range_gets={}",
+            m_b.bytes_downloaded / 1024,
+            seg_bytes / 1024,
+            m_b.range_gets
+        );
+        if m_b.range_gets != 2 || m_b.bytes_downloaded * 8 >= seg_bytes {
+            return Err(format!(
+                "Live OSS cold BM25 unexpected egress: {} / {} bytes (range_gets={})",
+                m_b.bytes_downloaded, seg_bytes, m_b.range_gets
+            ));
+        }
+
+        // 4. Slice 4 + 5 on REAL Aliyun OSS: Cold filtered quantized vector -> lazy upgrade to Stage-2 lossless f32 rerank!
+        let cold_c = KallimaEngine::open(make_cfg("oss_cold_c", 0)).map_err(|e| e.to_string())?;
+        let q_vec = vec_map["oss_doc_0040"].clone();
+        let v_quant = cold_c
+            .query(
+                &ns,
+                QueryRequest {
+                    vector: Some(q_vec.clone()),
+                    filter: Some(Filter::Eq {
+                        field: "category".into(),
+                        value: AttrValue::String("infra".into()),
+                    }),
+                    top_k: 5,
+                    rerank_exact: false,
+                    ..QueryRequest::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if v_quant.results.is_empty() || v_quant.results[0].id != "oss_doc_0040" {
+            return Err(format!("unexpected quantized vector top-1: {:?}", v_quant.results.first()));
+        }
+        let m_c1 = cold_c.metrics().storage;
+        let pct_c1 = (m_c1.bytes_downloaded as f64 / seg_bytes as f64) * 100.0;
+        eprintln!(
+            "[LiveOSS Cold VecQuant+Filter] downloaded={} KiB / {} KiB ({pct_c1:.2}%), range_gets={}",
+            m_c1.bytes_downloaded / 1024,
+            seg_bytes / 1024,
+            m_c1.range_gets
+        );
+        if m_c1.bytes_downloaded * 3 >= seg_bytes {
+            return Err(format!(
+                "Live OSS cold quantized vector downloaded too much: {} / {}",
+                m_c1.bytes_downloaded, seg_bytes
+            ));
+        }
+
+        // Upgrade same Hot handle to `rerank_exact = true` -> fetches `docs_vec.bin` via Range and returns exact f32!
+        let v_exact = cold_c
+            .query(
+                &ns,
+                QueryRequest {
+                    vector: Some(q_vec.clone()),
+                    top_k: 5,
+                    rerank_exact: true,
+                    ..QueryRequest::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let got_score = v_exact.results[0].vector_score.unwrap_or(0.0);
+        let q_norm = norm_sq_f32(&q_vec).sqrt();
+        let expected_score = dot_f32(&q_vec, &vec_map[&v_exact.results[0].id])
+            / (q_norm * norm_sq_f32(&vec_map[&v_exact.results[0].id]).sqrt());
+        if (got_score - expected_score).abs() > 1e-5 {
+            return Err(format!(
+                "Live OSS Stage-2 rerank f32 mismatch: got {got_score}, expected {expected_score}"
+            ));
+        }
+
+        // 5. Slice 1 + 2 on REAL Aliyun OSS: Patch (vector-preserving) + Delete + L0 Tiered LSM + Branch + Orphan Sweeper!
+        writer
+            .patch(
+                &ns,
+                vec![PatchDoc {
+                    id: "oss_doc_0040".into(),
+                    text: None,
+                    set_attributes: BTreeMap::from([("vip_patched".into(), AttrValue::Bool(true))]),
+                    unset_attributes: Vec::new(),
+                    ttl: PatchTtl::Keep,
+                }],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        writer
+            .delete(&ns, vec!["oss_doc_0001".into(), "oss_doc_0002".into()])
+            .await
+            .map_err(|e| e.to_string())?;
+        let rep_l0 = writer.compact(&ns).await.map_err(|e| e.to_string())?;
+        eprintln!(
+            "[LiveOSS TieredLSM L0] segments: {} -> {}, merged={}, del_bitmaps={}, written={} KiB (vs S_0={} KiB)",
+            rep_l0.segments_before,
+            rep_l0.segments_after,
+            rep_l0.merged_segments,
+            rep_l0.updated_del_bitmaps,
+            rep_l0.written_bytes / 1024,
+            seg_bytes / 1024
+        );
+        if rep_l0.segments_after != 2
+            || rep_l0.merged_segments != 0
+            || rep_l0.updated_del_bitmaps != 1
+            || rep_l0.written_bytes * 20 >= seg_bytes
+        {
+            return Err(format!("unexpected L0 tiered compaction on live OSS: {rep_l0:?}"));
+        }
+
+        // Verify patched doc kept its exact 1024d vector after L0 compaction!
+        let patched_get = writer
+            .get(&ns, &["oss_doc_0040".into()], true, ConsistencyLevel::Strong)
+            .await
+            .map_err(|e| e.to_string())?;
+        if patched_get.len() != 1
+            || patched_get[0].attributes.get("vip_patched") != Some(&AttrValue::Bool(true))
+            || patched_get[0].vector.as_ref() != Some(&vec_map["oss_doc_0040"])
+        {
+            return Err("patched doc lost attributes or vector on live OSS".into());
+        }
+
+        // Zero-rebuild `branch_namespace` on live OSS!
+        let br = writer
+            .branch_namespace(&ns, &branch_ns)
+            .await
+            .map_err(|e| e.to_string())?;
+        if br.copied_segment_count != 2 || br.copied_bytes == 0 {
+            return Err(format!("expected 2 copied segments in branch_namespace, got {br:?}"));
+        }
+        let br_cnt = writer
+            .count(&branch_ns, None, ConsistencyLevel::Strong)
+            .await
+            .map_err(|e| e.to_string())?;
+        if br_cnt != 398 {
+            return Err(format!("expected 398 live docs in branch_ns, got {br_cnt}"));
+        }
+
+        // Crash-orphan GC sweeper on live OSS (real OSS XML LastModified + reachability proof)!
+        let fake_orphan_key = raw_store.segment_key(&ns, "FAKE_CRASH_ORPHAN_001");
+        raw_store
+            .put_overwrite(&fake_orphan_key, Bytes::from_static(b"ORPHAN_PAYLOAD_BYTES"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let sweep = writer
+            .sweep_orphans(&ns, 0)
+            .await
+            .map_err(|e| e.to_string())?;
+        eprintln!("[LiveOSS OrphanSweep] {:?}", sweep);
+        if sweep.orphan_objects_deleted != 1 || sweep.orphan_bytes_reclaimed != 20 {
+            return Err(format!("unexpected orphan sweep on live OSS: {sweep:?}"));
+        }
+
+        // 6. Slice 3 on REAL Aliyun OSS: Group Commit Coalescing (12 concurrent writes -> <= 3 OSS PUTs)!
+        let gc_eng = Arc::new(
+            KallimaEngine::open(make_cfg("oss_gc", 60)).map_err(|e| e.to_string())?,
+        );
+        let mut tasks = Vec::new();
+        for i in 0..12usize {
+            let e = gc_eng.clone();
+            let target_ns = gc_ns.clone();
+            tasks.push(tokio::spawn(async move {
+                e.upsert(
+                    &target_ns,
+                    vec![UpsertDoc {
+                        id: format!("gc_{i:02}"),
+                        text: Some(format!("live oss group commit doc {i}")),
+                        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        attributes: BTreeMap::new(),
+                        created_at_ms: None,
+                        ttl_secs: None,
+                    }],
+                )
+                .await
+            }));
+        }
+        for t in tasks {
+            t.await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+        let gc_m = gc_eng.metrics();
+        eprintln!(
+            "[LiveOSS GroupCommit] 12 concurrent upserts -> oss_puts={}, gc_batches={}, coalesced={}",
+            gc_m.storage.puts, gc_m.group_commit_batches, gc_m.group_commit_coalesced_requests
+        );
+        if gc_m.storage.puts > 3 || gc_m.group_commit_coalesced_requests != 12 {
+            return Err(format!("Group Commit did not coalesce on live OSS: {gc_m:?}"));
+        }
+        let gc_cnt = gc_eng
+            .count(&gc_ns, None, ConsistencyLevel::Strong)
+            .await
+            .map_err(|e| e.to_string())?;
+        if gc_cnt != 12 {
+            return Err(format!("expected 12 group-committed docs, got {gc_cnt}"));
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Guaranteed zero-leak cleanup on live Aliyun OSS!
+    let cleaner = KallimaEngine::open(make_cfg("oss_cleaner", 0)).unwrap();
+    let _ = cleaner.delete_namespace(&ns).await;
+    let _ = cleaner.delete_namespace(&branch_ns).await;
+    let _ = cleaner.delete_namespace(&gc_ns).await;
+    for target in [&ns, &branch_ns, &gc_ns] {
+        let leftover = raw_store
+            .list_prefix(&raw_store.ns_prefix(target))
+            .await
+            .unwrap();
+        assert!(
+            leftover.is_empty(),
+            "leftover objects on live OSS under {target}: {leftover:?}"
+        );
+    }
+
+    if let Err(err) = outcome {
+        panic!("Live Aliyun OSS Slices 1-5 matrix failed: {err}");
+    }
+}
+
