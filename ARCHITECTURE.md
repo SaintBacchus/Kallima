@@ -664,11 +664,32 @@ gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟�
 
 ---
 
-## 11. 6 周演进路线图映射
+## 11. 演进路线图与 Phase 2 内核深化蓝图（Slice 6–10）
 
-| 阶段 | 时间 | 核心交付物 |
+### 11.1 已完成里程碑（v0.1 + Kernel Deepening Slices 1–5）
+
+- **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
+- **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
+  - Slice 1：`get` / 保向量 `patch` / `StringList` 多标签过滤 / `count` / `aggregate` / 游标 `scan` / 零重建 `branch_namespace` / 零拷贝 Arrow & DuckDB；
+  - Slice 2：多段分层 LSM + `KDEL` 稀疏/稠密删除位图（写放大降低 `50×–750×`）+ 崩溃孤儿对象巡检 `sweep_orphans`；
+  - Slice 3：无常驻协程异构 Group Commit 合并写 + `DeltaOverlay` 精确堆内存计量与同步背压；
+  - Slice 4：Layer 0 运行时硬件 SIMD（`AVX2+FMA+F16C` / `NEON`）+ K-Means++ `ivf-sq8-v1` + `docs_vec.bin` 两阶段无损 `f32` 重排（真实百炼 `1024d` Recall@10 跃升至 `1.0000`）；
+  - Slice 5：自研面向检索的列式存储 `docs.kcol`（字典 + 倒排 Bitmap + 256 行 ZoneMap）+ `.kseg v2`（`KSG2`）合并 HTTP `Range` 按需冷查询（阿里云 OSS 真云下行流量节省 **`99.0%–99.45%`**）。
+
+### 11.2 Phase 2 核心设计目标（Slices 6–10：细分场景世界领先级内核）
+
+围绕 **Object-Storage-Native Serverless Hybrid Search & Agent Memory** 这一细分赛道，Kallima 下一阶段确立以下 5 个核心内核切片（全部严守嵌入式零守护进程、2C2G 内存红线与休眠租户 0 内存原则）：
+
+| 切片 | 目标模块 | 核心设计契约与竞争壁垒 |
 | :--- | :--- | :--- |
-| **Phase 1（v0.1）** | 第 1–2 周 | 纯嵌入式 `kallima-core` 引擎库 + `kallima-bench`；`object_store`（Local / Memory / S3）；`PutMode::Create` WAL + 编号 Manifest CAS + `.kseg` Compaction；`tantivy-split-v1` + `flat-sq8-v1` + RRF + Time-Decay + TTL；Single-Flight + Hot/Disk LRU 缓存；完整回归测试。 |
-| **Phase 2（v0.2）** | 第 3–4 周 | Namespace 级计量与配额；进程内嵌入式 Python（`pyo3`）/ TypeScript（`napi-rs`）绑定与本地 stdio MCP 工具；10 万级沉睡 Namespace 压测套件。 |
-| **Phase 3（v0.3）** | 第 5 周 | 可选演示 Playground 与成本/Token 对比看板；OpenAI 兼容文档切分与 Agent 记忆抽取示例插件。 |
-| **Phase 4（v1.0-rc）** | 第 6 周 | 完善开源文档、架构图、Benchmark 对比报告与 crates.io / CI 发布流水线。 |
+| **Slice 6** | **后台自治维护调度器 + Layer 1 异步 IO 调度器** | 事件驱动脏租户优先级队列（按 WAL/L0/墓碑率加权自动异步 Compaction 与受限频 Orphan Sweep，沉睡租户 0 扫描）；Layer 1 前后台读写信号量隔离、多段并发 `Range`（`buffer_unordered`）与幂等抖动重试；`engine.shutdown()` 优雅停机。 |
+| **Slice 7** | **高级中英全文检索 + 扩展过滤 DSL** | `SegmentMeta` 记录可插拔分词器（默认零词典双语 + 可选 `tokenizer-jieba` `OnceLock` 全局单例共享词典，0 租户额外内存 + 英文词干）；支持短语查询（Phrase+slop）、模糊纠错（Fuzzy Levenshtein）、多字段加权 BM25 与高亮摘要（Snippets）；扩展 `Exists/IsNull`、`Prefix`、`Regex` 并直接复用 `docs.kcol` 排序字典与位图加速。 |
+| **Slice 8** | **多租户计量配额 + 存储自检 (`fsck`) + 可观测性** | `Manifest` 承载 Per-Namespace 配额（`max_docs` / `max_storage_bytes` / `max_qps` / `max_egress_bytes`）实现热态 O(1) 拦截；有界活跃租户 `UsageLedger` + 回调 `UsageSink` 精确计量读写单元与 OSS Egress；`verify_namespace`（`fsck`）校验 epoch/`Setsum`/CRC32/`.del`；结构化 `tracing` + 嵌入式 `render_prometheus_text()`。 |
+| **Slice 9** | **Time Travel 历史回溯 + 命名快照 + 细粒度 OCC / 可选 Schema** | 复用不可变编号 Manifest 支持 `retention_ms` 与 `pinned_snapshots`（纳入 GC 可达集）；支持 `as_of(Epoch / Timestamp / Tag)` 历史只读查询与 O(1) 零重建 `restore_namespace`；新增可选乐观条件写（`IfDocUpdatedAtEq` / `IfManifestEpochEq`）与默认 Schemaless、可选零重写演进的 `NamespaceSchema`。 |
+| **Slice 10** | **百万～千万级单租户 `ivf-rabitq-v1` + 分区级 `Range` 冷查 + 流式外排构建** | 基于确定性快速 Walsh-Hadamard 旋转的 **IVF-RaBitQ（1-bit 32× / 4-bit 8× FastScan `PSHUFB` SIMD）**：零子空间码本训练、零分布漂移、带理论距离误差界；大段冷查仅 `Range` 拉取粗质心 + `nprobe` 命中分区 + Top 候选 `docs_vec.bin` 随机行（`4.5 GiB` 百万向量段冷唤醒下载 **`< 6 MiB` / `0.13%`**）；`VectorBackend::build_streaming` 实现 2C2G `< 256 MiB` 峰值内存流式外排构建。 |
+
+### 11.3 Phase 3–4（生态封装与开源发布）
+
+- **Phase 3（v0.3）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与成本/Egress 对比看板、OpenAI 兼容 Agent 记忆抽取插件。
+- **Phase 4（v1.0-rc）**：单租户百万级 + 十万休眠多租户完整 Benchmark 对比报告、PyPI / crates.io 自动化发布流水线。
+
