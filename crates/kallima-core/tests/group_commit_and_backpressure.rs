@@ -47,6 +47,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
             },
             default_fulltext_engine: "tantivy-split-v1".into(),
             default_vector_engine: "flat-sq8-v1".into(),
+            ..EngineConfig::default()
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store).unwrap()

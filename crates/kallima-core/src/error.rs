@@ -26,6 +26,9 @@ pub enum KallimaError {
     #[error("optimistic concurrency retry budget exhausted: {0}")]
     ConflictExhausted(String),
 
+    #[error("engine has been shut down")]
+    EngineClosed,
+
     #[error("unsupported engine id: {0}")]
     UnsupportedEngine(String),
 

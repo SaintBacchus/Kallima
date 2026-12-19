@@ -1,24 +1,30 @@
 pub mod del_bitmap;
+pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
 pub mod manifest;
 pub mod wal;
 
 use std::fs;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, PutResult};
 
-use crate::config::StorageConfig;
+use crate::config::{IoConfig, StorageConfig};
 use crate::error::{KallimaError, Result};
+pub use io_scheduler::{
+    coalesce_ranges, current_io_priority, is_transient_storage_error, with_io_priority, IoPermit,
+    IoPriority, IoScheduler, RangeFetch,
+};
 
 /// Validates a namespace identifier against path traversal and illegal characters.
 /// Allowed: `[a-zA-Z0-9._-]`, length 1..=128, no leading `.` or `..`.
@@ -155,6 +161,15 @@ pub struct StorageMetrics {
     pub lists: u64,
     pub deletes: u64,
     pub conditional_conflicts: u64,
+    /// Transient-failure retries performed by the IO scheduler (never counts OCC outcomes).
+    #[serde(default)]
+    pub retries: u64,
+    /// Logical operations executed under `IoPriority::Background` (compaction uploads, GC, sweeps).
+    #[serde(default)]
+    pub bg_io_ops: u64,
+    /// Peak number of concurrent `get_range` requests observed (LSM Range fan-out depth).
+    #[serde(default)]
+    pub peak_parallel_ranges: u64,
 }
 
 /// Summary of all remote objects under `ns/{ns}/` discovered in a single `LIST` call.
@@ -179,12 +194,17 @@ pub struct RemoteObjectMeta {
 /// - Relies purely on universal `PutMode::Create` (`If-None-Match: *` on S3/R2/MinIO/LocalFS,
 ///   and `x-oss-forbid-overwrite: true` / `x-cos-forbid-overwrite: true` on Aliyun OSS / Tencent COS)
 /// - Tracks operation counts, HTTP Range gets, bytes downloaded & optional simulated latency
+/// - Schedules every operation through [`IoScheduler`] (foreground/background priority pools,
+///   transient-error retry, coalesced parallel Range fan-out)
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
     prefix: Option<String>,
     simulated_get_delay: Option<Duration>,
+    io: IoScheduler,
     gets: AtomicU64,
     range_gets: AtomicU64,
+    range_inflight: AtomicU64,
+    peak_parallel_ranges: AtomicU64,
     bytes_downloaded: AtomicU64,
     puts: AtomicU64,
     lists: AtomicU64,
@@ -192,8 +212,24 @@ pub struct StorageClient {
     conflicts: AtomicU64,
 }
 
+struct RangeInflightGuard<'a> {
+    inflight: &'a AtomicU64,
+}
+
+impl Drop for RangeInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl StorageClient {
     pub fn from_config(cfg: &StorageConfig) -> Result<Self> {
+        Self::from_config_with_io(cfg, IoConfig::default())
+    }
+
+    /// Builds a `StorageClient` whose IO scheduler honors `io_cfg` (priority pool sizes, retry
+    /// policy, Range coalescing / fan-out depth).
+    pub fn from_config_with_io(cfg: &StorageConfig, io_cfg: IoConfig) -> Result<Self> {
         let (store, prefix): (Arc<dyn ObjectStore>, Option<String>) = match cfg {
             StorageConfig::Local { local_root } => {
                 fs::create_dir_all(local_root)?;
@@ -272,7 +308,7 @@ impl StorageClient {
                             access_key_id.as_deref(),
                             secret_access_key.as_deref(),
                         )?;
-                        return Ok(Self::new(oss, prefix.clone()));
+                        return Ok(Self::new_with_io(oss, prefix.clone(), io_cfg));
                     }
                     if ep.contains("myqcloud.com") {
                         let cos = build_opendal_cos(
@@ -281,7 +317,7 @@ impl StorageClient {
                             access_key_id.as_deref(),
                             secret_access_key.as_deref(),
                         )?;
-                        return Ok(Self::new(cos, prefix.clone()));
+                        return Ok(Self::new_with_io(cos, prefix.clone(), io_cfg));
                     }
                 }
 
@@ -313,10 +349,18 @@ impl StorageClient {
             StorageConfig::Memory => (Arc::new(InMemory::new()), None),
         };
 
-        Ok(Self::new(store, prefix))
+        Ok(Self::new_with_io(store, prefix, io_cfg))
     }
 
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Option<String>) -> Self {
+        Self::new_with_io(store, prefix, IoConfig::default())
+    }
+
+    pub fn new_with_io(
+        store: Arc<dyn ObjectStore>,
+        prefix: Option<String>,
+        io_cfg: IoConfig,
+    ) -> Self {
         let clean_prefix = prefix
             .map(|p| p.trim_matches('/').to_string())
             .filter(|p| !p.is_empty());
@@ -324,8 +368,11 @@ impl StorageClient {
             store,
             prefix: clean_prefix,
             simulated_get_delay: None,
+            io: IoScheduler::new(io_cfg),
             gets: AtomicU64::new(0),
             range_gets: AtomicU64::new(0),
+            range_inflight: AtomicU64::new(0),
+            peak_parallel_ranges: AtomicU64::new(0),
             bytes_downloaded: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             lists: AtomicU64::new(0),
@@ -339,6 +386,33 @@ impl StorageClient {
         self
     }
 
+    /// Deterministic fault injection: the next `n` scheduled operations each fail once with a
+    /// transient `503` before their real work runs (exercising the retry loop without touching
+    /// `AlreadyExists` / `PreconditionFailed` / `NotFound` classification).
+    pub fn with_transient_failures(self, n: u64) -> Self {
+        self.io.inject_transient_failures(n);
+        self
+    }
+
+    /// Runtime variant of [`StorageClient::with_transient_failures`] for an already shared client.
+    pub fn add_transient_failures(&self, n: u64) {
+        self.io.inject_transient_failures(n);
+    }
+
+    pub fn io_config(&self) -> &IoConfig {
+        self.io.config()
+    }
+
+    pub fn io_scheduler(&self) -> &IoScheduler {
+        &self.io
+    }
+
+    /// Acquires one permit of `priority`'s pool (held until dropped) so tests can saturate the
+    /// background pool and prove foreground reads are never blocked by it.
+    pub async fn acquire_io_permit(&self, priority: IoPriority) -> Result<IoPermit> {
+        self.io.acquire(priority).await
+    }
+
     pub fn metrics(&self) -> StorageMetrics {
         StorageMetrics {
             gets: self.gets.load(Ordering::Relaxed),
@@ -348,6 +422,9 @@ impl StorageClient {
             lists: self.lists.load(Ordering::Relaxed),
             deletes: self.deletes.load(Ordering::Relaxed),
             conditional_conflicts: self.conflicts.load(Ordering::Relaxed),
+            retries: self.io.retries(),
+            bg_io_ops: self.io.bg_io_ops(),
+            peak_parallel_ranges: self.peak_parallel_ranges.load(Ordering::Relaxed),
         }
     }
 
@@ -445,22 +522,27 @@ impl StorageClient {
 
     pub async fn get_bytes(&self, path: &ObjPath) -> Result<Option<Bytes>> {
         self.gets.fetch_add(1, Ordering::Relaxed);
-        if let Some(delay) = self.simulated_get_delay {
-            tokio::time::sleep(delay).await;
-        }
-        match self.store.get(path).await {
-            Ok(res) => {
-                let bytes = res
-                    .bytes()
-                    .await
-                    .map_err(|e| KallimaError::Storage(e.to_string()))?;
-                self.bytes_downloaded
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                Ok(Some(bytes))
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        let delay = self.simulated_get_delay;
+        self.io
+            .execute(current_io_priority(), || async {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                match self.store.get(path).await {
+                    Ok(res) => {
+                        let bytes = res
+                            .bytes()
+                            .await
+                            .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                        self.bytes_downloaded
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        Ok(Some(bytes))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
     }
 
     /// Bounded HTTP `Range: bytes=start-(end-1)` read universally supported across LocalFS, InMemory,
@@ -470,106 +552,188 @@ impl StorageClient {
         path: &ObjPath,
         range: std::ops::Range<u64>,
     ) -> Result<Option<Bytes>> {
+        self.get_range_with_priority(path, range, current_io_priority())
+            .await
+    }
+
+    pub async fn get_range_with_priority(
+        &self,
+        path: &ObjPath,
+        range: std::ops::Range<u64>,
+        priority: IoPriority,
+    ) -> Result<Option<Bytes>> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.range_gets.fetch_add(1, Ordering::Relaxed);
-        if let Some(delay) = self.simulated_get_delay {
-            tokio::time::sleep(delay).await;
+        let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
+        let _inflight = RangeInflightGuard {
+            inflight: &self.range_inflight,
+        };
+        let delay = self.simulated_get_delay;
+        self.io
+            .execute(priority, || async {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                match self.store.get_range(path, range.clone()).await {
+                    Ok(bytes) => {
+                        self.bytes_downloaded
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        Ok(Some(bytes))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
+    }
+
+    /// Coalesces `ranges` whose gap is `<= io.range_coalesce_gap_bytes` into minimal contiguous
+    /// spans, then fetches the spans concurrently (at most `io.max_parallel_ranges` in flight).
+    /// Results are ordered by span start; `data == None` marks a span on a missing object.
+    pub async fn get_ranges_coalesced(
+        &self,
+        path: &ObjPath,
+        ranges: &[Range<u64>],
+        priority: IoPriority,
+    ) -> Result<Vec<RangeFetch>> {
+        let spans = coalesce_ranges(ranges, self.io.config().range_coalesce_gap_bytes);
+        if spans.is_empty() {
+            return Ok(Vec::new());
         }
-        match self.store.get_range(path, range).await {
-            Ok(bytes) => {
-                self.bytes_downloaded
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                Ok(Some(bytes))
+        let parallel = self.io.config().max_parallel_ranges.max(1);
+        let mut out: Vec<RangeFetch> = futures::stream::iter(spans.into_iter().map(|span| {
+            let path_ref: &ObjPath = path;
+            async move {
+                self.get_range_with_priority(path_ref, span.clone(), priority)
+                    .await
+                    .map(|data| RangeFetch { span, data })
             }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        }))
+        .buffer_unordered(parallel)
+        .try_collect()
+        .await?;
+        out.sort_by_key(|f| f.span.start);
+        Ok(out)
     }
 
     pub async fn head_size(&self, path: &ObjPath) -> Result<Option<u64>> {
-        match self.store.head(path).await {
-            Ok(meta) => Ok(Some(meta.size)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        self.io
+            .execute(current_io_priority(), || async {
+                match self.store.head(path).await {
+                    Ok(meta) => Ok(Some(meta.size)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
     }
 
     pub async fn exists(&self, path: &ObjPath) -> Result<bool> {
-        match self.store.head(path).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        self.io
+            .execute(current_io_priority(), || async {
+                match self.store.head(path).await {
+                    Ok(_) => Ok(true),
+                    Err(object_store::Error::NotFound { .. }) => Ok(false),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
     }
 
     pub async fn put_overwrite(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
         self.puts.fetch_add(1, Ordering::Relaxed);
-        self.store
-            .put(path, PutPayload::from_bytes(data))
+        self.io
+            .execute(current_io_priority(), || async {
+                self.store
+                    .put(path, PutPayload::from_bytes(data.clone()))
+                    .await
+                    .map_err(|e| KallimaError::Storage(e.to_string()))
+            })
             .await
-            .map_err(|e| KallimaError::Storage(e.to_string()))
     }
 
-    /// Atomic `If-None-Match: *` create. Maps conflicts to `KallimaError::AlreadyExists`.
+    /// Atomic `If-None-Match: *` create. Maps conflicts to `KallimaError::AlreadyExists`, which the
+    /// IO scheduler classifies as permanent (never retried or swallowed).
     pub async fn put_create(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
         self.puts.fetch_add(1, Ordering::Relaxed);
-        let opts = PutOptions::from(PutMode::Create);
-        match self.store.put_opts(path, PutPayload::from_bytes(data), opts).await {
-            Ok(res) => Ok(res),
-            Err(object_store::Error::AlreadyExists { path, .. }) => {
-                self.conflicts.fetch_add(1, Ordering::Relaxed);
-                Err(KallimaError::AlreadyExists(path))
-            }
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        self.io
+            .execute(current_io_priority(), || async {
+                let opts = PutOptions::from(PutMode::Create);
+                match self
+                    .store
+                    .put_opts(path, PutPayload::from_bytes(data.clone()), opts)
+                    .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(object_store::Error::AlreadyExists { path, .. }) => {
+                        self.conflicts.fetch_add(1, Ordering::Relaxed);
+                        Err(KallimaError::AlreadyExists(path))
+                    }
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
     }
 
     pub async fn list_prefix(&self, prefix: &ObjPath) -> Result<Vec<ObjPath>> {
         self.lists.fetch_add(1, Ordering::Relaxed);
-        let metas = self
-            .store
-            .list(Some(prefix))
-            .try_collect::<Vec<_>>()
+        self.io
+            .execute(current_io_priority(), || async {
+                let metas = self
+                    .store
+                    .list(Some(prefix))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                Ok(metas.into_iter().map(|m| m.location).collect())
+            })
             .await
-            .map_err(|e| KallimaError::Storage(e.to_string()))?;
-        Ok(metas.into_iter().map(|m| m.location).collect())
     }
 
     /// Lists all objects under `ns/{ns}/` with their root-relative key, byte size, and `last_modified_ms`.
     pub async fn list_ns_object_metas(&self, ns: &str) -> Result<Vec<RemoteObjectMeta>> {
         let prefix = self.ns_prefix(ns);
         self.lists.fetch_add(1, Ordering::Relaxed);
-        let metas = self
-            .store
-            .list(Some(&prefix))
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| KallimaError::Storage(e.to_string()))?;
+        self.io
+            .execute(current_io_priority(), || async {
+                let metas = self
+                    .store
+                    .list(Some(&prefix))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|e| KallimaError::Storage(e.to_string()))?;
 
-        let root_strip = self.prefix.as_ref().map(|p| format!("{p}/"));
-        let mut out = Vec::with_capacity(metas.len());
-        for m in metas {
-            let full = m.location.as_ref();
-            let rel_key = match &root_strip {
-                Some(sp) => full.strip_prefix(sp).unwrap_or(full).to_string(),
-                None => full.to_string(),
-            };
-            out.push(RemoteObjectMeta {
-                rel_key,
-                location: m.location,
-                size_bytes: m.size,
-                last_modified_ms: m.last_modified.timestamp_millis(),
-            });
-        }
-        Ok(out)
+                let root_strip = self.prefix.as_ref().map(|p| format!("{p}/"));
+                let mut out = Vec::with_capacity(metas.len());
+                for m in metas {
+                    let full = m.location.as_ref();
+                    let rel_key = match &root_strip {
+                        Some(sp) => full.strip_prefix(sp).unwrap_or(full).to_string(),
+                        None => full.to_string(),
+                    };
+                    out.push(RemoteObjectMeta {
+                        rel_key,
+                        location: m.location,
+                        size_bytes: m.size,
+                        last_modified_ms: m.last_modified.timestamp_millis(),
+                    });
+                }
+                Ok(out)
+            })
+            .await
     }
 
     pub async fn delete_key(&self, path: &ObjPath) -> Result<()> {
         self.deletes.fetch_add(1, Ordering::Relaxed);
-        match self.store.delete(path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(KallimaError::Storage(e.to_string())),
-        }
+        self.io
+            .execute(current_io_priority(), || async {
+                match self.store.delete(path).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await
     }
 
     /// Lists all active namespaces visible under `ns/` (having manifests or WALs and no tombstone).

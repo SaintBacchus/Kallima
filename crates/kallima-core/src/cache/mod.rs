@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -25,7 +26,7 @@ use crate::storage::kseg::{
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
 use crate::storage::wal::read_wal_batch;
-use crate::storage::StorageClient;
+use crate::storage::{current_io_priority, StorageClient};
 use crate::types::Document;
 
 /// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
@@ -205,6 +206,26 @@ pub struct NamespaceState {
     pub segments: Vec<ActiveSegment>,
     pub delta: DeltaOverlay,
     pub last_sync_ms: i64,
+}
+
+/// Zero-IO plan for one `SegmentRef` during multi-segment hydration: reuse an already-open reader
+/// or fetch the missing components; reuse the deletion bitmap only when its generation matches.
+enum SegmentSource {
+    Reused(Arc<OpenedSegment>),
+    Fetch(SegmentNeeds),
+}
+
+struct SegmentPlan<'a> {
+    seg_ref: &'a SegmentRef,
+    source: SegmentSource,
+    reuse_del: Option<Arc<DeletionBitmap>>,
+}
+
+struct HydratedSegment {
+    reader: Arc<OpenedSegment>,
+    seg_warm: bool,
+    del_bitmap: Arc<DeletionBitmap>,
+    del_warm: bool,
 }
 
 /// Active Hot Namespace handle cached in RAM.
@@ -615,6 +636,17 @@ impl NamespaceCacheManager {
             .cloned()
     }
 
+    /// Snapshot of the currently Hot handles (bounded by `max_hot_namespaces`) — the only namespaces
+    /// the maintenance scheduler may inspect, so it never performs a dormant scan.
+    pub fn hot_handles(&self) -> Vec<(String, Arc<HotNamespace>)> {
+        self.hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     /// Synchronizes an already-Hot namespace against remote object storage (retaining loaded needs).
     pub async fn refresh_if_needed(&self, handle: &HotNamespace, strong: bool) -> Result<()> {
         self.refresh_if_needed_with(handle, strong, SegmentNeeds::DOCS_ONLY)
@@ -815,6 +847,10 @@ impl NamespaceCacheManager {
 
     /// Opens an ordered list of `SegmentRef`s, reusing any already-open `Arc<OpenedSegment>` from `reuse_pool`
     /// that already satisfies `needs` so untouched base tiers incur **zero reader reopen or mmap churn**!
+    ///
+    /// Segments needing remote components are hydrated concurrently (at most `io.max_parallel_ranges`
+    /// in flight via `buffer_unordered`) so a cold multi-segment LSM namespace pays one Range
+    /// round-trip of latency instead of one per segment.
     pub async fn open_manifest_segments_with(
         &self,
         ns: &str,
@@ -822,51 +858,88 @@ impl NamespaceCacheManager {
         reuse_pool: &[ActiveSegment],
         needs: SegmentNeeds,
     ) -> Result<(Vec<ActiveSegment>, bool)> {
-        let mut out = Vec::with_capacity(seg_refs.len());
-        let mut all_warm = true;
-
-        for seg_ref in seg_refs {
-            let (reader_arc, seg_warm) = if let Some(prev) = reuse_pool
-                .iter()
-                .find(|a| a.reader.seg_id == seg_ref.seg_id && a.reader.satisfies(needs))
-            {
-                (prev.reader.clone(), true)
-            } else {
-                let effective_needs = reuse_pool
+        let plans: Vec<SegmentPlan<'_>> = seg_refs
+            .iter()
+            .map(|seg_ref| {
+                let prev = reuse_pool
                     .iter()
-                    .find(|a| a.reader.seg_id == seg_ref.seg_id)
-                    .map_or(needs, |a| a.reader.loaded_needs().union(needs));
-                let (opened, w) = self
-                    .load_or_open_segment_with(ns, seg_ref, effective_needs)
-                    .await?;
-                (Arc::new(opened), w)
-            };
+                    .find(|a| a.reader.seg_id == seg_ref.seg_id);
+                let source = match prev {
+                    Some(a) if a.reader.satisfies(needs) => SegmentSource::Reused(a.reader.clone()),
+                    Some(a) => SegmentSource::Fetch(a.reader.loaded_needs().union(needs)),
+                    None => SegmentSource::Fetch(needs),
+                };
+                let reuse_del = prev
+                    .filter(|a| a.del_gen == seg_ref.del_gen)
+                    .map(|a| a.del_bitmap.clone());
+                SegmentPlan {
+                    seg_ref,
+                    source,
+                    reuse_del,
+                }
+            })
+            .collect();
 
-            let (del_arc, del_warm) = if seg_ref.del_gen == 0 {
-                (Arc::new(DeletionBitmap::new()), true)
-            } else if let Some(prev) = reuse_pool
-                .iter()
-                .find(|a| a.reader.seg_id == seg_ref.seg_id && a.del_gen == seg_ref.del_gen)
-            {
-                (prev.del_bitmap.clone(), true)
-            } else {
-                let (bm, w) = self
-                    .load_or_fetch_del_bitmap(ns, &seg_ref.seg_id, seg_ref.del_gen)
-                    .await?;
-                (Arc::new(bm), w)
-            };
+        let parallel = self.storage.io_config().max_parallel_ranges.max(1);
+        let mut futs = Vec::with_capacity(plans.len());
+        for (idx, plan) in plans.iter().enumerate() {
+            futs.push(async move {
+                let res = self.hydrate_segment_plan(ns, plan).await;
+                (idx, res)
+            });
+        }
+        let mut hydrated: Vec<(usize, Result<HydratedSegment>)> = futures::stream::iter(futs)
+            .buffer_unordered(parallel)
+            .collect()
+            .await;
+        hydrated.sort_by_key(|(idx, _)| *idx);
 
-            if !seg_warm || !del_warm {
+        let mut out = Vec::with_capacity(plans.len());
+        let mut all_warm = true;
+        for (plan, (_, res)) in plans.iter().zip(hydrated.into_iter()) {
+            let seg = res?;
+            if !seg.seg_warm || !seg.del_warm {
                 all_warm = false;
             }
             out.push(ActiveSegment {
-                reader: reader_arc,
-                del_gen: seg_ref.del_gen,
-                del_bitmap: del_arc,
+                reader: seg.reader,
+                del_gen: plan.seg_ref.del_gen,
+                del_bitmap: seg.del_bitmap,
             });
         }
         self.record_disk_usage(ns);
         Ok((out, all_warm))
+    }
+
+    async fn hydrate_segment_plan(
+        &self,
+        ns: &str,
+        plan: &SegmentPlan<'_>,
+    ) -> Result<HydratedSegment> {
+        let (reader, seg_warm) = match &plan.source {
+            SegmentSource::Reused(reader) => (reader.clone(), true),
+            SegmentSource::Fetch(fetch_needs) => {
+                let (opened, warm) = self
+                    .load_or_open_segment_with(ns, plan.seg_ref, *fetch_needs)
+                    .await?;
+                (Arc::new(opened), warm)
+            }
+        };
+        let (del_bitmap, del_warm) = match &plan.reuse_del {
+            Some(d) => (d.clone(), true),
+            None => {
+                let (bm, warm) = self
+                    .load_or_fetch_del_bitmap(ns, &plan.seg_ref.seg_id, plan.seg_ref.del_gen)
+                    .await?;
+                (Arc::new(bm), warm)
+            }
+        };
+        Ok(HydratedSegment {
+            reader,
+            seg_warm,
+            del_bitmap,
+            del_warm,
+        })
     }
 
     /// Loads or downloads an immutable `.del` deletion bitmap (`{seg_id}.{del_gen:06}.del`).
@@ -1053,8 +1126,10 @@ impl NamespaceCacheManager {
         Ok(false)
     }
 
-    /// Coalesces adjacent `.kseg v2` entries (gap <= 8 KiB) into minimal bounded HTTP `Range` GETs
-    /// and atomically extracts each CRC32-verified entry into `seg_dir`.
+    /// Fetches `.kseg v2` entries via `StorageClient::get_ranges_coalesced`: adjacent entries (gap
+    /// `<= io.range_coalesce_gap_bytes`) share one bounded HTTP `Range` GET and the resulting spans
+    /// are downloaded concurrently (at most `io.max_parallel_ranges` in flight). Each entry is then
+    /// CRC32-verified and atomically extracted into `seg_dir`.
     async fn fetch_kseg_v2_entries_coalesced(
         &self,
         key: &object_store::path::Path,
@@ -1064,43 +1139,36 @@ impl NamespaceCacheManager {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut sorted: Vec<&KsegEntrySpec> = entries.iter().collect();
-        sorted.sort_by_key(|e| e.offset);
-
-        const COALESCE_MAX_GAP: u64 = 8 * 1024;
-        let mut groups: Vec<(u64, u64, Vec<&KsegEntrySpec>)> = Vec::new();
-        for e in sorted {
-            if let Some(last) = groups.last_mut() {
-                if e.offset <= last.1.saturating_add(COALESCE_MAX_GAP) {
-                    last.1 = last.1.max(e.end());
-                    last.2.push(e);
-                    continue;
-                }
-            }
-            groups.push((e.offset, e.end(), vec![e]));
-        }
-
-        for (span_start, span_end, group) in groups {
-            let buf = self
-                .storage
-                .get_range(key, span_start..span_end)
-                .await?
+        let ranges: Vec<std::ops::Range<u64>> = entries.iter().map(|e| e.offset..e.end()).collect();
+        let spans = self
+            .storage
+            .get_ranges_coalesced(key, &ranges, current_io_priority())
+            .await?;
+        for entry in entries {
+            let span = spans
+                .iter()
+                .find(|f| entry.offset >= f.span.start && entry.end() <= f.span.end)
                 .ok_or_else(|| {
                     KallimaError::CorruptArtifact(format!(
-                        "missing kseg v2 byte range {span_start}..{span_end} in {key}"
+                        "missing coalesced range for kseg v2 entry '{}' in {key}",
+                        entry.name
                     ))
                 })?;
-            for entry in group {
-                let s = (entry.offset - span_start) as usize;
-                let e = (entry.end() - span_start) as usize;
-                if e > buf.len() {
-                    return Err(KallimaError::CorruptArtifact(format!(
-                        "truncated range response for kseg v2 entry '{}'",
-                        entry.name
-                    )));
-                }
-                extract_kseg_v2_entry_atomic(entry, &buf[s..e], seg_dir)?;
+            let buf = span.data.as_ref().ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing kseg v2 byte range {}..{} in {key}",
+                    span.span.start, span.span.end
+                ))
+            })?;
+            let s = (entry.offset - span.span.start) as usize;
+            let e = (entry.end() - span.span.start) as usize;
+            if e > buf.len() {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "truncated range response for kseg v2 entry '{}'",
+                    entry.name
+                )));
             }
+            extract_kseg_v2_entry_atomic(entry, &buf[s..e], seg_dir)?;
         }
         Ok(())
     }

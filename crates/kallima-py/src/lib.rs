@@ -1480,6 +1480,18 @@ impl NativeEngine {
         self.engine.unload_all_hot_namespaces()
     }
 
+    /// Graceful shutdown: stops background tasks and drains queued group-commit writes.
+    /// Idempotent; later writes raise `KallimaError` (`EngineClosed`).
+    fn shutdown(&self, py: Python<'_>) {
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.shutdown()));
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.engine.is_shutdown()
+    }
+
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = self.engine.metrics();
         let root = PyDict::new(py);
@@ -1503,6 +1515,8 @@ impl NativeEngine {
         storage.set_item("lists", m.storage.lists)?;
         storage.set_item("deletes", m.storage.deletes)?;
         storage.set_item("conditional_conflicts", m.storage.conditional_conflicts)?;
+        storage.set_item("retries", m.storage.retries)?;
+        storage.set_item("bg_io_ops", m.storage.bg_io_ops)?;
 
         root.set_item("simd_isa", kallima_core::simd::active_simd_isa())?;
         root.set_item("cache", cache)?;
@@ -1516,6 +1530,10 @@ impl NativeEngine {
             m.group_commit_coalesced_requests,
         )?;
         root.set_item("backpressure_stalls", m.backpressure_stalls)?;
+        root.set_item("auto_compactions_triggered", m.auto_compactions_triggered)?;
+        root.set_item("auto_orphan_sweeps", m.auto_orphan_sweeps)?;
+        root.set_item("io_retries", m.io_retries)?;
+        root.set_item("pending_group_commit_writes", m.pending_group_commit_writes)?;
         Ok(root)
     }
 }

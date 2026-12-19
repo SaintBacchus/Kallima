@@ -21,8 +21,15 @@ use crate::storage::manifest::{
     MANIFEST_SCHEMA_VERSION,
 };
 use crate::storage::wal::{read_wal_batch, Setsum, WalOp};
-use crate::storage::StorageClient;
+pub mod scheduler;
+
+use crate::storage::{with_io_priority, IoPriority, StorageClient};
 use crate::types::{Document, VectorRecord};
+
+pub use scheduler::{
+    CompactionOutcome, DirtySnapshot, MaintenanceScheduler, SchedulerStats, TickReport,
+    LIST_CALLS_PER_ORPHAN_SWEEP, MAX_TRACKED_DIRTY_NAMESPACES, MAX_TRACKED_TOUCHED_NAMESPACES,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -121,13 +128,23 @@ impl Compactor {
     }
 
     /// Runs a single bounded tiered-LSM compaction cycle for `ns`.
+    /// Every storage operation issued by the compactor (segment reads, `.kseg`/`.del` uploads,
+    /// GC deletes) runs under `IoPriority::Background` so it can never starve foreground queries.
     pub async fn compact_namespace(&self, ns: &str) -> Result<CompactionReport> {
-        self.compact_namespace_opts(ns, false).await
+        with_io_priority(
+            IoPriority::Background,
+            self.compact_namespace_opts(ns, false),
+        )
+        .await
     }
 
     /// Forces a major compaction collapsing all LSM segments and deletion bitmaps into a single `.kseg`.
     pub async fn compact_namespace_full(&self, ns: &str) -> Result<CompactionReport> {
-        self.compact_namespace_opts(ns, true).await
+        with_io_priority(
+            IoPriority::Background,
+            self.compact_namespace_opts(ns, true),
+        )
+        .await
     }
 
     async fn compact_namespace_opts(&self, ns: &str, force_full: bool) -> Result<CompactionReport> {
@@ -822,6 +839,18 @@ impl Compactor {
     ///    `latest_manifest.pending_gc`, all their `segments` (`.kseg` + `.del`), all their `pending_gc`
     ///    entries, and all WALs with `seq > min_compacted_wal_seq`.
     pub async fn sweep_namespace_orphans(
+        &self,
+        ns: &str,
+        min_age_ms: i64,
+    ) -> Result<OrphanSweepReport> {
+        with_io_priority(
+            IoPriority::Background,
+            self.sweep_namespace_orphans_inner(ns, min_age_ms),
+        )
+        .await
+    }
+
+    async fn sweep_namespace_orphans_inner(
         &self,
         ns: &str,
         min_age_ms: i64,

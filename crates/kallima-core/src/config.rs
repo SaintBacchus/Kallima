@@ -13,6 +13,10 @@ pub struct EngineConfig {
     pub compaction: CompactionConfig,
     #[serde(default)]
     pub write: WriteConfig,
+    #[serde(default)]
+    pub io: IoConfig,
+    #[serde(default)]
+    pub scheduler: SchedulerConfig,
     #[serde(default = "default_fulltext_engine")]
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
@@ -34,6 +38,8 @@ impl Default for EngineConfig {
             cache: CacheConfig::default(),
             compaction: CompactionConfig::default(),
             write: WriteConfig::default(),
+            io: IoConfig::default(),
+            scheduler: SchedulerConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
         }
@@ -41,6 +47,19 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Production preset: identical to `EngineConfig::default()` but with the autonomous
+    /// maintenance scheduler (auto-compaction + budgeted orphan sweeps) opted in.
+    pub fn production_defaults() -> Self {
+        Self {
+            scheduler: SchedulerConfig {
+                auto_compact: true,
+                auto_orphan_sweep: true,
+                ..SchedulerConfig::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub fn from_toml_str(s: &str) -> crate::error::Result<Self> {
         toml::from_str(s).map_err(|e| crate::error::KallimaError::InvalidArgument(e.to_string()))
     }
@@ -268,6 +287,122 @@ impl Default for WriteConfig {
     }
 }
 
+/// Layer 1 async IO scheduler knobs (priority isolation, transient-error retry, Range fan-out).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IoConfig {
+    /// Max concurrent foreground read/metadata calls (default: 16).
+    #[serde(default = "default_fg_io_concurrency")]
+    pub max_foreground_concurrency: usize,
+    /// Max concurrent background compaction/GC IO calls (default: 2 on 2C2G).
+    #[serde(default = "default_bg_io_concurrency")]
+    pub max_background_concurrency: usize,
+    /// Max concurrent `get_range` requests fanned out across LSM segments (default: 4).
+    #[serde(default = "default_max_parallel_ranges")]
+    pub max_parallel_ranges: usize,
+    /// Gap threshold in bytes for coalescing adjacent `.kseg v2` Range entries (default: 8 KiB).
+    #[serde(default = "default_range_coalesce_gap_bytes")]
+    pub range_coalesce_gap_bytes: u64,
+    /// Max retries for transient 429/500/503/network errors (default: 3; 0 disables).
+    #[serde(default = "default_io_max_retries")]
+    pub max_retries: usize,
+    /// Initial retry backoff in milliseconds (exponential with jitter, default: 25 ms).
+    #[serde(default = "default_io_retry_base_ms")]
+    pub retry_base_ms: u64,
+}
+
+fn default_fg_io_concurrency() -> usize {
+    16
+}
+
+fn default_bg_io_concurrency() -> usize {
+    2
+}
+
+fn default_max_parallel_ranges() -> usize {
+    4
+}
+
+fn default_range_coalesce_gap_bytes() -> u64 {
+    8 * 1024
+}
+
+fn default_io_max_retries() -> usize {
+    3
+}
+
+fn default_io_retry_base_ms() -> u64 {
+    25
+}
+
+impl Default for IoConfig {
+    fn default() -> Self {
+        Self {
+            max_foreground_concurrency: default_fg_io_concurrency(),
+            max_background_concurrency: default_bg_io_concurrency(),
+            max_parallel_ranges: default_max_parallel_ranges(),
+            range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
+            max_retries: default_io_max_retries(),
+            retry_base_ms: default_io_retry_base_ms(),
+        }
+    }
+}
+
+/// Layer 4 autonomous maintenance scheduler knobs.
+///
+/// `auto_compact` / `auto_orphan_sweep` default to `false` so existing deterministic tests
+/// (which assert exact WAL counts / manifest epochs before calling `compact()`) stay surprise-free;
+/// opt in via `EngineConfig::production_defaults()` or explicit fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerConfig {
+    /// Enable event-driven background auto-compaction for dirty active namespaces (default: false).
+    #[serde(default)]
+    pub auto_compact: bool,
+    /// Minimum interval between scheduler ticks in ms (default: 500 ms).
+    #[serde(default = "default_scheduler_tick_ms")]
+    pub tick_interval_ms: u64,
+    /// Enable budgeted background orphan sweep over locally touched namespaces (default: false).
+    #[serde(default)]
+    pub auto_orphan_sweep: bool,
+    /// Minimum interval between orphan sweeps of the same namespace in secs (default: 3600).
+    #[serde(default = "default_orphan_sweep_interval_secs")]
+    pub orphan_sweep_interval_secs: u64,
+    /// Hard cap on `LIST` calls per minute spent by background orphan sweeper (default: 30).
+    #[serde(default = "default_max_orphan_list_per_min")]
+    pub max_orphan_list_per_min: u32,
+    /// Tombstone ratio triggering proactive major compaction (default: 0.25).
+    #[serde(default = "default_tombstone_trigger_ratio")]
+    pub tombstone_trigger_ratio: f64,
+}
+
+fn default_scheduler_tick_ms() -> u64 {
+    500
+}
+
+fn default_orphan_sweep_interval_secs() -> u64 {
+    3600
+}
+
+fn default_max_orphan_list_per_min() -> u32 {
+    30
+}
+
+fn default_tombstone_trigger_ratio() -> f64 {
+    0.25
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: false,
+            tick_interval_ms: default_scheduler_tick_ms(),
+            auto_orphan_sweep: false,
+            orphan_sweep_interval_secs: default_orphan_sweep_interval_secs(),
+            max_orphan_list_per_min: default_max_orphan_list_per_min(),
+            tombstone_trigger_ratio: default_tombstone_trigger_ratio(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +419,29 @@ mod tests {
         assert_eq!(cfg.write.group_commit_ms, 0);
         assert_eq!(cfg.write.max_delta_bytes_per_ns, 16 * 1024 * 1024);
         assert_eq!(cfg.write.max_total_delta_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.io.max_parallel_ranges, 4);
+        assert_eq!(cfg.io.max_background_concurrency, 2);
+        assert_eq!(cfg.io.max_retries, 3);
+        assert_eq!(cfg.scheduler.tick_interval_ms, 500);
+        assert_eq!(cfg.scheduler.max_orphan_list_per_min, 30);
+        assert!(!cfg.scheduler.auto_compact && !cfg.scheduler.auto_orphan_sweep);
+    }
+
+    #[test]
+    fn test_io_and_scheduler_defaults_are_backward_compatible_and_production_opts_in() {
+        let legacy = r#"
+            [storage]
+            backend = "memory"
+        "#;
+        let cfg = EngineConfig::from_toml_str(legacy).unwrap();
+        assert_eq!(cfg.io.max_foreground_concurrency, 16);
+        assert_eq!(cfg.io.range_coalesce_gap_bytes, 8 * 1024);
+        assert_eq!(cfg.io.retry_base_ms, 25);
+        assert_eq!(cfg.scheduler.tombstone_trigger_ratio, 0.25);
+        assert_eq!(cfg.scheduler.orphan_sweep_interval_secs, 3600);
+
+        let prod = EngineConfig::production_defaults();
+        assert!(prod.scheduler.auto_compact && prod.scheduler.auto_orphan_sweep);
+        assert_eq!(prod.io.max_parallel_ranges, EngineConfig::default().io.max_parallel_ranges);
     }
 }

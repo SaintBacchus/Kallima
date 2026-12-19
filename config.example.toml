@@ -45,3 +45,22 @@ group_commit_max_ops = 256     # Flush group immediately once queued ops reach 2
 group_commit_max_bytes = 1048576 # 1 MiB immediate group flush threshold
 max_delta_bytes_per_ns = 16777216 # 16 MiB per-namespace DeltaOverlay backpressure cap
 max_total_delta_bytes = 67108864  # 64 MiB global DeltaOverlay backpressure cap across all hot namespaces
+
+[io]
+# Layer 1 async IO scheduler: foreground (queries, WAL writes, cold hydration) and background
+# (compaction uploads, GC deletes, orphan sweeps) draw from separate permit pools.
+max_foreground_concurrency = 16   # Max concurrent foreground reads/metadata calls
+max_background_concurrency = 2    # Max concurrent background IO calls (2C2G-safe)
+max_parallel_ranges = 4           # Max concurrent Range GETs fanned out across LSM segments
+range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB
+max_retries = 3                   # Retries for transient 429/5xx/network errors (0 disables; never retries OCC conflicts)
+retry_base_ms = 25                # Exponential backoff base (with jitter)
+
+[scheduler]
+# Layer 4 autonomous maintenance (event-driven dirty set, zero dormant scanning).
+auto_compact = false              # Background auto-compaction of dirty active namespaces
+tick_interval_ms = 500            # Minimum interval between scheduler ticks
+auto_orphan_sweep = false         # Budgeted background orphan sweep over locally touched namespaces
+orphan_sweep_interval_secs = 3600 # Minimum interval between sweeps of the same namespace
+max_orphan_list_per_min = 30      # Hard cap on LIST calls per minute spent by the sweeper
+tombstone_trigger_ratio = 0.25    # Tombstone ratio triggering proactive compaction

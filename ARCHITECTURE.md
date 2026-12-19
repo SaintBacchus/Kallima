@@ -629,6 +629,24 @@ writer_memory_bytes = 15728640 # 单次索引构建内存预算（15 MiB）
 wal_count_threshold = 16       # 累积 16 个 WAL 触发 Compaction
 wal_bytes_threshold = 4194304  # 或累积 4 MiB WAL 触发 Compaction
 gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟清理宽限期
+
+[io]
+# Layer 1 异步 IO 调度器：前台（查询 / WAL 写 / 冷唤醒）与后台（Compaction 上传 / GC 删除 / 孤儿扫描）独立信号量池
+max_foreground_concurrency = 16   # 前台并发读 / 元数据调用上限
+max_background_concurrency = 2    # 后台并发 IO 上限（2C2G 安全档位，后台重 IO 永不饿死前台 P99）
+max_parallel_ranges = 4           # 多段 LSM 冷唤醒并发 Range GET 扇出上限（`buffer_unordered`）
+range_coalesce_gap_bytes = 8192   # `.kseg v2` 相邻 Range 条目间隔 <= 8 KiB 时合并为单次请求
+max_retries = 3                   # 瞬时 429/5xx/网络错误指数退避重试次数（0 关闭；绝不重试 AlreadyExists/PreconditionFailed/NotFound）
+retry_base_ms = 25                # 退避基数（带抖动）
+
+[scheduler]
+# Layer 4 自治维护调度器：事件驱动脏租户集合（硬上限 4096，沉睡租户 0 扫描），默认关闭以保证确定性测试
+auto_compact = false              # 按加权紧急度（WAL 数/字节、段数、墓碑率）后台自动 Compaction
+tick_interval_ms = 500            # 调度器最小巡检间隔
+auto_orphan_sweep = false         # 仅对本地触碰过的 Namespace 做预算受限的孤儿对象回收
+orphan_sweep_interval_secs = 3600 # 同一 Namespace 两次孤儿扫描的最小间隔
+max_orphan_list_per_min = 30      # 孤儿扫描每分钟 LIST 调用硬上限
+tombstone_trigger_ratio = 0.25    # 墓碑率触发主动合并的阈值
 ```
 
 ---
@@ -639,6 +657,7 @@ gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟�
 
 - **冷热与成本指标**：`hot_namespaces`、`warm_namespaces`、`disk_cache_bytes`、`cache_hits_{hot,warm,cold}`、`evictions_total`。
 - **存储与一致性指标**：`storage_gets`、`storage_puts`、`storage_lists`、`conditional_conflicts`、`compactions_completed`、`ttl_purged_docs`。
+- **IO 调度与自治维护指标（Slice 6）**：`storage.retries`（瞬时错误重试次数）、`storage.bg_io_ops`（后台优先级 IO 次数）、`storage.peak_parallel_ranges`（多段 Range 扇出峰值并发）、`auto_compactions_triggered`、`auto_orphan_sweeps`、`io_retries`、`pending_group_commit_writes`；`KallimaEngine::scheduler_stats()` 另暴露脏租户数、CAS 冲突投降数、瞬时退避次数与最近一分钟孤儿扫描 LIST 用量。
 
 ### 10.2 阶段性压测目标
 
@@ -674,7 +693,8 @@ gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟�
   - Slice 2：多段分层 LSM + `KDEL` 稀疏/稠密删除位图（写放大降低 `50×–750×`）+ 崩溃孤儿对象巡检 `sweep_orphans`；
   - Slice 3：无常驻协程异构 Group Commit 合并写 + `DeltaOverlay` 精确堆内存计量与同步背压；
   - Slice 4：Layer 0 运行时硬件 SIMD（`AVX2+FMA+F16C` / `NEON`）+ K-Means++ `ivf-sq8-v1` + `docs_vec.bin` 两阶段无损 `f32` 重排（真实百炼 `1024d` Recall@10 跃升至 `1.0000`）；
-  - Slice 5：自研面向检索的列式存储 `docs.kcol`（字典 + 倒排 Bitmap + 256 行 ZoneMap）+ `.kseg v2`（`KSG2`）合并 HTTP `Range` 按需冷查询（阿里云 OSS 真云下行流量节省 **`99.0%–99.45%`**）。
+  - Slice 5：自研面向检索的列式存储 `docs.kcol`（字典 + 倒排 Bitmap + 256 行 ZoneMap）+ `.kseg v2`（`KSG2`）合并 HTTP `Range` 按需冷查询（阿里云 OSS 真云下行流量节省 **`99.0%–99.45%`**）；
+  - Slice 6：Layer 1 异步 IO 调度器 `storage::io_scheduler`（前台/后台独立 `Semaphore` 池、仅对瞬时 `429/5xx/网络` 错误做指数退避 + 抖动重试而绝不吞掉 `AlreadyExists` / `PreconditionFailed` / `NotFound`、`get_ranges_coalesced` 按 `io.range_coalesce_gap_bytes` 合并并以 `io.max_parallel_ranges` 并发扇出，多段 LSM 冷唤醒经 `buffer_unordered` 并发拉取）+ Layer 4 事件驱动自治维护调度器 `compact::scheduler`（`DirtySnapshot` 加权紧急度 `wals/T_wal + bytes/T_bytes + max(0, segs − T_max_seg + 1) + tomb/T_tomb >= 1` 时在 `IoPriority::Background` 下自动 Compaction、`PreconditionFailed` 干净投降、瞬时错误 `2^failures × tick` 指数退避、仅对本地触碰租户按 `max_orphan_list_per_min` 预算巡检孤儿对象、沉睡租户 0 扫描）+ `KallimaEngine::shutdown()` 通过 `tokio::sync::watch` 协作式停机（空闲收割器、维护调度器、Group Commit flusher 排空后退出；停机后写入返回 `EngineClosed`）。
 
 ### 11.2 Phase 2 核心设计目标（Slices 6–10：细分场景世界领先级内核）
 

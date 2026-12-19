@@ -623,3 +623,24 @@ def test_live_oss_python_sdk_slices_1_to_5_if_env_present(tmp_path):
             writer.delete_namespace(ns)
         finally:
             writer.delete_namespace(branch_ns)
+
+
+def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):
+    with kallima.open(
+        str(tmp_path / "db"),
+        auto_compact=True,
+        auto_orphan_sweep=True,
+        tick_interval_ms=100,
+        max_parallel_ranges=2,
+        io_max_retries=1,
+    ) as db:
+        db.upsert("ns", [{"id": "a", "text": "hello scheduler", "vector": [0.1, 0.2, 0.3, 0.4]}])
+        m = db.metrics()
+        for key in ("auto_compactions_triggered", "auto_orphan_sweeps", "io_retries"):
+            assert key in m
+        assert "retries" in m["storage"] and "bg_io_ops" in m["storage"]
+        assert not db.closed
+    assert db.closed
+    db.close()  # idempotent
+    with pytest.raises(Exception):
+        db.upsert("ns", [{"id": "b", "text": "late", "vector": [0.1, 0.2, 0.3, 0.4]}])

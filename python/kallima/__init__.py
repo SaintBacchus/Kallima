@@ -802,6 +802,29 @@ class KallimaClient:
         """Returns live Cache, Storage, and Compaction metrics."""
         return self._native.metrics()
 
+    def close(self) -> None:
+        """Gracefully shuts down background tasks and drains queued writes. Idempotent."""
+        self._native.shutdown()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._native.is_shutdown())
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def __enter__(self) -> KallimaClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> KallimaClient:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.aclose()
+
     # --- Asyncio Helpers (run over GIL-releasing Rust methods via asyncio.to_thread) ---
 
     async def aupsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
@@ -897,6 +920,11 @@ def open(
     max_total_delta_bytes: int = 64 * 1024 * 1024,
     fulltext_engine: str = "tantivy-split-v1",
     vector_engine: str = "flat-sq8-v1",
+    auto_compact: bool = False,
+    auto_orphan_sweep: bool = False,
+    tick_interval_ms: int = 500,
+    max_parallel_ranges: int = 4,
+    io_max_retries: int = 3,
     worker_threads: int = 2,
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
@@ -1010,6 +1038,15 @@ def open(
             "group_commit_max_bytes": int(group_commit_max_bytes),
             "max_delta_bytes_per_ns": int(max_delta_bytes_per_ns),
             "max_total_delta_bytes": int(max_total_delta_bytes),
+        },
+        "io": {
+            "max_parallel_ranges": int(max_parallel_ranges),
+            "max_retries": int(io_max_retries),
+        },
+        "scheduler": {
+            "auto_compact": bool(auto_compact),
+            "auto_orphan_sweep": bool(auto_orphan_sweep),
+            "tick_interval_ms": int(tick_interval_ms),
         },
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,

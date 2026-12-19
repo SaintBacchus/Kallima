@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
     ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager, SegmentNeeds,
 };
 use crate::clock::{Clock, SystemClock};
-use crate::compact::{CompactionReport, Compactor, OrphanSweepReport};
+use crate::compact::{
+    CompactionReport, Compactor, DirtySnapshot, MaintenanceScheduler, OrphanSweepReport,
+    SchedulerStats,
+};
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::default_registry;
@@ -255,6 +258,14 @@ pub struct EngineMetrics {
     pub group_commit_batches: u64,
     pub group_commit_coalesced_requests: u64,
     pub backpressure_stalls: u64,
+    /// Background compactions launched by the autonomous maintenance scheduler.
+    pub auto_compactions_triggered: u64,
+    /// Budgeted background orphan sweeps launched by the autonomous maintenance scheduler.
+    pub auto_orphan_sweeps: u64,
+    /// Transient-failure retries performed by the Layer 1 IO scheduler.
+    pub io_retries: u64,
+    /// Write requests currently waiting in ephemeral group-commit queues.
+    pub pending_group_commit_writes: usize,
 }
 
 enum WriteReqKind {
@@ -345,6 +356,18 @@ impl NamespaceWriteQueue {
     }
 }
 
+/// Decrements the active group-commit flusher count on drop so `shutdown()` can observe drain.
+struct FlusherGuard {
+    inner: Arc<EngineInner>,
+}
+
+impl Drop for FlusherGuard {
+    fn drop(&mut self) {
+        self.inner.active_flushers.fetch_sub(1, Ordering::AcqRel);
+        self.inner.flushers_idle.notify_waiters();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BatchDocState {
     Alive {
@@ -365,7 +388,21 @@ struct EngineInner {
     group_commit_batches: AtomicU64,
     group_commit_coalesced_requests: AtomicU64,
     backpressure_stalls: AtomicU64,
+    scheduler: Arc<MaintenanceScheduler>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    /// Join handles of the idle reaper and maintenance loops (taken by the first `shutdown()`).
+    bg_tasks: Mutex<Option<BackgroundTasks>>,
+    active_flushers: AtomicUsize,
+    flushers_idle: Notify,
+    queued_writes: AtomicUsize,
 }
+
+struct BackgroundTasks {
+    reaper: Option<tokio::task::JoinHandle<()>>,
+    maintenance: Option<tokio::task::JoinHandle<()>>,
+}
+
 
 /// Primary embedded facade for Kallima (`Layer 4`).
 /// Cheaply cloneable (`Arc`-backed), thread-safe, and completely free of HTTP/daemon dependencies.
@@ -377,7 +414,10 @@ pub struct KallimaEngine {
 impl KallimaEngine {
     /// Opens an embedded `KallimaEngine` with default compiled-in backends and `SystemClock`.
     pub fn open(cfg: EngineConfig) -> Result<Self> {
-        let storage = Arc::new(StorageClient::from_config(&cfg.storage)?);
+        let storage = Arc::new(StorageClient::from_config_with_io(
+            &cfg.storage,
+            cfg.io.clone(),
+        )?);
         let registry = default_registry();
         let clock = Arc::new(SystemClock);
         Self::open_with(cfg, registry, clock, storage)
@@ -413,6 +453,12 @@ impl KallimaEngine {
         ));
 
         let idle_unload_secs = cfg.cache.idle_unload_secs;
+        let scheduler = Arc::new(MaintenanceScheduler::new(
+            cfg.scheduler.clone(),
+            cfg.compaction.clone(),
+            clock.clone(),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(EngineInner {
             cfg,
             storage,
@@ -424,31 +470,130 @@ impl KallimaEngine {
             group_commit_batches: AtomicU64::new(0),
             group_commit_coalesced_requests: AtomicU64::new(0),
             backpressure_stalls: AtomicU64::new(0),
+            scheduler,
+            shutdown_tx,
+            shutdown_rx,
+            bg_tasks: Mutex::new(None),
+            active_flushers: AtomicUsize::new(0),
+            flushers_idle: Notify::new(),
+            queued_writes: AtomicUsize::new(0),
         });
 
-        // Spawn a Weak-backed background idle reaper when running inside a Tokio runtime so
-        // Hot handles automatically demote to Warm after `idle_unload_secs` and exit cleanly on Drop.
-        if idle_unload_secs > 0 && tokio::runtime::Handle::try_current().is_ok() {
-            let weak = Arc::downgrade(&inner);
-            let tick_secs = (idle_unload_secs / 2).clamp(1, 15);
-            tokio::spawn(async move {
-                let interval = Duration::from_secs(tick_secs);
-                loop {
-                    tokio::time::sleep(interval).await;
-                    let Some(strong) = weak.upgrade() else {
-                        break;
-                    };
-                    let _ = strong.cache.evict_idle_hot();
-                }
-            });
+        // Background loops exist only while running inside a Tokio runtime (zero threads for
+        // sync/FFI callers). Both exit on `shutdown()`; the reaper also exits when the engine is dropped.
+        let mut tasks = BackgroundTasks {
+            reaper: None,
+            maintenance: None,
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if idle_unload_secs > 0 {
+                let weak = Arc::downgrade(&inner);
+                let mut shutdown = inner.shutdown_rx.clone();
+                let tick_secs = (idle_unload_secs / 2).clamp(1, 15);
+                tasks.reaper = Some(tokio::spawn(async move {
+                    let interval = Duration::from_secs(tick_secs);
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = shutdown.changed() => break,
+                        }
+                        let Some(strong) = weak.upgrade() else {
+                            break;
+                        };
+                        let _ = strong.cache.evict_idle_hot();
+                    }
+                }));
+            }
+            if inner.scheduler.enabled() {
+                let weak = Arc::downgrade(&inner);
+                let mut shutdown = inner.shutdown_rx.clone();
+                let tick = Duration::from_millis(inner.scheduler.tick_interval_ms());
+                tasks.maintenance = Some(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(tick) => {}
+                            _ = shutdown.changed() => break,
+                        }
+                        let Some(strong) = weak.upgrade() else {
+                            break;
+                        };
+                        let _ = strong
+                            .scheduler
+                            .run_tick(&strong.compactor, &strong.cache)
+                            .await;
+                    }
+                }));
+            }
+        }
+        if tasks.reaper.is_some() || tasks.maintenance.is_some() {
+            *inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()) = Some(tasks);
         }
 
         Ok(Self { inner })
     }
 
+    /// Whether [`KallimaEngine::shutdown`] has been called (writes are rejected afterwards).
+    pub fn is_shutdown(&self) -> bool {
+        *self.inner.shutdown_rx.borrow()
+    }
+
+    /// Scheduler counters (dirty set size, triggers, surrenders, sweeps, LIST budget usage).
+    pub fn scheduler_stats(&self) -> SchedulerStats {
+        self.inner.scheduler.stats()
+    }
+
+    /// Cooperatively stops every background loop (idle reaper, maintenance scheduler) and lets
+    /// in-flight compactions and ephemeral group-commit flushers finish draining before returning.
+    /// Idempotent: additional calls return immediately. Reads stay valid; writes fail with
+    /// `KallimaError::EngineClosed`.
+    pub async fn shutdown(&self) {
+        {
+            let queues = self
+                .inner
+                .write_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Flag first (under the queue lock) so no new flusher can be spawned past this point,
+            // then wake sleeping flushers so they skip their coalescing window and drain.
+            self.inner.shutdown_tx.send_replace(true);
+            for q in queues.values() {
+                q.notify.notify_one();
+            }
+        }
+        let tasks = self
+            .inner
+            .bg_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tasks) = tasks {
+            if let Some(h) = tasks.reaper {
+                let _ = h.await;
+            }
+            if let Some(h) = tasks.maintenance {
+                let _ = h.await;
+            }
+        }
+        self.await_flushers_idle().await;
+    }
+
+    async fn await_flushers_idle(&self) {
+        loop {
+            if self.inner.active_flushers.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let notified = self.inner.flushers_idle.notified();
+            if self.inner.active_flushers.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn metrics(&self) -> EngineMetrics {
         let (compactions_completed, compaction_conflicts, ttl_purged_docs) =
             self.inner.compactor.stats();
+        let stats = self.inner.scheduler.stats();
         EngineMetrics {
             cache: self.inner.cache.metrics(),
             storage: self.inner.storage.metrics(),
@@ -461,12 +606,53 @@ impl KallimaEngine {
                 .group_commit_coalesced_requests
                 .load(Ordering::Relaxed),
             backpressure_stalls: self.inner.backpressure_stalls.load(Ordering::Relaxed),
+            auto_compactions_triggered: stats.auto_compactions_triggered,
+            auto_orphan_sweeps: stats.auto_orphan_sweeps,
+            io_retries: self.inner.storage.metrics().retries,
+            pending_group_commit_writes: self.inner.queued_writes.load(Ordering::Relaxed),
         }
     }
 
     /// Lists active namespaces (optionally filtered by prefix).
     pub async fn list_namespaces(&self, prefix: Option<&str>) -> Result<Vec<String>> {
         self.inner.storage.list_namespaces(prefix).await
+    }
+
+    /// Hydrates `ns` through Layer 3 and feeds the autonomous maintenance scheduler with the
+    /// resulting pressure snapshot (WALs replayed during hydration are dirty work even without a
+    /// local write). No-ops when both scheduler features are disabled.
+    async fn hydrate(
+        &self,
+        ns: &str,
+        create_if_missing: bool,
+        needs: SegmentNeeds,
+    ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
+        let res = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, create_if_missing, needs)
+            .await?;
+        if let Some((handle, status)) = &res {
+            self.note_ns_activity(ns, handle, *status != CacheStatus::Hot);
+        }
+        Ok(res)
+    }
+
+    fn note_ns_activity(&self, ns: &str, handle: &Arc<HotNamespace>, observe: bool) {
+        if handle.deleted.load(Ordering::Acquire) {
+            return;
+        }
+        let scheduler = &self.inner.scheduler;
+        if scheduler.config().auto_orphan_sweep {
+            scheduler.mark_touched(ns);
+        }
+        if observe && scheduler.config().auto_compact {
+            let snapshot = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                DirtySnapshot::from_hot_state(&st.delta, &st.segments)
+            };
+            scheduler.observe(ns, snapshot);
+        }
     }
 
     /// Upserts a batch of documents into `ns` via lock-free Conditional Put WAL (`If-None-Match: *`).
@@ -493,10 +679,7 @@ impl KallimaEngine {
             }
         }
 
-        let (handle, _) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, true, SegmentNeeds::DOCS_ONLY)
+        let (handle, _) = self.hydrate(ns, true, SegmentNeeds::DOCS_ONLY)
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
@@ -522,10 +705,7 @@ impl KallimaEngine {
             }
         }
 
-        let Some((handle, _)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
             .await?
         else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
@@ -544,10 +724,7 @@ impl KallimaEngine {
             ));
         }
 
-        let Some((handle, _)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
         else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
@@ -565,6 +742,9 @@ impl KallimaEngine {
     ) -> Result<WriteResult> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
         }
 
         let window_ms = self.inner.cfg.write.group_commit_ms;
@@ -598,23 +778,33 @@ impl KallimaEngine {
         };
 
         // Strict lock order: `write_queues` -> `queue.inner` (matched identically on flusher exit).
+        // `shutdown()` sets the flag while holding `write_queues`, so a flusher spawned here is
+        // always visible to it (either as an active flusher or as a queued item it drains).
         let (queue, should_spawn, wake_now) = {
             let mut map = self
                 .inner
                 .write_queues
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if *self.inner.shutdown_rx.borrow() {
+                return Err(KallimaError::EngineClosed);
+            }
+            let queued_writes = &self.inner.queued_writes;
             let q = map
                 .entry(ns.to_string())
                 .or_insert_with(|| Arc::new(NamespaceWriteQueue::new()))
                 .clone();
             let mut qst = q.inner.lock().unwrap_or_else(|e| e.into_inner());
             qst.pending.push_back(item);
+            queued_writes.fetch_add(1, Ordering::Relaxed);
             qst.queued_ops = qst.queued_ops.saturating_add(op_count);
             qst.queued_bytes = qst.queued_bytes.saturating_add(est_bytes);
             let spawn = !qst.flusher_active;
             if spawn {
                 qst.flusher_active = true;
+                // Counted under the queue lock so `shutdown()` (which sets its flag under the same
+                // lock) either observes this flusher or rejects the write outright.
+                self.inner.active_flushers.fetch_add(1, Ordering::AcqRel);
             }
             let wake = (max_ops > 0 && qst.queued_ops >= max_ops)
                 || (max_bytes > 0 && qst.queued_bytes >= max_bytes);
@@ -629,7 +819,11 @@ impl KallimaEngine {
             let inner = self.inner.clone();
             let ns_owned = ns.to_string();
             let q_clone = queue.clone();
+            let flusher = FlusherGuard {
+                inner: inner.clone(),
+            };
             tokio::spawn(async move {
+                let _flusher = flusher;
                 run_group_commit_flusher(inner, ns_owned, q_clone).await;
             });
         }
@@ -660,10 +854,7 @@ impl KallimaEngine {
             lossless_vec: req.include_vectors || (req.vector.is_some() && req.rerank_exact),
         };
 
-        let Some((handle, cache_status)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, needs)
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
             .await?
         else {
             return Ok(QueryResponse {
@@ -924,10 +1115,7 @@ impl KallimaEngine {
         } else {
             SegmentNeeds::DOCS_ONLY
         };
-        let Some((handle, cache_status)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, needs)
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
             .await?
         else {
             return Ok(Vec::new());
@@ -965,10 +1153,7 @@ impl KallimaEngine {
         consistency: ConsistencyLevel,
     ) -> Result<usize> {
         validate_namespace_id(ns)?;
-        let Some((handle, cache_status)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
         else {
             return Ok(0);
@@ -999,10 +1184,7 @@ impl KallimaEngine {
     pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
         validate_namespace_id(ns)?;
         let t0 = Instant::now();
-        let Some((handle, cache_status)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
         else {
             return Ok(AggregateResponse {
@@ -1205,10 +1387,7 @@ impl KallimaEngine {
         } else {
             SegmentNeeds::DOCS_ONLY
         };
-        let Some((handle, cache_status)) = self
-            .inner
-            .cache
-            .get_or_hydrate_with(ns, false, needs)
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
             .await?
         else {
             return Ok(ScanResponse {
@@ -1411,14 +1590,24 @@ impl KallimaEngine {
     /// Manually triggers a bounded tiered LSM compaction for `ns`.
     pub async fn compact(&self, ns: &str) -> Result<CompactionReport> {
         validate_namespace_id(ns)?;
-        self.inner.compactor.compact_namespace(ns).await
+        let rep = self.inner.compactor.compact_namespace(ns).await?;
+        self.sync_scheduler_after_compaction(ns);
+        Ok(rep)
     }
 
     /// Forces a full major compaction for `ns`, collapsing all LSM tiers and deletion bitmaps
     /// into a single clean base `.kseg` (`del_gen == 0`).
     pub async fn compact_full(&self, ns: &str) -> Result<CompactionReport> {
         validate_namespace_id(ns)?;
-        self.inner.compactor.compact_namespace_full(ns).await
+        let rep = self.inner.compactor.compact_namespace_full(ns).await?;
+        self.sync_scheduler_after_compaction(ns);
+        Ok(rep)
+    }
+
+    fn sync_scheduler_after_compaction(&self, ns: &str) {
+        if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            self.note_ns_activity(ns, &handle, true);
+        }
     }
 
     /// Sweeps unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `ns` older than `min_age_secs`.
@@ -1489,6 +1678,8 @@ impl KallimaEngine {
         let now_ms = self.inner.clock.now_ms();
         write_tombstone(&self.inner.storage, ns, now_ms).await?;
         self.inner.cache.purge_local(ns);
+        self.inner.scheduler.remove(ns);
+        self.inner.scheduler.forget_touched(ns);
         let purged = self.inner.storage.purge_namespace_objects(ns).await?;
         Ok(purged)
     }
@@ -1538,7 +1729,8 @@ async fn run_group_commit_flusher(
     let max_bytes = inner.cfg.write.group_commit_max_bytes;
 
     loop {
-        // 1. Wait up to `window_ms` (breaking early on threshold hit or namespace deletion).
+        // 1. Wait up to `window_ms` (breaking early on threshold hit, namespace deletion, or
+        //    cooperative shutdown so the remaining queued items are flushed immediately).
         if window_ms > 0 {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(window_ms);
             loop {
@@ -1551,13 +1743,23 @@ async fn run_group_commit_flusher(
                         .pending
                         .front()
                         .is_some_and(|w| w.handle.deleted.load(Ordering::Acquire));
-                    hit_ops || hit_bytes || deleted || qst.pending.is_empty()
+                    hit_ops
+                        || hit_bytes
+                        || deleted
+                        || qst.pending.is_empty()
+                        || *inner.shutdown_rx.borrow()
                 };
                 if ready {
                     break;
                 }
-                if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                    break;
+                let mut shutdown_changed = inner.shutdown_rx.clone();
+                tokio::select! {
+                    _ = shutdown_changed.changed() => break,
+                    waited = tokio::time::timeout_at(deadline, notified) => {
+                        if waited.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1578,6 +1780,7 @@ async fn run_group_commit_flusher(
                     }
                 }
                 if let Some(item) = qst.pending.pop_front() {
+                    inner.queued_writes.fetch_sub(1, Ordering::Relaxed);
                     qst.queued_ops = qst.queued_ops.saturating_sub(item.op_count);
                     qst.queued_bytes = qst.queued_bytes.saturating_sub(item.est_bytes);
                     drained_ops = drained_ops.saturating_add(item.op_count);
@@ -1902,7 +2105,7 @@ async fn commit_coalesced_writes(
 
         match append_wal_conditional(&inner.storage, ns, &batch).await {
             Ok((encoded_len, crc)) => {
-                let should_compact = {
+                let (should_compact, snapshot) = {
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     if st.manifest.vector_dim.is_none() {
                         st.manifest.vector_dim = expected_dim;
@@ -1911,9 +2114,13 @@ async fn commit_coalesced_writes(
                     st.delta
                         .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
                     st.last_sync_ms = now_ms;
-                    should_auto_compact_inner(inner, &st.delta)
+                    (
+                        should_auto_compact_inner(inner, &st.delta),
+                        DirtySnapshot::from_hot_state(&st.delta, &st.segments),
+                    )
                 };
                 drop(_wguard);
+                inner.scheduler.note_write(ns, snapshot);
 
                 if from_group_commit {
                     inner.group_commit_batches.fetch_add(1, Ordering::Relaxed);
@@ -1922,9 +2129,13 @@ async fn commit_coalesced_writes(
                         .fetch_add(requests.len() as u64, Ordering::Relaxed);
                 }
 
-                if should_compact {
+                // With the autonomous scheduler enabled it is the single owner of background
+                // compaction (picking the most urgent namespace under background IO priority);
+                // otherwise the legacy write-path trigger applies.
+                if should_compact && !inner.cfg.scheduler.auto_compact {
                     spawn_background_compaction_inner(inner, ns);
                 }
+
 
                 for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
                     let res = outcome.map(|affected_count| WriteResult {
