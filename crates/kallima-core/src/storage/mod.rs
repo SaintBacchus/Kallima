@@ -8,7 +8,7 @@ pub mod wal;
 use std::fs;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -210,6 +210,8 @@ pub struct StorageClient {
     lists: AtomicU64,
     deletes: AtomicU64,
     conflicts: AtomicU64,
+    /// Weak per-engine observers notified `(namespace, bytes)` on every download for egress metering.
+    egress_observers: Mutex<Vec<Weak<dyn Fn(&str, u64) + Send + Sync>>>,
 }
 
 struct RangeInflightGuard<'a> {
@@ -378,6 +380,60 @@ impl StorageClient {
             lists: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
             conflicts: AtomicU64::new(0),
+            egress_observers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers a weak per-namespace download observer `(namespace, bytes)` for metering.
+    /// Automatically pruned once the owning engine drops.
+    pub fn add_egress_observer(&self, observer: Weak<dyn Fn(&str, u64) + Send + Sync>) {
+        let mut guard = self
+            .egress_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(observer);
+    }
+
+    fn extract_namespace_from_path<'a>(&self, path: &'a ObjPath) -> Option<&'a str> {
+        let raw = path.as_ref();
+        let after_prefix = match &self.prefix {
+            Some(p) => raw.strip_prefix(p.as_str())?.strip_prefix('/')?,
+            None => raw,
+        };
+        let rest = after_prefix.strip_prefix("ns/")?;
+        let (ns, _) = rest.split_once('/')?;
+        if ns.is_empty() {
+            None
+        } else {
+            Some(ns)
+        }
+    }
+
+    fn record_egress(&self, path: &ObjPath, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(ns) = self.extract_namespace_from_path(path) else {
+            return;
+        };
+        let callbacks: Vec<Arc<dyn Fn(&str, u64) + Send + Sync>> = {
+            let mut guard = self
+                .egress_observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.len());
+            guard.retain(|w| match w.upgrade() {
+                Some(cb) => {
+                    live.push(cb);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for cb in callbacks {
+            cb(ns, bytes);
         }
     }
 
@@ -534,8 +590,9 @@ impl StorageClient {
                             .bytes()
                             .await
                             .map_err(|e| KallimaError::Storage(e.to_string()))?;
-                        self.bytes_downloaded
-                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        let len = bytes.len() as u64;
+                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                        self.record_egress(path, len);
                         Ok(Some(bytes))
                     }
                     Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -577,8 +634,9 @@ impl StorageClient {
                 }
                 match self.store.get_range(path, range.clone()).await {
                     Ok(bytes) => {
-                        self.bytes_downloaded
-                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        let len = bytes.len() as u64;
+                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                        self.record_egress(path, len);
                         Ok(Some(bytes))
                     }
                     Err(object_store::Error::NotFound { .. }) => Ok(None),

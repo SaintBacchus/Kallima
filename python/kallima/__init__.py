@@ -49,6 +49,7 @@ from ._kallima import (
     Document,
     OrphanSweepReport,
     QueryResponse,
+    QuotaExceededError,
     ScanResponse,
     ScoredDoc,
     WriteResult,
@@ -61,6 +62,7 @@ __all__ = [
     "OpenAIEmbedder",
     "BailianEmbedder",
     "parse_filter",
+    "QuotaExceededError",
     "Document",
     "ScoredDoc",
     "QueryResponse",
@@ -853,8 +855,68 @@ class KallimaClient:
         return self._native.unload_all_hot_namespaces()
 
     def metrics(self) -> dict[str, Any]:
-        """Returns live Cache, Storage, and Compaction metrics."""
+        """Returns live Cache, Storage, Compaction, and Governance metrics."""
         return self._native.metrics()
+
+    def prometheus_metrics(self) -> str:
+        """Renders live engine metrics in Prometheus text exposition format (0.0.4)."""
+        return self._native.render_prometheus_text()
+
+    def set_quota(
+        self,
+        namespace: str,
+        *,
+        max_docs: int | None = None,
+        max_storage_bytes: int | None = None,
+        max_wal_pending_bytes: int | None = None,
+        max_qps: int | None = None,
+        max_egress_bytes_per_min: int | None = None,
+    ) -> int:
+        """Persists (or clears when all fields are None) a per-namespace quota via Manifest CAS."""
+        return self._native.set_namespace_quota(
+            namespace,
+            max_docs=max_docs,
+            max_storage_bytes=max_storage_bytes,
+            max_wal_pending_bytes=max_wal_pending_bytes,
+            max_qps=max_qps,
+            max_egress_bytes_per_min=max_egress_bytes_per_min,
+        )
+
+    def get_quota(self, namespace: str) -> dict[str, Any] | None:
+        """Reads the durable per-namespace quota from the latest Manifest (or None if unset)."""
+        return self._native.get_namespace_quota(namespace)
+
+    def namespace_usage(self, namespace: str) -> dict[str, Any] | None:
+        """Returns live metering counters (`read_queries`, `write_ops`, `oss_egress_bytes`, etc.)."""
+        return self._native.namespace_usage(namespace)
+
+    def all_active_usage(self) -> list[dict[str, Any]]:
+        """Returns snapshots for all namespaces currently tracked in the bounded UsageLedger."""
+        return self._native.all_active_usage()
+
+    def drain_usage_events(self) -> list[dict[str, Any]]:
+        """Drains evicted usage snapshots plus current active snapshots."""
+        return self._native.drain_usage_events()
+
+    def verify_namespace(
+        self,
+        namespace: str,
+        *,
+        verify_checksums: bool = True,
+        detect_orphans: bool = True,
+    ) -> dict[str, Any]:
+        """Runs read-only integrity verification (`fsck`) against object storage for `namespace`."""
+        return self._native.verify_namespace(
+            namespace,
+            verify_checksums=bool(verify_checksums),
+            detect_orphans=bool(detect_orphans),
+        )
+
+    async def aset_quota(self, namespace: str, **kwargs: Any) -> int:
+        return await asyncio.to_thread(self.set_quota, namespace, **kwargs)
+
+    async def averify_namespace(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.verify_namespace, namespace, **kwargs)
 
     def close(self) -> None:
         """Gracefully shuts down background tasks and drains queued writes. Idempotent."""

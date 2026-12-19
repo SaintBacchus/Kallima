@@ -2,6 +2,15 @@
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
 default_tokenizer = "bilingual-bigram-v1" # "bilingual-bigram-v1" | "en-stem-v1" | "jieba-v1" (with feature tokenizer-jieba)
+usage_max_tracked_namespaces = 4096        # Bounded LRU cap for per-namespace usage metering & sliding rate windows
+
+# Optional global fallback quota (overridden per-namespace via `set_namespace_quota`):
+# [default_quota]
+# max_docs = 100000
+# max_storage_bytes = 536870912
+# max_wal_pending_bytes = 33554432
+# max_qps = 200
+# max_egress_bytes_per_min = 104857600
 
 [storage]
 # Supported backends: "local", "oss", "cos", "s3", or "memory"

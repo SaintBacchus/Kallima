@@ -9,14 +9,22 @@ use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
-    EngineConfig, Filter, FullTextOptions, KallimaEngine, KallimaError, PatchDoc, PatchTtl,
-    QueryRequest, QueryResponse, ScanRequest, ScanResponse, ScoredDoc, TextMatchMode, UpsertDoc,
-    WriteResult,
+    EngineConfig, Filter, FullTextOptions, KallimaEngine, KallimaError, NamespaceQuota,
+    NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryRequest, QueryResponse, ScanRequest,
+    ScanResponse, ScoredDoc, TextMatchMode, UpsertDoc, VerifyOptions, WriteResult,
 };
+use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+
+create_exception!(
+    _kallima,
+    QuotaExceededError,
+    PyRuntimeError,
+    "Raised when a namespace exceeds a configured multi-tenant quota."
+);
 
 fn to_py_err(err: KallimaError) -> PyErr {
     match err {
@@ -24,6 +32,7 @@ fn to_py_err(err: KallimaError) -> PyErr {
         KallimaError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
             "vector dimension mismatch: expected {expected}, got {actual}"
         )),
+        KallimaError::QuotaExceeded { .. } => QuotaExceededError::new_err(err.to_string()),
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }
@@ -1573,12 +1582,158 @@ impl NativeEngine {
         root.set_item("auto_orphan_sweeps", m.auto_orphan_sweeps)?;
         root.set_item("io_retries", m.io_retries)?;
         root.set_item("pending_group_commit_writes", m.pending_group_commit_writes)?;
+        root.set_item("quota_rejections", m.quota_rejections)?;
+        root.set_item("usage_tracked_namespaces", m.usage_tracked_namespaces)?;
         Ok(root)
     }
+
+    fn render_prometheus_text(&self) -> String {
+        self.engine.render_prometheus_text()
+    }
+
+    #[pyo3(signature = (
+        namespace,
+        max_docs = None,
+        max_storage_bytes = None,
+        max_wal_pending_bytes = None,
+        max_qps = None,
+        max_egress_bytes_per_min = None,
+    ))]
+    fn set_namespace_quota(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        max_docs: Option<u64>,
+        max_storage_bytes: Option<u64>,
+        max_wal_pending_bytes: Option<u64>,
+        max_qps: Option<u32>,
+        max_egress_bytes_per_min: Option<u64>,
+    ) -> PyResult<u64> {
+        let q = NamespaceQuota {
+            max_docs,
+            max_storage_bytes,
+            max_wal_pending_bytes,
+            max_qps,
+            max_egress_bytes_per_min,
+        };
+        let quota_opt = if q.is_empty() { None } else { Some(q) };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.set_namespace_quota(&ns, quota_opt)))
+            .map_err(to_py_err)
+    }
+
+    fn get_namespace_quota<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let opt = py
+            .allow_threads(move || rt.block_on(eng.get_namespace_quota(&ns)))
+            .map_err(to_py_err)?;
+        match opt {
+            None => Ok(None),
+            Some(q) => {
+                let d = PyDict::new(py);
+                d.set_item("max_docs", q.max_docs)?;
+                d.set_item("max_storage_bytes", q.max_storage_bytes)?;
+                d.set_item("max_wal_pending_bytes", q.max_wal_pending_bytes)?;
+                d.set_item("max_qps", q.max_qps)?;
+                d.set_item("max_egress_bytes_per_min", q.max_egress_bytes_per_min)?;
+                Ok(Some(d))
+            }
+        }
+    }
+
+    fn namespace_usage<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.engine.namespace_usage(namespace) {
+            None => Ok(None),
+            Some(u) => Ok(Some(usage_to_py_dict(py, &u)?)),
+        }
+    }
+
+    fn all_active_usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let snaps = self.engine.all_active_usage();
+        let list = PyList::empty(py);
+        for s in snaps {
+            list.append(usage_to_py_dict(py, &s)?)?;
+        }
+        Ok(list)
+    }
+
+    fn drain_usage_events<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let snaps = self.engine.drain_usage_events();
+        let list = PyList::empty(py);
+        for s in snaps {
+            list.append(usage_to_py_dict(py, &s)?)?;
+        }
+        Ok(list)
+    }
+
+    #[pyo3(signature = (namespace, verify_checksums = true, detect_orphans = true))]
+    fn verify_namespace<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        verify_checksums: bool,
+        detect_orphans: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let opts = VerifyOptions {
+            verify_checksums,
+            detect_orphans,
+        };
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.verify_namespace(&ns, opts)))
+            .map_err(to_py_err)?;
+
+        let d = PyDict::new(py);
+        d.set_item("namespace", &rep.namespace)?;
+        d.set_item("healthy", rep.healthy)?;
+        d.set_item("manifest_epoch", rep.manifest_epoch)?;
+        d.set_item("checked_segments", rep.checked_segments)?;
+        d.set_item("checked_wals", rep.checked_wals)?;
+        d.set_item("checked_del_bitmaps", rep.checked_del_bitmaps)?;
+        d.set_item("orphan_objects", &rep.orphan_objects)?;
+        let issues_json = serde_json::to_string(&rep.issues)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let json_mod = py.import("json")?;
+        let issues_obj = json_mod.call_method1("loads", (issues_json,))?;
+        d.set_item("issues", issues_obj)?;
+        Ok(d)
+    }
+}
+
+fn usage_to_py_dict<'py>(
+    py: Python<'py>,
+    u: &NamespaceUsageSnapshot,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("namespace", &u.namespace)?;
+    d.set_item("read_queries", u.read_queries)?;
+    d.set_item("write_ops", u.write_ops)?;
+    d.set_item("rows_scanned", u.rows_scanned)?;
+    d.set_item("storage_bytes", u.storage_bytes)?;
+    d.set_item("oss_egress_bytes", u.oss_egress_bytes)?;
+    d.set_item("hot_hits", u.hot_hits)?;
+    d.set_item("warm_hits", u.warm_hits)?;
+    d.set_item("cold_hits", u.cold_hits)?;
+    Ok(d)
 }
 
 #[pymodule]
 fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("QuotaExceededError", m.py().get_type::<QuotaExceededError>())?;
     m.add_class::<NativeEngine>()?;
     m.add_class::<PyDocument>()?;
     m.add_class::<PyScoredDoc>()?;

@@ -23,6 +23,12 @@ pub struct EngineConfig {
     pub default_vector_engine: String,
     #[serde(default = "crate::types::default_tokenizer_id")]
     pub default_tokenizer: String,
+    /// Optional global fallback quota applied to namespaces without a per-namespace Manifest quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_quota: Option<crate::governance::NamespaceQuota>,
+    /// Bounded LRU capacity for per-namespace usage metering & sliding rate windows (default: 4096).
+    #[serde(default = "default_usage_max_tracked_namespaces")]
+    pub usage_max_tracked_namespaces: usize,
 }
 
 fn default_fulltext_engine() -> String {
@@ -31,6 +37,10 @@ fn default_fulltext_engine() -> String {
 
 fn default_vector_engine() -> String {
     "flat-sq8-v1".to_string()
+}
+
+fn default_usage_max_tracked_namespaces() -> usize {
+    4096
 }
 
 impl Default for EngineConfig {
@@ -45,6 +55,8 @@ impl Default for EngineConfig {
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             default_tokenizer: crate::types::default_tokenizer_id(),
+            default_quota: None,
+            usage_max_tracked_namespaces: default_usage_max_tracked_namespaces(),
         }
     }
 }

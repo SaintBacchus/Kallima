@@ -722,3 +722,43 @@ def test_slice7_advanced_fulltext_snippets_and_filters_python_sdk(tmp_path):
             # Invalid regex raises ValueError
             with pytest.raises(ValueError):
                 db.count("s7", filter={"code": {"$regex": "[bad"}})
+
+
+def test_slice8_quotas_usage_fsck_and_prometheus_python_sdk(tmp_path):
+    with kallima.open(str(tmp_path / "s8_db")) as db:
+        ep = db.set_quota("tenant_py", max_docs=2)
+        assert ep == 0
+        q = db.get_quota("tenant_py")
+        assert q is not None and q["max_docs"] == 2
+
+        db.upsert(
+            "tenant_py",
+            [
+                {"id": "d1", "text": "alpha governance", "vector": [1.0, 0.0, 0.0, 0.0]},
+                {"id": "d2", "text": "beta governance", "vector": [0.0, 1.0, 0.0, 0.0]},
+            ],
+        )
+        with pytest.raises(kallima.QuotaExceededError):
+            db.upsert(
+                "tenant_py",
+                [{"id": "d3", "text": "overflow", "vector": [0.0, 0.0, 1.0, 0.0]}],
+            )
+
+        db.compact("tenant_py", force_full=True)
+        res = db.query("tenant_py", text="alpha")
+        assert len(res) == 1
+
+        usage = db.namespace_usage("tenant_py")
+        assert usage is not None
+        assert usage["write_ops"] >= 2
+        assert usage["read_queries"] >= 1
+        assert len(db.all_active_usage()) >= 1
+
+        fsck = db.verify_namespace("tenant_py")
+        assert fsck["healthy"] is True
+        assert fsck["checked_segments"] == 1
+        assert fsck["issues"] == []
+
+        prom = db.prometheus_metrics()
+        assert "# HELP kallima_quota_rejections_total" in prom
+        assert "kallima_quota_rejections_total 1" in prom

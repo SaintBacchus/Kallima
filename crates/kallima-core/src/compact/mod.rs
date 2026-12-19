@@ -766,6 +766,7 @@ impl Compactor {
             distance_metric: metric,
             compacted_setsum: next_setsum,
             pending_gc: next_pending_gc,
+            quota: base_manifest.quota.clone(),
             created_at_ms: base_manifest.created_at_ms,
             updated_at_ms: now_ms,
         };

@@ -29,6 +29,14 @@ pub enum KallimaError {
     #[error("engine has been shut down")]
     EngineClosed,
 
+    #[error("quota exceeded for namespace '{namespace}' ({resource}): current={current}, limit={limit}")]
+    QuotaExceeded {
+        namespace: String,
+        resource: &'static str,
+        current: u64,
+        limit: u64,
+    },
+
     #[error("unsupported engine id: {0}")]
     UnsupportedEngine(String),
 

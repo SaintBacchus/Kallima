@@ -111,6 +111,8 @@ fn engine_cfg(obj_root: PathBuf, cache_dir: PathBuf) -> EngineConfig {
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
         default_tokenizer: kallima_core::DEFAULT_TOKENIZER_ID.into(),
+        default_quota: None,
+        usage_max_tracked_namespaces: 4096,
     }
 }
 

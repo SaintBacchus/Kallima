@@ -17,15 +17,22 @@ use crate::compact::{
 };
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
+use crate::governance::{
+    render_prometheus_text, verify_namespace_storage, NamespaceQuota, NamespaceUsageSnapshot,
+    UsageLedger, UsageSink, VerifyOptions, VerifyReport,
+};
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
 use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
 use crate::storage::manifest::{
-    commit_next_manifest, load_manifest_epoch, write_tombstone, Manifest, MANIFEST_SCHEMA_VERSION,
+    commit_next_manifest, create_initial_manifest, load_latest_manifest, load_manifest_epoch,
+    write_tombstone, Manifest, MANIFEST_SCHEMA_VERSION,
 };
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
-use crate::storage::{validate_namespace_id, StorageClient, StorageMetrics};
+use crate::storage::{
+    validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
+};
 use crate::types::{
     validate_tokenizer_id, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc,
     PatchTtl, TextHit, VectorHit,
@@ -274,6 +281,10 @@ pub struct EngineMetrics {
     pub io_retries: u64,
     /// Write requests currently waiting in ephemeral group-commit queues.
     pub pending_group_commit_writes: usize,
+    /// Total read/write requests rejected due to per-namespace or default quota limits.
+    pub quota_rejections: u64,
+    /// Number of namespaces currently tracked in the bounded UsageLedger LRU.
+    pub usage_tracked_namespaces: usize,
 }
 
 enum WriteReqKind {
@@ -404,6 +415,8 @@ struct EngineInner {
     active_flushers: AtomicUsize,
     flushers_idle: Notify,
     queued_writes: AtomicUsize,
+    usage: Arc<UsageLedger>,
+    _egress_observer: Arc<dyn Fn(&str, u64) + Send + Sync>,
 }
 
 struct BackgroundTasks {
@@ -468,6 +481,18 @@ impl KallimaEngine {
             cfg.compaction.clone(),
             clock.clone(),
         ));
+        let usage = Arc::new(UsageLedger::new(cfg.usage_max_tracked_namespaces));
+        let egress_observer: Arc<dyn Fn(&str, u64) + Send + Sync> = {
+            let usage_weak = Arc::downgrade(&usage);
+            let clock_clone = clock.clone();
+            Arc::new(move |ns: &str, bytes: u64| {
+                if let Some(u) = usage_weak.upgrade() {
+                    u.record_egress(ns, bytes, clock_clone.now_ms());
+                }
+            })
+        };
+        storage.add_egress_observer(Arc::downgrade(&egress_observer));
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(EngineInner {
             cfg,
@@ -487,6 +512,8 @@ impl KallimaEngine {
             active_flushers: AtomicUsize::new(0),
             flushers_idle: Notify::new(),
             queued_writes: AtomicUsize::new(0),
+            usage,
+            _egress_observer: egress_observer,
         });
 
         // Background loops exist only while running inside a Tokio runtime (zero threads for
@@ -604,9 +631,11 @@ impl KallimaEngine {
         let (compactions_completed, compaction_conflicts, ttl_purged_docs) =
             self.inner.compactor.stats();
         let stats = self.inner.scheduler.stats();
+        let storage = self.inner.storage.metrics();
+        let io_retries = storage.retries;
         EngineMetrics {
             cache: self.inner.cache.metrics(),
-            storage: self.inner.storage.metrics(),
+            storage,
             compactions_completed,
             compaction_conflicts,
             ttl_purged_docs,
@@ -618,9 +647,177 @@ impl KallimaEngine {
             backpressure_stalls: self.inner.backpressure_stalls.load(Ordering::Relaxed),
             auto_compactions_triggered: stats.auto_compactions_triggered,
             auto_orphan_sweeps: stats.auto_orphan_sweeps,
-            io_retries: self.inner.storage.metrics().retries,
+            io_retries,
             pending_group_commit_writes: self.inner.queued_writes.load(Ordering::Relaxed),
+            quota_rejections: self.inner.usage.quota_rejections(),
+            usage_tracked_namespaces: self.inner.usage.tracked_len(),
         }
+    }
+
+    /// Renders live engine metrics in standard Prometheus text exposition format (0.0.4).
+    /// Pure embedded formatting — zero HTTP daemon or external crate required.
+    pub fn render_prometheus_text(&self) -> String {
+        render_prometheus_text(&self.metrics())
+    }
+
+    /// Registers an optional sink invoked whenever a namespace usage entry is evicted or drained.
+    pub fn set_usage_sink(&self, sink: Option<Arc<dyn UsageSink>>) {
+        self.inner.usage.set_sink(sink);
+    }
+
+    /// Returns the live metering snapshot for `ns` if tracked in the bounded `UsageLedger`.
+    pub fn namespace_usage(&self, ns: &str) -> Option<NamespaceUsageSnapshot> {
+        self.inner.usage.snapshot(ns)
+    }
+
+    /// Returns snapshots for all namespaces currently tracked in the bounded `UsageLedger`.
+    pub fn all_active_usage(&self) -> Vec<NamespaceUsageSnapshot> {
+        self.inner.usage.all_active()
+    }
+
+    /// Drains all evicted usage snapshots plus current active snapshots (also notifying any `UsageSink`).
+    pub fn drain_usage_events(&self) -> Vec<NamespaceUsageSnapshot> {
+        self.inner.usage.drain_usage_events()
+    }
+
+    /// Persists (or clears when `None`) a per-namespace quota inside `Manifest` via atomic CAS.
+    /// Creates epoch 0 if the namespace does not yet exist; consumes 0 B RAM when dormant.
+    pub async fn set_namespace_quota(
+        &self,
+        ns: &str,
+        quota: Option<NamespaceQuota>,
+    ) -> Result<u64> {
+        validate_namespace_id(ns)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+        let normalized_quota = quota.filter(|q| !q.is_empty());
+
+        for attempt in 0..MAX_OCC_RETRIES {
+            let now_ms = self.inner.clock.now_ms();
+            let committed = match load_latest_manifest(&self.inner.storage, ns).await? {
+                None => {
+                    let mut m = Manifest::new_empty(ns, now_ms);
+                    m.quota = normalized_quota.clone();
+                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                        Ok(saved) => saved,
+                        Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                            occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(base) => {
+                    let mut next = base.clone();
+                    next.epoch = base.epoch.saturating_add(1);
+                    next.quota = normalized_quota.clone();
+                    next.updated_at_ms = now_ms;
+                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                        Ok(saved) => saved,
+                        Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                            occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+
+            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                if committed.epoch >= st.manifest.epoch {
+                    st.manifest.epoch = committed.epoch;
+                    st.manifest.quota = committed.quota.clone();
+                    st.manifest.updated_at_ms = committed.updated_at_ms;
+                }
+            }
+            // Only update the cached quota if `ns` is already tracked in UsageLedger (0 RAM for dormant!).
+            if self.inner.usage.snapshot(ns).is_some() {
+                self.inner
+                    .usage
+                    .cache_quota(ns, committed.quota.clone());
+            }
+            return Ok(committed.epoch);
+        }
+
+        Err(KallimaError::ConflictExhausted(format!(
+            "set_namespace_quota({ns}) exceeded {MAX_OCC_RETRIES} manifest CAS retries"
+        )))
+    }
+
+    /// Reads the durable per-namespace quota from the latest remote Manifest (0 segment hydration).
+    pub async fn get_namespace_quota(&self, ns: &str) -> Result<Option<NamespaceQuota>> {
+        validate_namespace_id(ns)?;
+        Ok(load_latest_manifest(&self.inner.storage, ns)
+            .await?
+            .and_then(|m| m.quota))
+    }
+
+    /// Runs an integrity check (`fsck`) over `ns` in object storage under Background IO priority.
+    /// Read-only: never modifies or deletes any object.
+    pub async fn verify_namespace(
+        &self,
+        ns: &str,
+        opts: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        validate_namespace_id(ns)?;
+        with_io_priority(
+            IoPriority::Background,
+            verify_namespace_storage(&self.inner.storage, ns, opts),
+        )
+        .await
+    }
+
+    fn enforce_pre_hydrate_read_quota(&self, ns: &str) -> Result<()> {
+        let now_ms = self.inner.clock.now_ms();
+        let hot_quota = self.inner.cache.peek_hot(ns).and_then(|h| {
+            h.state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .manifest
+                .quota
+                .clone()
+        });
+        self.inner.usage.check_egress_quota(
+            ns,
+            hot_quota.as_ref(),
+            self.inner.cfg.default_quota.as_ref(),
+            now_ms,
+        )
+    }
+
+    fn enforce_post_hydrate_read_quota(
+        &self,
+        ns: &str,
+        handle: &HotNamespace,
+        now_ms: i64,
+    ) -> Result<u64> {
+        let (manifest_quota, storage_bytes) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                st.manifest.quota.clone(),
+                st.manifest
+                    .total_segment_bytes()
+                    .saturating_add(st.delta.uncompacted_wal_bytes as u64),
+            )
+        };
+        if manifest_quota.is_some() {
+            self.inner.usage.cache_quota(ns, manifest_quota.clone());
+        }
+        let effective = manifest_quota
+            .as_ref()
+            .or(self.inner.cfg.default_quota.as_ref());
+        self.inner.usage.check_egress_quota(
+            ns,
+            manifest_quota.as_ref(),
+            self.inner.cfg.default_quota.as_ref(),
+            now_ms,
+        )?;
+        self.inner
+            .usage
+            .check_and_record_qps(ns, effective, now_ms)?;
+        Ok(storage_bytes)
     }
 
     /// Lists active namespaces (optionally filtered by prefix).
@@ -860,6 +1057,7 @@ impl KallimaEngine {
                 results: Vec::new(),
             });
         }
+        self.enforce_pre_hydrate_read_quota(ns)?;
 
         let needs = SegmentNeeds {
             fulltext: req.text.is_some(),
@@ -887,7 +1085,11 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let results = self.execute_query_on_handle(&handle, &req, now_ms)?;
+        self.inner
+            .usage
+            .record_read(ns, results.len() as u64, cache_status, Some(storage_bytes));
 
         Ok(QueryResponse {
             namespace: ns.to_string(),
@@ -1148,6 +1350,7 @@ impl KallimaEngine {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        self.enforce_pre_hydrate_read_quota(ns)?;
 
         let needs = if include_vectors {
             SegmentNeeds::DOCS_AND_LOSSLESS_VEC
@@ -1167,6 +1370,7 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.segments.clone(), st.delta.clone())
@@ -1180,6 +1384,9 @@ impl KallimaEngine {
                 out.push(doc);
             }
         }
+        self.inner
+            .usage
+            .record_read(ns, ids.len() as u64, cache_status, Some(storage_bytes));
         Ok(out)
     }
 
@@ -1195,6 +1402,7 @@ impl KallimaEngine {
         if let Some(ref f) = filter {
             f.validate()?;
         }
+        self.enforce_pre_hydrate_read_quota(ns)?;
         let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
         else {
@@ -1212,12 +1420,17 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.segments.clone(), st.delta.clone())
         };
 
-        count_matching_live_docs(&segments, &delta, filter.as_ref(), now_ms)
+        let cnt = count_matching_live_docs(&segments, &delta, filter.as_ref(), now_ms)?;
+        self.inner
+            .usage
+            .record_read(ns, cnt as u64, cache_status, Some(storage_bytes));
+        Ok(cnt)
     }
 
     /// Turbopuffer-style grouped `Count` aggregation over live filtered documents.
@@ -1228,6 +1441,7 @@ impl KallimaEngine {
         if let Some(ref f) = req.filter {
             f.validate()?;
         }
+        self.enforce_pre_hydrate_read_quota(ns)?;
         let t0 = Instant::now();
         let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
@@ -1252,6 +1466,7 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.segments.clone(), st.delta.clone())
@@ -1260,6 +1475,12 @@ impl KallimaEngine {
         if req.group_by.is_empty() {
             let total_matched =
                 count_matching_live_docs(&segments, &delta, req.filter.as_ref(), now_ms)?;
+            self.inner.usage.record_read(
+                ns,
+                total_matched as u64,
+                cache_status,
+                Some(storage_bytes),
+            );
             return Ok(AggregateResponse {
                 namespace: ns.to_string(),
                 total_matched,
@@ -1402,6 +1623,12 @@ impl KallimaEngine {
             .map(|(_, g)| g)
             .collect();
 
+        self.inner.usage.record_read(
+            ns,
+            total_matched as u64,
+            cache_status,
+            Some(storage_bytes),
+        );
         Ok(AggregateResponse {
             namespace: ns.to_string(),
             total_matched,
@@ -1429,6 +1656,7 @@ impl KallimaEngine {
                 took_ms: 0.0,
             });
         }
+        self.enforce_pre_hydrate_read_quota(ns)?;
 
         let needs = if req.include_vectors {
             SegmentNeeds::DOCS_AND_LOSSLESS_VEC
@@ -1454,6 +1682,7 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.segments.clone(), st.delta.clone())
@@ -1499,6 +1728,12 @@ impl KallimaEngine {
         } else {
             None
         };
+        self.inner.usage.record_read(
+            ns,
+            documents.len() as u64,
+            cache_status,
+            Some(storage_bytes),
+        );
 
         Ok(ScanResponse {
             namespace: ns.to_string(),
@@ -1620,6 +1855,7 @@ impl KallimaEngine {
             distance_metric: src_manifest.distance_metric,
             compacted_setsum: src_manifest.compacted_setsum,
             pending_gc: Vec::new(),
+            quota: src_manifest.quota.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -1728,6 +1964,7 @@ impl KallimaEngine {
         self.inner.cache.purge_local(ns);
         self.inner.scheduler.remove(ns);
         self.inner.scheduler.forget_touched(ns);
+        self.inner.usage.remove_namespace(ns);
         let purged = self.inner.storage.purge_namespace_objects(ns).await?;
         Ok(purged)
     }
@@ -2031,6 +2268,43 @@ async fn commit_coalesced_writes(
                     None
                 };
 
+            let effective_quota = st
+                .manifest
+                .quota
+                .as_ref()
+                .or(inner.cfg.default_quota.as_ref());
+            let base_seg_bytes = st.manifest.total_segment_bytes();
+            let mut pending_wal_projected = st.delta.uncompacted_wal_bytes as u64;
+            let mut live_docs_projected: u64 = if effective_quota
+                .and_then(|q| q.max_docs)
+                .is_some()
+            {
+                let mut cnt = st.manifest.total_live_docs() as u64;
+                for del_id in &st.delta.deleted_ids {
+                    if st
+                        .segments
+                        .iter()
+                        .any(|s| s.has_live_id_unexpired_unchecked(del_id))
+                    {
+                        cnt = cnt.saturating_sub(1);
+                    }
+                }
+                for (uid, udoc) in &st.delta.upserts {
+                    let in_segs = st
+                        .segments
+                        .iter()
+                        .any(|s| s.has_live_id_unexpired_unchecked(uid));
+                    if udoc.is_alive(now_ms) && !in_segs {
+                        cnt = cnt.saturating_add(1);
+                    } else if !udoc.is_alive(now_ms) && in_segs {
+                        cnt = cnt.saturating_sub(1);
+                    }
+                }
+                cnt
+            } else {
+                0
+            };
+
             for item in &requests {
                 match &item.req {
                     WriteReqKind::Upsert(docs) => {
@@ -2056,6 +2330,65 @@ async fn commit_coalesced_writes(
                             outcomes.push(Err(e));
                             continue;
                         }
+
+                        // Enforce per-namespace / global write quotas atomically per caller request.
+                        let mut net_new_docs = 0u64;
+                        if let Some(q) = effective_quota {
+                            if let Some(max_docs) = q.max_docs {
+                                let mut batch_seen: HashSet<&str> = HashSet::with_capacity(docs.len());
+                                for ud in docs {
+                                    if batch_seen.insert(ud.id.as_str())
+                                        && lookup_alive(&ud.id, &batch_overlay).is_none()
+                                    {
+                                        net_new_docs = net_new_docs.saturating_add(1);
+                                    }
+                                }
+                                let projected = live_docs_projected.saturating_add(net_new_docs);
+                                if projected > max_docs {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_docs",
+                                        current: projected,
+                                        limit: max_docs,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            let req_bytes = item.est_bytes as u64;
+                            if let Some(max_wal) = q.max_wal_pending_bytes {
+                                let projected_wal = pending_wal_projected.saturating_add(req_bytes);
+                                if projected_wal > max_wal {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_wal_pending_bytes",
+                                        current: projected_wal,
+                                        limit: max_wal,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            if let Some(max_storage) = q.max_storage_bytes {
+                                let projected_storage = base_seg_bytes
+                                    .saturating_add(pending_wal_projected)
+                                    .saturating_add(req_bytes);
+                                if projected_storage > max_storage {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_storage_bytes",
+                                        current: projected_storage,
+                                        limit: max_storage,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+
+                        live_docs_projected = live_docs_projected.saturating_add(net_new_docs);
+                        pending_wal_projected =
+                            pending_wal_projected.saturating_add(item.est_bytes as u64);
                         dim = req_dim;
                         for ud in docs {
                             let prev_created = ud.created_at_ms.unwrap_or_else(|| {
@@ -2087,6 +2420,39 @@ async fn commit_coalesced_writes(
                         outcomes.push(Ok(docs.len()));
                     }
                     WriteReqKind::Patch(patches) => {
+                        if let Some(q) = effective_quota {
+                            let req_bytes = item.est_bytes as u64;
+                            if let Some(max_wal) = q.max_wal_pending_bytes {
+                                let projected_wal = pending_wal_projected.saturating_add(req_bytes);
+                                if projected_wal > max_wal {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_wal_pending_bytes",
+                                        current: projected_wal,
+                                        limit: max_wal,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            if let Some(max_storage) = q.max_storage_bytes {
+                                let projected_storage = base_seg_bytes
+                                    .saturating_add(pending_wal_projected)
+                                    .saturating_add(req_bytes);
+                                if projected_storage > max_storage {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_storage_bytes",
+                                        current: projected_storage,
+                                        limit: max_storage,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        pending_wal_projected =
+                            pending_wal_projected.saturating_add(item.est_bytes as u64);
                         let mut alive_targets = HashSet::new();
                         for p in patches {
                             if let Some((created_at_ms, mut exp)) =
@@ -2118,6 +2484,9 @@ async fn commit_coalesced_writes(
                     }
                     WriteReqKind::Delete(ids) => {
                         for id in ids {
+                            if lookup_alive(id, &batch_overlay).is_some() {
+                                live_docs_projected = live_docs_projected.saturating_sub(1);
+                            }
                             batch_overlay.insert(id.clone(), BatchDocState::Dead);
                             ops.push(WalOp::Delete { id: id.clone() });
                         }
@@ -2129,7 +2498,7 @@ async fn commit_coalesced_writes(
             (st.delta.latest_wal_seq + 1, dim, ops, outcomes)
         };
 
-        // If every queued request failed validation (e.g., all DimensionMismatch), skip remote PUT completely!
+        // If every queued request failed validation (e.g., all DimensionMismatch or QuotaExceeded), skip remote PUT completely!
         if wal_ops.is_empty() {
             for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
                 let res = match outcome {
@@ -2145,6 +2514,7 @@ async fn commit_coalesced_writes(
             return;
         }
 
+        let committed_op_count = wal_ops.len() as u64;
         let batch = WalBatch {
             seq: next_seq,
             written_at_ms: now_ms,
@@ -2153,7 +2523,7 @@ async fn commit_coalesced_writes(
 
         match append_wal_conditional(&inner.storage, ns, &batch).await {
             Ok((encoded_len, crc)) => {
-                let (should_compact, snapshot) = {
+                let (should_compact, snapshot, storage_bytes) = {
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     if st.manifest.vector_dim.is_none() {
                         st.manifest.vector_dim = expected_dim;
@@ -2162,13 +2532,21 @@ async fn commit_coalesced_writes(
                     st.delta
                         .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
                     st.last_sync_ms = now_ms;
+                    let total_storage = st
+                        .manifest
+                        .total_segment_bytes()
+                        .saturating_add(st.delta.uncompacted_wal_bytes as u64);
                     (
                         should_auto_compact_inner(inner, &st.delta),
                         DirtySnapshot::from_hot_state(&st.delta, &st.segments),
+                        total_storage,
                     )
                 };
                 drop(_wguard);
                 inner.scheduler.note_write(ns, snapshot);
+                inner
+                    .usage
+                    .record_write(ns, committed_op_count, Some(storage_bytes));
 
                 if from_group_commit {
                     inner.group_commit_batches.fetch_add(1, Ordering::Relaxed);
@@ -2183,7 +2561,6 @@ async fn commit_coalesced_writes(
                 if should_compact && !inner.cfg.scheduler.auto_compact {
                     spawn_background_compaction_inner(inner, ns);
                 }
-
 
                 for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
                     let res = outcome.map(|affected_count| WriteResult {

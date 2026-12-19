@@ -2,6 +2,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KallimaError, Result};
+use crate::governance::NamespaceQuota;
 use crate::storage::wal::Setsum;
 use crate::storage::StorageClient;
 use crate::types::DistanceMetric;
@@ -71,6 +72,9 @@ pub struct Manifest {
     pub compacted_setsum: Setsum,
     #[serde(default)]
     pub pending_gc: Vec<PendingGcObject>,
+    /// Optional per-namespace multi-tenant quota persisted durably (0 RAM when namespace is dormant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<NamespaceQuota>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -88,6 +92,7 @@ impl Manifest {
             distance_metric: DistanceMetric::Cosine,
             compacted_setsum: Setsum::default(),
             pending_gc: Vec::new(),
+            quota: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
