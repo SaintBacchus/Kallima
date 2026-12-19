@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::cache::doc_store::MmapDocStore;
+use crate::cache::ActiveSegment;
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{tokenize_bilingual, DistanceMetric, Document, Filter, TextHit, VectorHit};
@@ -30,7 +30,7 @@ impl DeltaOverlay {
         batch: &WalBatch,
         encoded_bytes: usize,
         crc32: u32,
-        base_docs: Option<&MmapDocStore>,
+        segments: &[ActiveSegment],
     ) {
         if batch.seq <= self.latest_wal_seq {
             return;
@@ -49,11 +49,22 @@ impl DeltaOverlay {
                         if doc.is_alive(batch.written_at_ms) {
                             patch.apply_to(doc, batch.written_at_ms);
                         }
-                    } else if let Some(b_docs) = base_docs {
-                        if let Ok(Some(mut doc)) = b_docs.load_doc_with_vector(&patch.id, true) {
-                            if doc.is_alive(batch.written_at_ms) {
-                                patch.apply_to(&mut doc, batch.written_at_ms);
-                                self.upserts.insert(doc.id.clone(), doc);
+                    } else {
+                        // Search LSM segments newest -> oldest for the latest unmasked live version.
+                        for seg in segments.iter().rev() {
+                            if let Some(meta) = seg.reader.docs.get_meta(&patch.id) {
+                                if seg.is_idx_deleted(meta.doc_idx) {
+                                    continue;
+                                }
+                                if let Ok(Some(mut doc)) =
+                                    seg.reader.docs.load_doc_with_vector(&patch.id, true)
+                                {
+                                    if doc.is_alive(batch.written_at_ms) {
+                                        patch.apply_to(&mut doc, batch.written_at_ms);
+                                        self.upserts.insert(doc.id.clone(), doc);
+                                    }
+                                }
+                                break;
                             }
                         }
                     }
@@ -71,7 +82,7 @@ impl DeltaOverlay {
             .insert(Setsum::from_wal(batch.seq, batch.ops.len(), crc32));
     }
 
-    /// Returns true if `doc_id` from the base segment has been updated or deleted in Delta.
+    /// Returns true if `doc_id` from a base segment has been updated or deleted in Delta.
     #[inline]
     pub fn is_shadowed(&self, doc_id: &str) -> bool {
         self.upserts.contains_key(doc_id) || self.deleted_ids.contains(doc_id)
@@ -271,34 +282,56 @@ fn score_exact(q: &[f32], v: &[f32], metric: DistanceMetric) -> f32 {
     }
 }
 
-/// Composite predicate combining base-segment `DocFilterSet` with `!delta.is_shadowed(id)`
-/// so base vector search automatically skips stale overridden or deleted documents!
-pub struct BasePlusDeltaPredicate<'a> {
+/// Composite predicate combining segment `DocFilterSet` with:
+/// - `!seg.is_doc_deleted(id)` (per-segment `.del` bitmap mask),
+/// - not shadowed by any newer LSM segment (`newer_segs`), and
+/// - `!delta.is_shadowed(id)` (uncompacted WAL overlay).
+pub struct SegmentPlusDeltaPredicate<'a> {
     pub base_allow: &'a dyn DocIdPredicate,
+    pub seg: &'a ActiveSegment,
+    pub newer_segs: &'a [ActiveSegment],
     pub delta: &'a DeltaOverlay,
     pub filtered_allow_cache: Option<HashSet<String>>,
 }
 
-impl<'a> BasePlusDeltaPredicate<'a> {
-    pub fn new(base_allow: &'a dyn DocIdPredicate, delta: &'a DeltaOverlay) -> Self {
+impl<'a> SegmentPlusDeltaPredicate<'a> {
+    pub fn new(
+        base_allow: &'a dyn DocIdPredicate,
+        seg: &'a ActiveSegment,
+        newer_segs: &'a [ActiveSegment],
+        delta: &'a DeltaOverlay,
+    ) -> Self {
+        let is_unmasked = |id: &str| {
+            !delta.is_shadowed(id)
+                && !seg.is_doc_deleted(id)
+                && !newer_segs.iter().any(|ns| ns.has_live_id_unexpired_unchecked(id))
+        };
         let filtered_allow_cache = base_allow.exact_allow_set().map(|set| {
             set.iter()
-                .filter(|id| !delta.is_shadowed(id))
+                .filter(|id| is_unmasked(id.as_str()))
                 .cloned()
                 .collect()
         });
         Self {
             base_allow,
+            seg,
+            newer_segs,
             delta,
             filtered_allow_cache,
         }
     }
 }
 
-impl DocIdPredicate for BasePlusDeltaPredicate<'_> {
+impl DocIdPredicate for SegmentPlusDeltaPredicate<'_> {
     #[inline]
     fn allows(&self, doc_id: &str) -> bool {
-        !self.delta.is_shadowed(doc_id) && self.base_allow.allows(doc_id)
+        !self.delta.is_shadowed(doc_id)
+            && !self.seg.is_doc_deleted(doc_id)
+            && !self
+                .newer_segs
+                .iter()
+                .any(|ns| ns.has_live_id_unexpired_unchecked(doc_id))
+            && self.base_allow.allows(doc_id)
     }
 
     fn exact_allow_set(&self) -> Option<&HashSet<String>> {

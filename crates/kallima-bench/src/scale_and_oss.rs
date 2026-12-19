@@ -197,6 +197,7 @@ pub async fn run_scale_suite(
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
@@ -600,6 +601,7 @@ pub async fn run_oss_smoke_suite(
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: base_cfg.default_fulltext_engine.clone(),
         default_vector_engine: base_cfg.default_vector_engine.clone(),

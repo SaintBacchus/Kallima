@@ -18,6 +18,7 @@ pub mod query;
 pub mod storage;
 pub mod types;
 
+pub use compact::{CompactionReport, OrphanSweepReport};
 pub use config::{CacheConfig, CompactionConfig, EngineConfig, StorageConfig};
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,

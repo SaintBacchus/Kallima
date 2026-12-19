@@ -1,26 +1,29 @@
 pub mod delta;
 pub mod doc_store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 use crate::cache::delta::DeltaOverlay;
-use crate::cache::doc_store::MmapDocStore;
+use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 use crate::clock::Clock;
 use crate::config::CacheConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{EngineRegistry, FullTextReader, VectorReader};
+use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{
     dir_size_bytes, ft_artifact_path, unpack_kseg_atomic, vec_artifact_path, SEG_META_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
 use crate::storage::wal::read_wal_batch;
 use crate::storage::StorageClient;
+use crate::types::Document;
 
 /// Cache tier hit classification returned with query responses and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,10 +46,69 @@ pub struct OpenedSegment {
     pub vec_reader: Option<Box<dyn VectorReader>>,
 }
 
+/// Pairs an immutable `Arc<OpenedSegment>` with its active deletion-bitmap generation (`del_gen`).
+/// When a compaction updates `.del` without rewriting `.kseg`, `reader` is reused in-place with zero mmap churn!
+#[derive(Clone)]
+pub struct ActiveSegment {
+    pub reader: Arc<OpenedSegment>,
+    pub del_gen: u64,
+    pub del_bitmap: Arc<DeletionBitmap>,
+}
+
+impl ActiveSegment {
+    #[inline]
+    pub fn is_idx_deleted(&self, doc_idx: u32) -> bool {
+        self.del_bitmap.contains(doc_idx)
+    }
+
+    #[inline]
+    pub fn is_doc_deleted(&self, doc_id: &str) -> bool {
+        self.reader
+            .docs
+            .get_meta(doc_id)
+            .is_some_and(|m| self.del_bitmap.contains(m.doc_idx))
+    }
+
+    /// Returns true if `doc_id` exists in this segment and is not masked by `del_bitmap`.
+    #[inline]
+    pub fn has_live_id_unexpired_unchecked(&self, doc_id: &str) -> bool {
+        self.reader
+            .docs
+            .get_meta(doc_id)
+            .is_some_and(|m| !self.del_bitmap.contains(m.doc_idx))
+    }
+
+    /// Returns `DocMetaSlot` iff `doc_id` is in this segment, NOT masked by `del_bitmap`, and alive at `now_ms`.
+    #[inline]
+    pub fn get_live_meta(&self, doc_id: &str, now_ms: i64) -> Option<DocMetaSlot> {
+        let meta = self.reader.docs.get_meta(doc_id)?;
+        if self.del_bitmap.contains(meta.doc_idx) {
+            return None;
+        }
+        if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            return None;
+        }
+        Some(meta)
+    }
+
+    pub fn load_live_doc(
+        &self,
+        doc_id: &str,
+        include_vector: bool,
+        now_ms: i64,
+    ) -> Result<Option<Document>> {
+        if self.get_live_meta(doc_id, now_ms).is_none() {
+            return Ok(None);
+        }
+        self.reader.docs.load_doc_with_vector(doc_id, include_vector)
+    }
+}
+
 /// Mutable state inside a Hot Namespace protected by a fast `std::sync::RwLock`.
 pub struct NamespaceState {
     pub manifest: Manifest,
-    pub base: Option<Arc<OpenedSegment>>,
+    /// Ordered OLDEST -> NEWEST (`segments.iter().rev()` visits NEWEST -> OLDEST).
+    pub segments: Vec<ActiveSegment>,
     pub delta: DeltaOverlay,
     pub last_sync_ms: i64,
 }
@@ -169,6 +231,11 @@ impl NamespaceCacheManager {
         self.ns_cache_dir(ns).join(format!("seg_{seg_id}"))
     }
 
+    pub fn del_cache_path(&self, ns: &str, seg_id: &str, del_gen: u64) -> PathBuf {
+        self.ns_cache_dir(ns)
+            .join(format!("del_{seg_id}_{del_gen:06}.bin"))
+    }
+
     pub fn tmp_build_dir(&self, tag: &str) -> PathBuf {
         self.cfg.dir.join(".tmp").join(tag)
     }
@@ -177,7 +244,6 @@ impl NamespaceCacheManager {
         let hot_len = self.hot.lock().unwrap_or_else(|e| e.into_inner()).len();
         let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
         let total_disk: u64 = disk.values().map(|e| e.size_bytes).sum();
-        // Warm = present on disk cache but NOT currently open in hot_map.
         let hot_guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
         let warm_count = disk
             .keys()
@@ -255,7 +321,7 @@ impl NamespaceCacheManager {
                 write_lock: tokio::sync::Mutex::new(()),
                 state: RwLock::new(NamespaceState {
                     manifest,
-                    base: None,
+                    segments: Vec::new(),
                     delta: DeltaOverlay::new(0),
                     last_sync_ms: now,
                 }),
@@ -275,29 +341,21 @@ impl NamespaceCacheManager {
             None => Manifest::new_empty(ns, now),
         };
 
-        // 6. Open base segment (Warm from local NVMe if already unpacked, else Cold download `.kseg`).
-        let (base_seg, mut tier) = match &manifest.active_segment {
-            Some(seg_ref) => {
-                let (opened, is_warm) = self.load_or_open_segment(ns, seg_ref).await?;
-                (
-                    Some(Arc::new(opened)),
-                    if is_warm {
-                        CacheStatus::Warm
-                    } else {
-                        CacheStatus::Cold
-                    },
-                )
-            }
-            None => (None, CacheStatus::Cold),
+        // 6. Open all LSM segments in order (oldest -> newest).
+        //    Tier is `Warm` iff there is at least 1 segment and ALL segments + `.del` bitmaps were cached locally.
+        let (segments, all_warm) = self.open_manifest_segments(ns, &manifest.segments, &[]).await?;
+        let tier = if !segments.is_empty() && all_warm {
+            CacheStatus::Warm
+        } else {
+            CacheStatus::Cold
         };
 
         // 7. Replay uncompacted WALs (`seq > manifest.compacted_wal_seq`).
         let mut delta = DeltaOverlay::new(manifest.compacted_wal_seq);
-        let base_docs_ref = base_seg.as_ref().map(|b| &b.docs);
         for &seq in &listing.wal_seqs {
             if seq > manifest.compacted_wal_seq {
                 if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                    delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
+                    delta.apply_wal_batch(&batch, len, crc, &segments);
                 }
             }
         }
@@ -306,11 +364,6 @@ impl NamespaceCacheManager {
                 .upserts
                 .values()
                 .find_map(|d| d.vector.as_ref().map(Vec::len));
-        }
-
-        // If there was no base segment, check whether we had warm state on disk.
-        if base_seg.is_none() {
-            tier = CacheStatus::Cold;
         }
 
         match tier {
@@ -327,7 +380,7 @@ impl NamespaceCacheManager {
             write_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(NamespaceState {
                 manifest,
-                base: base_seg,
+                segments,
                 delta,
                 last_sync_ms: now,
             }),
@@ -346,8 +399,6 @@ impl NamespaceCacheManager {
 
     /// Synchronizes an already-Hot namespace against remote object storage when Strong consistency
     /// is requested (or when the Eventual consistency window expires).
-    /// Fast path (no remote change) is lock-free; slow path serializes via `handle.write_lock`
-    /// so concurrent local `upsert`/`delete` updates are never clobbered.
     pub async fn refresh_if_needed(&self, handle: &HotNamespace, strong: bool) -> Result<()> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
@@ -375,13 +426,11 @@ impl NamespaceCacheManager {
         let remote_epoch = pre_listing.latest_manifest_epoch;
         let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);
 
-        // Lock-free fast path: remote has nothing newer than local state!
         if remote_epoch.unwrap_or(0) <= pre_epoch && remote_max_wal <= pre_wal_seq {
             handle.state.write().unwrap_or_else(|e| e.into_inner()).last_sync_ms = now;
             return Ok(());
         }
 
-        // Slow path: acquire `write_lock` so we never overwrite a concurrent local writer's delta!
         let _wguard = handle.write_lock.lock().await;
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
@@ -398,8 +447,6 @@ impl NamespaceCacheManager {
         self.apply_remote_listing_locked(handle, listing).await
     }
 
-    /// Refreshes remote WALs / Manifest while the caller ALREADY holds `handle.write_lock`
-    /// (used on OCC `AlreadyExists` retry inside `upsert`, `patch`, and `delete`).
     pub async fn refresh_while_write_locked(&self, handle: &HotNamespace) -> Result<()> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
@@ -421,9 +468,9 @@ impl NamespaceCacheManager {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
 
-        let (cur_epoch, cur_wal_seq) = {
+        let (cur_epoch, cur_wal_seq, prev_segments) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.epoch, st.delta.latest_wal_seq)
+            (st.manifest.epoch, st.delta.latest_wal_seq, st.segments.clone())
         };
 
         let remote_epoch = listing.latest_manifest_epoch;
@@ -437,27 +484,24 @@ impl NamespaceCacheManager {
         if let Some(ep) = remote_epoch {
             if ep > cur_epoch {
                 if let Some(new_manifest) = load_manifest_epoch(&self.storage, ns, ep).await? {
-                    let new_base = match &new_manifest.active_segment {
-                        Some(seg_ref) => {
-                            let (opened, _) = self.load_or_open_segment(ns, seg_ref).await?;
-                            Some(Arc::new(opened))
-                        }
-                        None => None,
-                    };
+                    let (new_segments, _) = self
+                        .open_manifest_segments(ns, &new_manifest.segments, &prev_segments)
+                        .await?;
+                    self.prune_local_old_segments(ns, &new_manifest.segments);
+
                     let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
-                    let base_docs_ref = new_base.as_ref().map(|b| &b.docs);
                     for &seq in &listing.wal_seqs {
                         if seq > new_manifest.compacted_wal_seq {
                             if let Some((batch, len, crc)) =
                                 read_wal_batch(&self.storage, ns, seq).await?
                             {
-                                new_delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
+                                new_delta.apply_wal_batch(&batch, len, crc, &new_segments);
                             }
                         }
                     }
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     st.manifest = new_manifest;
-                    st.base = new_base;
+                    st.segments = new_segments;
                     st.delta = new_delta;
                     st.last_sync_ms = now;
                     return Ok(());
@@ -475,13 +519,112 @@ impl NamespaceCacheManager {
         }
         {
             let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-            let base_clone = st.base.clone();
-            let base_docs_ref = base_clone.as_ref().map(|b| &b.docs);
+            let segs_clone = st.segments.clone();
             for (batch, len, crc) in new_batches {
-                st.delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
+                st.delta.apply_wal_batch(&batch, len, crc, &segs_clone);
             }
             st.last_sync_ms = now;
         }
+        Ok(())
+    }
+
+    /// Opens an ordered list of `SegmentRef`s, reusing any already-open `Arc<OpenedSegment>` from `reuse_pool`
+    /// so untouched base tiers incur **zero reader reopen or mmap churn** across L0 flushes!
+    pub async fn open_manifest_segments(
+        &self,
+        ns: &str,
+        seg_refs: &[SegmentRef],
+        reuse_pool: &[ActiveSegment],
+    ) -> Result<(Vec<ActiveSegment>, bool)> {
+        let mut out = Vec::with_capacity(seg_refs.len());
+        let mut all_warm = true;
+
+        for seg_ref in seg_refs {
+            let (reader_arc, seg_warm) = if let Some(prev) = reuse_pool
+                .iter()
+                .find(|a| a.reader.seg_id == seg_ref.seg_id)
+            {
+                (prev.reader.clone(), true)
+            } else {
+                let (opened, w) = self.load_or_open_segment(ns, seg_ref).await?;
+                (Arc::new(opened), w)
+            };
+
+            let (del_arc, del_warm) = if seg_ref.del_gen == 0 {
+                (Arc::new(DeletionBitmap::new()), true)
+            } else if let Some(prev) = reuse_pool
+                .iter()
+                .find(|a| a.reader.seg_id == seg_ref.seg_id && a.del_gen == seg_ref.del_gen)
+            {
+                (prev.del_bitmap.clone(), true)
+            } else {
+                let (bm, w) = self
+                    .load_or_fetch_del_bitmap(ns, &seg_ref.seg_id, seg_ref.del_gen)
+                    .await?;
+                (Arc::new(bm), w)
+            };
+
+            if !seg_warm || !del_warm {
+                all_warm = false;
+            }
+            out.push(ActiveSegment {
+                reader: reader_arc,
+                del_gen: seg_ref.del_gen,
+                del_bitmap: del_arc,
+            });
+        }
+        self.record_disk_usage(ns);
+        Ok((out, all_warm))
+    }
+
+    /// Loads or downloads an immutable `.del` deletion bitmap (`{seg_id}.{del_gen:06}.del`).
+    pub async fn load_or_fetch_del_bitmap(
+        &self,
+        ns: &str,
+        seg_id: &str,
+        del_gen: u64,
+    ) -> Result<(DeletionBitmap, bool)> {
+        if del_gen == 0 {
+            return Ok((DeletionBitmap::new(), true));
+        }
+        let local_path = self.del_cache_path(ns, seg_id, del_gen);
+        if local_path.exists() {
+            let raw = fs::read(&local_path)?;
+            let bm = DeletionBitmap::decode(&raw)?;
+            return Ok((bm, true));
+        }
+
+        let key = self.storage.del_bitmap_key(ns, seg_id, del_gen);
+        let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!(
+                "missing deletion bitmap {} for namespace {ns}",
+                key
+            ))
+        })?;
+        let bm = DeletionBitmap::decode(&bytes)?;
+        self.cache_del_bitmap_bytes(ns, seg_id, del_gen, &bytes)?;
+        Ok((bm, false))
+    }
+
+    /// Atomically writes raw `.del` bytes into local NVMe cache.
+    pub fn cache_del_bitmap_bytes(
+        &self,
+        ns: &str,
+        seg_id: &str,
+        del_gen: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let local_path = self.del_cache_path(ns, seg_id, del_gen);
+        if let Some(parent) = local_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = local_path.with_file_name(format!(
+            ".tmp_del_{seg_id}_{del_gen:06}_{}",
+            Ulid::new()
+        ));
+        fs::write(&tmp, bytes)?;
+        let _ = fs::rename(&tmp, &local_path);
+        let _ = fs::remove_file(&tmp);
         Ok(())
     }
 
@@ -543,8 +686,6 @@ impl NamespaceCacheManager {
         })
     }
 
-    /// Inserts into `hot` map and demotes the least-recently-accessed Hot handle to Warm
-    /// if `max_hot_namespaces` is exceeded.
     fn insert_hot_with_lru(&self, ns: &str, handle: Arc<HotNamespace>) {
         let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
         hot.insert(ns.to_string(), handle);
@@ -565,8 +706,6 @@ impl NamespaceCacheManager {
         }
     }
 
-    /// Unloads Hot namespaces whose `now_ms - last_access_ms >= idle_unload_secs * 1000` back to Warm state.
-    /// Returns the number of unloaded namespaces.
     pub fn evict_idle_hot(&self) -> usize {
         let now = self.clock.now_ms();
         let idle_ms = (self.cfg.idle_unload_secs as i64) * 1000;
@@ -584,7 +723,6 @@ impl NamespaceCacheManager {
         count
     }
 
-    /// Explicitly unloads all currently Hot handles back to Warm state (zero open index readers in RAM).
     pub fn unload_all_hot(&self) -> usize {
         let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
         let count = hot.len();
@@ -600,8 +738,6 @@ impl NamespaceCacheManager {
         }
     }
 
-    /// Updates local disk byte accounting for `ns`, removes obsolete local `seg_*` directories,
-    /// and enforces `max_disk_bytes` by evicting oldest Warm namespaces on disk.
     pub fn record_disk_usage(&self, ns: &str) {
         let ns_dir = self.ns_cache_dir(ns);
         let sz = dir_size_bytes(&ns_dir);
@@ -623,15 +759,26 @@ impl NamespaceCacheManager {
         self.enforce_disk_budget(Some(ns));
     }
 
-    /// Cleans up old unpacked `seg_*` directories under `{cache.dir}/ns/{ns}/` other than `keep_seg_id`.
-    pub fn prune_local_old_segments(&self, ns: &str, keep_seg_id: &str) {
+    /// Cleans up obsolete unpacked `seg_*` directories and old `del_*` bitmap files under `{cache.dir}/ns/{ns}/`.
+    pub fn prune_local_old_segments(&self, ns: &str, keep_segs: &[SegmentRef]) {
         let ns_dir = self.ns_cache_dir(ns);
-        let keep_name = format!("seg_{keep_seg_id}");
+        let keep_dirs: HashSet<String> = keep_segs
+            .iter()
+            .map(|s| format!("seg_{}", s.seg_id))
+            .collect();
+        let keep_dels: HashSet<String> = keep_segs
+            .iter()
+            .filter(|s| s.del_gen > 0)
+            .map(|s| format!("del_{}_{:06}.bin", s.seg_id, s.del_gen))
+            .collect();
+
         if let Ok(entries) = fs::read_dir(&ns_dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("seg_") && name != keep_name {
+                    if name.starts_with("seg_") && !keep_dirs.contains(name) {
                         let _ = fs::remove_dir_all(entry.path());
+                    } else if name.starts_with("del_") && !keep_dels.contains(name) {
+                        let _ = fs::remove_file(entry.path());
                     }
                 }
             }
@@ -639,7 +786,6 @@ impl NamespaceCacheManager {
         self.record_disk_usage(ns);
     }
 
-    /// Evicts oldest **Warm** (non-Hot) namespace directories until total disk usage <= `max_disk_bytes`.
     pub fn enforce_disk_budget(&self, protected_ns: Option<&str>) {
         loop {
             let victim = {
@@ -667,7 +813,6 @@ impl NamespaceCacheManager {
         }
     }
 
-    /// Purges both Hot RAM handle and Warm local disk cache directory for `ns`.
     pub fn purge_local(&self, ns: &str) {
         self.hot.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
         self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);

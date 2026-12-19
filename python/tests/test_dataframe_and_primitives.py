@@ -236,3 +236,83 @@ def test_numpy_pyarrow_polars_and_duckdb_zero_copy_interop(tmp_path: Path) -> No
 
     hit_rows = duckdb.sql("SELECT id, category FROM hits WHERE importance >= 4 ORDER BY score DESC").fetchall()
     assert hit_rows[0] == ("p2", "analytics")
+
+
+def test_multi_segment_lsm_deletion_bitmaps_and_orphan_sweeper_python_sdk(tmp_path):
+    db_root = tmp_path / "lsm_db"
+    db = kallima.open(
+        db_root,
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+        max_segments=4,
+        tier_size_ratio=4,
+    )
+
+    # 1. Build 100-doc base segment S_0
+    base_docs = [
+        {
+            "id": f"m_{i:03d}",
+            "text": f"base memory {i} kallima lsm",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "attributes": {"tier": "base", "idx": i},
+        }
+        for i in range(100)
+    ]
+    db.upsert("py_lsm", base_docs)
+    r0 = db.compact("py_lsm")
+    assert r0.segments_after == 1
+    assert r0.live_docs == 100
+
+    # 2. Small update (2 docs) -> L0 segment S_1 + `.del` bitmap on S_0 (write amplification < 25%)!
+    db.upsert(
+        "py_lsm",
+        [
+            {
+                "id": "m_000",
+                "text": "updated memory 000 in L0",
+                "vector": [0.0, 1.0, 0.0, 0.0],
+                "attributes": {"tier": "l0", "idx": 0},
+            },
+            {
+                "id": "m_100",
+                "text": "inserted memory 100 in L0",
+                "vector": [0.0, 1.0, 0.0, 0.0],
+                "attributes": {"tier": "l0", "idx": 100},
+            },
+        ],
+    )
+    r1 = db.compact("py_lsm")
+    assert r1.segments_after == 2
+    assert r1.updated_del_bitmaps == 1
+    assert r1.merged_segments == 0
+    assert r1.live_docs == 101
+
+    # 3. Pure delete (3 docs in 100-doc S_0 -> 4% < 25% tombstones) -> ZERO `.kseg` built!
+    db.delete("py_lsm", ["m_001", "m_002", "m_003"])
+    r2 = db.compact("py_lsm")
+    assert r2.merged_segments == 0
+    assert r2.updated_del_bitmaps == 1
+    assert r2.written_bytes < 256
+    assert r2.live_docs == 98
+
+    # 4. Branch multi-segment + `.del` namespace, then force major compaction (`force_full=True`)
+    br = db.branch_namespace("py_lsm", "py_lsm_branch")
+    assert br.copied_segment_count == 2
+    assert db.count("py_lsm_branch") == 98
+
+    r_full = db.compact("py_lsm", force_full=True)
+    assert r_full.segments_after == 1
+    assert r_full.live_docs == 98
+
+    # 5. Simulate a crashed compactor leaving an orphan `.kseg` and sweep it via `sweep_all_orphans`!
+    seg_dir = db_root / "objects" / "ns" / "py_lsm" / "segments"
+    orphan_file = seg_dir / "01JORPHANPYTHONTEST000000.kseg"
+    orphan_file.write_bytes(b"X" * 2048)
+    assert orphan_file.exists()
+
+    sweep = db.sweep_all_orphans(min_age_secs=0)
+    assert sweep.namespaces_scanned == 2
+    assert sweep.orphan_objects_deleted == 1
+    assert sweep.orphan_bytes_reclaimed == 2048
+    assert not orphan_file.exists()
+    assert db.count("py_lsm") == 98

@@ -47,6 +47,7 @@ from ._kallima import (
     BranchReport,
     CompactionReport,
     Document,
+    OrphanSweepReport,
     QueryResponse,
     ScanResponse,
     ScoredDoc,
@@ -69,6 +70,7 @@ __all__ = [
     "ArrowStream",
     "WriteResult",
     "CompactionReport",
+    "OrphanSweepReport",
 ]
 
 __version__ = "0.1.0"
@@ -764,9 +766,17 @@ class KallimaClient:
             include_vectors=include_vectors,
         )
 
-    def compact(self, namespace: str) -> CompactionReport:
-        """Compacts incremental WALs into an immutable `.kseg` segment and purges TTL-expired docs."""
-        return self._native.compact(namespace)
+    def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
+        """Compacts incremental WALs via tiered LSM + deletion bitmaps (`force_full=True` collapses to 1 segment)."""
+        return self._native.compact(namespace, force_full=force_full)
+
+    def sweep_orphans(self, namespace: str, *, min_age_secs: int = 3600) -> OrphanSweepReport:
+        """Reclaims unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `namespace` older than `min_age_secs`."""
+        return self._native.sweep_orphans(namespace, min_age_secs=int(min_age_secs))
+
+    def sweep_all_orphans(self, *, min_age_secs: int = 3600) -> OrphanSweepReport:
+        """Reclaims unreachable crash-orphaned objects across all active namespaces older than `min_age_secs`."""
+        return self._native.sweep_all_orphans(min_age_secs=int(min_age_secs))
 
     def list_namespaces(self, prefix: str | None = None) -> list[str]:
         """Lists active namespaces in object storage (optionally filtered by prefix)."""
@@ -823,8 +833,14 @@ class KallimaClient:
     async def aquery(self, namespace: str, **kwargs: Any) -> QueryResponse:
         return await asyncio.to_thread(self.query, namespace, **kwargs)
 
-    async def acompact(self, namespace: str) -> CompactionReport:
-        return await asyncio.to_thread(self.compact, namespace)
+    async def acompact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
+        return await asyncio.to_thread(self.compact, namespace, force_full=force_full)
+
+    async def asweep_orphans(self, namespace: str, *, min_age_secs: int = 3600) -> OrphanSweepReport:
+        return await asyncio.to_thread(self.sweep_orphans, namespace, min_age_secs=min_age_secs)
+
+    async def asweep_all_orphans(self, *, min_age_secs: int = 3600) -> OrphanSweepReport:
+        return await asyncio.to_thread(self.sweep_all_orphans, min_age_secs=min_age_secs)
 
     async def alist_namespaces(self, prefix: str | None = None) -> list[str]:
         return await asyncio.to_thread(self.list_namespaces, prefix)
@@ -868,6 +884,8 @@ def open(
     wal_count_threshold: int = 16,
     wal_bytes_threshold: int = 4 * 1024 * 1024,
     gc_grace_period_secs: int = 300,
+    max_segments: int = 4,
+    tier_size_ratio: int = 4,
     fulltext_engine: str = "tantivy-split-v1",
     vector_engine: str = "flat-sq8-v1",
     worker_threads: int = 2,
@@ -974,6 +992,8 @@ def open(
             "wal_count_threshold": int(wal_count_threshold),
             "wal_bytes_threshold": int(wal_bytes_threshold),
             "gc_grace_period_secs": int(gc_grace_period_secs),
+            "max_segments": int(max_segments),
+            "tier_size_ratio": int(tier_size_ratio),
         },
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,

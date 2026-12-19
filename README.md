@@ -11,8 +11,8 @@
 - **Pure Embedded Engine (Zero Daemon)**: Modeled after **SlateDB** and **LanceDB Embedded** — link `kallima-core` directly into your Rust app or AI Agent runtime with zero database servers to deploy.
 - **Scale-to-Zero Multi-Tenancy**: Built for 100k–1M+ isolated Agent / user namespaces where 99% are idle at any moment. Dormant namespaces consume **0 bytes of RAM**.
 - **Object Storage as Primary Storage**: Zero-dependency Local FS or In-Memory mode for dev/tests; one-config switch to AWS S3 / Cloudflare R2 / MinIO / Aliyun OSS / Tencent COS. Local disk is purely an ephemeral LRU cache.
-- **Lock-Free Optimistic Concurrency**: No Raft, no Etcd, no coordinator. Universal `PutMode::Create` (`If-None-Match: *`) WAL + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`) + Chroma `wal3`-style `Setsum` verification.
-- **Agent-Memory-First Primitives**: Native bilingual BM25 + Vector Search + Scalar Filter + RRF Fusion + Exponential Half-Life Time-Decay + TTL Auto-Forgetting.
+- **Lock-Free Optimistic Concurrency & Tiered LSM**: No Raft, no Etcd, no coordinator. Universal `PutMode::Create` (`If-None-Match: *` / `x-oss-forbid-overwrite`) WAL + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`) + **Multi-Segment Tiered LSM with Roaring-style `KDEL` Deletion Bitmaps** (50×–750× lower write amplification on small updates/deletes) + Chroma `wal3`-style `Setsum` verification & crash-orphan GC sweeper.
+- **Agent-Memory-First Primitives**: Native bilingual BM25 + Vector Search + Scalar & Multi-Tag (`StringList`) Filter + Score-Calibrated RRF Fusion + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch` + Zero-Rebuild `branch_namespace`.
 - **Strict 5-Layer Pluggable SPI**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines are isolated behind clean traits and `EngineRegistry` (defaulting to empirically selected `tantivy-split-v1` + `flat-sq8-v1`) so backends can be swapped or hand-rolled with zero downtime.
 - **2C2G-Friendly by Design**: Builds, tests, and benchmarks comfortably on a 2 vCPU / 2 GiB RAM machine.
 
@@ -92,7 +92,7 @@ rel = db.scan_arrow("agent_alice", filter={"verified": True})
 duckdb.sql("SELECT category, COUNT(*), AVG(importance) FROM rel GROUP BY 1").show()
 ```
 
-Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` zero-rebuild namespace cloning, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
+Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` zero-rebuild namespace cloning, `db.compact(ns, force_full=False)`, `db.sweep_orphans(ns)` / `db.sweep_all_orphans()`, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
 
 ---
 
@@ -157,7 +157,7 @@ async fn main() -> kallima_core::Result<()> {
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, immutable object layout (`docs_vec.bin` binary sidecar), `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and in-process Python SDK.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, multi-segment Tiered LSM + `KDEL` deletion bitmaps, `docs_vec.bin` binary sidecar, `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and zero-copy Arrow/Python SDK.
 - [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `345 ms` 10k OSS cold wake).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
@@ -166,10 +166,10 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
-# 1. Run all 20 Rust unit, SPI parity, OSS wire-protocol emulator, OCC/CAS chaos & corruption tests
+# 1. Run all 24 Rust unit, SPI parity, Tiered LSM + deletion bitmap, stateful Oracle, OSS emulator & chaos tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
-# 2. Build & test the in-process Python SDK
+# 2. Build & test the in-process Python SDK (including zero-copy NumPy / PyArrow / Polars / DuckDB SQL)
 CARGO_BUILD_JOBS=2 maturin build --release --out target/wheels
 pip install --force-reinstall target/wheels/kallima-*.whl
 pytest -v

@@ -4,16 +4,20 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::delta::{BasePlusDeltaPredicate, DeltaOverlay};
-use crate::cache::{CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager, OpenedSegment};
+use crate::cache::delta::{DeltaOverlay, SegmentPlusDeltaPredicate};
+use crate::cache::{
+    ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
+};
 use crate::clock::{Clock, SystemClock};
-use crate::compact::{CompactionReport, Compactor};
+use crate::compact::{CompactionReport, Compactor, OrphanSweepReport};
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
-use crate::storage::manifest::{commit_next_manifest, load_manifest_epoch, write_tombstone, Manifest};
+use crate::storage::manifest::{
+    commit_next_manifest, load_manifest_epoch, write_tombstone, Manifest, MANIFEST_SCHEMA_VERSION,
+};
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use crate::storage::{validate_namespace_id, StorageClient, StorageMetrics};
 use crate::types::{AttrValue, Document, Filter, PatchDoc, TextHit, VectorHit};
@@ -225,6 +229,8 @@ pub struct BranchReport {
     pub source_namespace: String,
     pub target_namespace: String,
     pub copied_segment_id: Option<String>,
+    #[serde(default)]
+    pub copied_segment_count: usize,
     pub copied_wal_count: usize,
     pub copied_bytes: u64,
 }
@@ -398,7 +404,7 @@ impl KallimaEngine {
                     }
 
                     // Preserve original created_at_ms ONLY when updating a currently alive document
-                    // (never resurrect created_at_ms across a delta Delete tombstone or expired TTL!).
+                    // (never resurrect created_at_ms across a delta Delete tombstone, segment `.del` mask, or expired TTL!).
                     let prev_created = if let Some(explicit) = ud.created_at_ms {
                         explicit
                     } else if st.delta.deleted_ids.contains(&ud.id) {
@@ -409,16 +415,22 @@ impl KallimaEngine {
                         } else {
                             now_ms
                         }
-                    } else if let Some(m) =
-                        st.base.as_ref().and_then(|b| b.docs.get_meta(&ud.id))
-                    {
-                        if m.expires_at_ms.map_or(true, |exp| exp > now_ms) {
-                            m.created_at_ms
-                        } else {
-                            now_ms
-                        }
                     } else {
-                        now_ms
+                        let mut found = None;
+                        for seg in st.segments.iter().rev() {
+                            if let Some(m) = seg.reader.docs.get_meta(&ud.id) {
+                                if seg.is_idx_deleted(m.doc_idx) {
+                                    continue;
+                                }
+                                if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                                    found = Some(m.created_at_ms);
+                                } else {
+                                    found = Some(now_ms);
+                                }
+                                break;
+                            }
+                        }
+                        found.unwrap_or(now_ms)
                     };
 
                     let expires_at_ms = ud
@@ -455,13 +467,9 @@ impl KallimaEngine {
                         if st.manifest.vector_dim.is_none() {
                             st.manifest.vector_dim = expected_dim;
                         }
-                        let base_clone = st.base.clone();
-                        st.delta.apply_wal_batch(
-                            &batch,
-                            encoded_len,
-                            crc,
-                            base_clone.as_ref().map(|b| &b.docs),
-                        );
+                        let segs_clone = st.segments.clone();
+                        st.delta
+                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
                         st.last_sync_ms = now_ms;
                         self.should_auto_compact(&st.delta)
                     };
@@ -522,7 +530,7 @@ impl KallimaEngine {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                 let mut alive_targets = HashSet::new();
                 for p in &patches {
-                    if is_candidate_alive(&p.id, st.base.as_deref(), &st.delta, now_ms) {
+                    if is_candidate_alive(&p.id, &st.segments, &st.delta, now_ms) {
                         alive_targets.insert(p.id.as_str());
                     }
                 }
@@ -543,13 +551,9 @@ impl KallimaEngine {
                 Ok((encoded_len, crc)) => {
                     let should_compact = {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        let base_clone = st.base.clone();
-                        st.delta.apply_wal_batch(
-                            &batch,
-                            encoded_len,
-                            crc,
-                            base_clone.as_ref().map(|b| &b.docs),
-                        );
+                        let segs_clone = st.segments.clone();
+                        st.delta
+                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
                         st.last_sync_ms = now_ms;
                         self.should_auto_compact(&st.delta)
                     };
@@ -615,13 +619,9 @@ impl KallimaEngine {
                 Ok((encoded_len, crc)) => {
                     let should_compact = {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        let base_clone = st.base.clone();
-                        st.delta.apply_wal_batch(
-                            &batch,
-                            encoded_len,
-                            crc,
-                            base_clone.as_ref().map(|b| &b.docs),
-                        );
+                        let segs_clone = st.segments.clone();
+                        st.delta
+                            .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
                         st.last_sync_ms = now_ms;
                         self.should_auto_compact(&st.delta)
                     };
@@ -695,12 +695,12 @@ impl KallimaEngine {
         req: &QueryRequest,
         now_ms: i64,
     ) -> Result<Vec<ScoredDoc>> {
-        let (manifest_dim, metric, base, delta) = {
+        let (manifest_dim, metric, segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (
                 st.manifest.vector_dim,
                 st.manifest.distance_metric,
-                st.base.clone(),
+                st.segments.clone(),
                 st.delta.clone(),
             )
         };
@@ -715,18 +715,26 @@ impl KallimaEngine {
         }
 
         let candidate_k = (req.top_k.saturating_mul(4)).max(64);
-        // Oversample base segment slightly by shadowed count so deletions don't starve Top-K.
-        let base_fetch_k = candidate_k + delta.deleted_ids.len() + delta.upserts.len();
+        let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
 
-        // 1. Optional BM25 branch
+        // 1. Optional BM25 branch across LSM segments (newest -> oldest) + DeltaOverlay
         let bm25_hits: Vec<TextHit> = if let Some(ref q_text) = req.text {
             let mut merged: HashMap<String, f32> = HashMap::new();
-            if let Some(ref b) = base {
-                if let Some(ref ft) = b.ft_reader {
-                    for h in ft.search_bm25(q_text, req.filter.as_ref(), now_ms, base_fetch_k)? {
-                        if !delta.is_shadowed(&h.doc_id) {
-                            merged.insert(h.doc_id, h.score);
+            for (idx, seg) in segments.iter().enumerate().rev() {
+                if let Some(ref ft) = seg.reader.ft_reader {
+                    let newer_segs = &segments[idx + 1..];
+                    let seg_fetch_k =
+                        candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
+                    for h in ft.search_bm25(q_text, req.filter.as_ref(), now_ms, seg_fetch_k)? {
+                        if delta.is_shadowed(&h.doc_id)
+                            || seg.is_doc_deleted(&h.doc_id)
+                            || newer_segs
+                                .iter()
+                                .any(|ns| ns.has_live_id_unexpired_unchecked(&h.doc_id))
+                        {
+                            continue;
                         }
+                        merged.entry(h.doc_id).or_insert(h.score);
                     }
                 }
             }
@@ -748,18 +756,20 @@ impl KallimaEngine {
             Vec::new()
         };
 
-        // 2. Optional Vector branch
+        // 2. Optional Vector branch across LSM segments (newest -> oldest) + DeltaOverlay
         let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
             let mut merged: HashMap<String, f32> = HashMap::new();
-            if let Some(ref b) = base {
-                if let Some(ref vr) = b.vec_reader {
-                    let base_allow = match b.ft_reader.as_ref() {
+            for (idx, seg) in segments.iter().enumerate().rev() {
+                if let Some(ref vr) = seg.reader.vec_reader {
+                    let newer_segs = &segments[idx + 1..];
+                    let base_allow = match seg.reader.ft_reader.as_ref() {
                         Some(ft) => ft.evaluate_filter(req.filter.as_ref(), now_ms)?,
-                        None => evaluate_filter_fallback(b, req.filter.as_ref(), now_ms)?,
+                        None => evaluate_filter_fallback(seg, req.filter.as_ref(), now_ms)?,
                     };
-                    let pred = BasePlusDeltaPredicate::new(&base_allow, &delta);
+                    let pred =
+                        SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
                     for h in vr.search(q_vec, candidate_k, Some(&pred))? {
-                        merged.insert(h.doc_id, h.score);
+                        merged.entry(h.doc_id).or_insert(h.score);
                     }
                 }
             }
@@ -803,18 +813,16 @@ impl KallimaEngine {
                 })
                 .collect(),
             (None, None) => {
-                collect_pure_filter_candidates(base.as_deref(), &delta, req.filter.as_ref(), now_ms)?
+                collect_pure_filter_candidates(&segments, &delta, req.filter.as_ref(), now_ms)?
             }
         };
 
         // 4. Mandatory TTL double-check + optional Time-Decay rescoring (using O(1) timestamp metadata)
-        candidates.retain(|c| is_candidate_alive(&c.doc_id, base.as_deref(), &delta, now_ms));
+        candidates.retain(|c| is_candidate_alive(&c.doc_id, &segments, &delta, now_ms));
 
         if let Some(td) = req.time_decay {
             for c in &mut candidates {
-                if let Some(updated_ms) =
-                    lookup_updated_at(&c.doc_id, base.as_deref(), &delta)
-                {
+                if let Some(updated_ms) = lookup_updated_at(&c.doc_id, &segments, &delta) {
                     c.score = apply_time_decay(c.score, updated_ms, now_ms, td);
                 }
             }
@@ -830,18 +838,13 @@ impl KallimaEngine {
         // 5. Hydrate full Document ONLY for final Top-K winners!
         let mut out = Vec::with_capacity(candidates.len());
         for c in candidates {
-            let doc_opt = if let Some(d) = delta.upserts.get(&c.doc_id) {
-                Some(d.clone())
-            } else if let Some(ref b) = base {
-                b.docs.load_doc_with_vector(&c.doc_id, req.include_vectors)?
-            } else {
-                None
-            };
-
-            if let Some(doc) = doc_opt {
-                if !doc.is_alive(now_ms) {
-                    continue;
-                }
+            if let Some(doc) = load_effective_live_doc(
+                &c.doc_id,
+                &segments,
+                &delta,
+                req.include_vectors,
+                now_ms,
+            )? {
                 out.push(ScoredDoc {
                     id: doc.id,
                     score: c.score,
@@ -868,7 +871,7 @@ impl KallimaEngine {
         Ok(out)
     }
 
-    /// Direct $O(|ids|)$ document lookup by ID (merges `DeltaOverlay` + `MmapDocStore` + optional `docs_vec.bin`).
+    /// Direct $O(|ids|)$ document lookup by ID (merges `DeltaOverlay` + LSM `MmapDocStore` tiers + optional `docs_vec.bin`).
     /// Enforces mandatory TTL gate (`doc.is_alive(now_ms)`) and preserves requested ID order for found live docs.
     pub async fn get(
         &self,
@@ -893,30 +896,17 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
-        let (base, delta) = {
+        let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.base.clone(), st.delta.clone())
+            (st.segments.clone(), st.delta.clone())
         };
 
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if delta.deleted_ids.contains(id) {
-                continue;
-            }
-            if let Some(d) = delta.upserts.get(id) {
-                if d.is_alive(now_ms) {
-                    let mut cloned = d.clone();
-                    if !include_vectors {
-                        cloned.vector = None;
-                    }
-                    out.push(cloned);
-                }
-            } else if let Some(ref b) = base {
-                if let Some(doc) = b.docs.load_doc_with_vector(id, include_vectors)? {
-                    if doc.is_alive(now_ms) {
-                        out.push(doc);
-                    }
-                }
+            if let Some(doc) =
+                load_effective_live_doc(id, &segments, &delta, include_vectors, now_ms)?
+            {
+                out.push(doc);
             }
         }
         Ok(out)
@@ -941,12 +931,12 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
-        let (base, delta) = {
+        let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.base.clone(), st.delta.clone())
+            (st.segments.clone(), st.delta.clone())
         };
 
-        count_matching_live_docs(base.as_deref(), &delta, filter.as_ref(), now_ms)
+        count_matching_live_docs(&segments, &delta, filter.as_ref(), now_ms)
     }
 
     /// Turbopuffer-style grouped `Count` aggregation over live filtered documents.
@@ -970,14 +960,14 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
-        let (base, delta) = {
+        let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.base.clone(), st.delta.clone())
+            (st.segments.clone(), st.delta.clone())
         };
 
         if req.group_by.is_empty() {
             let total_matched =
-                count_matching_live_docs(base.as_deref(), &delta, req.filter.as_ref(), now_ms)?;
+                count_matching_live_docs(&segments, &delta, req.filter.as_ref(), now_ms)?;
             return Ok(AggregateResponse {
                 namespace: ns.to_string(),
                 total_matched,
@@ -987,13 +977,8 @@ impl KallimaEngine {
             });
         }
 
-        let matched_ids = collect_matching_live_ids(
-            base.as_deref(),
-            &delta,
-            req.filter.as_ref(),
-            None,
-            now_ms,
-        )?;
+        let matched_ids =
+            collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
         let total_matched = matched_ids.len();
 
         // Group deterministically using canonical JSON key serialization for map bucketing.
@@ -1001,14 +986,7 @@ impl KallimaEngine {
             HashMap::new();
 
         for id in &matched_ids {
-            let doc_opt = if let Some(d) = delta.upserts.get(id) {
-                Some(d.clone())
-            } else if let Some(ref b) = base {
-                b.docs.load_doc_with_vector(id, false)?
-            } else {
-                None
-            };
-            let Some(doc) = doc_opt else {
+            let Some(doc) = load_effective_live_doc(id, &segments, &delta, false, now_ms)? else {
                 continue;
             };
 
@@ -1044,11 +1022,7 @@ impl KallimaEngine {
             .into_iter()
             .map(|(kstr, (key, count))| (kstr, AggregateGroup { key, count }))
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.count
-                .cmp(&a.1.count)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
         if req.limit > 0 && ranked.len() > req.limit {
             ranked.truncate(req.limit);
         }
@@ -1099,13 +1073,13 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
-        let (base, delta) = {
+        let (segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.base.clone(), st.delta.clone())
+            (st.segments.clone(), st.delta.clone())
         };
 
         let mut matched_ids = collect_matching_live_ids(
-            base.as_deref(),
+            &segments,
             &delta,
             req.filter.as_ref(),
             req.after_id.as_deref(),
@@ -1125,17 +1099,9 @@ impl KallimaEngine {
 
         let mut documents = Vec::with_capacity(matched_ids.len());
         for id in matched_ids {
-            let doc_opt = if let Some(d) = delta.upserts.get(&id) {
-                Some(d.clone())
-            } else if let Some(ref b) = base {
-                b.docs.load_doc_with_vector(&id, req.include_vectors)?
-            } else {
-                None
-            };
-            if let Some(mut doc) = doc_opt {
-                if !doc.is_alive(now_ms) {
-                    continue;
-                }
+            if let Some(mut doc) =
+                load_effective_live_doc(&id, &segments, &delta, req.include_vectors, now_ms)?
+            {
                 if !req.include_text {
                     doc.text = None;
                 }
@@ -1145,7 +1111,8 @@ impl KallimaEngine {
                 if !req.include_attributes {
                     doc.attributes.clear();
                 } else if let Some(ref allow_cols) = proj_set {
-                    doc.attributes.retain(|k, _| allow_cols.contains(k.as_str()));
+                    doc.attributes
+                        .retain(|k, _| allow_cols.contains(k.as_str()));
                 }
                 documents.push(doc);
             }
@@ -1167,8 +1134,8 @@ impl KallimaEngine {
     }
 
     /// Turbopuffer-style zero-rebuild Namespace Clone (`branch_namespace`):
-    /// Clones `source_ns`'s immutable `.kseg` + uncompacted `.wal` objects into a brand-new isolated
-    /// `target_ns` prefix with **0 index rebuild CPU** and **0 embedding API calls**.
+    /// Clones `source_ns`'s immutable `.kseg` stack, active `.del` bitmaps, and uncompacted `.wal` objects
+    /// into a brand-new isolated `target_ns` prefix with **0 index rebuild CPU** and **0 embedding API calls**.
     pub async fn branch_namespace(&self, source_ns: &str, target_ns: &str) -> Result<BranchReport> {
         validate_namespace_id(source_ns)?;
         validate_namespace_id(target_ns)?;
@@ -1206,8 +1173,9 @@ impl KallimaEngine {
 
         let mut copied_bytes = 0u64;
         let mut copied_segment_id = None;
+        let mut copied_segment_count = 0usize;
 
-        if let Some(ref seg_ref) = src_manifest.active_segment {
+        for seg_ref in &src_manifest.segments {
             let src_seg_key = self.inner.storage.segment_key(source_ns, &seg_ref.seg_id);
             let seg_bytes = self
                 .inner
@@ -1223,7 +1191,33 @@ impl KallimaEngine {
             copied_bytes += seg_bytes.len() as u64;
             let dst_seg_key = self.inner.storage.segment_key(target_ns, &seg_ref.seg_id);
             let _ = self.inner.storage.put_create(&dst_seg_key, seg_bytes).await?;
+
+            if seg_ref.del_gen > 0 {
+                let src_del_key =
+                    self.inner
+                        .storage
+                        .del_bitmap_key(source_ns, &seg_ref.seg_id, seg_ref.del_gen);
+                let del_bytes = self
+                    .inner
+                    .storage
+                    .get_bytes(&src_del_key)
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "missing source deletion bitmap '{}.{:06}.del' while branching '{source_ns}'",
+                            seg_ref.seg_id, seg_ref.del_gen
+                        ))
+                    })?;
+                copied_bytes += del_bytes.len() as u64;
+                let dst_del_key =
+                    self.inner
+                        .storage
+                        .del_bitmap_key(target_ns, &seg_ref.seg_id, seg_ref.del_gen);
+                let _ = self.inner.storage.put_create(&dst_del_key, del_bytes).await?;
+            }
+
             copied_segment_id = Some(seg_ref.seg_id.clone());
+            copied_segment_count += 1;
         }
 
         let mut copied_wal_count = 0usize;
@@ -1240,11 +1234,12 @@ impl KallimaEngine {
         }
 
         let target_manifest = Manifest {
-            schema_version: src_manifest.schema_version,
+            schema_version: MANIFEST_SCHEMA_VERSION,
             namespace_id: target_ns.to_string(),
             epoch: 1,
             compacted_wal_seq: src_manifest.compacted_wal_seq,
-            active_segment: src_manifest.active_segment.clone(),
+            segments: src_manifest.segments.clone(),
+            active_segment: None,
             vector_dim: src_manifest.vector_dim,
             distance_metric: src_manifest.distance_metric,
             compacted_setsum: src_manifest.compacted_setsum,
@@ -1258,15 +1253,51 @@ impl KallimaEngine {
             source_namespace: source_ns.to_string(),
             target_namespace: target_ns.to_string(),
             copied_segment_id,
+            copied_segment_count,
             copied_wal_count,
             copied_bytes,
         })
     }
 
-    /// Manually triggers a bounded compaction for `ns`.
+    /// Manually triggers a bounded tiered LSM compaction for `ns`.
     pub async fn compact(&self, ns: &str) -> Result<CompactionReport> {
         validate_namespace_id(ns)?;
         self.inner.compactor.compact_namespace(ns).await
+    }
+
+    /// Forces a full major compaction for `ns`, collapsing all LSM tiers and deletion bitmaps
+    /// into a single clean base `.kseg` (`del_gen == 0`).
+    pub async fn compact_full(&self, ns: &str) -> Result<CompactionReport> {
+        validate_namespace_id(ns)?;
+        self.inner.compactor.compact_namespace_full(ns).await
+    }
+
+    /// Sweeps unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `ns` older than `min_age_secs`.
+    pub async fn sweep_orphans(&self, ns: &str, min_age_secs: u64) -> Result<OrphanSweepReport> {
+        validate_namespace_id(ns)?;
+        let min_age_ms = (min_age_secs as i64).saturating_mul(1000);
+        self.inner
+            .compactor
+            .sweep_namespace_orphans(ns, min_age_ms)
+            .await
+    }
+
+    /// Sweeps unreachable crash-orphaned objects across all active namespaces older than `min_age_secs`.
+    pub async fn sweep_all_orphans(&self, min_age_secs: u64) -> Result<OrphanSweepReport> {
+        let min_age_ms = (min_age_secs as i64).saturating_mul(1000);
+        let namespaces = self.list_namespaces(None).await?;
+        let mut total = OrphanSweepReport::default();
+        for ns in namespaces {
+            let rep = self
+                .inner
+                .compactor
+                .sweep_namespace_orphans(&ns, min_age_ms)
+                .await?;
+            total.namespaces_scanned += rep.namespaces_scanned;
+            total.orphan_objects_deleted += rep.orphan_objects_deleted;
+            total.orphan_bytes_reclaimed += rep.orphan_bytes_reclaimed;
+        }
+        Ok(total)
     }
 
     /// Unloads idle Hot namespaces back to Warm state based on `cache.idle_unload_secs`.
@@ -1332,47 +1363,91 @@ impl KallimaEngine {
     }
 }
 
+fn load_effective_live_doc(
+    doc_id: &str,
+    segments: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    include_vectors: bool,
+    now_ms: i64,
+) -> Result<Option<Document>> {
+    if delta.deleted_ids.contains(doc_id) {
+        return Ok(None);
+    }
+    if let Some(d) = delta.upserts.get(doc_id) {
+        if !d.is_alive(now_ms) {
+            return Ok(None);
+        }
+        let mut cloned = d.clone();
+        if !include_vectors {
+            cloned.vector = None;
+        }
+        return Ok(Some(cloned));
+    }
+    for seg in segments.iter().rev() {
+        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+            if seg.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+                return Ok(None);
+            }
+            if let Some(doc) = seg.reader.docs.load_doc_with_vector(doc_id, include_vectors)? {
+                if doc.is_alive(now_ms) {
+                    return Ok(Some(doc));
+                }
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
 fn count_matching_live_docs(
-    base: Option<&OpenedSegment>,
+    segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
 ) -> Result<usize> {
     let mut count = 0usize;
-    if let Some(b) = base {
+
+    for (idx, seg) in segments.iter().enumerate().rev() {
+        let newer_segs = &segments[idx + 1..];
+        let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
+            !delta.is_shadowed(id)
+                && !seg.is_idx_deleted(meta.doc_idx)
+                && !newer_segs
+                    .iter()
+                    .any(|ns| ns.has_live_id_unexpired_unchecked(id))
+                && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+        };
+
         match filter {
             None => {
-                for (id, meta) in b.docs.iter_meta() {
-                    if !delta.is_shadowed(id)
-                        && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
-                    {
+                for (id, meta) in seg.reader.docs.iter_meta() {
+                    if is_visible(id, meta) {
                         count += 1;
                     }
                 }
             }
             Some(_) => {
-                let base_set = match b.ft_reader.as_ref() {
+                let seg_set = match seg.reader.ft_reader.as_ref() {
                     Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-                    None => evaluate_filter_fallback(b, filter, now_ms)?,
+                    None => evaluate_filter_fallback(seg, filter, now_ms)?,
                 };
-                match base_set {
+                match seg_set {
                     DocFilterSet::All => {
-                        for (id, meta) in b.docs.iter_meta() {
-                            if !delta.is_shadowed(id)
-                                && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
-                            {
+                        for (id, meta) in seg.reader.docs.iter_meta() {
+                            if is_visible(id, meta) {
                                 count += 1;
                             }
                         }
                     }
                     DocFilterSet::Allow(ids) => {
                         for id in ids {
-                            if !delta.is_shadowed(&id)
-                                && b.docs
-                                    .get_meta(&id)
-                                    .is_some_and(|m| m.expires_at_ms.map_or(true, |e| e > now_ms))
-                            {
-                                count += 1;
+                            if let Some(meta) = seg.reader.docs.get_meta(&id) {
+                                if is_visible(&id, meta) {
+                                    count += 1;
+                                }
                             }
                         }
                     }
@@ -1390,52 +1465,54 @@ fn count_matching_live_docs(
 }
 
 fn collect_matching_live_ids(
-    base: Option<&OpenedSegment>,
+    segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     after_id: Option<&str>,
     now_ms: i64,
 ) -> Result<Vec<String>> {
     let mut ids_out = Vec::new();
-    let pass_cursor = |id: &str| after_id.map_or(true, |cur| id > cur);
+    let pass_cursor = |id: &str| after_id.is_none_or(|cur| id > cur);
 
-    if let Some(b) = base {
+    for (idx, seg) in segments.iter().enumerate().rev() {
+        let newer_segs = &segments[idx + 1..];
+        let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
+            pass_cursor(id)
+                && !delta.is_shadowed(id)
+                && !seg.is_idx_deleted(meta.doc_idx)
+                && !newer_segs
+                    .iter()
+                    .any(|ns| ns.has_live_id_unexpired_unchecked(id))
+                && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+        };
+
         match filter {
             None => {
-                for (id, meta) in b.docs.iter_meta() {
-                    if pass_cursor(id)
-                        && !delta.is_shadowed(id)
-                        && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
-                    {
+                for (id, meta) in seg.reader.docs.iter_meta() {
+                    if is_visible(id, meta) {
                         ids_out.push(id.to_string());
                     }
                 }
             }
             Some(_) => {
-                let base_set = match b.ft_reader.as_ref() {
+                let seg_set = match seg.reader.ft_reader.as_ref() {
                     Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-                    None => evaluate_filter_fallback(b, filter, now_ms)?,
+                    None => evaluate_filter_fallback(seg, filter, now_ms)?,
                 };
-                match base_set {
+                match seg_set {
                     DocFilterSet::All => {
-                        for (id, meta) in b.docs.iter_meta() {
-                            if pass_cursor(id)
-                                && !delta.is_shadowed(id)
-                                && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
-                            {
+                        for (id, meta) in seg.reader.docs.iter_meta() {
+                            if is_visible(id, meta) {
                                 ids_out.push(id.to_string());
                             }
                         }
                     }
                     DocFilterSet::Allow(ids) => {
                         for id in ids {
-                            if pass_cursor(&id)
-                                && !delta.is_shadowed(&id)
-                                && b.docs
-                                    .get_meta(&id)
-                                    .is_some_and(|m| m.expires_at_ms.map_or(true, |e| e > now_ms))
-                            {
-                                ids_out.push(id);
+                            if let Some(meta) = seg.reader.docs.get_meta(&id) {
+                                if is_visible(&id, meta) {
+                                    ids_out.push(id);
+                                }
                             }
                         }
                     }
@@ -1456,12 +1533,15 @@ fn collect_matching_live_ids(
 }
 
 fn evaluate_filter_fallback(
-    base: &OpenedSegment,
+    seg: &ActiveSegment,
     filter: Option<&Filter>,
     now_ms: i64,
 ) -> Result<DocFilterSet> {
     let mut allow = HashSet::new();
-    for (id, meta) in base.docs.iter_meta() {
+    for (id, meta) in seg.reader.docs.iter_meta() {
+        if seg.is_idx_deleted(meta.doc_idx) {
+            continue;
+        }
         if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
             continue;
         }
@@ -1470,7 +1550,7 @@ fn evaluate_filter_fallback(
                 allow.insert(id.to_string());
             }
             Some(f) => {
-                if let Some(doc) = base.docs.load_doc(id)? {
+                if let Some(doc) = seg.reader.docs.load_doc(id)? {
                     if f.matches_doc(&doc, now_ms) {
                         allow.insert(doc.id);
                     }
@@ -1482,33 +1562,42 @@ fn evaluate_filter_fallback(
 }
 
 fn collect_pure_filter_candidates(
-    base: Option<&OpenedSegment>,
+    segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
 ) -> Result<Vec<FusedHit>> {
     let mut rows: Vec<(i64, String)> = Vec::new();
 
-    if let Some(b) = base {
-        let base_set = match b.ft_reader.as_ref() {
-            Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-            None => evaluate_filter_fallback(b, filter, now_ms)?,
+    for (idx, seg) in segments.iter().enumerate().rev() {
+        let newer_segs = &segments[idx + 1..];
+        let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
+            !delta.is_shadowed(id)
+                && !seg.is_idx_deleted(meta.doc_idx)
+                && !newer_segs
+                    .iter()
+                    .any(|ns| ns.has_live_id_unexpired_unchecked(id))
+                && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
         };
-        match base_set {
+
+        let seg_set = match seg.reader.ft_reader.as_ref() {
+            Some(ft) => ft.evaluate_filter(filter, now_ms)?,
+            None => evaluate_filter_fallback(seg, filter, now_ms)?,
+        };
+        match seg_set {
             DocFilterSet::All => {
-                for (id, meta) in b.docs.iter_meta() {
-                    if !delta.is_shadowed(id)
-                        && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
-                    {
+                for (id, meta) in seg.reader.docs.iter_meta() {
+                    if is_visible(id, meta) {
                         rows.push((meta.updated_at_ms, id.to_string()));
                     }
                 }
             }
             DocFilterSet::Allow(ids) => {
                 for id in ids {
-                    if !delta.is_shadowed(&id) {
-                        let ts = b.docs.get_meta(&id).map_or(0, |m| m.updated_at_ms);
-                        rows.push((ts, id));
+                    if let Some(meta) = seg.reader.docs.get_meta(&id) {
+                        if is_visible(&id, meta) {
+                            rows.push((meta.updated_at_ms, id));
+                        }
                     }
                 }
             }
@@ -1540,7 +1629,7 @@ fn collect_pure_filter_candidates(
 #[inline]
 fn is_candidate_alive(
     doc_id: &str,
-    base: Option<&OpenedSegment>,
+    segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     now_ms: i64,
 ) -> bool {
@@ -1550,9 +1639,12 @@ fn is_candidate_alive(
     if let Some(d) = delta.upserts.get(doc_id) {
         return d.is_alive(now_ms);
     }
-    if let Some(b) = base {
-        if let Some(meta) = b.docs.get_meta(doc_id) {
-            return meta.expires_at_ms.map_or(true, |exp| exp > now_ms);
+    for seg in segments.iter().rev() {
+        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+            if seg.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            return meta.expires_at_ms.is_none_or(|exp| exp > now_ms);
         }
     }
     false
@@ -1561,11 +1653,22 @@ fn is_candidate_alive(
 #[inline]
 fn lookup_updated_at(
     doc_id: &str,
-    base: Option<&OpenedSegment>,
+    segments: &[ActiveSegment],
     delta: &DeltaOverlay,
 ) -> Option<i64> {
+    if delta.deleted_ids.contains(doc_id) {
+        return None;
+    }
     if let Some(d) = delta.upserts.get(doc_id) {
         return Some(d.updated_at_ms);
     }
-    base.and_then(|b| b.docs.get_meta(doc_id).map(|m| m.updated_at_ms))
+    for seg in segments.iter().rev() {
+        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+            if seg.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            return Some(meta.updated_at_ms);
+        }
+    }
+    None
 }

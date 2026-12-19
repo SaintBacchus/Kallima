@@ -36,3 +36,5 @@ writer_memory_bytes = 15728640 # 15 MiB per index build budget
 wal_count_threshold = 16
 wal_bytes_threshold = 4194304  # 4 MiB
 gc_grace_period_secs = 300
+max_segments = 4               # Max tiered LSM segments per namespace
+tier_size_ratio = 4            # Keep older base segment untouched when >= 4x newer delta size

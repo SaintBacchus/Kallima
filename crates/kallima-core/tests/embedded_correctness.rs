@@ -32,6 +32,7 @@ fn test_config(obj_dir: &std::path::Path, cache_dir: &std::path::Path) -> Engine
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 60,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),

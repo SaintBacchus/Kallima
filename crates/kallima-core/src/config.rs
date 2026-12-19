@@ -183,6 +183,20 @@ pub struct CompactionConfig {
     pub wal_bytes_threshold: usize,
     /// Grace period before deleting superseded .kseg and WAL objects (avoids reader 404 window).
     pub gc_grace_period_secs: u64,
+    /// Max immutable LSM segments per namespace before forcing a wider tier merge (default: 4).
+    #[serde(default = "default_max_segments")]
+    pub max_segments: usize,
+    /// Geometric size ratio between adjacent LSM tiers (`older.live_docs >= ratio * newer_docs`, default: 4).
+    #[serde(default = "default_tier_size_ratio")]
+    pub tier_size_ratio: usize,
+}
+
+fn default_max_segments() -> usize {
+    4
+}
+
+fn default_tier_size_ratio() -> usize {
+    4
 }
 
 impl Default for CompactionConfig {
@@ -193,6 +207,8 @@ impl Default for CompactionConfig {
             wal_count_threshold: 16,
             wal_bytes_threshold: 4 * 1024 * 1024,
             gc_grace_period_secs: 300,
+            max_segments: default_max_segments(),
+            tier_size_ratio: default_tier_size_ratio(),
         }
     }
 }

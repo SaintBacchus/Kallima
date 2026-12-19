@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_c::{import_arrow_c_stream, try_extract_buffer_vectors, PyArrowStream};
 use kallima_core::cache::CacheStatus;
-use kallima_core::compact::CompactionReport;
+use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
@@ -663,6 +663,11 @@ impl PyBranchReport {
     }
 
     #[getter]
+    fn copied_segment_count(&self) -> usize {
+        self.inner.copied_segment_count
+    }
+
+    #[getter]
     fn copied_wal_count(&self) -> usize {
         self.inner.copied_wal_count
     }
@@ -677,6 +682,7 @@ impl PyBranchReport {
         d.set_item("source_namespace", &self.inner.source_namespace)?;
         d.set_item("target_namespace", &self.inner.target_namespace)?;
         d.set_item("copied_segment_id", &self.inner.copied_segment_id)?;
+        d.set_item("copied_segment_count", self.inner.copied_segment_count)?;
         d.set_item("copied_wal_count", self.inner.copied_wal_count)?;
         d.set_item("copied_bytes", self.inner.copied_bytes)?;
         Ok(d)
@@ -684,10 +690,10 @@ impl PyBranchReport {
 
     fn __repr__(&self) -> String {
         format!(
-            "BranchReport(source={:?}, target={:?}, segment={:?}, wals={}, bytes={})",
+            "BranchReport(source={:?}, target={:?}, segments={}, wals={}, bytes={})",
             self.inner.source_namespace,
             self.inner.target_namespace,
-            self.inner.copied_segment_id,
+            self.inner.copied_segment_count,
             self.inner.copied_wal_count,
             self.inner.copied_bytes
         )
@@ -776,6 +782,31 @@ impl PyCompactionReport {
         self.inner.segment_size_bytes
     }
 
+    #[getter]
+    fn written_bytes(&self) -> u64 {
+        self.inner.written_bytes
+    }
+
+    #[getter]
+    fn segments_before(&self) -> usize {
+        self.inner.segments_before
+    }
+
+    #[getter]
+    fn segments_after(&self) -> usize {
+        self.inner.segments_after
+    }
+
+    #[getter]
+    fn merged_segments(&self) -> usize {
+        self.inner.merged_segments
+    }
+
+    #[getter]
+    fn updated_del_bitmaps(&self) -> usize {
+        self.inner.updated_del_bitmaps
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("performed", self.inner.performed)?;
@@ -785,16 +816,64 @@ impl PyCompactionReport {
         d.set_item("ttl_purged_docs", self.inner.ttl_purged_docs)?;
         d.set_item("gc_deleted_objects", self.inner.gc_deleted_objects)?;
         d.set_item("segment_size_bytes", self.inner.segment_size_bytes)?;
+        d.set_item("written_bytes", self.inner.written_bytes)?;
+        d.set_item("segments_before", self.inner.segments_before)?;
+        d.set_item("segments_after", self.inner.segments_after)?;
+        d.set_item("merged_segments", self.inner.merged_segments)?;
+        d.set_item("updated_del_bitmaps", self.inner.updated_del_bitmaps)?;
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "CompactionReport(performed={}, epoch={}, live_docs={}, size_bytes={})",
+            "CompactionReport(performed={}, epoch={}, live_docs={}, segments={}->{}, written_bytes={})",
             self.inner.performed,
             self.inner.new_epoch,
             self.inner.live_docs,
-            self.inner.segment_size_bytes
+            self.inner.segments_before,
+            self.inner.segments_after,
+            self.inner.written_bytes
+        )
+    }
+}
+
+#[pyclass(name = "OrphanSweepReport")]
+#[derive(Clone)]
+pub struct PyOrphanSweepReport {
+    inner: OrphanSweepReport,
+}
+
+#[pymethods]
+impl PyOrphanSweepReport {
+    #[getter]
+    fn namespaces_scanned(&self) -> usize {
+        self.inner.namespaces_scanned
+    }
+
+    #[getter]
+    fn orphan_objects_deleted(&self) -> usize {
+        self.inner.orphan_objects_deleted
+    }
+
+    #[getter]
+    fn orphan_bytes_reclaimed(&self) -> u64 {
+        self.inner.orphan_bytes_reclaimed
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("namespaces_scanned", self.inner.namespaces_scanned)?;
+        d.set_item("orphan_objects_deleted", self.inner.orphan_objects_deleted)?;
+        d.set_item("orphan_bytes_reclaimed", self.inner.orphan_bytes_reclaimed)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OrphanSweepReport(namespaces_scanned={}, deleted={}, bytes_reclaimed={})",
+            self.inner.namespaces_scanned,
+            self.inner.orphan_objects_deleted,
+            self.inner.orphan_bytes_reclaimed
         )
     }
 }
@@ -1322,14 +1401,56 @@ impl NativeEngine {
         Ok(PyQueryResponse { inner: resp })
     }
 
-    fn compact(&self, py: Python<'_>, namespace: &str) -> PyResult<PyCompactionReport> {
+    #[pyo3(signature = (namespace, force_full = false))]
+    fn compact(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        force_full: bool,
+    ) -> PyResult<PyCompactionReport> {
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
         let rep = py
-            .allow_threads(move || rt.block_on(eng.compact(&ns)))
+            .allow_threads(move || {
+                if force_full {
+                    rt.block_on(eng.compact_full(&ns))
+                } else {
+                    rt.block_on(eng.compact(&ns))
+                }
+            })
             .map_err(to_py_err)?;
         Ok(PyCompactionReport { inner: rep })
+    }
+
+    #[pyo3(signature = (namespace, min_age_secs = 3600))]
+    fn sweep_orphans(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        min_age_secs: u64,
+    ) -> PyResult<PyOrphanSweepReport> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.sweep_orphans(&ns, min_age_secs)))
+            .map_err(to_py_err)?;
+        Ok(PyOrphanSweepReport { inner: rep })
+    }
+
+    #[pyo3(signature = (min_age_secs = 3600))]
+    fn sweep_all_orphans(
+        &self,
+        py: Python<'_>,
+        min_age_secs: u64,
+    ) -> PyResult<PyOrphanSweepReport> {
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.sweep_all_orphans(min_age_secs)))
+            .map_err(to_py_err)?;
+        Ok(PyOrphanSweepReport { inner: rep })
     }
 
     #[pyo3(signature = (prefix = None))]
@@ -1397,6 +1518,7 @@ fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBranchReport>()?;
     m.add_class::<PyWriteResult>()?;
     m.add_class::<PyCompactionReport>()?;
+    m.add_class::<PyOrphanSweepReport>()?;
     m.add_class::<PyArrowStream>()?;
     Ok(())
 }

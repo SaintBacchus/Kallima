@@ -1,3 +1,4 @@
+pub mod del_bitmap;
 pub mod kseg;
 pub mod manifest;
 pub mod wal;
@@ -160,6 +161,14 @@ pub struct NamespaceRemoteListing {
     pub latest_manifest_epoch: Option<u64>,
     pub manifest_epochs: Vec<u64>,
     pub wal_seqs: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteObjectMeta {
+    pub rel_key: String,
+    pub location: ObjPath,
+    pub size_bytes: u64,
+    pub last_modified_ms: i64,
 }
 
 /// Layer 1 wrapper over `object_store::ObjectStore`:
@@ -380,6 +389,14 @@ impl StorageClient {
         self.key(&Self::segment_rel_key(ns, seg_id))
     }
 
+    pub fn del_bitmap_rel_key(ns: &str, seg_id: &str, del_gen: u64) -> String {
+        format!("ns/{ns}/segments/{seg_id}.{del_gen:06}.del")
+    }
+
+    pub fn del_bitmap_key(&self, ns: &str, seg_id: &str, del_gen: u64) -> ObjPath {
+        self.key(&Self::del_bitmap_rel_key(ns, seg_id, del_gen))
+    }
+
     /// Inspects tombstone, latest manifest epoch, and WAL sequence numbers in a SINGLE `LIST` RTT!
     pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceRemoteListing> {
         let prefix = self.ns_prefix(ns);
@@ -474,6 +491,35 @@ impl StorageClient {
             .await
             .map_err(|e| KallimaError::Storage(e.to_string()))?;
         Ok(metas.into_iter().map(|m| m.location).collect())
+    }
+
+    /// Lists all objects under `ns/{ns}/` with their root-relative key, byte size, and `last_modified_ms`.
+    pub async fn list_ns_object_metas(&self, ns: &str) -> Result<Vec<RemoteObjectMeta>> {
+        let prefix = self.ns_prefix(ns);
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        let metas = self
+            .store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| KallimaError::Storage(e.to_string()))?;
+
+        let root_strip = self.prefix.as_ref().map(|p| format!("{p}/"));
+        let mut out = Vec::with_capacity(metas.len());
+        for m in metas {
+            let full = m.location.as_ref();
+            let rel_key = match &root_strip {
+                Some(sp) => full.strip_prefix(sp).unwrap_or(full).to_string(),
+                None => full.to_string(),
+            };
+            out.push(RemoteObjectMeta {
+                rel_key,
+                location: m.location,
+                size_bytes: m.size,
+                last_modified_ms: m.last_modified.timestamp_millis(),
+            });
+        }
+        Ok(out)
     }
 
     pub async fn delete_key(&self, path: &ObjPath) -> Result<()> {

@@ -469,6 +469,7 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
@@ -610,6 +611,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                 wal_count_threshold: 0,
                 wal_bytes_threshold: 0,
                 gc_grace_period_secs: 60,
+                ..CompactionConfig::default()
             },
             default_fulltext_engine: "tantivy-split-v1".into(),
             default_vector_engine: "flat-sq8-v1".into(),
@@ -823,6 +825,7 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
@@ -965,6 +968,7 @@ async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         ..EngineConfig::default()
     };

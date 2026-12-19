@@ -6,9 +6,9 @@ use crate::storage::wal::Setsum;
 use crate::storage::StorageClient;
 use crate::types::DistanceMetric;
 
-pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 2;
 
-/// Reference to the active immutable `.kseg` bundle for a namespace.
+/// Reference to an immutable `.kseg` bundle (and optional `.del` bitmap sidecar) in a namespace's LSM stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentRef {
     pub seg_id: String,
@@ -16,6 +16,22 @@ pub struct SegmentRef {
     pub vector_engine: String,
     pub size_bytes: u64,
     pub doc_count: usize,
+    /// LSM tier level (`0` = freshly flushed WAL mini-segment, `1+` = merged tiers).
+    #[serde(default)]
+    pub level: u8,
+    /// Immutable deletion-bitmap generation (`0` = no `.del` file; `g > 0` = `{seg_id}.{g:06}.del`).
+    #[serde(default)]
+    pub del_gen: u64,
+    /// Number of rows masked out in `del_gen`.
+    #[serde(default)]
+    pub deleted_count: usize,
+}
+
+impl SegmentRef {
+    #[inline]
+    pub fn live_docs(&self) -> usize {
+        self.doc_count.saturating_sub(self.deleted_count)
+    }
 }
 
 /// Deferred garbage-collection entry recorded in Manifest so superseded objects are only
@@ -30,15 +46,20 @@ pub struct PendingGcObject {
 /// Authoritative per-namespace metadata stored as numbered immutable files at
 /// `ns/{ns}/manifests/{epoch:012}.json` (SlateDB pattern).
 ///
-/// Using numbered immutable manifests committed via `PutMode::Create` (`If-None-Match: *`)
-/// works identically across LocalFileSystem, InMemory, AWS S3, Cloudflare R2, MinIO, OSS, and COS,
-/// avoiding `PutMode::Update` incompatibilities on local filesystems and S3 clones.
+/// `segments` is ordered **OLDEST -> NEWEST** (L2/L1 base tiers followed by newer L0 tiers)
+/// so newer segments naturally shadow older segments in Last-Write-Wins order.
+/// Retains `active_segment` deserialization compatibility for v1 single-segment manifests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
     pub namespace_id: String,
     pub epoch: u64,
     pub compacted_wal_seq: u64,
+    /// Ordered LSM segment stack (`oldest -> newest`).
+    #[serde(default)]
+    pub segments: Vec<SegmentRef>,
+    /// Legacy v1 single-segment field (automatically migrated into `segments` on load).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_segment: Option<SegmentRef>,
     pub vector_dim: Option<usize>,
     pub distance_metric: DistanceMetric,
@@ -58,6 +79,7 @@ impl Manifest {
             namespace_id: namespace_id.to_string(),
             epoch: 0,
             compacted_wal_seq: 0,
+            segments: Vec::new(),
             active_segment: None,
             vector_dim: None,
             distance_metric: DistanceMetric::Cosine,
@@ -66,6 +88,25 @@ impl Manifest {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
+    }
+
+    /// Normalizes legacy v1 `active_segment` into `segments` on load.
+    pub fn normalize(&mut self) {
+        if self.segments.is_empty() {
+            if let Some(legacy) = self.active_segment.take() {
+                self.segments.push(legacy);
+            }
+        } else {
+            self.active_segment = None;
+        }
+    }
+
+    pub fn total_live_docs(&self) -> usize {
+        self.segments.iter().map(SegmentRef::live_docs).sum()
+    }
+
+    pub fn total_segment_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.size_bytes).sum()
     }
 }
 
@@ -93,7 +134,7 @@ pub async fn list_manifest_epochs(store: &StorageClient, ns: &str) -> Result<Vec
     Ok(epochs)
 }
 
-/// Loads a specific manifest epoch.
+/// Loads a specific manifest epoch (normalizing v1 single-segment manifests transparently).
 pub async fn load_manifest_epoch(
     store: &StorageClient,
     ns: &str,
@@ -103,9 +144,10 @@ pub async fn load_manifest_epoch(
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
+    let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
         KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
     })?;
+    manifest.normalize();
     Ok(Some(manifest))
 }
 

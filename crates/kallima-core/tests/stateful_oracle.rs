@@ -423,6 +423,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                 wal_count_threshold: 0,
                 wal_bytes_threshold: 0,
                 gc_grace_period_secs: 0,
+                ..CompactionConfig::default()
             },
         };
 
@@ -445,6 +446,28 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
         let mut branch_snapshot: Option<(String, ReferenceOracle)> = None;
         let mut rng = Rng64::new(20261219);
         let mut cold_gen = 0usize;
+
+        // Pre-seed a 60-doc base segment `S_0` so subsequent small compactions during the 160-step
+        // random walk actively exercise multi-segment LSM tiering + per-segment `.del` bitmaps!
+        {
+            let seed_now = clock.now_ms();
+            let mut seed_batch = Vec::with_capacity(60);
+            for i in 0..60usize {
+                let id = format!("doc_{i:02}");
+                seed_batch.push(UpsertDoc {
+                    id: id.clone(),
+                    text: Some(format!("Base tier seed {id} 双语状态机基线记忆")),
+                    vector: Some(random_vector(&mut rng)),
+                    attributes: random_attrs(&mut rng),
+                    ttl_secs: if i % 9 == 0 { Some(25) } else { None },
+                    created_at_ms: None,
+                });
+            }
+            oracle.upsert(&seed_batch, seed_now);
+            engine.upsert(ns, seed_batch).await.unwrap();
+            let seed_rep = engine.compact(ns).await.unwrap();
+            assert_eq!(seed_rep.segments_after, 1);
+        }
 
         for step in 0..160 {
             clock.advance_ms(rng.range_i64(50, 1999));

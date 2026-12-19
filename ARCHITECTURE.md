@@ -96,7 +96,9 @@ flowchart TD
         │   ├── 000000000001.wal            # 不可变 WAL 分片（PutMode::Create 原子追加）
         │   └── 000000000002.wal
         └── segments/
-            └── <seg_id>.kseg               # Compaction 产出的单一紧凑自描述索引段
+            ├── <seg_id_0>.kseg             # L1/L2 基线不可变自描述索引段
+            ├── <seg_id_0>.000001.del       # Roaring 风格稀疏/稠密删除位图旁路文件（KDEL + CRC32）
+            └── <seg_id_1>.kseg             # L0 轻量增量索引段（零基线重写）
 ```
 
 > [!IMPORTANT]
@@ -104,24 +106,39 @@ flowchart TD
 > 1. `object_store::LocalFileSystem` 不支持基于 ETag 的 `PutMode::Update`，因此采用 SlateDB 风格的编号不可变 Manifest（旧版本经宽限期延迟 GC 清理），全链路仅依赖原子创建原语 `PutMode::Create`。
 > 2. **阿里云 OSS / 腾讯云 COS 关键协议差异**：阿里云 OSS 的 S3 兼容 `PutObject` 接口对标准 `If-None-Match: *` 返回 `400 NotImplemented`，而是通过原生头 `x-oss-forbid-overwrite: true`（要求 Bucket **关闭版本控制**，冲突返回 `409 FileAlreadyExists`）提供原子不覆盖写入。因此 Layer 1 默认集成 OpenDAL `services-oss` / `services-cos`（`storage-oss` feature，并对 `aliyuncs.com` / `myqcloud.com` Endpoint 自动升级），跨 LocalFS、S3/R2/MinIO、阿里云 OSS 与腾讯云 COS 实现 100% 一致的无锁 CAS 语义。
 
-### 3.2 `manifests/{epoch:012}.json` 结构
+### 3.2 `manifests/{epoch:012}.json` 结构（v2 多段分层 LSM + v1 向后兼容）
 
-最新 `epoch` 的 Manifest 是单个 Namespace 的单一真相锚点（Source of Truth），体积通常小于 1 KB：
+最新 `epoch` 的 Manifest 是单个 Namespace 的单一真相锚点（Source of Truth），`segments` 按**由旧到新（`oldest -> newest`）**有序排列（加载历史 v1 `active_segment` 时自动归一化至 `segments`）：
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "namespace_id": "agent_user_42",
   "epoch": 7,
   "compacted_wal_seq": 18,
-  "active_segment": {
-    "seg_id": "01JFM8K2X9N4V7P3Q8R5T6W1YZ",
-    "fulltext_engine": "tantivy-split-v1",
-    "vector_engine": "flat-sq8-v1",
-    "size_bytes": 184320,
-    "doc_count": 1240
-  },
-  "vector_dim": 768,
+  "segments": [
+    {
+      "seg_id": "01JFM8K2X9N4V7P3Q8R5T6W1YZ",
+      "fulltext_engine": "tantivy-split-v1",
+      "vector_engine": "flat-sq8-v1",
+      "size_bytes": 1843200,
+      "doc_count": 10000,
+      "level": 1,
+      "del_gen": 2,
+      "deleted_count": 14
+    },
+    {
+      "seg_id": "01JFM9A7B3C5D8E1F4G6H2J9KL",
+      "fulltext_engine": "tantivy-split-v1",
+      "vector_engine": "flat-sq8-v1",
+      "size_bytes": 9216,
+      "doc_count": 20,
+      "level": 0,
+      "del_gen": 0,
+      "deleted_count": 0
+    }
+  ],
+  "vector_dim": 1024,
   "distance_metric": "cosine",
   "compacted_setsum": [12894712984, 91827391823],
   "pending_gc": [],
@@ -131,12 +148,13 @@ flowchart TD
 ```
 
 - `epoch`：每次成功 Compaction 递增 1，通过 `PutMode::Create` 抢占 `{epoch+1:012}.json` 完成原子提交。
-- `compacted_wal_seq` & `compacted_setsum`：已合并进 `active_segment` 的最大 WAL 序号与可交换校验和（借鉴 Chroma `wal3`）。
-- `pending_gc`：被取代的旧 `.kseg`、已合并 `.wal` 与旧 Manifest 的延迟回收列表（超过 `delete_after_ms` 后安全物理删除，避免并发冷读 404）。
+- `segments`：多段分层 LSM 栈（默认 `max_segments = 4`、`tier_size_ratio = 4`）；当少量文档更新、局部 `Patch` 或删除时，旧基线段 `.kseg` **完全不重写**，仅为其递增不可变删除位图版本号 `del_gen`（`{seg_id}.{del_gen:06}.del`）并追加极小 L0 段，将写放大降低 `50×–750×`。
+- `compacted_wal_seq` & `compacted_setsum`：已合并进 `segments` 的最大 WAL 序号与可交换校验和（借鉴 Chroma `wal3`）。
+- `pending_gc`：被取代的旧 `.kseg`、旧 `.del`、已合并 `.wal` 与旧 Manifest 的延迟回收列表（超过 `delete_after_ms` 后安全物理删除，避免并发冷读 404）。
 
 ### 3.3 WAL 对象格式（`wal/{seq:012}.wal`）
 
-每次批量写入（Upsert 或 Delete）生成一个不可变的 WAL 对象：
+每次批量写入（Upsert、局部 Patch 或 Delete）生成一个不可变的 WAL 对象：
 
 ```text
 +---------------------------------------------------------------+
@@ -153,7 +171,8 @@ flowchart TD
 - `seq: u64`：单调递增序号（与文件名一致）。
 - `written_at_ms: i64`：写入时间戳（毫秒）。
 - `ops: Vec<WalOp>`：
-  - `WalOp::Upsert(Document)`：包含 `id`, `text`, `vector`, `attributes`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`。
+  - `WalOp::Upsert { document: Document }`：包含 `id`, `text`, `vector`, `attributes`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`。
+  - `WalOp::Patch { patch: PatchDoc }`：保向量的轻量局部更新（仅修改属性/标签/文本/TTL，重放与 Compaction 时从最新未屏蔽段的 `docs_vec.bin` 无损继承原向量，零 Embedding 重算成本）。
   - `WalOp::Delete { id: String }`：按文档 ID 写入墓碑。
 
 ### 3.4 单对象紧凑段格式（`segments/{seg_id}.kseg`）
@@ -267,35 +286,39 @@ stateDiagram-v2
 
 ---
 
-## 6. Compaction 与垃圾回收
+## 6. 多段分层 LSM Compaction、删除位图与孤儿回收
 
-随着 WAL 持续追加，如果不做合并，冷启动时需要重放的 WAL 文件数会增加、已删除或 TTL 过期的文档也会继续占空间。Compaction 负责将碎片 WAL 与旧段重写为干净的新 `.kseg`。
+为彻底消除大基线段在高频小批量更新/删除下的写放大与内存峰值，Kallima 采用**有界多段分层 LSM（Tiered LSM）+ Roaring 风格按段删除位图（`KDEL`）+ 崩溃孤儿扫描器**。
 
-### 6.1 触发条件
+### 6.1 触发条件与几何分层策略
 
 满足以下任一条件时调度单 Namespace Compaction（通过 `Semaphore(compaction.concurrency)` 限流，2C2G 默认为 `1`）：
 
 - 未合并 WAL 文件数 `>= wal_count_threshold`（默认 `16`）；
 - 未合并 WAL 总字节数 `>= wal_bytes_threshold`（默认 `4 MiB`）；
-- 显式调用 `engine.compact(ns)`（例如需要立即推进 `pending_gc` 回收物理对象）。
+- 显式调用 `engine.compact(ns)`（分层合并）或 `engine.compact_full(ns)`（强制全量合并为单一干净 `.kseg`）。
 
-### 6.2 原子 Compaction 协议（编号不可变 Manifest `PutMode::Create` CAS + `Setsum` 校验）
+**几何后缀选择规则（Suffix Split Selection）**：
+设当前有序段栈为 `[S_0, ..., S_{k-1}]`（由旧到新），Compactor 自动寻找最大切分点 `split_idx`（优先最小化重写范围）：
+1. 前缀段 `S_0..S_{split_idx}` 的引擎 ID 未变更且墓碑占比 `< 25%`（一旦某段被删除/覆盖超过 `25%`，自动纳入后缀物理重整回收空间）；
+2. 合并后总段数 `<= max_segments`（默认 `4`，严格限制查询扇出上限）；
+3. 相邻层存活文档数满足几何比例：`live(S_{split_idx - 1}) >= tier_size_ratio * live(merged_suffix)`（默认 `tier_size_ratio = 4`）。
 
-1. 单次列举 `ns/{ns}/` 读取最新 `manifests/{epoch:012}.json` 以及所有 `seq > compacted_wal_seq` 的 WAL。
+### 6.2 原子 Compaction 协议（`KDEL` 删除位图 + 低内存后缀流式合并 + Manifest CAS）
+
+1. **零反序列化前缀元数据打开**：对所有现有段仅打开 `mmap` 头索引 `MmapDocStore` 与当前 `DeletionBitmap`（未合并的前缀段 `0..split_idx` **绝不**把 `docs.jsonl` 或 `docs_vec.bin` 反序列化进堆内存）。
 2. **连续性与可交换校验和（`Setsum`）门禁**：
-   - 严格校验待合并 WAL 序号从 `compacted_wal_seq + 1` 起连续无断洞（若对象存储列表异常缺失中间序号，立即返回 `CorruptArtifact` 中止合并，绝不跳过数据推进水位）；
-   - 当本地 Hot `DeltaOverlay` 已同步到 `target_seq` 时，交叉比对远端 WAL 累计 `Setsum` 与内存 `DeltaOverlay` 的 `Setsum`。
-3. **纯 GC 零写放大快路径（Pure-GC Fast Path）**：
-   - 若无新增未合并 WAL 且无新过期文档（仅需清理已到期的 `pending_gc` 旧文件），直接原子提交 `manifests/{epoch+1:012}.json` 并物理删除到期对象，**跳过 `.kseg` 重建与上传（写放大 = 0）**。
-4. **无损合并与段构建**：
-   - 从旧段 `docs.jsonl` + `docs_vec.bin` 加载无损基线文档，按 `doc.id` 重放增量 WAL（LWW 覆盖、物理剔除 `Delete` 墓碑与 `expires_at_ms <= now_ms` 的 TTL 过期文档）；
-   - 在受控内存预算（Tantivy `15 MiB` 堆上限）下构建 `ft_index.bin` + `vec_index.bin` + `docs.jsonl` + `docs_vec.bin`，流式压缩上传至不可变新路径 `segments/{new_seg_id}.kseg`。
-5. **编号 Manifest 原子 CAS 提交**：
-   - 使用 `PutMode::Create`（S3 `If-None-Match: *` / 阿里云 OSS `x-oss-forbid-overwrite: true`）抢占写入 `manifests/{epoch+1:012}.json`；
-   - **提交成功**：刷新本地 Hot 句柄至新段，并清理本次已过宽限期的 `pending_gc` 对象；
-   - **`AlreadyExists` 冲突**：说明并发 Compactor 已抢先提交新 epoch，立即删除本次上传的孤立 `new_seg_id.kseg` 并安全退出（零孤儿文件泄漏）。
-6. **宽限期延迟垃圾回收（Grace Period GC）**：
-   - 被取代的旧 `.kseg`、旧 Manifest 与已合并 `.wal` 写入新 Manifest 的 `pending_gc`（`delete_after_ms = now_ms + gc_grace_period_secs * 1000`），确保并发冷启动读请求绝不会遭遇悬空 `404`。
+   - 严格校验待合并 WAL 序号从 `compacted_wal_seq + 1` 起连续无断洞；遇到 `WalOp::Patch` 时仅按需 `mmap` 读取单条目标文档及原向量；
+   - 当本地 Hot `DeltaOverlay` 已同步到 `target_seq` 时，交叉比对远端 WAL 累计 `Setsum` 与内存 `Setsum`。
+3. **三类零/微写放大快路径**：
+   - **纯 GC 快路径**：无新增数据变更、仅清理到期 `pending_gc` 时，`0` `.kseg`、`0` `.del` 上传；
+   - **纯删除 / 纯 TTL 遮罩快路径**：当 WAL 仅包含删除或段内 `< 25%` 文档 TTL 过期时，**构建 `0` 个 `.kseg`**，仅上传几十字节的 `{seg_id}.{del_gen+1:06}.del` 位图（`KDEL` 魔数 + 16-bit 高低位稀疏 Array / 8 KiB Bitset 自动晋升 + CRC32）；
+   - **增量 L0 刷盘**：小批量更新/写入仅将新文档打包为微型 L0 `.kseg`，同时更新旧段 `.del` 位图屏蔽被覆盖行；本地 Hot 句柄刷新时**原地复用未变基线段的 `Arc<OpenedSegment>`（零 `mmap` 抖动）**。
+4. **编号 Manifest 原子 CAS 提交与失败自清理**：
+   - 先上传新 `.del` 与新 `.kseg`，再以 `PutMode::Create` 抢占 `manifests/{epoch+1:012}.json`；若遭遇 `PreconditionFailed`，立即回滚删除本次上传的所有新 `.kseg` 与 `.del`。
+5. **宽限期延迟垃圾回收（Grace Period GC）与崩溃孤儿扫描（`sweep_orphans`）**：
+   - 正常取代的旧 `.kseg`、旧 `.del`、旧 Manifest 与已合并 `.wal` 经 `pending_gc` 宽限期后物理删除；
+   - 若进程在上传完 `.kseg`/`.del` 后、提交新 Manifest 前遭遇极端 `SIGKILL` / 断电崩溃，`engine.sweep_orphans(ns, min_age_secs)` / `sweep_all_orphans(min_age_secs)` 通过“先列举候选对象 ($T_1$)、再列举活跃及宽限期 Manifest 闭包 ($T_2 \ge T_1$)”的无竞态可达性证明，安全回收超过 `min_age_secs` 的不可达孤儿对象。
 
 ### 6.3 Namespace 级彻底删除（`delete_namespace`）
 

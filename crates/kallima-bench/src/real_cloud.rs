@@ -664,6 +664,7 @@ async fn run_retrieval_relevance_bench(
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
@@ -790,6 +791,7 @@ async fn run_live_oss_scale_bench(
             wal_count_threshold: 0,
             wal_bytes_threshold: 0,
             gc_grace_period_secs: 0,
+            ..CompactionConfig::default()
         },
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
