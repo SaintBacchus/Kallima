@@ -1,6 +1,42 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+
+use crate::error::{KallimaError, Result};
+
+/// Bounded global cache of compiled regexes (prevents per-row recompilation and unbounded RAM on 2C2G).
+const MAX_CACHED_REGEXES: usize = 256;
+const MAX_REGEX_COMPILED_BYTES: usize = 1024 * 1024;
+
+static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+
+/// Compiles (or fetches from the bounded cache) a Rust `regex::Regex` with a 1 MiB compiled-DFA cap.
+/// Invalid syntax or oversized patterns return `KallimaError::InvalidArgument`.
+pub fn compile_cached_regex(pattern: &str) -> Result<Regex> {
+    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(re) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern)
+        .cloned()
+    {
+        return Ok(re);
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_COMPILED_BYTES)
+        .build()
+        .map_err(|e| {
+            KallimaError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
+        })?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_CACHED_REGEXES {
+        guard.clear();
+    }
+    guard.insert(pattern.to_string(), compiled.clone());
+    Ok(compiled)
+}
 
 /// Scalar or multi-tag attribute value attached to a Document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +155,63 @@ pub enum DistanceMetric {
     L2,
 }
 
+/// Matching mode for full-text BM25 retrieval (`FullTextOptions::mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMatchMode {
+    /// Bag-of-words OR BM25 (default).
+    #[default]
+    Standard,
+    /// Positional phrase match allowing up to `slop` intervening terms / transpositions.
+    Phrase {
+        #[serde(default)]
+        slop: u32,
+    },
+    /// Prefix match over indexed terms (e.g. `"ser"` matches `"serverless"`).
+    Prefix,
+    /// Typo-tolerant fuzzy match (Damerau-Levenshtein edit distance `<= distance.min(2)`).
+    Fuzzy {
+        #[serde(default = "default_fuzziness")]
+        distance: u8,
+    },
+}
+
+fn default_fuzziness() -> u8 {
+    1
+}
+
+fn default_snippet_max_chars() -> usize {
+    160
+}
+
+/// Advanced full-text search options attached to `QueryRequest` (all fields serde-defaulted).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FullTextOptions {
+    #[serde(default)]
+    pub mode: TextMatchMode,
+    /// Optional per-attribute BM25 boosts (e.g. `{"title": 3.0, "summary": 1.5}`).
+    /// `doc.text` has implicit weight `1.0` unless explicitly overridden via `"text"`.
+    #[serde(default)]
+    pub field_boosts: BTreeMap<String, f32>,
+    /// Return a UTF-8 safe highlighted match snippet (`<em>...</em>`) in `ScoredDoc.snippet`.
+    #[serde(default)]
+    pub include_snippets: bool,
+    /// Maximum Unicode character length of the returned snippet fragment (default: 160).
+    #[serde(default = "default_snippet_max_chars")]
+    pub snippet_max_chars: usize,
+}
+
+impl Default for FullTextOptions {
+    fn default() -> Self {
+        Self {
+            mode: TextMatchMode::Standard,
+            field_boosts: BTreeMap::new(),
+            include_snippets: false,
+            snippet_max_chars: default_snippet_max_chars(),
+        }
+    }
+}
+
 /// Scalar and multi-tag filter expression evaluated together with the mandatory TTL gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +223,14 @@ pub enum Filter {
     Lt { field: String, value: AttrValue },
     Lte { field: String, value: AttrValue },
     In { field: String, values: Vec<AttrValue> },
+    /// True when `field` is present in `attributes` (any type).
+    Exists { field: String },
+    /// True when `field` is absent from `attributes`.
+    IsNull { field: String },
+    /// True when `field` is a `String` starting with `prefix`, or a `StringList` with any element starting with `prefix`.
+    Prefix { field: String, prefix: String },
+    /// True when `field` is a `String` matching Rust `regex::Regex`, or a `StringList` with any matching element.
+    Regex { field: String, pattern: String },
     /// True when `field` is an `AttrValue::StringList` containing `value`.
     Contains { field: String, value: String },
     /// True when `field` is an `AttrValue::StringList` containing at least one of `values`.
@@ -142,6 +243,24 @@ pub enum Filter {
 }
 
 impl Filter {
+    /// Validates any dynamic predicates (e.g. `Filter::Regex` syntax) before query execution.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Filter::Regex { pattern, .. } => {
+                let _ = compile_cached_regex(pattern)?;
+                Ok(())
+            }
+            Filter::And(clauses) | Filter::Or(clauses) => {
+                for c in clauses {
+                    c.validate()?;
+                }
+                Ok(())
+            }
+            Filter::Not(inner) => inner.validate(),
+            _ => Ok(()),
+        }
+    }
+
     /// Reference evaluator against an in-memory attribute map (single source of truth).
     pub fn matches_attrs(&self, attrs: &BTreeMap<String, AttrValue>) -> bool {
         match self {
@@ -166,6 +285,23 @@ impl Filter {
             Filter::In { field, values } => attrs
                 .get(field)
                 .is_some_and(|v| values.iter().any(|cand| attr_eq(v, cand))),
+            Filter::Exists { field } => attrs.contains_key(field),
+            Filter::IsNull { field } => !attrs.contains_key(field),
+            Filter::Prefix { field, prefix } => match attrs.get(field) {
+                Some(AttrValue::String(s)) => s.starts_with(prefix),
+                Some(AttrValue::StringList(items)) => items.iter().any(|x| x.starts_with(prefix)),
+                _ => false,
+            },
+            Filter::Regex { field, pattern } => {
+                let Ok(re) = compile_cached_regex(pattern) else {
+                    return false;
+                };
+                match attrs.get(field) {
+                    Some(AttrValue::String(s)) => re.is_match(s),
+                    Some(AttrValue::StringList(items)) => items.iter().any(|x| re.is_match(x)),
+                    _ => false,
+                }
+            }
             Filter::Contains { field, value } => match attrs.get(field) {
                 Some(AttrValue::StringList(items)) => items.iter().any(|x| x == value),
                 _ => false,
@@ -239,6 +375,242 @@ pub struct TextHit {
 pub struct VectorHit {
     pub doc_id: String,
     pub score: f32,
+}
+
+/// Built-in tokenizer registry IDs (recorded in `SegmentMeta.tokenizer_id` for zero-downtime migration).
+pub const TOKENIZER_BILINGUAL_BIGRAM: &str = "bilingual-bigram-v1";
+pub const TOKENIZER_EN_STEM: &str = "en-stem-v1";
+pub const TOKENIZER_JIEBA: &str = "jieba-v1";
+pub const DEFAULT_TOKENIZER_ID: &str = TOKENIZER_BILINGUAL_BIGRAM;
+
+pub fn default_tokenizer_id() -> String {
+    DEFAULT_TOKENIZER_ID.to_string()
+}
+
+/// Validates that `tokenizer_id` is supported by the compiled binary.
+pub fn validate_tokenizer_id(tokenizer_id: &str) -> Result<()> {
+    match tokenizer_id {
+        TOKENIZER_BILINGUAL_BIGRAM | TOKENIZER_EN_STEM => Ok(()),
+        TOKENIZER_JIEBA => {
+            #[cfg(feature = "tokenizer-jieba")]
+            {
+                Ok(())
+            }
+            #[cfg(not(feature = "tokenizer-jieba"))]
+            {
+                Err(KallimaError::UnsupportedEngine(
+                    "jieba-v1 (compile with cargo feature 'tokenizer-jieba')".into(),
+                ))
+            }
+        }
+        other => Err(KallimaError::UnsupportedEngine(format!(
+            "tokenizer '{other}'"
+        ))),
+    }
+}
+
+/// Tokenizes `input` using the specified registered tokenizer ID.
+pub fn tokenize_with(tokenizer_id: &str, input: &str) -> Vec<String> {
+    match tokenizer_id {
+        TOKENIZER_EN_STEM => tokenize_en_stem(input),
+        TOKENIZER_JIEBA => tokenize_jieba_or_fallback(input),
+        _ => tokenize_bilingual(input),
+    }
+}
+
+#[cfg(feature = "tokenizer-jieba")]
+fn global_jieba() -> &'static jieba_rs::Jieba {
+    static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
+    JIEBA.get_or_init(jieba_rs::Jieba::new)
+}
+
+fn tokenize_jieba_or_fallback(input: &str) -> Vec<String> {
+    #[cfg(feature = "tokenizer-jieba")]
+    {
+        let jieba = global_jieba();
+        let mut raw = Vec::new();
+        let mut filtered = Vec::new();
+        let mut ascii_buf = String::new();
+        let mut cjk_buf = String::new();
+
+        let flush_ascii = |buf: &mut String, raw: &mut Vec<String>, filtered: &mut Vec<String>| {
+            if !buf.is_empty() {
+                let tok = std::mem::take(buf);
+                if !is_en_stopword(&tok) {
+                    filtered.push(tok.clone());
+                }
+                raw.push(tok);
+            }
+        };
+        let flush_cjk = |buf: &mut String, raw: &mut Vec<String>, filtered: &mut Vec<String>| {
+            if buf.is_empty() {
+                return;
+            }
+            let text = std::mem::take(buf);
+            for tok in jieba.cut(&text, true) {
+                let word = tok.word;
+                if word.is_empty() {
+                    continue;
+                }
+                let mut chars = word.chars();
+                let is_single_stop = matches!(
+                    (chars.next(), chars.next()),
+                    (Some(c), None) if is_cjk_stopchar(c)
+                );
+                let owned = word.to_string();
+                if !is_single_stop {
+                    filtered.push(owned.clone());
+                }
+                raw.push(owned);
+            }
+        };
+
+        for ch in input.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                flush_cjk(&mut cjk_buf, &mut raw, &mut filtered);
+                ascii_buf.push(ch.to_ascii_lowercase());
+            } else if is_cjk(ch) {
+                flush_ascii(&mut ascii_buf, &mut raw, &mut filtered);
+                cjk_buf.push(ch);
+            } else {
+                flush_ascii(&mut ascii_buf, &mut raw, &mut filtered);
+                flush_cjk(&mut cjk_buf, &mut raw, &mut filtered);
+            }
+        }
+        flush_ascii(&mut ascii_buf, &mut raw, &mut filtered);
+        flush_cjk(&mut cjk_buf, &mut raw, &mut filtered);
+
+        if filtered.is_empty() {
+            raw
+        } else {
+            filtered
+        }
+    }
+    #[cfg(not(feature = "tokenizer-jieba"))]
+    {
+        tokenize_bilingual(input)
+    }
+}
+
+/// Lightweight ASCII suffix stemmer applied on top of `tokenize_bilingual` (`"en-stem-v1"`).
+fn tokenize_en_stem(input: &str) -> Vec<String> {
+    tokenize_bilingual(input)
+        .into_iter()
+        .map(|tok| {
+            if tok.is_ascii() && tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+                stem_en_ascii(&tok)
+            } else {
+                tok
+            }
+        })
+        .collect()
+}
+
+/// Lightweight, deterministic ASCII English suffix stemmer (zero external crates).
+pub fn stem_en_ascii(word: &str) -> String {
+    let mut s = word.to_string();
+    if s.len() <= 3 {
+        return s;
+    }
+    // Step 1: Plurals
+    if s.len() > 4 && s.ends_with("ies") {
+        s.truncate(s.len() - 3);
+        s.push('y');
+    } else if s.len() > 4
+        && (s.ends_with("sses")
+            || s.ends_with("shes")
+            || s.ends_with("ches")
+            || s.ends_with("xes")
+            || s.ends_with("zes"))
+    {
+        s.truncate(s.len() - 2);
+    } else if s.len() > 3
+        && s.ends_with('s')
+        && !s.ends_with("ss")
+        && !s.ends_with("us")
+        && !s.ends_with("is")
+    {
+        s.pop();
+    }
+
+    // Step 2: Common verb / adverb / noun suffixes
+    if s.len() > 5 && s.ends_with("ing") {
+        s.truncate(s.len() - 3);
+        dedup_trailing_consonant(&mut s);
+    } else if s.len() > 4 && s.ends_with("ed") {
+        s.truncate(s.len() - 2);
+        dedup_trailing_consonant(&mut s);
+    } else if s.len() > 4 && s.ends_with("ly") {
+        s.truncate(s.len() - 2);
+    } else if s.len() > 6 && s.ends_with("ment") {
+        s.truncate(s.len() - 4);
+    } else if s.len() > 6 && s.ends_with("ness") {
+        s.truncate(s.len() - 4);
+    }
+    s
+}
+
+fn dedup_trailing_consonant(s: &mut String) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len >= 3 {
+        let last = bytes[len - 1];
+        let prev = bytes[len - 2];
+        if last == prev && !matches!(last, b'a' | b'e' | b'i' | b'o' | b'u' | b'l' | b's' | b'z') {
+            s.pop();
+        }
+    }
+}
+
+/// Optimal String Alignment (Damerau-Levenshtein with adjacent transpositions = cost 1),
+/// returning `Some(dist)` iff `dist <= max_dist`. Operates on Unicode scalar values.
+pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    if a == b {
+        return Some(0);
+    }
+    if max_dist == 0 {
+        return None;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_dist).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_dist).then_some(m);
+    }
+
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut val = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                val = val.min(prev2[j - 2] + 1);
+            }
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    let dist = prev1[n];
+    (dist <= max_dist).then_some(dist)
 }
 
 /// Lightweight bilingual tokenizer shared across delta/SQLite/Tantivy adapters:

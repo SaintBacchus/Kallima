@@ -30,6 +30,9 @@ pub struct SegmentMeta {
     pub seg_id: String,
     pub fulltext_engine: String,
     pub vector_engine: String,
+    /// Tokenizer ID used when building `ft.idx` (recorded for zero-downtime migration via Compaction).
+    #[serde(default = "crate::types::default_tokenizer_id")]
+    pub tokenizer_id: String,
     pub doc_count: usize,
     pub vector_count: usize,
     pub vector_dim: Option<usize>,

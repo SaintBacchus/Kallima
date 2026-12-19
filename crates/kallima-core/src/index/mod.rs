@@ -176,6 +176,38 @@ mod tests {
                 field: "tags".into(),
                 value: "rust".into(),
             })),
+            Filter::Exists {
+                field: "tags".into(),
+            },
+            Filter::Exists {
+                field: "nonexistent_field".into(),
+            },
+            Filter::IsNull {
+                field: "nonexistent_field".into(),
+            },
+            Filter::IsNull {
+                field: "category".into(),
+            },
+            Filter::Prefix {
+                field: "category".into(),
+                prefix: "inf".into(),
+            },
+            Filter::Prefix {
+                field: "tags".into(),
+                prefix: "serv".into(),
+            },
+            Filter::Prefix {
+                field: "tags".into(),
+                prefix: "ru".into(),
+            },
+            Filter::Regex {
+                field: "category".into(),
+                pattern: "^(infra|mem).*$".into(),
+            },
+            Filter::Regex {
+                field: "tags".into(),
+                pattern: "^(oss|mem)".into(),
+            },
         ];
 
         for id in reg.fulltext_ids() {

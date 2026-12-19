@@ -1,16 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 
 use crate::error::{KallimaError, Result};
+use crate::index::fulltext::scorer::{score_docs_bm25_with_options, FieldTokenizedDoc};
 use crate::index::spi::{
     BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
 };
-use crate::types::{tokenize_bilingual, AttrValue, Document, Filter, TextHit};
+use crate::types::{
+    compile_cached_regex, tokenize_with, AttrValue, Document, Filter, FullTextOptions, TextHit,
+    TextMatchMode, DEFAULT_TOKENIZER_ID,
+};
 
 const ENGINE_ID: &str = "sqlite-fts5-v1";
 
@@ -46,7 +51,17 @@ impl FullTextBackend for SqliteFtsBackend {
         &self,
         docs: &[Document],
         output_path: &Path,
+        budget: &BuildBudget,
+    ) -> Result<IndexArtifact> {
+        self.build_with_tokenizer(docs, output_path, budget, DEFAULT_TOKENIZER_ID)
+    }
+
+    fn build_with_tokenizer(
+        &self,
+        docs: &[Document],
+        output_path: &Path,
         _budget: &BuildBudget,
+        tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
@@ -62,6 +77,11 @@ impl FullTextBackend for SqliteFtsBackend {
             PRAGMA synchronous = OFF;
             PRAGMA temp_store = MEMORY;
             PRAGMA page_size = 4096;
+
+            CREATE TABLE kallima_meta (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
 
             CREATE TABLE docs (
                 id INTEGER PRIMARY KEY,
@@ -83,6 +103,12 @@ impl FullTextBackend for SqliteFtsBackend {
                 tokenize='unicode61'
             );
             ",
+        )
+        .map_err(map_err)?;
+
+        conn.execute(
+            "INSERT INTO kallima_meta (k, v) VALUES ('tokenizer_id', ?1)",
+            rusqlite::params![tokenizer_id],
         )
         .map_err(map_err)?;
 
@@ -110,7 +136,7 @@ impl FullTextBackend for SqliteFtsBackend {
                         .map_err(map_err)?;
 
                     if let Some(ref text) = doc.text {
-                        let tokenized = tokenize_bilingual(text).join(" ");
+                        let tokenized = tokenize_with(tokenizer_id, text).join(" ");
                         stmt_fts
                             .execute(rusqlite::params![rowid, &tokenized])
                             .map_err(map_err)?;
@@ -172,6 +198,7 @@ impl FullTextBackend for SqliteFtsBackend {
             CREATE INDEX idx_attr_str ON doc_attrs(field, is_list, val_str, doc_rowid) WHERE val_str IS NOT NULL;
             CREATE INDEX idx_attr_num ON doc_attrs(field, val_num, doc_rowid) WHERE val_num IS NOT NULL AND is_list = 0;
             CREATE INDEX idx_attr_bool ON doc_attrs(field, val_bool, doc_rowid) WHERE val_bool IS NOT NULL AND is_list = 0;
+            CREATE INDEX idx_attr_doc_field ON doc_attrs(doc_rowid, field);
             INSERT INTO docs_fts(docs_fts) VALUES('optimize');
             ANALYZE;
             ",
@@ -189,6 +216,14 @@ impl FullTextBackend for SqliteFtsBackend {
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>> {
+        self.open_with_tokenizer(artifact_path, DEFAULT_TOKENIZER_ID)
+    }
+
+    fn open_with_tokenizer(
+        &self,
+        artifact_path: &Path,
+        tokenizer_id: &str,
+    ) -> Result<Box<dyn FullTextReader>> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(artifact_path, flags).map_err(map_err)?;
         conn.execute_batch(
@@ -199,14 +234,41 @@ impl FullTextBackend for SqliteFtsBackend {
             ",
         )
         .map_err(map_err)?;
+
+        // Register Rust `regex::Regex` scalar function for 100% Filter::Regex parity.
+        conn.create_scalar_function(
+            "kallima_regexp",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let pattern = ctx.get::<String>(0)?;
+                let text = ctx.get::<String>(1)?;
+                let matched = compile_cached_regex(&pattern)
+                    .map(|re| re.is_match(&text))
+                    .unwrap_or(false);
+                Ok(if matched { 1i64 } else { 0i64 })
+            },
+        )
+        .map_err(map_err)?;
+
+        let stored_tok: Option<String> = conn
+            .query_row(
+                "SELECT v FROM kallima_meta WHERE k = 'tokenizer_id'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+
         Ok(Box::new(SqliteFtsReader {
             conn: Mutex::new(conn),
+            tokenizer_id: stored_tok.unwrap_or_else(|| tokenizer_id.to_string()),
         }))
     }
 }
 
 pub struct SqliteFtsReader {
     conn: Mutex<Connection>,
+    tokenizer_id: String,
 }
 
 impl FullTextReader for SqliteFtsReader {
@@ -221,60 +283,199 @@ impl FullTextReader for SqliteFtsReader {
         now_ms: i64,
         top_k: usize,
     ) -> Result<Vec<TextHit>> {
+        self.search_bm25_with_options(query, &FullTextOptions::default(), filter, now_ms, top_k)
+    }
+
+    fn search_bm25_with_options(
+        &self,
+        query: &str,
+        options: &FullTextOptions,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        top_k: usize,
+    ) -> Result<Vec<TextHit>> {
+        if let Some(f) = filter {
+            f.validate()?;
+        }
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let tokens = tokenize_bilingual(query);
+        let tokens = tokenize_with(&self.tokenizer_id, query);
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        // Build FTS5 OR query over quoted tokens.
-        let fts_expr = tokens
-            .into_iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
 
-        let mut params: Vec<SqlValue> = vec![SqlValue::Text(fts_expr), SqlValue::Integer(now_ms)];
-        let mut sql = String::from(
-            "SELECT d.doc_id, -bm25(docs_fts) AS score
-             FROM docs_fts
-             JOIN docs d ON d.id = docs_fts.rowid
-             WHERE docs_fts MATCH ?1 AND d.expires_at_ms > ?2",
-        );
+        // Fast native SQLite FTS5 paths when no multi-field boosts are active.
+        if options.field_boosts.is_empty() {
+            let native_fts_expr = match options.mode {
+                TextMatchMode::Standard => Some(
+                    tokens
+                        .iter()
+                        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(" OR "),
+                ),
+                TextMatchMode::Phrase { slop: 0 } => Some(format!(
+                    "\"{}\"",
+                    tokens
+                        .iter()
+                        .map(|t| t.replace('"', "\"\""))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )),
+                TextMatchMode::Prefix => Some(
+                    tokens
+                        .iter()
+                        .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(" OR "),
+                ),
+                _ => None,
+            };
 
-        if let Some(f) = filter {
-            sql.push_str(" AND (");
-            build_filter_sql(f, &mut sql, &mut params);
-            sql.push(')');
+            if let Some(fts_expr) = native_fts_expr {
+                let mut params: Vec<SqlValue> =
+                    vec![SqlValue::Text(fts_expr), SqlValue::Integer(now_ms)];
+                let mut sql = String::from(
+                    "SELECT d.doc_id, -bm25(docs_fts) AS score
+                     FROM docs_fts
+                     JOIN docs d ON d.id = docs_fts.rowid
+                     WHERE docs_fts MATCH ?1 AND d.expires_at_ms > ?2",
+                );
+                if let Some(f) = filter {
+                    sql.push_str(" AND (");
+                    build_filter_sql(f, &mut sql, &mut params);
+                    sql.push(')');
+                }
+                sql.push_str(" ORDER BY score DESC LIMIT ");
+                sql.push_str(&top_k.to_string());
+
+                let conn = self.conn.lock().map_err(|_| KallimaError::Backend {
+                    engine: ENGINE_ID,
+                    message: "mutex poisoned".into(),
+                })?;
+                let mut stmt = conn.prepare_cached(&sql).map_err(map_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(params.iter()), |row| {
+                        let doc_id: String = row.get(0)?;
+                        let score: f64 = row.get(1)?;
+                        Ok(TextHit {
+                            doc_id,
+                            score: score as f32,
+                        })
+                    })
+                    .map_err(map_err)?;
+
+                let mut hits = Vec::new();
+                for r in rows {
+                    hits.push(r.map_err(map_err)?);
+                }
+                return Ok(hits);
+            }
         }
-        sql.push_str(" ORDER BY score DESC LIMIT ");
-        sql.push_str(&top_k.to_string());
+
+        // General path for Phrase (slop > 0), Fuzzy, and multi-field boosted BM25:
+        // apply SQL TTL+Filter gate first, then run the shared scorer for 100% parity with Tantivy & Delta.
+        let extra_fields: Vec<&str> = options
+            .field_boosts
+            .iter()
+            .filter(|(k, v)| k.as_str() != "text" && **v > 0.0)
+            .map(|(k, _)| k.as_str())
+            .collect();
 
         let conn = self.conn.lock().map_err(|_| KallimaError::Backend {
             engine: ENGINE_ID,
             message: "mutex poisoned".into(),
         })?;
+
+        let mut params: Vec<SqlValue> = vec![SqlValue::Integer(now_ms)];
+        let mut sql = String::from(
+            "SELECT d.id, d.doc_id, f.body
+             FROM docs d
+             LEFT JOIN docs_fts f ON f.rowid = d.id
+             WHERE d.expires_at_ms > ?1",
+        );
+        if let Some(f) = filter {
+            sql.push_str(" AND (");
+            build_filter_sql(f, &mut sql, &mut params);
+            sql.push(')');
+        }
+
         let mut stmt = conn.prepare_cached(&sql).map_err(map_err)?;
-        let rows = stmt
+        let raw_docs: Vec<(i64, String, Option<String>)> = stmt
             .query_map(params_from_iter(params.iter()), |row| {
-                let doc_id: String = row.get(0)?;
-                let score: f64 = row.get(1)?;
-                Ok(TextHit {
-                    doc_id,
-                    score: score as f32,
-                })
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
+            .map_err(map_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_err)?;
 
-        let mut hits = Vec::new();
-        for r in rows {
-            hits.push(r.map_err(map_err)?);
+        if raw_docs.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(hits)
+
+        let mut attrs_by_rowid: HashMap<i64, HashMap<String, Vec<Vec<String>>>> = HashMap::new();
+        if !extra_fields.is_empty() {
+            let mut attr_stmt = conn
+                .prepare_cached(
+                    "SELECT val_str FROM doc_attrs
+                     WHERE doc_rowid = ?1 AND field = ?2 AND is_list IN (0, 1) AND val_str IS NOT NULL",
+                )
+                .map_err(map_err)?;
+            for (rowid, _, _) in &raw_docs {
+                for &field_name in &extra_fields {
+                    let vals = attr_stmt
+                        .query_map(rusqlite::params![rowid, field_name], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .map_err(map_err)?;
+                    let mut segs = Vec::new();
+                    for v in vals {
+                        let s = v.map_err(map_err)?;
+                        let toks = tokenize_with(&self.tokenizer_id, &s);
+                        if !toks.is_empty() {
+                            segs.push(toks);
+                        }
+                    }
+                    if !segs.is_empty() {
+                        attrs_by_rowid
+                            .entry(*rowid)
+                            .or_default()
+                            .insert(field_name.to_string(), segs);
+                    }
+                }
+            }
+        }
+
+        let field_docs: Vec<FieldTokenizedDoc<'_>> = raw_docs
+            .iter()
+            .map(|(rowid, doc_id, body_opt)| {
+                let body_segments = match body_opt.as_deref() {
+                    Some(b) if !b.is_empty() => {
+                        let toks: Vec<String> = b.split_whitespace().map(String::from).collect();
+                        if toks.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![toks]
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                FieldTokenizedDoc {
+                    doc_id: doc_id.as_str(),
+                    body_segments,
+                    attr_segments: attrs_by_rowid.remove(rowid).unwrap_or_default(),
+                }
+            })
+            .collect();
+
+        Ok(score_docs_bm25_with_options(&tokens, options, &field_docs, top_k))
     }
 
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet> {
+        if let Some(f) = filter {
+            f.validate()?;
+        }
         let mut params: Vec<SqlValue> = vec![SqlValue::Integer(now_ms)];
         let mut sql = String::from("SELECT d.doc_id FROM docs d WHERE d.expires_at_ms > ?1");
 
@@ -334,6 +535,38 @@ fn build_filter_sql(filter: &Filter, sql: &mut String, params: &mut Vec<SqlValue
                 cmp_attr_sql(field, "=", v, sql, params);
             }
             sql.push(')');
+        }
+        Filter::Exists { field } => {
+            let fp = push_param(params, SqlValue::Text(field.clone()));
+            sql.push_str(&format!(
+                "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp})"
+            ));
+        }
+        Filter::IsNull { field } => {
+            let fp = push_param(params, SqlValue::Text(field.clone()));
+            sql.push_str(&format!(
+                "NOT EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp})"
+            ));
+        }
+        Filter::Prefix { field, prefix } => {
+            let fp = push_param(params, SqlValue::Text(field.clone()));
+            if prefix.is_empty() {
+                sql.push_str(&format!(
+                    "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.is_list IN (0, 1) AND a.val_str IS NOT NULL)"
+                ));
+            } else {
+                let pp = push_param(params, SqlValue::Text(prefix.clone()));
+                sql.push_str(&format!(
+                    "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.is_list IN (0, 1) AND a.val_str IS NOT NULL AND substr(a.val_str, 1, length({pp})) = {pp})"
+                ));
+            }
+        }
+        Filter::Regex { field, pattern } => {
+            let fp = push_param(params, SqlValue::Text(field.clone()));
+            let pp = push_param(params, SqlValue::Text(pattern.clone()));
+            sql.push_str(&format!(
+                "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.is_list IN (0, 1) AND a.val_str IS NOT NULL AND kallima_regexp({pp}, a.val_str) = 1)"
+            ));
         }
         Filter::Contains { field, value } => list_elem_sql(field, value, sql, params),
         Filter::ContainsAny { field, values } => {

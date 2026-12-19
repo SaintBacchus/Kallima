@@ -110,6 +110,7 @@ fn engine_cfg(obj_root: PathBuf, cache_dir: PathBuf) -> EngineConfig {
         scheduler: SchedulerConfig::default(),
         default_fulltext_engine: "tantivy-split-v1".into(),
         default_vector_engine: "flat-sq8-v1".into(),
+        default_tokenizer: kallima_core::DEFAULT_TOKENIZER_ID.into(),
     }
 }
 
@@ -578,6 +579,7 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
             comp_cfg.clone(),
             "tantivy-split-v1".into(),
             "flat-sq8-v1".into(),
+            kallima_core::DEFAULT_TOKENIZER_ID.into(),
             storage.clone(),
             registry,
             cache.clone(),

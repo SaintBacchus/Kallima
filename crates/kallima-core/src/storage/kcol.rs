@@ -1054,6 +1054,9 @@ impl KcolReader {
         filter: Option<&Filter>,
         now_ms: i64,
     ) -> Result<RowBitset> {
+        if let Some(f) = filter {
+            f.validate()?;
+        }
         let mut alive = self.alive_bitset(now_ms);
         if let Some(f) = filter {
             let matched = self.eval_filter_raw(f)?;
@@ -1096,7 +1099,17 @@ impl KcolReader {
             Filter::Lt { field, value } => self.eval_cmp(field, value, CmpOp::Lt),
             Filter::Lte { field, value } => self.eval_cmp(field, value, CmpOp::Lte),
             Filter::In { field, values } => self.eval_in(field, values),
-            Filter::Contains { field, value } => self.eval_contains_any(field, std::slice::from_ref(value)),
+            Filter::Exists { field } => self.eval_exists(field),
+            Filter::IsNull { field } => {
+                let mut present = self.eval_exists(field)?;
+                present.invert();
+                Ok(present)
+            }
+            Filter::Prefix { field, prefix } => self.eval_prefix(field, prefix),
+            Filter::Regex { field, pattern } => self.eval_regex(field, pattern),
+            Filter::Contains { field, value } => {
+                self.eval_contains_any(field, std::slice::from_ref(value))
+            }
             Filter::ContainsAny { field, values } => self.eval_contains_any(field, values),
             Filter::ContainsAll { field, values } => self.eval_contains_all(field, values),
         }
@@ -1547,6 +1560,182 @@ impl KcolReader {
                 },
             ),
             _ => Ok(RowBitset::empty(n)),
+        }
+    }
+
+    fn eval_exists(&self, field: &str) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        if meta.kind == ColKind::Mixed {
+            return self.eval_mixed_column(
+                meta,
+                &Filter::Exists {
+                    field: field.to_string(),
+                },
+            );
+        }
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+        if p_len > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated column presence bitset".into(),
+            ));
+        }
+        Ok(RowBitset::from_raw_bytes(&col[..p_len], n))
+    }
+
+    fn eval_prefix(&self, field: &str, prefix: &str) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+
+        match meta.kind {
+            ColKind::String => {
+                if prefix.is_empty() {
+                    return Ok(RowBitset::from_raw_bytes(&col[..p_len], n));
+                }
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let (lo, hi) = view.dict_prefix_range(prefix);
+                let mut out = RowBitset::empty(n);
+                if lo >= hi {
+                    return Ok(out);
+                }
+                if view.has_bitmap_index && (hi - lo) <= 64 {
+                    for cid in lo..hi {
+                        view.or_posting_into(cid as u32, &mut out);
+                    }
+                } else {
+                    let present = &col[..p_len];
+                    for i in 0..n {
+                        if get_bit(present, i) {
+                            let c = view.code_at(i) as usize;
+                            if c >= lo && c < hi {
+                                out.set(i);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::StringList => {
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let (lo, hi) = view.dict_prefix_range(prefix);
+                let mut out = RowBitset::empty(n);
+                if lo >= hi {
+                    return Ok(out);
+                }
+                if view.has_bitmap_index && (hi - lo) <= 64 {
+                    for cid in lo..hi {
+                        view.or_posting_into(cid as u32, &mut out);
+                    }
+                } else {
+                    let present = &col[..p_len];
+                    for i in 0..n {
+                        if get_bit(present, i) && view.row_has_code_in_range(i, lo as u32, hi as u32)
+                        {
+                            out.set(i);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::Mixed => self.eval_mixed_column(
+                meta,
+                &Filter::Prefix {
+                    field: field.to_string(),
+                    prefix: prefix.to_string(),
+                },
+            ),
+            ColKind::Bool | ColKind::I64 | ColKind::F64 => Ok(RowBitset::empty(n)),
+        }
+    }
+
+    fn eval_regex(&self, field: &str, pattern: &str) -> Result<RowBitset> {
+        let re = crate::types::compile_cached_regex(pattern)?;
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+
+        match meta.kind {
+            ColKind::String => {
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut matched_cids = Vec::new();
+                for cid in 0..view.dict_count {
+                    if re.is_match(view.dict_str(cid as u32)) {
+                        matched_cids.push(cid as u32);
+                    }
+                }
+                let mut out = RowBitset::empty(n);
+                if matched_cids.is_empty() {
+                    return Ok(out);
+                }
+                if view.has_bitmap_index && matched_cids.len() <= 64 {
+                    for cid in matched_cids {
+                        view.or_posting_into(cid, &mut out);
+                    }
+                } else {
+                    let mut dict_hit = vec![false; view.dict_count];
+                    for cid in matched_cids {
+                        dict_hit[cid as usize] = true;
+                    }
+                    let present = &col[..p_len];
+                    for i in 0..n {
+                        if get_bit(present, i) && dict_hit[view.code_at(i) as usize] {
+                            out.set(i);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::StringList => {
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut matched_cids = Vec::new();
+                for cid in 0..view.dict_count {
+                    if re.is_match(view.dict_str(cid as u32)) {
+                        matched_cids.push(cid as u32);
+                    }
+                }
+                let mut out = RowBitset::empty(n);
+                if matched_cids.is_empty() {
+                    return Ok(out);
+                }
+                if view.has_bitmap_index && matched_cids.len() <= 64 {
+                    for cid in matched_cids {
+                        view.or_posting_into(cid, &mut out);
+                    }
+                } else {
+                    let mut dict_hit = vec![false; view.dict_count];
+                    for cid in matched_cids {
+                        dict_hit[cid as usize] = true;
+                    }
+                    let present = &col[..p_len];
+                    for i in 0..n {
+                        if get_bit(present, i) && view.row_matches_dict_mask(i, &dict_hit) {
+                            out.set(i);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::Mixed => self.eval_mixed_column(
+                meta,
+                &Filter::Regex {
+                    field: field.to_string(),
+                    pattern: pattern.to_string(),
+                },
+            ),
+            ColKind::Bool | ColKind::I64 | ColKind::F64 => Ok(RowBitset::empty(n)),
         }
     }
 
@@ -2110,6 +2299,36 @@ impl<'a> StringColView<'a> {
         }
     }
 
+    fn dict_prefix_range(&self, prefix: &str) -> (usize, usize) {
+        if prefix.is_empty() {
+            return (0, self.dict_count);
+        }
+        // Lower bound: first index where dict_str(i) >= prefix
+        let mut lo = 0usize;
+        let mut hi = self.dict_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.dict_str(mid as u32) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        // Upper bound: first index >= start where !dict_str(i).starts_with(prefix)
+        let mut u_lo = start;
+        let mut u_hi = self.dict_count;
+        while u_lo < u_hi {
+            let mid = u_lo + (u_hi - u_lo) / 2;
+            if self.dict_str(mid as u32).starts_with(prefix) {
+                u_lo = mid + 1;
+            } else {
+                u_hi = mid;
+            }
+        }
+        (start, u_lo)
+    }
+
     #[inline]
     fn code_at(&self, row: usize) -> u32 {
         if self.code_width == 2 {
@@ -2221,6 +2440,58 @@ impl<'a> StringListColView<'a> {
             }
         }
         None
+    }
+
+    fn dict_prefix_range(&self, prefix: &str) -> (usize, usize) {
+        if prefix.is_empty() {
+            return (0, self.dict_count);
+        }
+        let mut lo = 0usize;
+        let mut hi = self.dict_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.dict_str(mid as u32) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        let mut u_lo = start;
+        let mut u_hi = self.dict_count;
+        while u_lo < u_hi {
+            let mid = u_lo + (u_hi - u_lo) / 2;
+            if self.dict_str(mid as u32).starts_with(prefix) {
+                u_lo = mid + 1;
+            } else {
+                u_hi = mid;
+            }
+        }
+        (start, u_lo)
+    }
+
+    fn row_has_code_in_range(&self, row: usize, lo: u32, hi: u32) -> bool {
+        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
+        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        for k in s..e {
+            let c = read_u32_le(self.col, self.tag_codes_pos + k * 4);
+            if c >= lo && c < hi {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn row_matches_dict_mask(&self, row: usize, mask: &[bool]) -> bool {
+        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
+        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        for k in s..e {
+            let c = read_u32_le(self.col, self.tag_codes_pos + k * 4) as usize;
+            if mask.get(c).copied().unwrap_or(false) {
+                return true;
+            }
+        }
+        false
     }
 
     fn row_codes(&self, row: usize) -> Vec<u32> {

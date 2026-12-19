@@ -1219,7 +1219,7 @@ impl NamespaceCacheManager {
         let ft_path = ft_artifact_path(seg_dir);
         let ft_reader = if needs.fulltext && ft_path.exists() {
             let backend = self.registry.get_fulltext(&seg_ref.fulltext_engine)?;
-            Some(backend.open(&ft_path)?)
+            Some(backend.open_with_tokenizer(&ft_path, &seg_ref.tokenizer_id)?)
         } else {
             None
         };

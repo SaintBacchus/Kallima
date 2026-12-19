@@ -1,3 +1,5 @@
+pub mod scorer;
+
 #[cfg(feature = "ft-tantivy")]
 pub mod tantivy_backend;
 

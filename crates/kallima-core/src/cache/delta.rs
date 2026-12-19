@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::cache::ActiveSegment;
+use crate::error::Result;
+use crate::index::fulltext::scorer::{score_docs_bm25_with_options, FieldTokenizedDoc};
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{
-    tokenize_bilingual, AttrValue, DistanceMetric, Document, Filter, TextHit, VectorHit,
+    tokenize_with, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, TextHit,
+    VectorHit, DEFAULT_TOKENIZER_ID,
 };
 
 /// Estimates heap RAM consumed by an attribute value (beyond inline enum storage).
@@ -179,93 +182,59 @@ impl DeltaOverlay {
         now_ms: i64,
         top_k: usize,
     ) -> Vec<TextHit> {
+        self.search_bm25_with_options(
+            query,
+            &FullTextOptions::default(),
+            DEFAULT_TOKENIZER_ID,
+            filter,
+            now_ms,
+            top_k,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Evaluates advanced BM25 (Standard, Phrase+slop, Prefix, Fuzzy, multi-field boosts) over
+    /// alive, filter-matching uncompacted delta documents with 100% parity with compacted segments.
+    pub fn search_bm25_with_options(
+        &self,
+        query: &str,
+        options: &FullTextOptions,
+        tokenizer_id: &str,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        top_k: usize,
+    ) -> Result<Vec<TextHit>> {
+        if let Some(f) = filter {
+            f.validate()?;
+        }
         if top_k == 0 || self.upserts.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let q_tokens = tokenize_bilingual(query);
+        let q_tokens = tokenize_with(tokenizer_id, query);
         if q_tokens.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
-        // Tokenize alive & filter-eligible delta docs.
-        let mut eligible: Vec<(&str, HashMap<String, usize>, usize)> = Vec::new();
-        let mut total_len = 0usize;
-        for doc in self.upserts.values() {
-            if !doc.is_alive(now_ms) {
-                continue;
-            }
-            if let Some(f) = filter {
-                if !f.matches_attrs(&doc.attributes) {
-                    continue;
-                }
-            }
-            let Some(ref text) = doc.text else {
-                continue;
-            };
-            let toks = tokenize_bilingual(text);
-            let dlen = toks.len();
-            total_len += dlen;
-            let mut tf_map = HashMap::with_capacity(dlen);
-            for t in toks {
-                *tf_map.entry(t).or_insert(0) += 1;
-            }
-            eligible.push((doc.id.as_str(), tf_map, dlen));
-        }
+        let extra_fields: Vec<&str> = options
+            .field_boosts
+            .iter()
+            .filter(|(k, v)| k.as_str() != "text" && **v > 0.0)
+            .map(|(k, _)| k.as_str())
+            .collect();
 
-        if eligible.is_empty() {
-            return Vec::new();
-        }
+        let eligible: Vec<FieldTokenizedDoc<'_>> = self
+            .upserts
+            .values()
+            .filter(|doc| {
+                doc.is_alive(now_ms) && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
+            })
+            .map(|doc| FieldTokenizedDoc::from_document(doc, tokenizer_id, &extra_fields))
+            .filter(|d| !d.body_segments.is_empty() || !d.attr_segments.is_empty())
+            .collect();
 
-        let n_docs = eligible.len() as f32;
-        let avgdl = (total_len as f32 / n_docs).max(1.0);
-        let k1 = 1.2f32;
-        let b = 0.75f32;
-
-        // Deduplicate query terms while computing document frequencies.
-        let mut q_unique = Vec::new();
-        let mut seen = HashSet::new();
-        for qt in q_tokens {
-            if seen.insert(qt.clone()) {
-                let df = eligible
-                    .iter()
-                    .filter(|(_, tf, _)| tf.contains_key(&qt))
-                    .count() as f32;
-                if df > 0.0 {
-                    let idf = (1.0 + (n_docs - df + 0.5) / (df + 0.5)).ln();
-                    q_unique.push((qt, idf));
-                }
-            }
-        }
-
-        if q_unique.is_empty() {
-            return Vec::new();
-        }
-
-        let mut hits = Vec::new();
-        for (doc_id, tf_map, dlen) in &eligible {
-            let mut score = 0.0f32;
-            let norm = k1 * (1.0 - b + b * (*dlen as f32 / avgdl));
-            for (qt, idf) in &q_unique {
-                if let Some(&tf) = tf_map.get(qt) {
-                    let tf_f = tf as f32;
-                    score += idf * (tf_f * (k1 + 1.0)) / (tf_f + norm);
-                }
-            }
-            if score > 0.0 {
-                hits.push(TextHit {
-                    doc_id: (*doc_id).to_string(),
-                    score,
-                });
-            }
-        }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-        hits.truncate(top_k);
-        hits
+        Ok(score_docs_bm25_with_options(
+            &q_tokens, options, &eligible, top_k,
+        ))
     }
 
     /// Evaluates exact vector similarity over alive, filter-matching delta documents.

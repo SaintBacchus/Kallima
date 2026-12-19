@@ -915,6 +915,7 @@ mod tests {
             seg_id: "seg_001".into(),
             fulltext_engine: "tantivy-split-v1".into(),
             vector_engine: "flat-sq8-v1".into(),
+            tokenizer_id: crate::types::default_tokenizer_id(),
             doc_count: 1,
             vector_count: 1,
             vector_dim: Some(2),

@@ -85,6 +85,10 @@ _RAW_FILTER_OPS = {
     "lt",
     "lte",
     "in",
+    "exists",
+    "is_null",
+    "prefix",
+    "regex",
     "contains",
     "contains_any",
     "contains_all",
@@ -100,6 +104,10 @@ _FIELD_OP_MAP = {
     "$lt": "lt",
     "$lte": "lte",
     "$in": "in",
+    "$exists": "exists",
+    "$is_null": "is_null",
+    "$prefix": "prefix",
+    "$regex": "regex",
     "$contains": "contains",
     "$contains_any": "contains_any",
     "$any": "contains_any",
@@ -132,6 +140,8 @@ def parse_filter(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
         {"category": "preference", "verified": True}
         {"importance": {"$gte": 4}, "category": {"$in": ["preference", "fact"]}}
+        {"code": {"$exists": True}, "category": {"$prefix": "infra-"}}
+        {"code": {"$regex": r"^ERR-[45]\\d{3}$"}}
         {"tags": {"$contains": "rust"}}
         {"tags": {"$contains_any": ["rust", "python"]}}
         {"tags": {"$contains_all": ["rust", "oss"]}}
@@ -199,6 +209,30 @@ def parse_filter(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
                             }
                         }
                     )
+                elif mapped == "exists":
+                    if not isinstance(op_val, bool):
+                        raise TypeError(f"$exists on field {key!r} requires a bool")
+                    clauses.append(
+                        {"exists": {"field": str(key)}}
+                        if op_val
+                        else {"is_null": {"field": str(key)}}
+                    )
+                elif mapped == "is_null":
+                    if not isinstance(op_val, bool):
+                        raise TypeError(f"$is_null on field {key!r} requires a bool")
+                    clauses.append(
+                        {"is_null": {"field": str(key)}}
+                        if op_val
+                        else {"exists": {"field": str(key)}}
+                    )
+                elif mapped == "prefix":
+                    if not isinstance(op_val, str):
+                        raise TypeError(f"$prefix on field {key!r} requires a str")
+                    clauses.append({"prefix": {"field": str(key), "prefix": op_val}})
+                elif mapped == "regex":
+                    if not isinstance(op_val, str):
+                        raise TypeError(f"$regex on field {key!r} requires a str pattern")
+                    clauses.append({"regex": {"field": str(key), "pattern": op_val}})
                 elif mapped == "contains":
                     if not isinstance(op_val, str):
                         raise TypeError(f"$contains on field {key!r} requires a str value")
@@ -726,6 +760,12 @@ class KallimaClient:
         include_attributes: bool = True,
         include_vectors: bool = False,
         rerank_exact: bool = True,
+        fulltext_mode: Literal["standard", "phrase", "prefix", "fuzzy"] = "standard",
+        phrase_slop: int = 0,
+        fuzzy_distance: int = 1,
+        field_boosts: Mapping[str, float] | None = None,
+        include_snippets: bool = False,
+        snippet_max_chars: int = 160,
     ) -> QueryResponse:
         """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
 
@@ -733,6 +773,9 @@ class KallimaClient:
           automatically embeds `text` and runs full BM25 + Vector RRF hybrid search!
         - `mode="bm25"`: lexical BM25 + scalar filter only (skips embedder call, 0 tokens).
         - `mode="vector"`: vector search + scalar pre-filter only (embeds `text` if `vector` is None).
+        - `fulltext_mode`: `"standard"` | `"phrase"` (with `phrase_slop`) | `"prefix"` | `"fuzzy"` (with `fuzzy_distance`).
+        - `field_boosts`: optional per-attribute BM25 weights, e.g. `{"title": 3.0}`.
+        - `include_snippets=True`: returns UTF-8 safe `<em>...</em>` snippets in `ScoredDoc.snippet`.
         - `rerank_exact=True` (default): rescores quantized Stage-1 vector hits losslessly against
           `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
@@ -752,6 +795,11 @@ class KallimaClient:
 
         compiled_filter = parse_filter(filter)
         filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+        boosts_dict = (
+            {str(k): float(v) for k, v in field_boosts.items()}
+            if field_boosts is not None
+            else None
+        )
 
         return self._native.query(
             namespace,
@@ -768,6 +816,12 @@ class KallimaClient:
             include_attributes=include_attributes,
             include_vectors=include_vectors,
             rerank_exact=rerank_exact,
+            fulltext_mode=fulltext_mode,
+            phrase_slop=int(phrase_slop),
+            fuzzy_distance=int(fuzzy_distance),
+            field_boosts=boosts_dict,
+            include_snippets=bool(include_snippets),
+            snippet_max_chars=int(snippet_max_chars),
         )
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
@@ -920,6 +974,7 @@ def open(
     max_total_delta_bytes: int = 64 * 1024 * 1024,
     fulltext_engine: str = "tantivy-split-v1",
     vector_engine: str = "flat-sq8-v1",
+    default_tokenizer: str = "bilingual-bigram-v1",
     auto_compact: bool = False,
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
@@ -1050,6 +1105,7 @@ def open(
         },
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,
+        "default_tokenizer": default_tokenizer,
     }
 
     native = _NativeEngine.open_from_json(json.dumps(engine_cfg), worker_threads)

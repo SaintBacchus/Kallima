@@ -30,4 +30,8 @@ pub use engine::{
     ScoredDoc, UpsertDoc, WriteResult,
 };
 pub use error::{KallimaError, Result};
-pub use types::{AttrValue, DistanceMetric, Document, Filter, PatchDoc, PatchTtl};
+pub use types::{
+    AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,
+    TextMatchMode, DEFAULT_TOKENIZER_ID, TOKENIZER_BILINGUAL_BIGRAM, TOKENIZER_EN_STEM,
+    TOKENIZER_JIEBA,
+};

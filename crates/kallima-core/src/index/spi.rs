@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{KallimaError, Result};
-use crate::types::{DistanceMetric, Document, Filter, TextHit, VectorHit, VectorRecord};
+use crate::types::{
+    DistanceMetric, Document, Filter, FullTextOptions, TextHit, VectorHit, VectorRecord,
+};
 
 /// Resource budget passed to `FullTextBackend::build` and `VectorBackend::build`.
 /// Keeps index building strictly bounded on 2C2G hosts.
@@ -94,7 +96,29 @@ pub trait FullTextBackend: Send + Sync {
         budget: &BuildBudget,
     ) -> Result<IndexArtifact>;
 
+    /// Builds an index using a specific registered tokenizer ID (defaults to `build`).
+    fn build_with_tokenizer(
+        &self,
+        docs: &[Document],
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+    ) -> Result<IndexArtifact> {
+        let _ = tokenizer_id;
+        self.build(docs, output_path, budget)
+    }
+
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>>;
+
+    /// Opens a built artifact using the tokenizer ID recorded in `SegmentMeta` / `SegmentRef`.
+    fn open_with_tokenizer(
+        &self,
+        artifact_path: &Path,
+        tokenizer_id: &str,
+    ) -> Result<Box<dyn FullTextReader>> {
+        let _ = tokenizer_id;
+        self.open(artifact_path)
+    }
 }
 
 /// Lightweight, thread-safe read-only handle for BM25 and scalar/TTL filtering.
@@ -108,6 +132,20 @@ pub trait FullTextReader: Send + Sync {
         now_ms: i64,
         top_k: usize,
     ) -> Result<Vec<TextHit>>;
+
+    /// Advanced BM25 search supporting Phrase/Prefix/Fuzzy modes and multi-field boosts.
+    /// Defaults to `search_bm25` for backward compatibility with custom backends.
+    fn search_bm25_with_options(
+        &self,
+        query: &str,
+        options: &FullTextOptions,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        top_k: usize,
+    ) -> Result<Vec<TextHit>> {
+        let _ = options;
+        self.search_bm25(query, filter, now_ms, top_k)
+    }
 
     fn evaluate_filter(
         &self,

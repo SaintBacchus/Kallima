@@ -18,13 +18,15 @@ clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.5"
 futures = "0.3"
 half = "2.7"
+jieba-rs = "0.12"
 memmap2 = "0.9"
 object_store = { version = "0.12", features = ["fs", "aws"] }
 object_store_opendal = "0.55"
 opendal = { version = "0.55", default-features = false, features = ["services-oss", "services-cos"] }
 pyo3 = { version = "0.23" }
+regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 stable_deref_trait = "1.2"

@@ -261,6 +261,28 @@ fn sample_filters() -> Vec<Option<Filter>> {
             field: "note".into(),
             value: AttrValue::String("ephemeral".into()),
         }),
+        Some(Filter::Exists {
+            field: "note".into(),
+        }),
+        Some(Filter::IsNull {
+            field: "note".into(),
+        }),
+        Some(Filter::Prefix {
+            field: "category".into(),
+            prefix: "pref".into(),
+        }),
+        Some(Filter::Prefix {
+            field: "tags".into(),
+            prefix: "ru".into(),
+        }),
+        Some(Filter::Regex {
+            field: "category".into(),
+            pattern: "^(pref|fac)".into(),
+        }),
+        Some(Filter::Regex {
+            field: "tags".into(),
+            pattern: "^(arr|mem).*$".into(),
+        }),
     ]
 }
 

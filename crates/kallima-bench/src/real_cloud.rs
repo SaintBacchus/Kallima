@@ -724,6 +724,7 @@ async fn run_retrieval_relevance_bench(
                             include_attributes: false,
                             include_vectors: false,
                             rerank_exact: true,
+                            fulltext_options: Default::default(),
                         },
                     )
                     .await?;

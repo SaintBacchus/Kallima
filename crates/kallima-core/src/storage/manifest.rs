@@ -14,6 +14,9 @@ pub struct SegmentRef {
     pub seg_id: String,
     pub fulltext_engine: String,
     pub vector_engine: String,
+    /// Tokenizer ID used to build this segment's full-text index (defaults to `"bilingual-bigram-v1"`).
+    #[serde(default = "crate::types::default_tokenizer_id")]
+    pub tokenizer_id: String,
     pub size_bytes: u64,
     pub doc_count: usize,
     /// LSM tier level (`0` = freshly flushed WAL mini-segment, `1+` = merged tiers).

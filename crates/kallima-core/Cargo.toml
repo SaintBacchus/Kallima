@@ -11,6 +11,7 @@ ft-tantivy = ["dep:tantivy", "dep:stable_deref_trait"]
 ft-sqlite = ["dep:rusqlite"]
 storage-oss = ["dep:opendal", "dep:object_store_opendal"]
 ann-usearch = ["dep:usearch"]
+tokenizer-jieba = ["dep:jieba-rs"]
 
 [dependencies]
 bytes.workspace = true
@@ -19,6 +20,7 @@ futures.workspace = true
 half.workspace = true
 memmap2.workspace = true
 object_store.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
@@ -29,7 +31,8 @@ tracing.workspace = true
 ulid.workspace = true
 zstd.workspace = true
 
-# Optional pluggable backends
+# Optional pluggable backends & tokenizers
+jieba-rs = { workspace = true, optional = true }
 object_store_opendal = { workspace = true, optional = true }
 opendal = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }

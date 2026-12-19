@@ -1,6 +1,7 @@
 # Kallima Embedded Engine Configuration (2C2G Safe Defaults)
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
+default_tokenizer = "bilingual-bigram-v1" # "bilingual-bigram-v1" | "en-stem-v1" | "jieba-v1" (with feature tokenizer-jieba)
 
 [storage]
 # Supported backends: "local", "oss", "cos", "s3", or "memory"

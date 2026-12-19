@@ -644,3 +644,81 @@ def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):
     db.close()  # idempotent
     with pytest.raises(Exception):
         db.upsert("ns", [{"id": "b", "text": "late", "vector": [0.1, 0.2, 0.3, 0.4]}])
+
+
+def test_slice7_advanced_fulltext_snippets_and_filters_python_sdk(tmp_path):
+    with kallima.open(str(tmp_path / "s7_db")) as db:
+        db.upsert(
+            "s7",
+            [
+                {
+                    "id": "d1",
+                    "text": "Kallima is a serverless object storage engine for AI agents.",
+                    "attributes": {
+                        "title": "Architecture Guide",
+                        "category": "infra-storage",
+                        "code": "ERR-4041",
+                        "tags": ["rust-core", "oss"],
+                    },
+                },
+                {
+                    "id": "d2",
+                    "text": "General background note on caching and latency.",
+                    "attributes": {
+                        "title": "Kallima Vector Engine Deep Dive",
+                        "category": "guide-perf",
+                        "tags": ["vector"],
+                    },
+                },
+                {
+                    "id": "d3",
+                    "text": "枯叶蝶是高性能分布式存储引擎，支持对象存储冷热分离。",
+                    "attributes": {
+                        "title": "中文检索设计",
+                        "category": "infra-zh",
+                        "code": "ZH-2026",
+                        "tags": ["中文检索"],
+                    },
+                },
+            ],
+        )
+
+        for stage in ("delta", "compacted"):
+            if stage == "compacted":
+                db.compact("s7", force_full=True)
+
+            # Phrase mode
+            ph = db.query("s7", text="object storage", fulltext_mode="phrase", phrase_slop=0)
+            assert [r.id for r in ph] == ["d1"], stage
+
+            # Fuzzy typo recovery ("kalima" -> "kallima")
+            fz = db.query("s7", text="kalima", fulltext_mode="fuzzy", fuzzy_distance=1)
+            assert "d1" in [r.id for r in fz], stage
+
+            # Multi-field boost + snippets
+            bs = db.query(
+                "s7",
+                text="vector engine",
+                field_boosts={"title": 5.0},
+                include_snippets=True,
+                snippet_max_chars=100,
+            )
+            assert bs[0].id == "d2", stage
+            assert bs[0].snippet is not None and "<em>Vector</em>" in bs[0].snippet
+
+            # Chinese snippet merge
+            zh = db.query("s7", text="分布式存储引擎", include_snippets=True)
+            assert zh[0].id == "d3"
+            assert zh[0].snippet is not None and "<em>分布式存储引擎</em>" in zh[0].snippet
+
+            # Extended Filter DSL: $exists, $is_null, $prefix, $regex
+            assert db.count("s7", filter={"code": {"$exists": True}}) == 2
+            assert db.count("s7", filter={"code": {"$exists": False}}) == 1
+            assert db.count("s7", filter={"code": {"$is_null": True}}) == 1
+            assert db.count("s7", filter={"category": {"$prefix": "infra-"}}) == 2
+            assert db.count("s7", filter={"tags": {"$prefix": "rust-"}}) == 1
+            assert db.count("s7", filter={"code": {"$regex": r"^ERR-\d{4}$"}}) == 1
+
+            # Invalid regex raises ValueError
+            with pytest.raises(ValueError):
+                db.count("s7", filter={"code": {"$regex": "[bad"}})

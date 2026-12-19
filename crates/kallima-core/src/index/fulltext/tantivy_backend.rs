@@ -9,23 +9,33 @@ use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
-use tantivy::directory::{AntiCallToken, Directory, FileHandle, TerminatingWrite, WatchCallback, WatchHandle, WritePtr};
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
+use tantivy::directory::{
+    AntiCallToken, Directory, FileHandle, TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
+};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
+    TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
     Field, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions, Value,
     FAST, INDEXED, STORED, STRING,
 };
 use tantivy::tokenizer::WhitespaceTokenizer;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{
     BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
 };
-use crate::types::{tokenize_bilingual, AttrValue, Document, Filter, TextHit};
+use crate::types::{
+    compile_cached_regex, damerau_levenshtein_bounded, tokenize_with, AttrValue, Document, Filter,
+    FullTextOptions, TextHit, TextMatchMode, DEFAULT_TOKENIZER_ID,
+};
 
 const TOKENIZER_NAME: &str = "kallima_ws";
+const TOKENIZER_META_FILE: &str = "kallima_tokenizer.txt";
 const SPLIT_MAGIC: &[u8; 4] = b"KSPL";
+const MAX_EXPANDED_TERMS_PER_TOKEN: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TantivyPackaging {
@@ -59,6 +69,8 @@ impl TantivyBackend {
 struct Fields {
     doc_id: Field,
     body: Field,
+    /// Optional for backward compatibility with pre-Slice-7 indices on disk/OSS.
+    attr_body: Option<Field>,
     expires_at_ms: Field,
     attrs: Field,
 }
@@ -71,6 +83,10 @@ fn build_schema() -> (Schema, Fields) {
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
     let body = sb.add_text_field(
         "body",
+        TextOptions::default().set_indexing_options(body_indexing.clone()),
+    );
+    let attr_body = sb.add_text_field(
+        "attr_body",
         TextOptions::default().set_indexing_options(body_indexing),
     );
     let expires_at_ms = sb.add_i64_field("expires_at_ms", INDEXED | FAST);
@@ -88,6 +104,7 @@ fn build_schema() -> (Schema, Fields) {
         Fields {
             doc_id,
             body,
+            attr_body: Some(attr_body),
             expires_at_ms,
             attrs,
         },
@@ -103,9 +120,25 @@ fn resolve_fields(schema: &Schema) -> Result<Fields> {
     Ok(Fields {
         doc_id: get("doc_id")?,
         body: get("body")?,
+        attr_body: schema.get_field("attr_body").ok(),
         expires_at_ms: get("expires_at_ms")?,
         attrs: get("attrs")?,
     })
+}
+
+/// Safe non-whitespace field tag prefix for `attr_body` tokens (zero schema explosion!).
+fn attr_field_prefix(field: &str) -> String {
+    let mut out = String::with_capacity(field.len() + 6);
+    out.push_str("__f_");
+    for ch in field.chars() {
+        if ch.is_whitespace() || ch == '%' || ch == '\x1f' {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\x1f');
+    out
 }
 
 fn build_tantivy_dir(
@@ -113,6 +146,7 @@ fn build_tantivy_dir(
     docs: &[Document],
     work_dir: &Path,
     budget: &BuildBudget,
+    tokenizer_id: &str,
 ) -> Result<()> {
     fs::create_dir_all(work_dir)?;
     let (schema, fields) = build_schema();
@@ -137,7 +171,7 @@ fn build_tantivy_dir(
         let mut tdoc = TantivyDocument::new();
         tdoc.add_text(fields.doc_id, &doc.id);
         if let Some(ref text) = doc.text {
-            let tokenized = tokenize_bilingual(text).join(" ");
+            let tokenized = tokenize_with(tokenizer_id, text).join(" ");
             tdoc.add_text(fields.body, &tokenized);
         }
         let exp = doc.expires_at_ms.unwrap_or(i64::MAX);
@@ -163,6 +197,35 @@ fn build_tantivy_dir(
                                 serde_json::to_string(items).unwrap_or_default(),
                             ),
                         );
+                        if let Some(af) = fields.attr_body {
+                            let prefix = attr_field_prefix(k);
+                            for item in items {
+                                let toks = tokenize_with(tokenizer_id, item);
+                                if !toks.is_empty() {
+                                    let tagged = toks
+                                        .into_iter()
+                                        .map(|t| format!("{prefix}{t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    tdoc.add_text(af, &tagged);
+                                }
+                            }
+                        }
+                    }
+                    AttrValue::String(s) => {
+                        obj.insert(k.clone(), tantivy::schema::OwnedValue::Str(s.clone()));
+                        if let Some(af) = fields.attr_body {
+                            let toks = tokenize_with(tokenizer_id, s);
+                            if !toks.is_empty() {
+                                let prefix = attr_field_prefix(k);
+                                let tagged = toks
+                                    .into_iter()
+                                    .map(|t| format!("{prefix}{t}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                tdoc.add_text(af, &tagged);
+                            }
+                        }
                     }
                     scalar => {
                         obj.insert(k.clone(), attr_to_owned_value(scalar));
@@ -200,6 +263,8 @@ fn build_tantivy_dir(
             engine: engine_id,
             message: e.to_string(),
         })?;
+    // Persist tokenizer metadata alongside Tantivy files so standalone open() is self-describing.
+    fs::write(work_dir.join(TOKENIZER_META_FILE), tokenizer_id.as_bytes())?;
     Ok(())
 }
 
@@ -241,6 +306,16 @@ impl FullTextBackend for TantivyBackend {
         output_path: &Path,
         budget: &BuildBudget,
     ) -> Result<IndexArtifact> {
+        self.build_with_tokenizer(docs, output_path, budget, DEFAULT_TOKENIZER_ID)
+    }
+
+    fn build_with_tokenizer(
+        &self,
+        docs: &[Document],
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+    ) -> Result<IndexArtifact> {
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -249,7 +324,7 @@ impl FullTextBackend for TantivyBackend {
             fs::remove_dir_all(&tmp_dir)?;
         }
 
-        let build_res = build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget);
+        let build_res = build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id);
         if let Err(e) = build_res {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(e);
@@ -275,8 +350,16 @@ impl FullTextBackend for TantivyBackend {
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>> {
+        self.open_with_tokenizer(artifact_path, DEFAULT_TOKENIZER_ID)
+    }
+
+    fn open_with_tokenizer(
+        &self,
+        artifact_path: &Path,
+        tokenizer_id: &str,
+    ) -> Result<Box<dyn FullTextReader>> {
         let engine_id = self.engine_id();
-        let (index, unpacked_dir) = match self.packaging {
+        let (index, unpacked_dir, stored_tokenizer) = match self.packaging {
             TantivyPackaging::TarZst => {
                 // Simulate real cold open: extract tar.zst to a sibling directory and open.
                 let extract_dir = artifact_path.with_extension("unpacked");
@@ -284,19 +367,29 @@ impl FullTextBackend for TantivyBackend {
                     fs::remove_dir_all(&extract_dir)?;
                 }
                 unpack_tar_zst(artifact_path, &extract_dir)?;
+                let stored_tok = fs::read_to_string(extract_dir.join(TOKENIZER_META_FILE))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let idx = Index::open_in_dir(&extract_dir).map_err(|e| KallimaError::Backend {
                     engine: engine_id,
                     message: e.to_string(),
                 })?;
-                (idx, Some(extract_dir))
+                (idx, Some(extract_dir), stored_tok)
             }
             TantivyPackaging::SingleFileSplit => {
                 let split_dir = SplitDirectory::open(artifact_path)?;
+                let stored_tok = split_dir
+                    .atomic_read(Path::new(TOKENIZER_META_FILE))
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let idx = Index::open(split_dir).map_err(|e| KallimaError::Backend {
                     engine: engine_id,
                     message: e.to_string(),
                 })?;
-                (idx, None)
+                (idx, None, stored_tok)
             }
         };
 
@@ -314,10 +407,12 @@ impl FullTextBackend for TantivyBackend {
                 message: e.to_string(),
             })?;
 
+        let resolved_tokenizer = stored_tokenizer.unwrap_or_else(|| tokenizer_id.to_string());
         Ok(Box::new(TantivyReader {
             engine_id,
             reader,
             fields,
+            tokenizer_id: resolved_tokenizer,
             _unpacked_dir: unpacked_dir,
         }))
     }
@@ -327,11 +422,17 @@ pub struct TantivyReader {
     engine_id: &'static str,
     reader: IndexReader,
     fields: Fields,
+    tokenizer_id: String,
     _unpacked_dir: Option<PathBuf>,
 }
 
 impl TantivyReader {
-    fn build_ttl_and_filter_query(&self, filter: Option<&Filter>, now_ms: i64) -> Box<dyn Query> {
+    fn build_ttl_and_filter_query(
+        &self,
+        searcher: &Searcher,
+        filter: Option<&Filter>,
+        now_ms: i64,
+    ) -> Result<Box<dyn Query>> {
         let ttl_q: Box<dyn Query> = Box::new(RangeQuery::new_i64_bounds(
             "expires_at_ms".to_string(),
             Bound::Excluded(now_ms),
@@ -339,13 +440,149 @@ impl TantivyReader {
         ));
 
         match filter {
-            None => ttl_q,
+            None => Ok(ttl_q),
             Some(f) => {
-                let fq = filter_to_tantivy_query(f, self.fields.attrs);
-                Box::new(BooleanQuery::new(vec![
+                f.validate()?;
+                let fq = filter_to_tantivy_query(f, self.fields.attrs, searcher, self.engine_id)?;
+                Ok(Box::new(BooleanQuery::new(vec![
                     (Occur::Must, ttl_q),
                     (Occur::Must, fq),
-                ]))
+                ])))
+            }
+        }
+    }
+
+    fn build_field_text_query(
+        &self,
+        searcher: &Searcher,
+        field: Field,
+        field_prefix: Option<&str>,
+        tokens: &[String],
+        mode: TextMatchMode,
+    ) -> Result<Option<Box<dyn Query>>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let mk_term = |tok: &str| -> Term {
+            match field_prefix {
+                Some(p) => Term::from_field_text(field, &format!("{p}{tok}")),
+                None => Term::from_field_text(field, tok),
+            }
+        };
+
+        match mode {
+            TextMatchMode::Standard => {
+                let clauses: Vec<(Occur, Box<dyn Query>)> = tokens
+                    .iter()
+                    .map(|tok| {
+                        let q: Box<dyn Query> =
+                            Box::new(TermQuery::new(mk_term(tok), IndexRecordOption::WithFreqs));
+                        (Occur::Should, q)
+                    })
+                    .collect();
+                Ok(Some(Box::new(BooleanQuery::new(clauses))))
+            }
+            TextMatchMode::Phrase { slop } => {
+                if tokens.len() == 1 {
+                    return Ok(Some(Box::new(TermQuery::new(
+                        mk_term(&tokens[0]),
+                        IndexRecordOption::WithFreqs,
+                    ))));
+                }
+                let terms: Vec<(usize, Term)> = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tok)| (i, mk_term(tok)))
+                    .collect();
+                let mut pq = PhraseQuery::new_with_offset(terms);
+                pq.set_slop(slop);
+                Ok(Some(Box::new(pq)))
+            }
+            TextMatchMode::Prefix => {
+                let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                for tok in tokens {
+                    let prefix_str = match field_prefix {
+                        Some(p) => format!("{p}{tok}"),
+                        None => tok.clone(),
+                    };
+                    let matched = expand_prefix_terms(
+                        searcher,
+                        field,
+                        prefix_str.as_bytes(),
+                        MAX_EXPANDED_TERMS_PER_TOKEN,
+                        self.engine_id,
+                    )?;
+                    for term_str in matched {
+                        let q: Box<dyn Query> = Box::new(TermQuery::new(
+                            Term::from_field_text(field, &term_str),
+                            IndexRecordOption::WithFreqs,
+                        ));
+                        clauses.push((Occur::Should, q));
+                    }
+                }
+                if clauses.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(Box::new(BooleanQuery::new(clauses))))
+                }
+            }
+            TextMatchMode::Fuzzy { distance } => {
+                let dist = distance.min(2);
+                if dist == 0 {
+                    return self.build_field_text_query(
+                        searcher,
+                        field,
+                        field_prefix,
+                        tokens,
+                        TextMatchMode::Standard,
+                    );
+                }
+                if let Some(p) = field_prefix {
+                    // Expand fuzzy terms strictly inside this attribute's prefix namespace so
+                    // edits can NEVER leak into a different attribute name.
+                    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                    for tok in tokens {
+                        let matched = expand_fuzzy_prefixed_terms(
+                            searcher,
+                            field,
+                            p,
+                            tok,
+                            dist as usize,
+                            MAX_EXPANDED_TERMS_PER_TOKEN,
+                            self.engine_id,
+                        )?;
+                        for (full_term, d) in matched {
+                            let base: Box<dyn Query> = Box::new(TermQuery::new(
+                                Term::from_field_text(field, &full_term),
+                                IndexRecordOption::WithFreqs,
+                            ));
+                            let q: Box<dyn Query> = if d == 0 {
+                                base
+                            } else {
+                                Box::new(BoostQuery::new(base, 1.0 / (1.0 + d as f32)))
+                            };
+                            clauses.push((Occur::Should, q));
+                        }
+                    }
+                    if clauses.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(Box::new(BooleanQuery::new(clauses))))
+                    }
+                } else {
+                    let clauses: Vec<(Occur, Box<dyn Query>)> = tokens
+                        .iter()
+                        .map(|tok| {
+                            let q: Box<dyn Query> = Box::new(FuzzyTermQuery::new(
+                                Term::from_field_text(field, tok),
+                                dist,
+                                true,
+                            ));
+                            (Occur::Should, q)
+                        })
+                        .collect();
+                    Ok(Some(Box::new(BooleanQuery::new(clauses))))
+                }
             }
         }
     }
@@ -363,32 +600,88 @@ impl FullTextReader for TantivyReader {
         now_ms: i64,
         top_k: usize,
     ) -> Result<Vec<TextHit>> {
+        self.search_bm25_with_options(query, &FullTextOptions::default(), filter, now_ms, top_k)
+    }
+
+    fn search_bm25_with_options(
+        &self,
+        query: &str,
+        options: &FullTextOptions,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        top_k: usize,
+    ) -> Result<Vec<TextHit>> {
+        if let Some(f) = filter {
+            f.validate()?;
+        }
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let tokens = tokenize_bilingual(query);
+        let tokens = tokenize_with(&self.tokenizer_id, query);
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
 
-        let term_clauses: Vec<(Occur, Box<dyn Query>)> = tokens
-            .into_iter()
-            .map(|tok| {
-                let term = Term::from_field_text(self.fields.body, &tok);
-                let q: Box<dyn Query> =
-                    Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
-                (Occur::Should, q)
-            })
-            .collect();
-        let text_q: Box<dyn Query> = Box::new(BooleanQuery::new(term_clauses));
-        let gate_q = self.build_ttl_and_filter_query(filter, now_ms);
-
-        let full_q = BooleanQuery::new(vec![
-            (Occur::Must, text_q),
-            (Occur::Must, gate_q),
-        ]);
-
         let searcher = self.reader.searcher();
+        let text_weight = options.field_boosts.get("text").copied().unwrap_or(1.0);
+        let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+
+        if text_weight > 0.0 {
+            if let Some(q) = self.build_field_text_query(
+                &searcher,
+                self.fields.body,
+                None,
+                &tokens,
+                options.mode,
+            )? {
+                let weighted: Box<dyn Query> = if (text_weight - 1.0).abs() > f32::EPSILON {
+                    Box::new(BoostQuery::new(q, text_weight))
+                } else {
+                    q
+                };
+                field_clauses.push((Occur::Should, weighted));
+            }
+        }
+
+        if let Some(attr_field) = self.fields.attr_body {
+            for (field_name, &boost) in &options.field_boosts {
+                if field_name == "text" || boost <= 0.0 {
+                    continue;
+                }
+                let prefix = attr_field_prefix(field_name);
+                if let Some(q) = self.build_field_text_query(
+                    &searcher,
+                    attr_field,
+                    Some(&prefix),
+                    &tokens,
+                    options.mode,
+                )? {
+                    let weighted: Box<dyn Query> = if (boost - 1.0).abs() > f32::EPSILON {
+                        Box::new(BoostQuery::new(q, boost))
+                    } else {
+                        q
+                    };
+                    field_clauses.push((Occur::Should, weighted));
+                }
+            }
+        }
+
+        if field_clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let text_q: Box<dyn Query> = if field_clauses.len() == 1 {
+            match field_clauses.pop() {
+                Some((_, q)) => q,
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            Box::new(BooleanQuery::new(field_clauses))
+        };
+
+        let gate_q = self.build_ttl_and_filter_query(&searcher, filter, now_ms)?;
+        let full_q = BooleanQuery::new(vec![(Occur::Must, text_q), (Occur::Must, gate_q)]);
+
         let top_docs = searcher
             .search(&full_q, &TopDocs::with_limit(top_k))
             .map_err(|e| KallimaError::Backend {
@@ -416,8 +709,8 @@ impl FullTextReader for TantivyReader {
     }
 
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet> {
-        let gate_q = self.build_ttl_and_filter_query(filter, now_ms);
         let searcher = self.reader.searcher();
+        let gate_q = self.build_ttl_and_filter_query(&searcher, filter, now_ms)?;
         let doc_addrs = searcher
             .search(&*gate_q, &DocSetCollector)
             .map_err(|e| KallimaError::Backend {
@@ -438,6 +731,103 @@ impl FullTextReader for TantivyReader {
         }
         Ok(DocFilterSet::Allow(allow))
     }
+}
+
+/// Computes the lexicographical exclusive upper bound for all byte strings starting with `prefix`.
+fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last < 0xFF {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn expand_prefix_terms(
+    searcher: &Searcher,
+    field: Field,
+    prefix: &[u8],
+    limit: usize,
+    engine_id: &'static str,
+) -> Result<Vec<String>> {
+    let upper = next_prefix_bytes(prefix);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for seg_reader in searcher.segment_readers() {
+        let inv = seg_reader
+            .inverted_index(field)
+            .map_err(|e| KallimaError::Backend {
+                engine: engine_id,
+                message: e.to_string(),
+            })?;
+        let mut range = inv.terms().range().ge(prefix);
+        if let Some(ref hi) = upper {
+            range = range.lt(hi.as_slice());
+        }
+        let mut stream = range.into_stream().map_err(|e| KallimaError::Backend {
+            engine: engine_id,
+            message: e.to_string(),
+        })?;
+        while stream.advance() {
+            if let Ok(s) = std::str::from_utf8(stream.key()) {
+                if seen.insert(s.to_string()) {
+                    out.push(s.to_string());
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn expand_fuzzy_prefixed_terms(
+    searcher: &Searcher,
+    field: Field,
+    field_prefix: &str,
+    query_tok: &str,
+    max_dist: usize,
+    limit: usize,
+    engine_id: &'static str,
+) -> Result<Vec<(String, usize)>> {
+    let prefix_bytes = field_prefix.as_bytes();
+    let upper = next_prefix_bytes(prefix_bytes);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for seg_reader in searcher.segment_readers() {
+        let inv = seg_reader
+            .inverted_index(field)
+            .map_err(|e| KallimaError::Backend {
+                engine: engine_id,
+                message: e.to_string(),
+            })?;
+        let mut range = inv.terms().range().ge(prefix_bytes);
+        if let Some(ref hi) = upper {
+            range = range.lt(hi.as_slice());
+        }
+        let mut stream = range.into_stream().map_err(|e| KallimaError::Backend {
+            engine: engine_id,
+            message: e.to_string(),
+        })?;
+        while stream.advance() {
+            if let Ok(full_s) = std::str::from_utf8(stream.key()) {
+                if let Some(stripped) = full_s.strip_prefix(field_prefix) {
+                    if let Some(d) = damerau_levenshtein_bounded(stripped, query_tok, max_dist) {
+                        if seen.insert(full_s.to_string()) {
+                            out.push((full_s.to_string(), d));
+                            if out.len() >= limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn json_term(attrs_field: Field, field: &str, value: &AttrValue) -> Term {
@@ -491,11 +881,109 @@ fn list_elem_term(attrs_field: Field, field: &str, elem: &str) -> Term {
     term
 }
 
-fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query> {
+fn json_str_prefix_bounds(attrs_field: Field, key: &str, prefix: &str) -> (Term, Option<Term>) {
+    let mut lo = Term::from_field_bytes(attrs_field, &[]);
+    lo.clear_with_type(tantivy::schema::Type::Json);
+    lo.append_path(key.as_bytes());
+    lo.add_json_path_separator();
+    lo.set_json_path_end();
+    lo.append_bytes(&[tantivy::schema::Type::Str.to_code()]);
+    lo.append_bytes(prefix.as_bytes());
+
+    let mut suffix = Vec::with_capacity(1 + prefix.len());
+    suffix.push(tantivy::schema::Type::Str.to_code());
+    suffix.extend_from_slice(prefix.as_bytes());
+    let hi = next_prefix_bytes(&suffix).map(|next_suf| {
+        let mut t = Term::from_field_bytes(attrs_field, &[]);
+        t.clear_with_type(tantivy::schema::Type::Json);
+        t.append_path(key.as_bytes());
+        t.add_json_path_separator();
+        t.set_json_path_end();
+        t.append_bytes(&next_suf);
+        t
+    });
+    (lo, hi)
+}
+
+fn json_str_prefix_range_query(attrs_field: Field, key: &str, prefix: &str) -> Box<dyn Query> {
+    let (lo, hi) = json_str_prefix_bounds(attrs_field, key, prefix);
+    let lo_b = Bound::Included(lo);
+    let hi_b = match hi {
+        Some(t) => Bound::Excluded(t),
+        None => Bound::Unbounded,
+    };
+    Box::new(RangeQuery::new_term_bounds(
+        "attrs".to_string(),
+        tantivy::schema::Type::Json,
+        &lo_b,
+        &hi_b,
+    ))
+}
+
+fn json_regex_query(
+    attrs_field: Field,
+    field: &str,
+    pattern: &str,
+    searcher: &Searcher,
+    engine_id: &'static str,
+) -> Result<Box<dyn Query>> {
+    let re = compile_cached_regex(pattern)?;
+    let list_key = list_elem_key(field);
+    let mut matched_terms: Vec<Term> = Vec::new();
+
+    for (key, is_list) in [(field, false), (list_key.as_str(), true)] {
+        let (lo_term, hi_term) = json_str_prefix_bounds(attrs_field, key, "");
+        let lo_bytes = lo_term.serialized_value_bytes();
+        let hi_bytes = hi_term.as_ref().map(|t| t.serialized_value_bytes());
+        for seg_reader in searcher.segment_readers() {
+            let inv = seg_reader
+                .inverted_index(attrs_field)
+                .map_err(|e| KallimaError::Backend {
+                    engine: engine_id,
+                    message: e.to_string(),
+                })?;
+            let mut range = inv.terms().range().ge(lo_bytes);
+            if let Some(hi) = hi_bytes {
+                range = range.lt(hi);
+            }
+            let mut stream = range.into_stream().map_err(|e| KallimaError::Backend {
+                engine: engine_id,
+                message: e.to_string(),
+            })?;
+            while stream.advance() {
+                if let Some(val_bytes) = stream.key().strip_prefix(lo_bytes) {
+                    if let Ok(val_str) = std::str::from_utf8(val_bytes) {
+                        if re.is_match(val_str) {
+                            let t = if is_list {
+                                list_elem_term(attrs_field, field, val_str)
+                            } else {
+                                json_term(attrs_field, field, &AttrValue::String(val_str.to_string()))
+                            };
+                            matched_terms.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_terms.is_empty() {
+        Ok(Box::new(BooleanQuery::new(Vec::new())))
+    } else {
+        Ok(Box::new(TermSetQuery::new(matched_terms)))
+    }
+}
+
+fn filter_to_tantivy_query(
+    filter: &Filter,
+    attrs_field: Field,
+    searcher: &Searcher,
+    engine_id: &'static str,
+) -> Result<Box<dyn Query>> {
     match filter {
         Filter::Eq { field, value } => {
             let term = json_term(attrs_field, field, value);
-            Box::new(TermQuery::new(term, IndexRecordOption::Basic))
+            Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
         }
         Filter::Ne { field, value } => {
             let pres_term = json_term(attrs_field, &present_key(field), &AttrValue::Bool(true));
@@ -507,24 +995,38 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                     value: value.clone(),
                 },
                 attrs_field,
-            );
-            Box::new(BooleanQuery::new(vec![
+                searcher,
+                engine_id,
+            )?;
+            Ok(Box::new(BooleanQuery::new(vec![
                 (Occur::Must, pres_q),
                 (Occur::MustNot, eq_q),
-            ]))
+            ])))
         }
-        Filter::Gt { field, value } => {
-            range_query_json(attrs_field, field, Bound::Excluded(value), Bound::Unbounded)
-        }
-        Filter::Gte { field, value } => {
-            range_query_json(attrs_field, field, Bound::Included(value), Bound::Unbounded)
-        }
-        Filter::Lt { field, value } => {
-            range_query_json(attrs_field, field, Bound::Unbounded, Bound::Excluded(value))
-        }
-        Filter::Lte { field, value } => {
-            range_query_json(attrs_field, field, Bound::Unbounded, Bound::Included(value))
-        }
+        Filter::Gt { field, value } => Ok(range_query_json(
+            attrs_field,
+            field,
+            Bound::Excluded(value),
+            Bound::Unbounded,
+        )),
+        Filter::Gte { field, value } => Ok(range_query_json(
+            attrs_field,
+            field,
+            Bound::Included(value),
+            Bound::Unbounded,
+        )),
+        Filter::Lt { field, value } => Ok(range_query_json(
+            attrs_field,
+            field,
+            Bound::Unbounded,
+            Bound::Excluded(value),
+        )),
+        Filter::Lte { field, value } => Ok(range_query_json(
+            attrs_field,
+            field,
+            Bound::Unbounded,
+            Bound::Included(value),
+        )),
         Filter::In { field, values } => {
             let clauses: Vec<(Occur, Box<dyn Query>)> = values
                 .iter()
@@ -535,15 +1037,39 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                     (Occur::Should, q)
                 })
                 .collect();
-            Box::new(BooleanQuery::new(clauses))
+            Ok(Box::new(BooleanQuery::new(clauses)))
+        }
+        Filter::Exists { field } => {
+            let term = json_term(attrs_field, &present_key(field), &AttrValue::Bool(true));
+            Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
+        }
+        Filter::IsNull { field } => {
+            let pres_term = json_term(attrs_field, &present_key(field), &AttrValue::Bool(true));
+            let pres_q: Box<dyn Query> =
+                Box::new(TermQuery::new(pres_term, IndexRecordOption::Basic));
+            Ok(Box::new(BooleanQuery::new(vec![
+                (Occur::Must, Box::new(AllQuery)),
+                (Occur::MustNot, pres_q),
+            ])))
+        }
+        Filter::Prefix { field, prefix } => {
+            let scalar_q = json_str_prefix_range_query(attrs_field, field, prefix);
+            let list_q = json_str_prefix_range_query(attrs_field, &list_elem_key(field), prefix);
+            Ok(Box::new(BooleanQuery::new(vec![
+                (Occur::Should, scalar_q),
+                (Occur::Should, list_q),
+            ])))
+        }
+        Filter::Regex { field, pattern } => {
+            json_regex_query(attrs_field, field, pattern, searcher, engine_id)
         }
         Filter::Contains { field, value } => {
             let term = list_elem_term(attrs_field, field, value);
-            Box::new(TermQuery::new(term, IndexRecordOption::Basic))
+            Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
         }
         Filter::ContainsAny { field, values } => {
             if values.is_empty() {
-                return Box::new(BooleanQuery::new(Vec::new()));
+                return Ok(Box::new(BooleanQuery::new(Vec::new())));
             }
             let clauses: Vec<(Occur, Box<dyn Query>)> = values
                 .iter()
@@ -554,11 +1080,11 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                     (Occur::Should, q)
                 })
                 .collect();
-            Box::new(BooleanQuery::new(clauses))
+            Ok(Box::new(BooleanQuery::new(clauses)))
         }
         Filter::ContainsAll { field, values } => {
             if values.is_empty() {
-                return Box::new(BooleanQuery::new(Vec::new()));
+                return Ok(Box::new(BooleanQuery::new(Vec::new())));
             }
             let clauses: Vec<(Occur, Box<dyn Query>)> = values
                 .iter()
@@ -569,26 +1095,35 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                     (Occur::Must, q)
                 })
                 .collect();
-            Box::new(BooleanQuery::new(clauses))
+            Ok(Box::new(BooleanQuery::new(clauses)))
         }
         Filter::And(clauses) => {
-            let sub = clauses
-                .iter()
-                .map(|c| (Occur::Must, filter_to_tantivy_query(c, attrs_field)))
-                .collect();
-            Box::new(BooleanQuery::new(sub))
+            let mut sub = Vec::with_capacity(clauses.len());
+            for c in clauses {
+                sub.push((
+                    Occur::Must,
+                    filter_to_tantivy_query(c, attrs_field, searcher, engine_id)?,
+                ));
+            }
+            Ok(Box::new(BooleanQuery::new(sub)))
         }
         Filter::Or(clauses) => {
-            let sub = clauses
-                .iter()
-                .map(|c| (Occur::Should, filter_to_tantivy_query(c, attrs_field)))
-                .collect();
-            Box::new(BooleanQuery::new(sub))
+            let mut sub = Vec::with_capacity(clauses.len());
+            for c in clauses {
+                sub.push((
+                    Occur::Should,
+                    filter_to_tantivy_query(c, attrs_field, searcher, engine_id)?,
+                ));
+            }
+            Ok(Box::new(BooleanQuery::new(sub)))
         }
-        Filter::Not(inner) => Box::new(BooleanQuery::new(vec![
+        Filter::Not(inner) => Ok(Box::new(BooleanQuery::new(vec![
             (Occur::Must, Box::new(AllQuery)),
-            (Occur::MustNot, filter_to_tantivy_query(inner, attrs_field)),
-        ])),
+            (
+                Occur::MustNot,
+                filter_to_tantivy_query(inner, attrs_field, searcher, engine_id)?,
+            ),
+        ]))),
     }
 }
 

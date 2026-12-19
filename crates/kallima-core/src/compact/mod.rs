@@ -82,6 +82,7 @@ pub struct Compactor {
     cfg: CompactionConfig,
     ft_engine_id: String,
     vec_engine_id: String,
+    tokenizer_id: String,
     storage: Arc<StorageClient>,
     registry: Arc<EngineRegistry>,
     cache: Arc<NamespaceCacheManager>,
@@ -94,10 +95,12 @@ pub struct Compactor {
 }
 
 impl Compactor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: CompactionConfig,
         ft_engine_id: String,
         vec_engine_id: String,
+        tokenizer_id: String,
         storage: Arc<StorageClient>,
         registry: Arc<EngineRegistry>,
         cache: Arc<NamespaceCacheManager>,
@@ -108,6 +111,7 @@ impl Compactor {
             cfg,
             ft_engine_id,
             vec_engine_id,
+            tokenizer_id,
             storage,
             registry,
             cache,
@@ -353,6 +357,7 @@ impl Compactor {
         let engine_changed_any = working_segs.iter().any(|w| {
             w.seg_ref.fulltext_engine != self.ft_engine_id
                 || w.seg_ref.vector_engine != self.vec_engine_id
+                || w.seg_ref.tokenizer_id != self.tokenizer_id
         });
         let force_merge_needed = force_full
             && (working_segs.len() > 1 || working_segs.iter().any(|w| !w.working_del.is_empty()));
@@ -479,6 +484,7 @@ impl Compactor {
                     let w = &working_segs[j];
                     w.seg_ref.fulltext_engine == self.ft_engine_id
                         && w.seg_ref.vector_engine == self.vec_engine_id
+                        && w.seg_ref.tokenizer_id == self.tokenizer_id
                         && w.working_del.len().saturating_mul(4) < w.seg_ref.doc_count
                 });
                 if !prefix_valid {
@@ -582,6 +588,7 @@ impl Compactor {
             };
             let ft_id = self.ft_engine_id.clone();
             let vec_id = self.vec_engine_id.clone();
+            let tok_id = self.tokenizer_id.clone();
             let seg_id_clone = new_seg_id.clone();
             let scratch_path = self
                 .cache
@@ -593,7 +600,7 @@ impl Compactor {
                 let vec_out = tmp.path.join("vec_build.idx");
                 let kseg_out = tmp.path.join("bundle.kseg");
 
-                ft_backend.build(&suffix_live_docs, &ft_out, &budget)?;
+                ft_backend.build_with_tokenizer(&suffix_live_docs, &ft_out, &budget, &tok_id)?;
 
                 let vec_records: Vec<VectorRecord> = suffix_live_docs
                     .iter()
@@ -618,6 +625,7 @@ impl Compactor {
                     seg_id: seg_id_clone,
                     fulltext_engine: ft_id,
                     vector_engine: vec_id,
+                    tokenizer_id: tok_id,
                     doc_count: suffix_live_docs.len(),
                     vector_count: vec_records.len(),
                     vector_dim: inferred_dim,
@@ -711,6 +719,7 @@ impl Compactor {
                     seg_id: new_seg_id.clone(),
                     fulltext_engine: self.ft_engine_id.clone(),
                     vector_engine: self.vec_engine_id.clone(),
+                    tokenizer_id: self.tokenizer_id.clone(),
                     size_bytes: sz,
                     doc_count: count,
                     level: new_seg_level,

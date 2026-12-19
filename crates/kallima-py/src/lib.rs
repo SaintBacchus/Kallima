@@ -9,8 +9,9 @@ use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
-    EngineConfig, Filter, KallimaEngine, KallimaError, PatchDoc, PatchTtl, QueryRequest,
-    QueryResponse, ScanRequest, ScanResponse, ScoredDoc, UpsertDoc, WriteResult,
+    EngineConfig, Filter, FullTextOptions, KallimaEngine, KallimaError, PatchDoc, PatchTtl,
+    QueryRequest, QueryResponse, ScanRequest, ScanResponse, ScoredDoc, TextMatchMode, UpsertDoc,
+    WriteResult,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -363,6 +364,11 @@ impl PyScoredDoc {
         self.inner.expires_at_ms
     }
 
+    #[getter]
+    fn snippet(&self) -> Option<&str> {
+        self.inner.snippet.as_deref()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("id", &self.inner.id)?;
@@ -379,6 +385,7 @@ impl PyScoredDoc {
         d.set_item("created_at_ms", self.inner.created_at_ms)?;
         d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
         d.set_item("expires_at_ms", self.inner.expires_at_ms)?;
+        d.set_item("snippet", &self.inner.snippet)?;
         Ok(d)
     }
 
@@ -1351,6 +1358,12 @@ impl NativeEngine {
         include_attributes = true,
         include_vectors = false,
         rerank_exact = true,
+        fulltext_mode = "standard",
+        phrase_slop = 0,
+        fuzzy_distance = 1,
+        field_boosts = None,
+        include_snippets = false,
+        snippet_max_chars = 160,
     ))]
     fn query(
         &self,
@@ -1369,9 +1382,29 @@ impl NativeEngine {
         include_attributes: bool,
         include_vectors: bool,
         rerank_exact: bool,
+        fulltext_mode: &str,
+        phrase_slop: u32,
+        fuzzy_distance: u8,
+        field_boosts: Option<BTreeMap<String, f32>>,
+        include_snippets: bool,
+        snippet_max_chars: usize,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
+
+        let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
+            "standard" => TextMatchMode::Standard,
+            "phrase" => TextMatchMode::Phrase { slop: phrase_slop },
+            "prefix" => TextMatchMode::Prefix,
+            "fuzzy" => TextMatchMode::Fuzzy {
+                distance: fuzzy_distance,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "fulltext_mode must be 'standard', 'phrase', 'prefix', or 'fuzzy', got '{other}'"
+                )));
+            }
+        };
 
         let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
             half_life_secs: hl,
@@ -1393,6 +1426,12 @@ impl NativeEngine {
             include_attributes,
             include_vectors,
             rerank_exact,
+            fulltext_options: FullTextOptions {
+                mode: ft_mode,
+                field_boosts: field_boosts.unwrap_or_default(),
+                include_snippets,
+                snippet_max_chars,
+            },
         };
 
         let ns = namespace.to_string();

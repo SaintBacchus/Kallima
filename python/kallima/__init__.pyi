@@ -46,6 +46,8 @@ class ScoredDoc:
     def updated_at_ms(self) -> int: ...
     @property
     def expires_at_ms(self) -> int | None: ...
+    @property
+    def snippet(self) -> str | None: ...
     def to_dict(self) -> dict[str, Any]: ...
 
 class ArrowStream:
@@ -296,6 +298,12 @@ class KallimaClient:
         include_attributes: bool = True,
         include_vectors: bool = False,
         rerank_exact: bool = True,
+        fulltext_mode: Literal["standard", "phrase", "prefix", "fuzzy"] = "standard",
+        phrase_slop: int = 0,
+        fuzzy_distance: int = 1,
+        field_boosts: Mapping[str, float] | None = None,
+        include_snippets: bool = False,
+        snippet_max_chars: int = 160,
     ) -> QueryResponse: ...
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport: ...
     def sweep_orphans(self, namespace: str, *, min_age_secs: int = 3600) -> OrphanSweepReport: ...
@@ -360,6 +368,7 @@ def open(
     max_total_delta_bytes: int = 67108864,
     fulltext_engine: str = "tantivy-split-v1",
     vector_engine: str = "flat-sq8-v1",
+    default_tokenizer: str = "bilingual-bigram-v1",
     auto_compact: bool = False,
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,

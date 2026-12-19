@@ -21,6 +21,8 @@ pub struct EngineConfig {
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
     pub default_vector_engine: String,
+    #[serde(default = "crate::types::default_tokenizer_id")]
+    pub default_tokenizer: String,
 }
 
 fn default_fulltext_engine() -> String {
@@ -42,6 +44,7 @@ impl Default for EngineConfig {
             scheduler: SchedulerConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
+            default_tokenizer: crate::types::default_tokenizer_id(),
         }
     }
 }

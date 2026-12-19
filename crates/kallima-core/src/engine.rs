@@ -19,6 +19,7 @@ use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
+use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, write_tombstone, Manifest, MANIFEST_SCHEMA_VERSION,
@@ -26,7 +27,8 @@ use crate::storage::manifest::{
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use crate::storage::{validate_namespace_id, StorageClient, StorageMetrics};
 use crate::types::{
-    AttrValue, DistanceMetric, Document, Filter, PatchDoc, PatchTtl, TextHit, VectorHit,
+    validate_tokenizer_id, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc,
+    PatchTtl, TextHit, VectorHit,
 };
 
 const MAX_OCC_RETRIES: usize = 32;
@@ -91,6 +93,9 @@ pub struct QueryRequest {
     /// `docs_vec.bin` sidecar via hardware SIMD, pushing Recall@10 to 0.98-1.00.
     #[serde(default = "default_true")]
     pub rerank_exact: bool,
+    /// Advanced full-text options (Phrase/Prefix/Fuzzy mode, multi-field boosts, snippets).
+    #[serde(default)]
+    pub fulltext_options: FullTextOptions,
 }
 
 fn default_true() -> bool {
@@ -118,6 +123,7 @@ impl Default for QueryRequest {
             include_attributes: true,
             include_vectors: false,
             rerank_exact: true,
+            fulltext_options: FullTextOptions::default(),
         }
     }
 }
@@ -134,6 +140,8 @@ pub struct ScoredDoc {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,9 +439,10 @@ impl KallimaEngine {
         clock: Arc<dyn Clock>,
         storage: Arc<StorageClient>,
     ) -> Result<Self> {
-        // Fail fast if configured default engine IDs are not registered.
+        // Fail fast if configured default engine IDs or tokenizer are not registered.
         let _ = registry.get_fulltext(&cfg.default_fulltext_engine)?;
         let _ = registry.get_vector(&cfg.default_vector_engine)?;
+        validate_tokenizer_id(&cfg.default_tokenizer)?;
 
         let registry = Arc::new(registry);
         let cache = Arc::new(NamespaceCacheManager::new(
@@ -446,6 +455,7 @@ impl KallimaEngine {
             cfg.compaction.clone(),
             cfg.default_fulltext_engine.clone(),
             cfg.default_vector_engine.clone(),
+            cfg.default_tokenizer.clone(),
             storage.clone(),
             registry,
             cache.clone(),
@@ -838,6 +848,9 @@ impl KallimaEngine {
     /// Executes Hybrid Search (BM25 + Vector + Scalar Filter + RRF + Time-Decay + mandatory TTL gate).
     pub async fn query(&self, ns: &str, req: QueryRequest) -> Result<QueryResponse> {
         validate_namespace_id(ns)?;
+        if let Some(ref f) = req.filter {
+            f.validate()?;
+        }
         let t0 = Instant::now();
         if req.top_k == 0 {
             return Ok(QueryResponse {
@@ -920,7 +933,13 @@ impl KallimaEngine {
                     let newer_segs = &segments[idx + 1..];
                     let seg_fetch_k =
                         candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
-                    for h in ft.search_bm25(q_text, req.filter.as_ref(), now_ms, seg_fetch_k)? {
+                    for h in ft.search_bm25_with_options(
+                        q_text,
+                        &req.fulltext_options,
+                        req.filter.as_ref(),
+                        now_ms,
+                        seg_fetch_k,
+                    )? {
                         if delta.is_shadowed(&h.doc_id)
                             || seg.is_doc_deleted(&h.doc_id)
                             || newer_segs
@@ -933,7 +952,14 @@ impl KallimaEngine {
                     }
                 }
             }
-            for h in delta.search_bm25(q_text, req.filter.as_ref(), now_ms, candidate_k) {
+            for h in delta.search_bm25_with_options(
+                q_text,
+                &req.fulltext_options,
+                &self.inner.cfg.default_tokenizer,
+                req.filter.as_ref(),
+                now_ms,
+                candidate_k,
+            )? {
                 merged.insert(h.doc_id, h.score);
             }
             let mut list: Vec<TextHit> = merged
@@ -1070,6 +1096,18 @@ impl KallimaEngine {
                 req.include_vectors,
                 now_ms,
             )? {
+                let snippet = if req.fulltext_options.include_snippets {
+                    req.text.as_deref().and_then(|q_text| {
+                        generate_snippet(
+                            &doc,
+                            q_text,
+                            &req.fulltext_options,
+                            &self.inner.cfg.default_tokenizer,
+                        )
+                    })
+                } else {
+                    None
+                };
                 out.push(ScoredDoc {
                     id: doc.id,
                     score: c.score,
@@ -1089,6 +1127,7 @@ impl KallimaEngine {
                     created_at_ms: doc.created_at_ms,
                     updated_at_ms: doc.updated_at_ms,
                     expires_at_ms: doc.expires_at_ms,
+                    snippet,
                 });
             }
         }
@@ -1153,6 +1192,9 @@ impl KallimaEngine {
         consistency: ConsistencyLevel,
     ) -> Result<usize> {
         validate_namespace_id(ns)?;
+        if let Some(ref f) = filter {
+            f.validate()?;
+        }
         let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
         else {
@@ -1183,6 +1225,9 @@ impl KallimaEngine {
     /// and partial `.kseg v2` HTTP `Range` hydration!
     pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
         validate_namespace_id(ns)?;
+        if let Some(ref f) = req.filter {
+            f.validate()?;
+        }
         let t0 = Instant::now();
         let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
             .await?
@@ -1371,6 +1416,9 @@ impl KallimaEngine {
     /// `.kseg v2` HTTP `Range` hydration!
     pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
         validate_namespace_id(ns)?;
+        if let Some(ref f) = req.filter {
+            f.validate()?;
+        }
         let t0 = Instant::now();
         if req.limit == 0 {
             return Ok(ScanResponse {
