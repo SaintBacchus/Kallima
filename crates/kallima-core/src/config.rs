@@ -63,14 +63,70 @@ pub enum StorageConfig {
         secret_access_key: Option<String>,
         #[serde(default)]
         allow_http: bool,
-        /// Use virtual-hosted style (`https://<bucket>.<endpoint-host>`), required by Aliyun OSS / COS.
-        /// Auto-enabled when `endpoint` points to `aliyuncs.com`.
         #[serde(default)]
         virtual_hosted_style: bool,
         prefix: Option<String>,
     },
+    /// Native Aliyun OSS backend (uses OpenDAL `services-oss` so `PutMode::Create` maps to
+    /// atomic `x-oss-forbid-overwrite: true` instead of unsupported S3 `If-None-Match: *`).
+    Oss {
+        bucket: String,
+        endpoint: String,
+        access_key_id: Option<String>,
+        access_key_secret: Option<String>,
+        prefix: Option<String>,
+    },
+    /// Native Tencent COS backend (uses OpenDAL `services-cos` -> `x-cos-forbid-overwrite: true`).
+    Cos {
+        bucket: String,
+        endpoint: String,
+        secret_id: Option<String>,
+        secret_key: Option<String>,
+        prefix: Option<String>,
+    },
     /// In-memory object store (ideal for deterministic unit tests and ephemeral demos).
     Memory,
+}
+
+impl StorageConfig {
+    /// Builds `StorageConfig::Oss` from `KALLIMA_OSS_*` environment variables if `KALLIMA_OSS_BUCKET` is set.
+    pub fn oss_from_env() -> Option<Self> {
+        let bucket = std::env::var("KALLIMA_OSS_BUCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        let region = std::env::var("KALLIMA_OSS_REGION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "oss-cn-hangzhou".to_string());
+        let endpoint = std::env::var("KALLIMA_OSS_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let r = if region.starts_with("oss-") {
+                    region
+                } else {
+                    format!("oss-{region}")
+                };
+                format!("https://{r}.aliyuncs.com")
+            });
+        let access_key_id = std::env::var("KALLIMA_OSS_ACCESS_KEY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let access_key_secret = std::env::var("KALLIMA_OSS_SECRET_ACCESS_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let prefix = std::env::var("KALLIMA_OSS_PREFIX")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        Some(StorageConfig::Oss {
+            bucket,
+            endpoint,
+            access_key_id,
+            access_key_secret,
+            prefix,
+        })
+    }
 }
 
 fn default_region() -> String {

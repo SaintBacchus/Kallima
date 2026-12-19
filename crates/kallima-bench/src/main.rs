@@ -1,4 +1,5 @@
 mod dataset;
+mod scale_and_oss;
 
 use std::collections::HashSet;
 use std::fs;
@@ -11,22 +12,53 @@ use kallima_core::types::{AttrValue, DistanceMetric, Filter};
 use serde::Serialize;
 
 use dataset::{generate_clustered_vectors, generate_documents, BASE_NOW_MS};
+use scale_and_oss::{run_oss_smoke_suite, run_scale_suite, ScaleBenchReport};
 
-const SEED: u64 = 2026_1219;
+pub(crate) const SEED: u64 = 2026_1219;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Profile {
+pub(crate) enum Profile {
     /// 2C2G dev-safe profile (peak RSS < 512 MiB)
     Lite,
     /// Larger workstation / CI profile
     Full,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Suite {
+    /// Suite 1: Full-text & Vector SPI component micro-benchmarks (default)
+    Component,
+    /// Suite 3: Multi-tenant Scale-to-Zero (10k/50k dormant namespaces, Single-Flight, Zipf)
+    Scale,
+    /// Live Aliyun OSS / S3 / COS end-to-end verification & latency report
+    OssSmoke,
+    /// Run both Suite 1 (component) and Suite 3 (scale)
+    All,
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "kallima-bench", about = "Kallima Suite 1 Component Micro-Benchmark")]
+#[command(
+    name = "kallima-bench",
+    about = "Kallima Benchmark & Cloud Object-Storage Verification Harness (2C2G Safe)"
+)]
 struct Args {
+    #[arg(long, value_enum, default_value_t = Suite::Component)]
+    suite: Suite,
+
     #[arg(long, value_enum, default_value_t = Profile::Lite)]
     profile: Profile,
+
+    /// Optional namespace count override for `--suite scale` (defaults: 10,000 in lite, 50,000 in full)
+    #[arg(long)]
+    namespaces: Option<usize>,
+
+    /// Simulated cloud object-store GET TTFB in milliseconds for Single-Flight benchmark
+    #[arg(long, default_value_t = 48)]
+    sim_s3_ttfb_ms: u64,
+
+    /// Optional TOML configuration file path for `--suite oss-smoke` (falls back to `KALLIMA_OSS_*` env vars)
+    #[arg(long)]
+    config: Option<String>,
 
     /// Optional path to write JSON report
     #[arg(long)]
@@ -71,27 +103,77 @@ struct VectorBenchRow {
 struct BenchReport {
     profile: String,
     peak_rss_hwm_mib: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     fulltext: Vec<FullTextBenchRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     vector: Vec<VectorBenchRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<ScaleBenchReport>,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+
+    if args.suite == Suite::OssSmoke {
+        let rep = run_oss_smoke_suite(args.config.as_deref()).await?;
+        if let Some(ref path) = args.json_out {
+            fs::write(path, serde_json::to_string_pretty(&rep)?)?;
+            println!("Saved JSON report to {path}");
+        }
+        return Ok(());
+    }
+
+    let mut ft_rows = Vec::new();
+    let mut vec_rows = Vec::new();
+    if matches!(args.suite, Suite::Component | Suite::All) {
+        let (ft, vc) = run_component_suite(args.profile)?;
+        ft_rows = ft;
+        vec_rows = vc;
+    }
+
+    let mut scale_rep = None;
+    if matches!(args.suite, Suite::Scale | Suite::All) {
+        if args.suite == Suite::All {
+            println!();
+        }
+        scale_rep =
+            Some(run_scale_suite(args.profile, args.namespaces, args.sim_s3_ttfb_ms).await?);
+    }
+
+    if let Some(ref path) = args.json_out {
+        let report = BenchReport {
+            profile: format!("{:?}", args.profile),
+            peak_rss_hwm_mib: read_hwm_mib(),
+            fulltext: ft_rows,
+            vector: vec_rows,
+            scale: scale_rep,
+        };
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!("Saved JSON report to {path}");
+    }
+
+    Ok(())
+}
+
+fn run_component_suite(
+    profile: Profile,
+) -> Result<(Vec<FullTextBenchRow>, Vec<VectorBenchRow>), Box<dyn std::error::Error>> {
     let registry = default_registry();
     let budget = BuildBudget::default(); // 15 MiB writer, 1 thread (2C2G safe)
 
     println!("=== Kallima Suite 1 Component Micro-Benchmark ===");
-    println!("Profile: {:?}", args.profile);
+    println!("Profile: {:?}", profile);
     println!("Registered FullText backends: {:?}", registry.fulltext_ids());
     println!("Registered Vector backends:   {:?}", registry.vector_ids());
     println!("Initial RSS: {:.1} MiB\n", read_rss_mib());
 
-    let ft_scales: &[usize] = match args.profile {
+    let ft_scales: &[usize] = match profile {
         Profile::Lite => &[1_000, 10_000, 50_000],
         Profile::Full => &[1_000, 10_000, 50_000, 100_000],
     };
 
-    let vec_scales: &[(usize, usize)] = match args.profile {
+    let vec_scales: &[(usize, usize)] = match profile {
         Profile::Lite => &[(1_000, 768), (10_000, 768), (50_000, 768), (10_000, 1536)],
         Profile::Full => &[
             (1_000, 768),
@@ -116,7 +198,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vec_rows = Vec::new();
     for &(n, dim) in vec_scales {
         let (records, queries) = generate_clustered_vectors(n, dim, SEED);
-        // Compute exact f32 ground truth once per scale.
         let sel10: HashSet<String> = (0..n)
             .filter(|i| i % 10 == 0)
             .map(|i| format!("doc_{i:06}"))
@@ -157,18 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peak_hwm = read_hwm_mib();
     println!("\nPeak Process RSS (VmHWM): {:.1} MiB", peak_hwm);
 
-    if let Some(ref path) = args.json_out {
-        let report = BenchReport {
-            profile: format!("{:?}", args.profile),
-            peak_rss_hwm_mib: peak_hwm,
-            fulltext: ft_rows,
-            vector: vec_rows,
-        };
-        fs::write(path, serde_json::to_string_pretty(&report)?)?;
-        println!("Saved JSON report to {path}");
-    }
-
-    Ok(())
+    Ok((ft_rows, vec_rows))
 }
 
 fn bench_fulltext(
@@ -382,7 +452,7 @@ fn recall_at_k(hits: &[kallima_core::types::VectorHit], gt: &HashSet<String>, k:
     matched as f64 / gt.len().min(k) as f64
 }
 
-fn percentile(vals: &mut [f64], p: f64) -> f64 {
+pub(crate) fn percentile(vals: &mut [f64], p: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
@@ -391,11 +461,11 @@ fn percentile(vals: &mut [f64], p: f64) -> f64 {
     vals[idx.min(vals.len() - 1)]
 }
 
-fn read_rss_mib() -> f64 {
+pub(crate) fn read_rss_mib() -> f64 {
     parse_proc_status_kib("VmRSS:").unwrap_or(0.0) / 1024.0
 }
 
-fn read_hwm_mib() -> f64 {
+pub(crate) fn read_hwm_mib() -> f64 {
     parse_proc_status_kib("VmHWM:").unwrap_or(0.0) / 1024.0
 }
 

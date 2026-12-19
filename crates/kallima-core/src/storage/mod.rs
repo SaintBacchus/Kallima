@@ -43,7 +43,7 @@ pub fn validate_namespace_id(ns: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ensures `https://<bucket>.<host>` when `virtual_hosted_style_request` is enabled in `object_store`.
+/// Ensures `https://<bucket>.<host>` when `virtual_hosted_style_request` is enabled in `object_store::aws`.
 fn ensure_bucket_subdomain(endpoint: &str, bucket: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
@@ -58,8 +58,93 @@ fn ensure_bucket_subdomain(endpoint: &str, bucket: &str) -> String {
     }
 }
 
+/// Ensures bare region host (`https://oss-cn-hangzhou.aliyuncs.com`) for OpenDAL `Oss`/`Cos`,
+/// stripping leading `<bucket>.` if the caller pasted a bucket-prefixed URL.
+#[cfg(feature = "storage-oss")]
+fn strip_bucket_subdomain(endpoint: &str, bucket: &str) -> String {
+    let trimmed = endpoint.trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let bucket_prefix = format!("{bucket}.");
+        if let Some(host) = rest.strip_prefix(&bucket_prefix) {
+            return format!("{scheme}://{host}");
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(feature = "storage-oss")]
+fn build_opendal_oss(
+    bucket: &str,
+    endpoint: &str,
+    access_key_id: Option<&str>,
+    access_key_secret: Option<&str>,
+) -> Result<Arc<dyn ObjectStore>> {
+    let norm_ep = strip_bucket_subdomain(endpoint, bucket);
+    let mut builder = opendal::services::Oss::default()
+        .bucket(bucket)
+        .endpoint(&norm_ep);
+    if norm_ep.starts_with("http://127.0.0.1") || norm_ep.starts_with("http://localhost") {
+        builder = builder.addressing_style("path");
+    }
+
+    let ak = access_key_id
+        .map(str::to_string)
+        .or_else(|| std::env::var("KALLIMA_OSS_ACCESS_KEY_ID").ok())
+        .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_ID").ok());
+    let sk = access_key_secret
+        .map(str::to_string)
+        .or_else(|| std::env::var("KALLIMA_OSS_SECRET_ACCESS_KEY").ok())
+        .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET").ok());
+
+    if let Some(ref k) = ak {
+        builder = builder.access_key_id(k);
+    }
+    if let Some(ref s) = sk {
+        builder = builder.access_key_secret(s);
+    }
+
+    let op = opendal::Operator::new(builder)
+        .map_err(|e| KallimaError::Storage(e.to_string()))?
+        .finish();
+    Ok(Arc::new(object_store_opendal::OpendalStore::new(op)))
+}
+
+#[cfg(feature = "storage-oss")]
+fn build_opendal_cos(
+    bucket: &str,
+    endpoint: &str,
+    secret_id: Option<&str>,
+    secret_key: Option<&str>,
+) -> Result<Arc<dyn ObjectStore>> {
+    let norm_ep = strip_bucket_subdomain(endpoint, bucket);
+    let mut builder = opendal::services::Cos::default()
+        .bucket(bucket)
+        .endpoint(&norm_ep);
+
+    let sid = secret_id
+        .map(str::to_string)
+        .or_else(|| std::env::var("KALLIMA_COS_SECRET_ID").ok())
+        .or_else(|| std::env::var("TENCENTCLOUD_SECRET_ID").ok());
+    let skey = secret_key
+        .map(str::to_string)
+        .or_else(|| std::env::var("KALLIMA_COS_SECRET_KEY").ok())
+        .or_else(|| std::env::var("TENCENTCLOUD_SECRET_KEY").ok());
+
+    if let Some(ref k) = sid {
+        builder = builder.secret_id(k);
+    }
+    if let Some(ref s) = skey {
+        builder = builder.secret_key(s);
+    }
+
+    let op = opendal::Operator::new(builder)
+        .map_err(|e| KallimaError::Storage(e.to_string()))?
+        .finish();
+    Ok(Arc::new(object_store_opendal::OpendalStore::new(op)))
+}
+
 /// Snapshot of object-store operations performed by a `StorageClient` (for observability & tests).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct StorageMetrics {
     pub gets: u64,
     pub puts: u64,
@@ -78,8 +163,9 @@ pub struct NamespaceRemoteListing {
 }
 
 /// Layer 1 wrapper over `object_store::ObjectStore`:
-/// - Isolates `object_store` error types into `KallimaError`
-/// - Relies purely on universal `PutMode::Create` (`If-None-Match: *`) for lock-free WAL & Manifest CAS
+/// - Isolates `object_store` / `opendal` error types into `KallimaError`
+/// - Relies purely on universal `PutMode::Create` (`If-None-Match: *` on S3/R2/MinIO/LocalFS,
+///   and `x-oss-forbid-overwrite: true` / `x-cos-forbid-overwrite: true` on Aliyun OSS / Tencent COS)
 /// - Tracks operation counts & optional simulated latency (for Single-Flight / S3 cold-start tests)
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
@@ -101,6 +187,56 @@ impl StorageClient {
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
                 (Arc::new(local), None)
             }
+            StorageConfig::Oss {
+                bucket,
+                endpoint,
+                access_key_id,
+                access_key_secret,
+                prefix,
+            } => {
+                #[cfg(feature = "storage-oss")]
+                {
+                    let oss = build_opendal_oss(
+                        bucket,
+                        endpoint,
+                        access_key_id.as_deref(),
+                        access_key_secret.as_deref(),
+                    )?;
+                    (oss, prefix.clone())
+                }
+                #[cfg(not(feature = "storage-oss"))]
+                {
+                    let _ = (bucket, endpoint, access_key_id, access_key_secret, prefix);
+                    return Err(KallimaError::UnsupportedEngine(
+                        "enable Cargo feature 'storage-oss' for Aliyun OSS".into(),
+                    ));
+                }
+            }
+            StorageConfig::Cos {
+                bucket,
+                endpoint,
+                secret_id,
+                secret_key,
+                prefix,
+            } => {
+                #[cfg(feature = "storage-oss")]
+                {
+                    let cos = build_opendal_cos(
+                        bucket,
+                        endpoint,
+                        secret_id.as_deref(),
+                        secret_key.as_deref(),
+                    )?;
+                    (cos, prefix.clone())
+                }
+                #[cfg(not(feature = "storage-oss"))]
+                {
+                    let _ = (bucket, endpoint, secret_id, secret_key, prefix);
+                    return Err(KallimaError::UnsupportedEngine(
+                        "enable Cargo feature 'storage-oss' for Tencent COS".into(),
+                    ));
+                }
+            }
             StorageConfig::S3 {
                 bucket,
                 region,
@@ -111,19 +247,38 @@ impl StorageClient {
                 virtual_hosted_style,
                 prefix,
             } => {
-                let is_aliyun = endpoint
-                    .as_deref()
-                    .is_some_and(|ep| ep.contains("aliyuncs.com"));
-                let use_vh = *virtual_hosted_style || is_aliyun;
+                // Auto-upgrade Aliyun OSS / Tencent COS endpoints configured under `backend = "s3"`
+                // to native OpenDAL drivers so atomic `PutMode::Create` works without `400 NotImplemented`!
+                #[cfg(feature = "storage-oss")]
+                if let Some(ep) = endpoint.as_deref() {
+                    if ep.contains("aliyuncs.com") {
+                        let oss = build_opendal_oss(
+                            bucket,
+                            ep,
+                            access_key_id.as_deref(),
+                            secret_access_key.as_deref(),
+                        )?;
+                        return Ok(Self::new(oss, prefix.clone()));
+                    }
+                    if ep.contains("myqcloud.com") {
+                        let cos = build_opendal_cos(
+                            bucket,
+                            ep,
+                            access_key_id.as_deref(),
+                            secret_access_key.as_deref(),
+                        )?;
+                        return Ok(Self::new(cos, prefix.clone()));
+                    }
+                }
 
                 let mut builder = AmazonS3Builder::from_env()
                     .with_bucket_name(bucket)
                     .with_region(region)
                     .with_allow_http(*allow_http)
-                    .with_virtual_hosted_style_request(use_vh);
+                    .with_virtual_hosted_style_request(*virtual_hosted_style);
 
                 if let Some(ep) = endpoint {
-                    let normalized_ep = if use_vh {
+                    let normalized_ep = if *virtual_hosted_style {
                         ensure_bucket_subdomain(ep, bucket)
                     } else {
                         ep.clone()

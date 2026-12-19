@@ -61,17 +61,18 @@ flowchart TD
         DiskCache --> VecIdx["VectorReader SPI (Default: flat-sq8-v1)"]
     end
 
-    Engine --> ObjStore["Layer 1 StorageClient (object_store)"]
+    Engine --> ObjStore["Layer 1 StorageClient (object_store + OpenDAL)"]
     Compactor --> ObjStore
     NSManager --> ObjStore
 
     ObjStore --> LocalFS["Local Filesystem / In-Memory (Zero-Dep Dev & Test)"]
-    ObjStore --> S3["S3-Compatible Object Storage (MinIO / S3 / R2 / OSS / COS)"]
+    ObjStore --> S3["S3 / R2 / MinIO (If-None-Match: *)"]
+    ObjStore --> OSS["Aliyun OSS / Tencent COS (x-oss-forbid-overwrite: true)"]
 ```
 
 ### 2.2 多实例扩展与故障恢复模型
 
-- **单进程零运维内嵌**：宿主进程直接 `KallimaEngine::open(config)` 打开本地目录或远端 S3 桶即可读写。
+- **单进程零运维内嵌**：宿主进程直接 `KallimaEngine::open(config)` 打开本地目录或远端对象存储桶即可读写。
 - **多进程 / Serverless 扩展**：多个宿主实例（如按 `namespace_id` 哈希亲和路由的 Serverless Worker）可同时挂载同一对象存储桶。亲和路由最大化本地 NVMe 缓存命中率；即便多个实例短暂并发读写同一 Namespace，`PutMode::Create` 条件写也能严格保证 WAL 与 Manifest 线性化且零数据丢失。
 - **无状态自愈**：宿主进程重启或漂移到新机器后，按需从对象存储冷拉取最新 Manifest + `.kseg` + 增量 WAL，在数十毫秒内恢复服务。
 
@@ -99,8 +100,9 @@ flowchart TD
 ```
 
 > [!IMPORTANT]
-> **为什么采用编号不可变 `manifests/{epoch:012}.json` 而非原地覆盖 `manifest.json`？**
-> 实测表明，`object_store::LocalFileSystem` 及部分 S3 兼容存储不支持基于 ETag 的 `PutMode::Update`，但**所有**后端（LocalFS 硬链接、InMemory、S3、R2、MinIO、OSS、COS）均 100% 原生支持 `PutMode::Create`（`If-None-Match: *`）。采用 SlateDB 风格的编号不可变 Manifest（旧版本经宽限期延迟 GC 清理）实现了跨本地开发与所有云对象存储完全一致的无锁 CAS 语义。
+> **为什么采用编号不可变 `manifests/{epoch:012}.json` + 双协议 `PutMode::Create` 适配？**
+> 1. `object_store::LocalFileSystem` 不支持基于 ETag 的 `PutMode::Update`，因此采用 SlateDB 风格的编号不可变 Manifest（旧版本经宽限期延迟 GC 清理），全链路仅依赖原子创建原语 `PutMode::Create`。
+> 2. **阿里云 OSS / 腾讯云 COS 关键协议差异**：阿里云 OSS 的 S3 兼容 `PutObject` 接口对标准 `If-None-Match: *` 返回 `400 NotImplemented`，而是通过原生头 `x-oss-forbid-overwrite: true`（要求 Bucket **关闭版本控制**，冲突返回 `409 FileAlreadyExists`）提供原子不覆盖写入。因此 Layer 1 默认集成 OpenDAL `services-oss` / `services-cos`（`storage-oss` feature，并对 `aliyuncs.com` / `myqcloud.com` Endpoint 自动升级），跨 LocalFS、S3/R2/MinIO、阿里云 OSS 与腾讯云 COS 实现 100% 一致的无锁 CAS 语义。
 
 ### 3.2 `manifests/{epoch:012}.json` 结构
 
@@ -163,14 +165,14 @@ flowchart TD
 
 ```text
 <seg_id>.kseg (zstd-compressed tar archive)
-├── seg_meta.json         # 段版本、文档数、向量维度、距离度量、构建时间
-├── docs.jsonl            # 规范化文档存储（含 id、text、attributes、时间戳与 TTL，供回表与 Compaction 重建）
-├── vectors.bin           # 连续扁平向量存储（Header + doc_id 映射表 + 紧凑 f32/f16 矩阵）
-└── tantivy/              # 完整的 Tantivy 索引目录（BM25 倒排 + 标量 FastField）
+├── seg_meta.json         # 自描述段元数据（schema_version、engine_id、文档数、维度、度量、wal_seq）
+├── docs.jsonl            # 规范化原始文档存储（供 MmapDocStore 零拷贝 Top-K 按偏移回表与跨引擎无损重建）
+├── ft_index.bin          # 不透明全文索引单文件产物（默认 tantivy-split-v1 零解包直 mmap）
+└── vec_index.bin         # 不透明向量索引单文件产物（默认 flat-sq8-v1 零拷贝直 mmap）
 ```
 
 > [!NOTE]
-> 在 v0.1 阶段，保留 `docs.jsonl`（或紧凑二进制 `docs.bin`）使 Compaction 与索引格式升级完全自包含：哪怕未来升级 Tantivy 版本或切换向量量化格式，也随时可以从段内原始文档无损重建索引。
+> 在 v0.1 阶段，保留 `docs.jsonl` 使 Compaction 与索引内核热切换完全自包含：哪怕未来升级全文引擎版本、切换向量量化格式或接入自研内核，也随时可以从段内原始文档零停机无损重建索引。
 
 ---
 
@@ -178,28 +180,28 @@ flowchart TD
 
 ### 4.1 无锁 Conditional Put WAL 写入流程
 
-Kallima 不维护分布式锁服务，而是借助对象存储的 **Conditional Put (`If-None-Match: *`)** 实现乐观并发控制（OCC）：
+Kallima 不维护分布式锁服务，而是借助对象存储的 **Conditional Put (`PutMode::Create`: S3 `If-None-Match: *` / OSS `x-oss-forbid-overwrite: true`)** 实现乐观并发控制（OCC）：
 
 ```mermaid
 sequenceDiagram
-    participant Client
-    participant Node as Kallima Node
+    participant Caller as Host App / Agent
+    participant Engine as KallimaEngine
     participant Obj as Object Storage
 
-    Client->>Node: POST /v1/namespaces/{ns}/upsert (batch)
-    Node->>Node: Ensure Namespace Loaded (Hydrate if Dormant)
-    Node->>Node: Acquire Local Per-NS Write Mutex
-    loop OCC Retry (max 5 attempts)
-        Node->>Node: next_seq = local_latest_seq + 1
-        Node->>Obj: PUT wal/{next_seq:012}.wal (PutMode::Create / If-None-Match: *)
+    Caller->>Engine: engine.upsert(ns, docs)
+    Engine->>Engine: Ensure Namespace Loaded (Single-Flight Hydrate if Dormant)
+    Engine->>Engine: Acquire Local Per-NS Write Mutex
+    loop OCC Retry with Decorrelated Micro-Jitter (max 32 attempts)
+        Engine->>Engine: next_seq = local_latest_seq + 1
+        Engine->>Obj: PUT wal/{next_seq:012}.wal (PutMode::Create)
         alt 200 OK (Committed)
-            Obj-->>Node: Success
-            Node->>Node: Apply WalBatch to Local Delta Index & Update latest_seq
-            Node-->>Client: 200 OK (wal_seq, upserted_count)
-        else 412 Precondition Failed / AlreadyExists
-            Obj-->>Node: Conflict (Another writer committed next_seq)
-            Node->>Obj: LIST & GET wal/{seq > local_latest_seq}
-            Node->>Node: Replay Missing WALs into Local State
+            Obj-->>Engine: Success
+            Engine->>Engine: Apply WalBatch to Local DeltaOverlay & Update latest_seq
+            Engine-->>Caller: WriteResult { wal_seq, affected_count }
+        else 409 / 412 AlreadyExists
+            Obj-->>Engine: Conflict (Another writer committed next_seq)
+            Engine->>Obj: Single-LIST ns/{ns}/ & GET missing WALs / Manifest
+            Engine->>Engine: Replay Missing WALs into Local State
         end
     end
 ```

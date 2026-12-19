@@ -88,22 +88,32 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
-# Run all unit, SPI parity, OCC contention, Single-Flight, TTL, and Scale-to-Zero tests
+# 1. Run all 18 unit, SPI parity, OSS wire-protocol emulator, OCC/CAS chaos, TTL & Scale-to-Zero tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
-# Run Suite 1 component micro-benchmarks (pure Rust default backends)
+# 2. Run Suite 1 component micro-benchmarks (Full-text & Vector SPI backends)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
 
-# Optionally include USearch HNSW (requires C++11 toolchain)
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench --features ann-usearch -- --profile lite
+# 3. Run Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --profile lite
+
+# 4. Live Aliyun OSS / S3 / COS verification (Keep Bucket Versioning DISABLED on OSS/COS!)
+#    Uses native `x-oss-forbid-overwrite: true` atomic conditional PUT via OpenDAL.
+export KALLIMA_OSS_BUCKET="your-kallima-bucket"
+export KALLIMA_OSS_REGION="oss-cn-hangzhou" # or KALLIMA_OSS_ENDPOINT="https://oss-cn-hangzhou-internal.aliyuncs.com"
+export KALLIMA_OSS_ACCESS_KEY_ID="LTAI..."
+export KALLIMA_OSS_SECRET_ACCESS_KEY="..."
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
+# Or via a git-ignored local config file:
+# cp config.example.toml config.local.toml && CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke --config config.local.toml
 ```
 
 ---
 
 ## Roadmap
 
-- **Phase 1 (v0.1 — Current)**: Pure embedded `kallima-core` engine (`object_store` Local/Memory/S3, Conditional Put WAL + Numbered Manifest CAS + `.kseg` Compaction, `tantivy-split-v1` + `flat-sq8-v1` SPI, Hybrid Search + RRF + Time-Decay + TTL, Single-Flight + Hot/Disk LRU) & `kallima-bench`.
-- **Phase 2 (v0.2)**: Multi-tenant metering & quotas, in-process Python (`pyo3`) / TypeScript (`napi-rs`) SDK bindings, zero-daemon stdio MCP tool, and 100k-namespace Scale-to-Zero benchmark suite.
+- **Phase 1 (v0.1 — Completed)**: Pure embedded `kallima-core` engine (Local/Memory/S3 + native Aliyun OSS & Tencent COS atomic conditional PUT, WAL + Numbered Manifest CAS + `.kseg` Compaction, `tantivy-split-v1` + `flat-sq8-v1` SPI, Hybrid Search + RRF + Time-Decay + TTL, Single-Flight + Hot/Disk LRU) & `kallima-bench` (Suite 1 + Suite 3 10k-namespace Scale-to-Zero + `oss-smoke`).
+- **Phase 2 (v0.2)**: Multi-tenant metering & quotas, in-process Python (`pyo3`) / TypeScript (`napi-rs`) SDK bindings, zero-daemon stdio MCP tool, and 100k+ namespace stress suite.
 - **Phase 3 (v0.3)**: Interactive Playground & cost/token dashboard, OpenAI-compatible memory extraction plugin.
 - **Phase 4 (v1.0-rc)**: Full benchmark comparison report and release automation.
 

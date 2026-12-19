@@ -176,9 +176,9 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 ## 5. 推进节奏（Benchmark-Driven v0.1）
 
-1. **Step 1（已完成）**：`ARCHITECTURE.md` + `BENCHMARKS.md` + `AGENTS.md` 确立 6 层 SPI 契约与 2C2G 指标红线。
+1. **Step 1（已完成）**：`ARCHITECTURE.md` + `BENCHMARKS.md` + `AGENTS.md` 确立纯嵌入式 5 层 SPI 契约与 2C2G 指标红线。
 2. **Step 2（已完成）**：完成 `kallima-core` SPI 与 `kallima-bench`（Suite 1），已在 `CARGO_BUILD_JOBS=2` 下完成全候选实测并拍板 v0.1 默认组件（见第 6 节）。
-3. **Step 3（下一步）**：基于拍板组件落盘 Phase 1 核心引擎（`storage` WAL/Manifest CAS/`.kseg` -> `cache` Single-Flight/Disk LRU -> `compact` -> `engine` -> `kallima-server` HTTP API）与 Suite 2/3 验证套。
+3. **Step 3（已完成）**：基于拍板组件完成纯嵌入式核心引擎 `KallimaEngine`（`storage` WAL/编号不可变 Manifest CAS/`.kseg` + OpenDAL 原生 OSS/COS `x-oss-forbid-overwrite` -> `cache` Single-Flight/Hot & Disk LRU -> `compact` 零放大延迟 GC -> `engine`）、Suite 2 正确性与 Chaos 故障注入单测、以及 Suite 3 万级多租户 Scale-to-Zero 实测（见第 7 节）。
 
 ---
 
@@ -186,8 +186,8 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 > 测试命令：`CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench [--features ann-usearch] -- --profile lite`
 > 实测关键资源指标：
-> - **纯 Rust Release 二进制体积**：`8.3 MiB`（初始 RSS `3.1 MiB`）；开启 `ann-usearch` 后增至 `13 MiB`（增量编译 `+234s`）。
-> - **全程峰值内存（`VmHWM`）**：`333.4 MiB`（远低于 2C2G `512 MiB` 预算红线）。
+> - **纯 Rust Release 二进制体积**：`8.6 MiB`（不含云 OSS 驱动） / `17 MiB`（含 Tantivy + SQLite FTS5 + S3 + OpenDAL 原生 OSS/COS）；开启 `ann-usearch` 需额外 C++11 工具链（增量编译 `+234s`）。
+> - **全程峰值内存（`VmHWM`）**：`337.0 MiB`（远低于 2C2G `512 MiB` 预算红线）。
 
 ### 6.1 Suite 1A：全文 + 标量过滤实测结果
 
@@ -227,4 +227,48 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 2. **2C2G Compaction 决定性优势**：单线程构建 `50k×768d` 仅需 **`374 ms`**，而 `usearch-f16` 需 **`81.2 秒`**（慢 **217×**），且开启 `usearch` 会引入 C++11 编译链（`+234s` 编译、`+4.7 MiB` 二进制）。
 3. **前置过滤场景压倒性优势**：在 Agent 记忆最常见的 1%–10% 标量/TTL 过滤下，`flat-sq8-v1` 仅需 **`0.16–1.50 ms`**（10k）与 **`0.81–8.45 ms`**（50k），召回率 **`0.98–1.00`**，比 `usearch` 的 1% 过滤（`50.87 ms`）快 **60× 以上**。
 4. **后续演进路径**：受益于 `VectorBackend` SPI 与 `EngineRegistry`，未来当单个 Namespace 超过 `50k` 且需要无过滤低延迟时，再对 `ivf-sq8`（K-Means++ + 残差量化 / SIMD）或 `usearch` 做独立优化并按阈值自动切换，无需修改上层架构。
+
+---
+
+## 7. Suite 3 实测记录：万级多租户 Scale-to-Zero 与云存储验收
+
+> 测试命令：`CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --profile lite`
+> 测试配置：`10,000` 个独立 Namespace（头部 `256` 个已合并 `.kseg` 段 + 长尾 `9,744` 个 `.wal` 租户），`max_hot_namespaces = 64`，`max_disk_bytes = 6 MiB`（故意小于 `.kseg` 总大小以压测本地磁盘 LRU 淘汰），2 个 Tokio 工作线程（模拟 2C2G 环境）。
+
+### 7.1 Suite 3A：万级休眠 Namespace 资源占用与 Single-Flight 防惊群
+
+| 指标项 | 实测值 | 2C2G 红线目标 | 结论 |
+| :--- | ---: | ---: | :--- |
+| **休眠 Namespace 总数** | **`10,000`** | `>= 10,000` | 流式构建 `30.26 s` 完成 |
+| **全程峰值进程内存（`VmHWM`）** | **`97.3 MiB`** | `< 512 MiB` | **仅占 2 GiB 主机内存的 4.8%** |
+| **休眠态活跃句柄与数据结构** | **`0` 个常驻句柄** | `0 B / dormant ns` | 新引擎挂载万级桶内存零增长；写后卸载 RSS `59.2 MiB`（glibc 固定页池） |
+| **进程打开 FD 数（初始 / 休眠 / 压测后）** | **`7 / 7 / 7`** | 无 FD 泄漏 | `mmap` 建立后立即释放 `File` 句柄，64 个热租户亦保持 **0 额外 FD** |
+| **64 并发 Single-Flight 冷唤醒（模拟 48ms S3 GET）** | **P50 `108.0 ms` / P99 `113.1 ms`** | 合并为 1 次拉取 | 实测仅 **`1 LIST + 2 GETs`**（对比无合并 `128 GETs` 节省 **98.4%** 云请求） |
+
+### 7.2 Suite 3B：Zipf($s=1.2$) 万租户混合负载延迟分布（2,000 Ops）
+
+每个查询请求均执行完整的 **中英双语 BM25 + 128d `flat-sq8-v1` 向量检索 + 标量前置过滤 + RRF 融合 + 7 天半衰期 Time-Decay + TTL 强校验**：
+
+| 路径 / 缓存分层 | 命中次数 | P50 延迟 | P95 延迟 | P99 延迟 |
+| :--- | ---: | ---: | ---: | ---: |
+| **Hot 热查询（RAM `mmap` + `DeltaOverlay`）** | 1,129 | **`0.21 ms`** | `0.31 ms` | **`0.38 ms`** |
+| **Warm 温唤醒（本地 NVMe 零解包重开 `mmap`）** | 225 | **`1.16 ms`** | `1.74 ms` | **`2.12 ms`** |
+| **Cold 冷唤醒（对象存储拉取 + 原子解包 / WAL 回放）** | 546 | **`0.71 ms`** | `2.38 ms` | **`2.71 ms`** |
+| **无锁 Conditional Put WAL 增量写入** | 100 | **`0.36 ms`** | `2.23 ms` | **`2.38 ms`** |
+
+- 压测期间共触发 **`10,747` 次 Hot LRU 卸载**与 **`350` 次本地磁盘 LRU 淘汰**，零错误、零 FD 增长。
+
+### 7.3 云对象存储（阿里云 OSS / S3 / COS）一键实测命令
+
+针对真实阿里云 OSS / AWS S3 / Cloudflare R2 / 腾讯云 COS 环境，`kallima-bench` 内置 7 步端到端验收套件（覆盖 `x-oss-forbid-overwrite` 原子冲突校验、4 写者并发 OCC、远端 `.kseg` Compaction、Cold / Warm / Hot 三级延迟实测与 `delete_namespace` 零残留清理）：
+
+```bash
+export KALLIMA_OSS_BUCKET="your-bucket"
+export KALLIMA_OSS_REGION="oss-cn-hangzhou"
+export KALLIMA_OSS_ACCESS_KEY_ID="LTAI..."
+export KALLIMA_OSS_SECRET_ACCESS_KEY="..."
+
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
+```
+
 

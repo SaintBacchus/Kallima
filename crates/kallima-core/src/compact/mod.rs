@@ -153,13 +153,86 @@ impl Compactor {
             s.fulltext_engine != self.ft_engine_id || s.vector_engine != self.vec_engine_id
         });
 
-        if uncompacted_seqs.is_empty() && !has_expired_in_base && !has_due_gc && !engine_changed {
+        let needs_segment_rebuild =
+            !uncompacted_seqs.is_empty() || has_expired_in_base || engine_changed;
+
+        if !needs_segment_rebuild && !has_due_gc {
             return Ok(CompactionReport {
                 performed: false,
                 new_epoch: base_manifest.epoch,
                 compacted_wal_seq: base_manifest.compacted_wal_seq,
                 live_docs: doc_map.len(),
                 ..CompactionReport::default()
+            });
+        }
+
+        // Pure Grace-Period GC sweep fast path: zero `.kseg` rebuild or upload amplification!
+        if !needs_segment_rebuild {
+            let grace_ms = (self.cfg.gc_grace_period_secs as i64) * 1000;
+            let delete_after_ms = now_ms + grace_ms;
+            let mut due_gc_keys = Vec::new();
+            let mut next_pending_gc = Vec::new();
+            for item in &base_manifest.pending_gc {
+                if item.delete_after_ms <= now_ms {
+                    due_gc_keys.push(item.rel_key.clone());
+                } else {
+                    next_pending_gc.push(item.clone());
+                }
+            }
+            if listing.latest_manifest_epoch.is_some() {
+                let rel = StorageClient::manifest_epoch_rel_key(ns, base_manifest.epoch);
+                if grace_ms == 0 {
+                    due_gc_keys.push(rel);
+                } else {
+                    next_pending_gc.push(PendingGcObject {
+                        rel_key: rel,
+                        delete_after_ms,
+                    });
+                }
+            }
+            let new_epoch = base_manifest.epoch + 1;
+            let seg_size = base_manifest
+                .active_segment
+                .as_ref()
+                .map_or(0, |s| s.size_bytes);
+            let next_manifest = Manifest {
+                epoch: new_epoch,
+                pending_gc: next_pending_gc,
+                updated_at_ms: now_ms,
+                ..base_manifest.clone()
+            };
+            if let Err(e) =
+                commit_next_manifest(&self.storage, ns, &next_manifest, base_manifest.epoch).await
+            {
+                if matches!(e, KallimaError::PreconditionFailed(_)) {
+                    self.compaction_conflicts.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+            let mut gc_deleted = 0usize;
+            for rel_key in &due_gc_keys {
+                let obj_path = self.storage.key(rel_key);
+                if self.storage.delete_key(&obj_path).await.is_ok() {
+                    gc_deleted += 1;
+                }
+            }
+            if let Some((handle, _)) = self.cache.get_or_hydrate(ns, false).await? {
+                let _wguard = handle.write_lock.lock().await;
+                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                if st.manifest.epoch < new_epoch {
+                    st.manifest = next_manifest;
+                    st.last_sync_ms = self.clock.now_ms();
+                }
+            }
+            self.compactions_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(CompactionReport {
+                performed: true,
+                new_epoch,
+                compacted_wal_seq: base_manifest.compacted_wal_seq,
+                live_docs: doc_map.len(),
+                ttl_purged_docs: 0,
+                gc_deleted_objects: gc_deleted,
+                segment_size_bytes: seg_size,
             });
         }
 

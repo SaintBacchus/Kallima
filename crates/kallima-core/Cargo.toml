@@ -6,9 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["ft-tantivy", "ft-sqlite"]
+default = ["ft-tantivy", "ft-sqlite", "storage-oss"]
 ft-tantivy = ["dep:tantivy", "dep:stable_deref_trait"]
 ft-sqlite = ["dep:rusqlite"]
+storage-oss = ["dep:opendal", "dep:object_store_opendal"]
 ann-usearch = ["dep:usearch"]
 
 [dependencies]
@@ -28,7 +29,9 @@ tracing.workspace = true
 ulid.workspace = true
 zstd.workspace = true
 
-# Optional pluggable index backends
+# Optional pluggable backends
+object_store_opendal = { workspace = true, optional = true }
+opendal = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 stable_deref_trait = { workspace = true, optional = true }
 tantivy = { workspace = true, optional = true }

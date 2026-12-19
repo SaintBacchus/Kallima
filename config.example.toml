@@ -3,11 +3,20 @@ default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
 
 [storage]
-# Supported backends: "local", "s3", or "memory"
+# Supported backends: "local", "oss", "cos", "s3", or "memory"
 backend = "local"
 local_root = "./data/object_store"
 
-# S3-compatible example (MinIO / AWS S3 / Cloudflare R2 / Aliyun OSS / Tencent COS)
+# --- Aliyun OSS Example (uses native x-oss-forbid-overwrite atomic conditional PUT!) ---
+# Tip: Keep AK/SK in environment variables KALLIMA_OSS_ACCESS_KEY_ID / KALLIMA_OSS_SECRET_ACCESS_KEY
+# (or copy this file to `config.local.toml`, which is git-ignored).
+# Note: Bucket versioning MUST remain disabled so x-oss-forbid-overwrite enforces CAS atomicity.
+# backend = "oss"
+# bucket = "your-kallima-bucket"
+# endpoint = "https://oss-cn-hangzhou.aliyuncs.com" # or -internal.aliyuncs.com on same-region ECS
+# prefix = "kallima"
+
+# --- AWS S3 / Cloudflare R2 / MinIO Example (uses standard If-None-Match: *) ---
 # backend = "s3"
 # bucket = "kallima-prod"
 # region = "auto"
