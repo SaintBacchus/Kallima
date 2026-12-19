@@ -245,26 +245,37 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 | 指标项 | 实测值 | 2C2G 红线目标 | 结论 |
 | :--- | ---: | ---: | :--- |
-| **休眠 Namespace 总数** | **`10,000`** | `>= 10,000` | 流式构建 `30.26 s` 完成 |
-| **全程峰值进程内存（`VmHWM`）** | **`97.3 MiB`** | `< 512 MiB` | **仅占 2 GiB 主机内存的 4.8%** |
-| **休眠态活跃句柄与数据结构** | **`0` 个常驻句柄** | `0 B / dormant ns` | 新引擎挂载万级桶内存零增长；写后卸载 RSS `59.2 MiB`（glibc 固定页池） |
+| **休眠 Namespace 总数** | **`10,000`** | `>= 10,000` | 流式构建 **`25.99 s`** 完成（Slice 5 `docs.kcol` 提速） |
+| **全程峰值进程内存（`VmHWM`）** | **`336.6 MiB`**（Suite 1+3 连跑） / `97.3 MiB`（单跑 Suite 3） | `< 512 MiB` | 稳定低于 2C2G 红线 |
+| **休眠态活跃句柄与数据结构** | **`0` 个常驻句柄** | `0 B / dormant ns` | 卸载后 0 活跃 Reader / 0 额外 FD |
 | **进程打开 FD 数（初始 / 休眠 / 压测后）** | **`7 / 7 / 7`** | 无 FD 泄漏 | `mmap` 建立后立即释放 `File` 句柄，64 个热租户亦保持 **0 额外 FD** |
-| **64 并发 Single-Flight 冷唤醒（模拟 48ms S3 GET）** | **P50 `108.0 ms` / P99 `113.1 ms`** | 合并为 1 次拉取 | 实测仅 **`1 LIST + 2 GETs`**（对比无合并 `128 GETs` 节省 **98.4%** 云请求） |
+| **64 并发 Single-Flight 冷唤醒（模拟 48ms S3 GET）** | **P50 `109.7 ms` / P99 `116.8 ms`** | 合并为 1 次拉取 | 实测仅 **`1 LIST + 2 GETs`**（对比无合并 `128 GETs` 节省 **98.4%** 云请求） |
 
-### 7.2 Suite 3B：Zipf($s=1.2$) 万租户混合负载延迟分布（2,000 Ops）
+### 7.2 Suite 3B：Zipf($s=1.2$) 万租户混合负载延迟分布（2,000 Ops，`.kseg v2` + `docs.kcol`）
 
-每个查询请求均执行完整的 **中英双语 BM25 + 128d `flat-sq8-v1` 向量检索 + 标量前置过滤 + RRF 融合 + 7 天半衰期 Time-Decay + TTL 强校验**：
+每个查询请求均执行完整的 **中英双语 BM25 + 128d `flat-sq8-v1` SIMD 向量检索 + `docs.kcol` Bitmap/ZoneMap 前置过滤 + RRF 融合 + 7 天半衰期 Time-Decay + TTL 强校验**：
 
 | 路径 / 缓存分层 | 命中次数 | P50 延迟 | P95 延迟 | P99 延迟 |
 | :--- | ---: | ---: | ---: | ---: |
-| **Hot 热查询（RAM `mmap` + `DeltaOverlay`）** | 1,129 | **`0.21 ms`** | `0.31 ms` | **`0.38 ms`** |
-| **Warm 温唤醒（本地 NVMe 零解包重开 `mmap`）** | 225 | **`1.16 ms`** | `1.74 ms` | **`2.12 ms`** |
-| **Cold 冷唤醒（对象存储拉取 + 原子解包 / WAL 回放）** | 546 | **`0.71 ms`** | `2.38 ms` | **`2.71 ms`** |
-| **无锁 Conditional Put WAL 增量写入** | 100 | **`0.36 ms`** | `2.23 ms` | **`2.38 ms`** |
+| **Hot 热查询（RAM `mmap` + `DeltaOverlay`）** | 1,120 | **`0.23 ms`** | `0.31 ms` | **`0.39 ms`** |
+| **Warm 温唤醒（`docs.kcol` O(1) 零 JSON 解析重开 `mmap`）** | 394 | **`1.18 ms`** | `1.49 ms` | **`1.84 ms`** |
+| **Cold 冷唤醒（对象存储拉取 + 原子解包 / WAL 回放）** | 386 | **`0.62 ms`** | `2.45 ms` | **`2.68 ms`** |
+| **无锁 Conditional Put WAL 增量写入** | 100 | **`0.36 ms`** | `1.16 ms` | **`1.63 ms`** |
 
-- 压测期间共触发 **`10,747` 次 Hot LRU 卸载**与 **`350` 次本地磁盘 LRU 淘汰**，零错误、零 FD 增长。
+- 压测期间共触发 **`10,746` 次 Hot LRU 卸载**，本地磁盘 LRU 淘汰由 `.kseg v1` 的 `350` 次骤降至 **`49` 次（减少 7.1× 磁盘淘汰抖动）**，零错误、零 FD 增长。
 
-### 7.3 云对象存储（阿里云 OSS / S3 / COS）一键实测命令
+### 7.3 Slice 5 实测：`.kseg v2` (`KSG2`) + `docs.kcol` HTTP `Range` 按需冷查询下行流量节省
+
+基于 `500 × 512d` 向量段（单 `.kseg v2` 体积 **`1,193 KiB`**）在空白本地缓存下的真实对象存储 `get_range` 计量（见 [columnar_and_range_cold.rs](crates/kallima-core/tests/columnar_and_range_cold.rs)）：
+
+| 冷查询类型（空本地缓存冷启动） | 实际拉取组件 | HTTP `Range` 次数 | 实际下载字节 | 流量节省比例 |
+| :--- | :--- | ---: | ---: | ---: |
+| **冷态 `count` / `aggregate` / 列裁剪 `scan` / `get(no vec)`** | `Footer + docs.kcol` | **2** | **`10 KiB`** / 1,193 KiB | **节省 `99.1%`** |
+| **冷态纯 `BM25` 全文检索** | `Footer + coalesced(docs.kcol + ft.idx)` | **2**（相邻合并） | **`20 KiB`** / 1,193 KiB | **节省 `98.3%`** |
+| **冷态带标量过滤量化向量检索 (`rerank_exact=false`)** | `Footer + docs.kcol + vec.idx`（免 `ft.idx`/`docs_vec.bin`） | **3** | **`267 KiB`** / 1,193 KiB | **节省 `77.6%`** |
+| **冷态增量写入 + 分层 LSM L0 Compaction** | 基线段 `S_0` 仅读 `docs.kcol` | **2** | **`14 KiB`** / 1,193 KiB | **节省 `98.8%`** |
+
+### 7.4 云对象存储（阿里云 OSS / S3 / COS）一键实测命令
 
 针对真实阿里云 OSS / AWS S3 / Cloudflare R2 / 腾讯云 COS 环境，`kallima-bench` 内置 7 步端到端验收套件（覆盖 `x-oss-forbid-overwrite` 原子冲突校验、4 写者并发 OCC、远端 `.kseg` Compaction、Cold / Warm / Hot 三级延迟实测与 `delete_namespace` 零残留清理）：
 

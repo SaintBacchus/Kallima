@@ -444,3 +444,79 @@ def test_simd_ivf_and_lossless_rerank_python_sdk(tmp_path):
         got_ids = {h.id for h in resp_exact.results}
         assert len(oracle_ids & got_ids) >= 9
 
+
+def test_columnar_kcol_and_kseg_v2_range_cold_query_python_sdk(tmp_path):
+    import duckdb
+    import numpy as np
+
+    store_dir = tmp_path / "kcol_store"
+    rng = np.random.default_rng(20260501)
+    n, dim = 400, 512
+    vecs = rng.standard_normal((n, dim), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+
+    cats = ["infra", "memory", "agent", "storage"]
+    tags_pool = ["rust", "s3", "kcol", "simd", "vip"]
+
+    writer = kallima.open(
+        store_dir,
+        cache_dir=tmp_path / "writer_cache",
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+    )
+    writer.upsert_columns(
+        "py_kcol",
+        ids=[f"k_{i:04d}" for i in range(n)],
+        texts=[f"python columnar kseg v2 doc #{i}" for i in range(n)],
+        vectors=vecs,
+        attributes=[
+            {
+                "category": cats[i % len(cats)],
+                "priority": i % 40,
+                "tags": [tags_pool[i % len(tags_pool)], tags_pool[(i + 2) % len(tags_pool)]],
+            }
+            for i in range(n)
+        ],
+    )
+    rep = writer.compact("py_kcol")
+    assert rep.performed
+    seg_bytes = rep.segment_size_bytes
+    assert seg_bytes > 500 * 1024
+
+    # Open a brand-new cold client with empty local cache -> run count, aggregate, Polars & DuckDB SQL!
+    cold = kallima.open(
+        store_dir,
+        cache_dir=tmp_path / "cold_cache",
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+    )
+    assert cold.count("py_kcol", filter={"category": "infra", "priority": {"$gte": 20}}) == 50
+
+    agg_cat = cold.aggregate("py_kcol", group_by=["category"])
+    assert agg_cat.total_matched == n
+    assert len(agg_cat.groups) == 4
+    assert all(g["count"] == 100 for g in agg_cat.groups)
+
+    agg_tags = cold.aggregate("py_kcol", group_by=["tags"], unwind_list=True)
+    assert agg_tags.total_matched == n
+    assert len(agg_tags.groups) == 5
+
+    df = cold.to_polars(
+        "py_kcol",
+        filter={"tags": {"$contains": "vip"}},
+        include_text=False,
+        include_vectors=False,
+        columns=["category", "priority"],
+    )
+    assert len(df) == 160
+    assert "category" in df.columns and "priority" in df.columns
+
+    rel = cold.scan_arrow("py_kcol", include_text=False, include_vectors=False)
+    duck_rows = duckdb.sql("SELECT COUNT(*) FROM rel").fetchall()
+    assert duck_rows[0][0] == n
+
+    st = cold.metrics()["storage"]
+    assert st["range_gets"] >= 2
+    assert st["bytes_downloaded"] < seg_bytes * 0.15
+
+

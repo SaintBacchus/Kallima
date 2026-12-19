@@ -1497,6 +1497,8 @@ impl NativeEngine {
 
         let storage = PyDict::new(py);
         storage.set_item("gets", m.storage.gets)?;
+        storage.set_item("range_gets", m.storage.range_gets)?;
+        storage.set_item("bytes_downloaded", m.storage.bytes_downloaded)?;
         storage.set_item("puts", m.storage.puts)?;
         storage.set_item("lists", m.storage.lists)?;
         storage.set_item("deletes", m.storage.deletes)?;

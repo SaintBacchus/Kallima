@@ -175,26 +175,34 @@ flowchart TD
   - `WalOp::Patch { patch: PatchDoc }`：保向量的轻量局部更新（仅修改属性/标签/文本/TTL，重放与 Compaction 时从最新未屏蔽段的 `docs_vec.bin` 无损继承原向量，零 Embedding 重算成本）。
   - `WalOp::Delete { id: String }`：按文档 ID 写入墓碑。
 
-### 3.4 单对象紧凑段格式（`segments/{seg_id}.kseg`）
+### 3.4 可按需 Range 读取的单对象索引段格式（`segments/{seg_id}.kseg` v2 `KSG2` + `docs.kcol`）
 
-**为什么采用 Single-Object Bundle？**
-对象存储冷启动的主要开销不是吞吐带宽，而是 **TTFB 与请求次数（RTT）**。如果将 Tantivy 的十余个索引文件、向量文件、元数据文件分散上传，打开一个只有几百条记忆的冷 Namespace 会产生十多次 `GET` 请求。将其打包为单个 `.kseg` 归档对象后，冷启动仅需 **`1 GET manifest.json + 1 GET active_segment.kseg`（外加少量未合并 WAL）** 即可在本地展开并投入服务。
-
-`.kseg` 归档内部布局（v0.1 采用 `tar + zstd` 紧凑归档，未来大段支持随机读取分块）：
+**为什么采用单对象索引容器（`.kseg v2`）而非传统 `tar.zst`？**
+对象存储冷启动既要控制 **TTFB 与请求次数（RTT）**，又要避免在 `count` / `aggregate` / `scan` / `get` / 纯 BM25 等冷查询上白白下载几十 MB 的浮点向量。Slice 5 将 `.kseg` 升级为受 Parquet/Vortex 启发的 **`.kseg v2` (`KSG2`) 尾部索引容器**（并 100% 向后兼容历史 `.kseg v1` `tar.zst`）：
 
 ```text
-<seg_id>.kseg (zstd-compressed tar archive)
-├── seg_meta.json         # 自描述段元数据（schema_version、engine_id、文档数、维度、度量、wal_seq）
-├── docs.jsonl            # 规范化原始文本与标量属性（剥离浮点数组，仅记录 vec_row 行号，体积缩小 ~48×）
-├── docs_vec.bin          # 无损原始 f32 向量二进制旁路文件（KDVC 魔数，按需懒加载 mmap，免 JSON 浮点解析）
-├── ft_index.bin          # 不透明全文索引单文件产物（默认 tantivy-split-v1 零解包直 mmap）
-└── vec_index.bin         # 不透明向量索引单文件产物（默认 flat-sq8-v1 零拷贝直 mmap）
+<seg_id>.kseg (KSG2 v2 Indexed Container — 尾部 24B 固定 Trailer + JSON Footer)
+├── [Entry 0] seg_meta.json   # 自描述段元数据（Raw，schema_version=2、engine_id、维度、度量）
+├── [Entry 1] docs.kcol       # 面向检索的轻量列式存储（KCOL + Zstd）：
+│                              #   - O(1) mmap 打开（零 JSON 行解析）
+│                              #   - 字符串/多标签字典编码 + 稀疏/稠密倒排 Bitmap 索引（D <= 4096）
+│                              #   - 数值列（I64/F64）按 256 行分块 ZoneMap 裁剪 + 独立 256 行文本分块
+│                              #   - 原生支持列裁剪 scan、字典计数 aggregate 与混合类型 Mixed 兜底
+├── [Entry 2] ft.idx          # 不透明全文索引单文件（Zstd/TarZstd，默认 tantivy-split-v1）
+├── [Entry 3] vec.idx         # 不透明向量索引单文件（Zstd，默认 flat-sq8-v1 / ivf-sq8-v1）
+├── [Entry 4] docs_vec.bin    # 无损原始 f32 向量二进制旁路文件（KDVC + Zstd(1)，按需懒加载）
+├── Footer JSON               # 各 Entry 的精确字节偏移、压缩长度、编码与 CRC32 校验和
+└── Trailer (24B)             # "KSG2" | version=2 | footer_offset | footer_len | footer_crc32
 ```
 
 > [!NOTE]
-> 将无损原始 `f32` 向量从 `docs.jsonl` 拆分为二进制 `docs_vec.bin`（`KDVC`）带来双重收益：
-> 1. **冷/温唤醒提速 6×–8×**：常规查询（`include_vectors = false`）仅打开文本 `docs.jsonl` 偏移索引，无需解析上百 MB 的 ASCII 浮点 JSON，`10k × 1024d` 阿里云 OSS 冷启动从 `2.09s` 降至 `355ms`、温唤醒从 `458ms` 降至 `58ms`；
-> 2. **100% 无损跨引擎重建**：Compaction 或 `include_vectors = true` 时按需 `mmap` 读取 `docs_vec.bin`，确保即便默认向量索引采用有损 `flat-sq8-v1` 量化，未来更换向量内核或合并新段时依然从无损 `f32` 原向量重建，绝无多代量化精度劣化。
+> **组件级懒加载与合并 HTTP `Range` 冷查询（`SegmentNeeds`）**：
+> 1. **小段（`<= 64 KiB`）或全量混合查询（`SegmentNeeds::ALL`）**：单次整对象 `GET`（保持 `1 LIST + 2 GETs` 极致 RTT，零多余往返）；
+> 2. **大向量段（`> 64 KiB`）的按需局部冷查询**：直接利用 `Manifest` 中记录的 `size_bytes` 发起 1 次尾部 `4 KiB` 有界 `Range`（免 `HEAD`、跨 S3/OSS/COS/R2/LocalFS 100% 通用）解析 Footer，再将所需相邻 Entry（间隔 `<= 8 KiB`）合并为最少次数的有界 `Range GET` 并增量落盘缓存：
+>    - 冷态 `count` / `aggregate` / 列裁剪 `scan` / `get(include_vectors=false)`：仅拉取 `Footer + docs.kcol`，直接经内置 Bitmap/ZoneMap 求值，**节省 `99.1%` 对象存储下行流量**（`10 KiB / 1,193 KiB`）；
+>    - 冷态纯 `BM25`：合并单次 Range 拉取 `docs.kcol + ft.idx`，**节省 `98.3%` 流量**；
+>    - 冷态带过滤量化向量检索（`rerank_exact=false`）：过滤直走 `docs.kcol` Bitmap/ZoneMap，跳过 `ft.idx` 与 `docs_vec.bin`，**节省 `77.6%` 流量**；
+>    - 后续在同一热句柄上切换更重查询（如升级 BM25 -> Vector -> 无损 `f32` 重排）时，仅增量 Range 补齐缺失组件，绝不重复下载已缓存文件。
 
 ---
 
@@ -586,7 +594,7 @@ Kallima/
     │   │   ├── error.rs        # 统一 KallimaError
     │   │   ├── simd.rs         # Layer 0 运行时硬件 SIMD 内核 (AVX2+FMA+F16C / NEON / 标量回退)
     │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
-    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + Manifest CAS + WAL + .kseg (含 docs_vec.bin)
+    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + Manifest CAS + WAL + .kseg v2 (docs.kcol + docs_vec.bin + Range) + KDEL
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry
     │   │   ├── cache/          # Single-Flight + Hot Handle LRU + Local Disk LRU + DeltaOverlay
     │   │   ├── query/          # Score-Calibrated RRF 融合 + Time-Decay 打分

@@ -18,12 +18,77 @@ use crate::error::{KallimaError, Result};
 use crate::index::spi::{EngineRegistry, FullTextReader, VectorReader};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{
-    dir_size_bytes, ft_artifact_path, unpack_kseg_atomic, vec_artifact_path, SEG_META_FILE,
+    dir_size_bytes, extract_kseg_v2_entry_atomic, ft_artifact_path, parse_kseg_v2_footer,
+    parse_kseg_v2_trailer, read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
+    write_cached_kseg_v2_footer_atomic, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE, DOCS_VEC_FILE,
+    FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE, VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
 use crate::storage::wal::read_wal_batch;
 use crate::storage::StorageClient;
 use crate::types::Document;
+
+/// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
+/// Allows cold `get` / `count` / `aggregate` / `scan` / pure-filter / pure-BM25 / quantized-vector
+/// queries to download ONLY the exact components they need via coalesced byte ranges!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentNeeds {
+    pub fulltext: bool,
+    pub vector: bool,
+    pub lossless_vec: bool,
+}
+
+impl SegmentNeeds {
+    pub const DOCS_ONLY: Self = Self {
+        fulltext: false,
+        vector: false,
+        lossless_vec: false,
+    };
+    pub const BM25: Self = Self {
+        fulltext: true,
+        vector: false,
+        lossless_vec: false,
+    };
+    pub const VECTOR_QUANTIZED: Self = Self {
+        fulltext: false,
+        vector: true,
+        lossless_vec: false,
+    };
+    pub const VECTOR_EXACT: Self = Self {
+        fulltext: false,
+        vector: true,
+        lossless_vec: true,
+    };
+    pub const HYBRID_QUANTIZED: Self = Self {
+        fulltext: true,
+        vector: true,
+        lossless_vec: false,
+    };
+    pub const DOCS_AND_LOSSLESS_VEC: Self = Self {
+        fulltext: false,
+        vector: false,
+        lossless_vec: true,
+    };
+    pub const ALL: Self = Self {
+        fulltext: true,
+        vector: true,
+        lossless_vec: true,
+    };
+
+    #[inline]
+    pub fn is_all(self) -> bool {
+        self.fulltext && self.vector && self.lossless_vec
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            fulltext: self.fulltext || other.fulltext,
+            vector: self.vector || other.vector,
+            lossless_vec: self.lossless_vec || other.lossless_vec,
+        }
+    }
+}
 
 /// Cache tier hit classification returned with query responses and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,13 +102,42 @@ pub enum CacheStatus {
     Cold,
 }
 
-/// Read-only opened handles for an immutable `.kseg` unpacked on local disk.
+/// Read-only opened handles for an immutable `.kseg` (fully or partially materialized on local disk).
 pub struct OpenedSegment {
     pub seg_id: String,
     pub seg_dir: PathBuf,
     pub docs: MmapDocStore,
     pub ft_reader: Option<Box<dyn FullTextReader>>,
     pub vec_reader: Option<Box<dyn VectorReader>>,
+    pub has_remote_ft: bool,
+    pub has_remote_vec: bool,
+    pub has_remote_lossless_vec: bool,
+}
+
+impl OpenedSegment {
+    /// Returns true if all components requested by `needs` that exist in this segment are loaded.
+    #[inline]
+    pub fn satisfies(&self, needs: SegmentNeeds) -> bool {
+        if needs.fulltext && self.has_remote_ft && self.ft_reader.is_none() {
+            return false;
+        }
+        if needs.vector && self.has_remote_vec && self.vec_reader.is_none() {
+            return false;
+        }
+        if needs.lossless_vec && self.has_remote_lossless_vec && !self.docs.has_lossless_vectors() {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn loaded_needs(&self) -> SegmentNeeds {
+        SegmentNeeds {
+            fulltext: self.ft_reader.is_some(),
+            vector: self.vec_reader.is_some(),
+            lossless_vec: self.docs.has_lossless_vectors(),
+        }
+    }
 }
 
 /// Pairs an immutable `Arc<OpenedSegment>` with its active deletion-bitmap generation (`del_gen`).
@@ -287,21 +381,38 @@ impl NamespaceCacheManager {
         }
     }
 
-    /// Looks up or hydrates a namespace using per-namespace Single-Flight locking.
-    /// Returns `Ok(None)` if `create_if_missing == false` and the namespace does not exist.
+    /// Looks up or hydrates a namespace (defaulting to full `SegmentNeeds::ALL`).
     pub async fn get_or_hydrate(
         &self,
         ns: &str,
         create_if_missing: bool,
     ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
+        self.get_or_hydrate_with(ns, create_if_missing, SegmentNeeds::ALL)
+            .await
+    }
+
+    /// Looks up or hydrates a namespace with component-level `.kseg v2` HTTP `Range` partial loading.
+    /// Returns `Ok(None)` if `create_if_missing == false` and the namespace does not exist.
+    pub async fn get_or_hydrate_with(
+        &self,
+        ns: &str,
+        create_if_missing: bool,
+        needs: SegmentNeeds,
+    ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
         let now = self.clock.now_ms();
 
-        // 1. Fast in-memory Hot path (zero async lock contention).
-        if let Some(handle) = self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(ns).cloned() {
-            handle.touch(now);
-            self.touch_disk_lru(ns, now);
-            self.hits_hot.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some((handle, CacheStatus::Hot)));
+        // 1. Fast in-memory Hot path (zero async lock contention) when all requested components are ready.
+        if let Some(handle) = self.peek_hot(ns) {
+            let satisfied = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                st.segments.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some((handle, CacheStatus::Hot)));
+            }
         }
 
         // 2. Acquire per-namespace Single-Flight hydration mutex.
@@ -319,14 +430,30 @@ impl NamespaceCacheManager {
 
         let _guard = flight_lock.lock().await;
 
-        // 3. Double-check `hot` map: if an earlier waiter in the same Single-Flight cohort
-        //    already hydrated the namespace, share it with zero object-store traffic!
+        // 3. Double-check `hot` map: either share an already-hydrated handle or upgrade missing components in-place!
         let now = self.clock.now_ms();
-        if let Some(handle) = self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(ns).cloned() {
+        if let Some(handle) = self.peek_hot(ns) {
+            let satisfied = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                st.segments.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some((handle, CacheStatus::Hot)));
+            }
+            let all_warm = self.upgrade_handle_segments(&handle, needs).await?;
             handle.touch(now);
             self.touch_disk_lru(ns, now);
-            self.hits_hot.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some((handle, CacheStatus::Hot)));
+            let tier = if all_warm {
+                self.hits_warm.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Warm
+            } else {
+                self.hits_cold.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Cold
+            };
+            return Ok(Some((handle, tier)));
         }
 
         // 4. Inspect remote namespace state in a SINGLE `LIST` call.
@@ -365,23 +492,43 @@ impl NamespaceCacheManager {
             None => Manifest::new_empty(ns, now),
         };
 
-        // 6. Open all LSM segments in order (oldest -> newest).
-        //    Tier is `Warm` iff there is at least 1 segment and ALL segments + `.del` bitmaps were cached locally.
-        let (segments, all_warm) = self.open_manifest_segments(ns, &manifest.segments, &[]).await?;
+        // 6. Fetch uncompacted WALs (`seq > manifest.compacted_wal_seq`); if any `WalOp::Patch` is present,
+        //    include `lossless_vec` so patched documents preserve their original vectors in `DeltaOverlay`.
+        let mut pending_wals = Vec::new();
+        let mut has_patch = false;
+        for &seq in &listing.wal_seqs {
+            if seq > manifest.compacted_wal_seq {
+                if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
+                    if batch
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, crate::storage::wal::WalOp::Patch { .. }))
+                    {
+                        has_patch = true;
+                    }
+                    pending_wals.push((batch, len, crc));
+                }
+            }
+        }
+        let open_needs = if has_patch {
+            needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+        } else {
+            needs
+        };
+
+        // 7. Open all LSM segments in order (oldest -> newest) fetching ONLY requested components!
+        let (segments, all_warm) = self
+            .open_manifest_segments_with(ns, &manifest.segments, &[], open_needs)
+            .await?;
         let tier = if !segments.is_empty() && all_warm {
             CacheStatus::Warm
         } else {
             CacheStatus::Cold
         };
 
-        // 7. Replay uncompacted WALs (`seq > manifest.compacted_wal_seq`).
         let mut delta = DeltaOverlay::new(manifest.compacted_wal_seq);
-        for &seq in &listing.wal_seqs {
-            if seq > manifest.compacted_wal_seq {
-                if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                    delta.apply_wal_batch(&batch, len, crc, &segments);
-                }
-            }
+        for (batch, len, crc) in pending_wals {
+            delta.apply_wal_batch(&batch, len, crc, &segments);
         }
         if manifest.vector_dim.is_none() {
             manifest.vector_dim = delta
@@ -416,20 +563,80 @@ impl NamespaceCacheManager {
         Ok(Some((handle, tier)))
     }
 
-    /// Returns the currently Hot handle for `ns` without hydrating or altering LRU state.
-    pub fn peek_hot(&self, ns: &str) -> Option<Arc<HotNamespace>> {
-        self.hot.lock().unwrap_or_else(|e| e.into_inner()).get(ns).cloned()
+    /// Upgrades any partially-hydrated segments on an already-Hot handle to satisfy `needs`,
+    /// preserving already-loaded readers and fetching ONLY missing `.kseg v2` components via HTTP `Range`.
+    async fn upgrade_handle_segments(
+        &self,
+        handle: &HotNamespace,
+        needs: SegmentNeeds,
+    ) -> Result<bool> {
+        let ns = &handle.namespace_id;
+        let (seg_refs, cur_segs) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.manifest.segments.clone(), st.segments.clone())
+        };
+
+        let mut upgraded_map: HashMap<String, Arc<OpenedSegment>> = HashMap::new();
+        let mut all_warm = true;
+
+        for seg_ref in &seg_refs {
+            let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
+            let combined_needs = match existing {
+                Some(a) if a.reader.satisfies(needs) => continue,
+                Some(a) => a.reader.loaded_needs().union(needs),
+                None => needs,
+            };
+            let (opened, w) = self
+                .load_or_open_segment_with(ns, seg_ref, combined_needs)
+                .await?;
+            if !w {
+                all_warm = false;
+            }
+            upgraded_map.insert(seg_ref.seg_id.clone(), Arc::new(opened));
+        }
+
+        if !upgraded_map.is_empty() {
+            let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+            for active in &mut st.segments {
+                if let Some(new_reader) = upgraded_map.get(&active.reader.seg_id) {
+                    active.reader = new_reader.clone();
+                }
+            }
+        }
+        Ok(all_warm)
     }
 
-    /// Synchronizes an already-Hot namespace against remote object storage when Strong consistency
-    /// is requested (or when the Eventual consistency window expires).
+    /// Returns the currently Hot handle for `ns` without hydrating or altering LRU state.
+    pub fn peek_hot(&self, ns: &str) -> Option<Arc<HotNamespace>> {
+        self.hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ns)
+            .cloned()
+    }
+
+    /// Synchronizes an already-Hot namespace against remote object storage (retaining loaded needs).
     pub async fn refresh_if_needed(&self, handle: &HotNamespace, strong: bool) -> Result<()> {
+        self.refresh_if_needed_with(handle, strong, SegmentNeeds::DOCS_ONLY)
+            .await
+    }
+
+    pub async fn refresh_if_needed_with(
+        &self,
+        handle: &HotNamespace,
+        strong: bool,
+        needs: SegmentNeeds,
+    ) -> Result<()> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
         }
         let now = self.clock.now_ms();
         if !strong {
-            let last_sync = handle.state.read().unwrap_or_else(|e| e.into_inner()).last_sync_ms;
+            let last_sync = handle
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_sync_ms;
             if now - last_sync <= self.cfg.eventual_window_ms {
                 return Ok(());
             }
@@ -451,7 +658,11 @@ impl NamespaceCacheManager {
         let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);
 
         if remote_epoch.unwrap_or(0) <= pre_epoch && remote_max_wal <= pre_wal_seq {
-            handle.state.write().unwrap_or_else(|e| e.into_inner()).last_sync_ms = now;
+            handle
+                .state
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_sync_ms = now;
             return Ok(());
         }
 
@@ -468,7 +679,8 @@ impl NamespaceCacheManager {
         } else {
             pre_listing
         };
-        self.apply_remote_listing_locked(handle, listing).await
+        self.apply_remote_listing_locked(handle, listing, needs)
+            .await
     }
 
     pub async fn refresh_while_write_locked(&self, handle: &HotNamespace) -> Result<()> {
@@ -476,13 +688,15 @@ impl NamespaceCacheManager {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
         }
         let listing = self.storage.inspect_namespace(&handle.namespace_id).await?;
-        self.apply_remote_listing_locked(handle, listing).await
+        self.apply_remote_listing_locked(handle, listing, SegmentNeeds::DOCS_ONLY)
+            .await
     }
 
     async fn apply_remote_listing_locked(
         &self,
         handle: &HotNamespace,
         listing: crate::storage::NamespaceRemoteListing,
+        needs: SegmentNeeds,
     ) -> Result<()> {
         let now = self.clock.now_ms();
         let ns = &handle.namespace_id;
@@ -501,27 +715,51 @@ impl NamespaceCacheManager {
         let remote_max_wal = listing.wal_seqs.last().copied().unwrap_or(0);
 
         if remote_epoch.unwrap_or(0) <= cur_epoch && remote_max_wal <= cur_wal_seq {
-            handle.state.write().unwrap_or_else(|e| e.into_inner()).last_sync_ms = now;
+            handle
+                .state
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_sync_ms = now;
             return Ok(());
         }
 
         if let Some(ep) = remote_epoch {
             if ep > cur_epoch {
                 if let Some(new_manifest) = load_manifest_epoch(&self.storage, ns, ep).await? {
-                    let (new_segments, _) = self
-                        .open_manifest_segments(ns, &new_manifest.segments, &prev_segments)
-                        .await?;
-                    self.prune_local_old_segments(ns, &new_manifest.segments);
-
-                    let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
+                    let mut pending_wals = Vec::new();
+                    let mut has_patch = false;
                     for &seq in &listing.wal_seqs {
                         if seq > new_manifest.compacted_wal_seq {
                             if let Some((batch, len, crc)) =
                                 read_wal_batch(&self.storage, ns, seq).await?
                             {
-                                new_delta.apply_wal_batch(&batch, len, crc, &new_segments);
+                                if batch.ops.iter().any(|op| {
+                                    matches!(op, crate::storage::wal::WalOp::Patch { .. })
+                                }) {
+                                    has_patch = true;
+                                }
+                                pending_wals.push((batch, len, crc));
                             }
                         }
+                    }
+                    let open_needs = if has_patch {
+                        needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+                    } else {
+                        needs
+                    };
+                    let (new_segments, _) = self
+                        .open_manifest_segments_with(
+                            ns,
+                            &new_manifest.segments,
+                            &prev_segments,
+                            open_needs,
+                        )
+                        .await?;
+                    self.prune_local_old_segments(ns, &new_manifest.segments);
+
+                    let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
+                    for (batch, len, crc) in pending_wals {
+                        new_delta.apply_wal_batch(&batch, len, crc, &new_segments);
                     }
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     st.manifest = new_manifest;
@@ -534,12 +772,25 @@ impl NamespaceCacheManager {
         }
 
         let mut new_batches = Vec::new();
+        let mut has_patch = false;
         for &seq in &listing.wal_seqs {
             if seq > cur_wal_seq {
-                if let Some(item) = read_wal_batch(&self.storage, ns, seq).await? {
-                    new_batches.push(item);
+                if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
+                    if batch
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, crate::storage::wal::WalOp::Patch { .. }))
+                    {
+                        has_patch = true;
+                    }
+                    new_batches.push((batch, len, crc));
                 }
             }
+        }
+        if has_patch {
+            let _ = self
+                .upgrade_handle_segments(handle, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+                .await?;
         }
         {
             let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
@@ -552,13 +803,24 @@ impl NamespaceCacheManager {
         Ok(())
     }
 
-    /// Opens an ordered list of `SegmentRef`s, reusing any already-open `Arc<OpenedSegment>` from `reuse_pool`
-    /// so untouched base tiers incur **zero reader reopen or mmap churn** across L0 flushes!
     pub async fn open_manifest_segments(
         &self,
         ns: &str,
         seg_refs: &[SegmentRef],
         reuse_pool: &[ActiveSegment],
+    ) -> Result<(Vec<ActiveSegment>, bool)> {
+        self.open_manifest_segments_with(ns, seg_refs, reuse_pool, SegmentNeeds::ALL)
+            .await
+    }
+
+    /// Opens an ordered list of `SegmentRef`s, reusing any already-open `Arc<OpenedSegment>` from `reuse_pool`
+    /// that already satisfies `needs` so untouched base tiers incur **zero reader reopen or mmap churn**!
+    pub async fn open_manifest_segments_with(
+        &self,
+        ns: &str,
+        seg_refs: &[SegmentRef],
+        reuse_pool: &[ActiveSegment],
+        needs: SegmentNeeds,
     ) -> Result<(Vec<ActiveSegment>, bool)> {
         let mut out = Vec::with_capacity(seg_refs.len());
         let mut all_warm = true;
@@ -566,11 +828,17 @@ impl NamespaceCacheManager {
         for seg_ref in seg_refs {
             let (reader_arc, seg_warm) = if let Some(prev) = reuse_pool
                 .iter()
-                .find(|a| a.reader.seg_id == seg_ref.seg_id)
+                .find(|a| a.reader.seg_id == seg_ref.seg_id && a.reader.satisfies(needs))
             {
                 (prev.reader.clone(), true)
             } else {
-                let (opened, w) = self.load_or_open_segment(ns, seg_ref).await?;
+                let effective_needs = reuse_pool
+                    .iter()
+                    .find(|a| a.reader.seg_id == seg_ref.seg_id)
+                    .map_or(needs, |a| a.reader.loaded_needs().union(needs));
+                let (opened, w) = self
+                    .load_or_open_segment_with(ns, seg_ref, effective_needs)
+                    .await?;
                 (Arc::new(opened), w)
             };
 
@@ -652,17 +920,41 @@ impl NamespaceCacheManager {
         Ok(())
     }
 
-    /// Materializes and opens an immutable `.kseg` (from local disk if Warm, else downloads from object store).
-    pub async fn load_or_open_segment(
+    /// Ensures the requested components (`docs.kcol`, optional `ft.idx`, `vec.idx`, `docs_vec.bin`)
+    /// of `seg_ref` exist in local disk cache.
+    ///
+    /// For `.kseg v2` (`KSG2`) objects, downloads ONLY the missing entries via coalesced HTTP `Range`
+    /// requests (skipping up to 99% of bytes on cold `get`/`count`/`aggregate`/`scan`/BM25 queries!).
+    /// Seamlessly falls back to full download + atomic unpack for legacy `.kseg v1` (`tar.zst`) or `SegmentNeeds::ALL`.
+    /// Returns `Ok(true)` if all requested components were already Warm on local disk.
+    pub async fn materialize_segment_components(
         &self,
         ns: &str,
         seg_ref: &SegmentRef,
-    ) -> Result<(OpenedSegment, bool)> {
+        needs: SegmentNeeds,
+    ) -> Result<bool> {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
-        let is_warm = seg_dir.join(SEG_META_FILE).exists();
+        let key = self.storage.segment_key(ns, &seg_ref.seg_id);
 
-        if !is_warm {
-            let key = self.storage.segment_key(ns, &seg_ref.seg_id);
+        // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
+        if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
+            let missing = missing_entries_for_needs(&footer, &seg_dir, needs);
+            if missing.is_empty() {
+                return Ok(true);
+            }
+            self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
+                .await?;
+            self.record_disk_usage(ns);
+            return Ok(false);
+        }
+
+        // Case B: Legacy `.kseg v1` completely unpacked on disk (no `kseg_v2_footer.json`).
+        if seg_dir.join(SEG_META_FILE).exists() {
+            return Ok(true);
+        }
+
+        // Case C: Pure Cold segment — full GET when caller needs ALL entries (1 RTT Single-Flight!).
+        if needs.is_all() {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
                     "missing segment object {} for namespace {ns}",
@@ -670,9 +962,170 @@ impl NamespaceCacheManager {
                 ))
             })?;
             unpack_kseg_atomic(&bytes, &seg_dir)?;
+            self.record_disk_usage(ns);
+            return Ok(false);
         }
 
-        let opened = self.open_local_segment_dir(&seg_ref.seg_id, &seg_dir, seg_ref)?;
+        // Case D: Pure Cold segment with partial `needs` -> use `.kseg v2` HTTP `Range` partial fetch
+        // for segments > 64 KiB (tiny <= 64 KiB segments download in a single full-GET RTT with zero extra latency!).
+        const PARTIAL_RANGE_MIN_SEG_BYTES: u64 = 64 * 1024;
+        let total_size = if seg_ref.size_bytes > 0 {
+            seg_ref.size_bytes
+        } else {
+            self.storage.head_size(&key).await?.unwrap_or(0)
+        };
+
+        if total_size <= PARTIAL_RANGE_MIN_SEG_BYTES || total_size < KSEG_V2_TRAILER_LEN as u64 {
+            let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing segment object {} for namespace {ns}",
+                    key
+                ))
+            })?;
+            unpack_kseg_atomic(&bytes, &seg_dir)?;
+            self.record_disk_usage(ns);
+            return Ok(false);
+        }
+
+        let tail_start = total_size.saturating_sub(4096);
+        let tail = self
+            .storage
+            .get_range(&key, tail_start..total_size)
+            .await?
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing segment object {} for namespace {ns}",
+                    key
+                ))
+            })?;
+
+        let Some((footer_offset, footer_len, footer_crc)) = parse_kseg_v2_trailer(&tail) else {
+            // Legacy `.kseg v1` (`tar.zst`) — transparently fall back to full GET + unpack!
+            let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing legacy v1 segment {} for namespace {ns}",
+                    key
+                ))
+            })?;
+            unpack_kseg_atomic(&bytes, &seg_dir)?;
+            self.record_disk_usage(ns);
+            return Ok(false);
+        };
+
+        let footer_end = footer_offset.saturating_add(footer_len as u64);
+        let footer = if footer_offset >= tail_start && footer_end <= total_size {
+            let s = (footer_offset - tail_start) as usize;
+            let e = (footer_end - tail_start) as usize;
+            parse_kseg_v2_footer(&tail[s..e], footer_crc)?
+        } else {
+            let f_bytes = self
+                .storage
+                .get_range(&key, footer_offset..footer_end)
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing kseg v2 footer in {} for namespace {ns}",
+                        key
+                    ))
+                })?;
+            parse_kseg_v2_footer(&f_bytes, footer_crc)?
+        };
+
+        // Extract requested entries directly from `tail` if the entire segment fit inside the 4 KiB tail,
+        // otherwise fetch ONLY the requested entries via coalesced HTTP Range GETs!
+        let wanted = missing_entries_for_needs(&footer, &seg_dir, needs);
+        let mut remote_needed = Vec::new();
+        for entry in wanted {
+            if entry.offset >= tail_start && entry.end() <= total_size {
+                let s = (entry.offset - tail_start) as usize;
+                let e = (entry.end() - tail_start) as usize;
+                extract_kseg_v2_entry_atomic(&entry, &tail[s..e], &seg_dir)?;
+            } else {
+                remote_needed.push(entry);
+            }
+        }
+        if !remote_needed.is_empty() {
+            self.fetch_kseg_v2_entries_coalesced(&key, &remote_needed, &seg_dir)
+                .await?;
+        }
+        write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
+        self.record_disk_usage(ns);
+        Ok(false)
+    }
+
+    /// Coalesces adjacent `.kseg v2` entries (gap <= 8 KiB) into minimal bounded HTTP `Range` GETs
+    /// and atomically extracts each CRC32-verified entry into `seg_dir`.
+    async fn fetch_kseg_v2_entries_coalesced(
+        &self,
+        key: &object_store::path::Path,
+        entries: &[KsegEntrySpec],
+        seg_dir: &Path,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: Vec<&KsegEntrySpec> = entries.iter().collect();
+        sorted.sort_by_key(|e| e.offset);
+
+        const COALESCE_MAX_GAP: u64 = 8 * 1024;
+        let mut groups: Vec<(u64, u64, Vec<&KsegEntrySpec>)> = Vec::new();
+        for e in sorted {
+            if let Some(last) = groups.last_mut() {
+                if e.offset <= last.1.saturating_add(COALESCE_MAX_GAP) {
+                    last.1 = last.1.max(e.end());
+                    last.2.push(e);
+                    continue;
+                }
+            }
+            groups.push((e.offset, e.end(), vec![e]));
+        }
+
+        for (span_start, span_end, group) in groups {
+            let buf = self
+                .storage
+                .get_range(key, span_start..span_end)
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing kseg v2 byte range {span_start}..{span_end} in {key}"
+                    ))
+                })?;
+            for entry in group {
+                let s = (entry.offset - span_start) as usize;
+                let e = (entry.end() - span_start) as usize;
+                if e > buf.len() {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "truncated range response for kseg v2 entry '{}'",
+                        entry.name
+                    )));
+                }
+                extract_kseg_v2_entry_atomic(entry, &buf[s..e], seg_dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn load_or_open_segment(
+        &self,
+        ns: &str,
+        seg_ref: &SegmentRef,
+    ) -> Result<(OpenedSegment, bool)> {
+        self.load_or_open_segment_with(ns, seg_ref, SegmentNeeds::ALL)
+            .await
+    }
+
+    /// Materializes ONLY the needed components of `seg_ref` and opens the read-only handles.
+    pub async fn load_or_open_segment_with(
+        &self,
+        ns: &str,
+        seg_ref: &SegmentRef,
+        needs: SegmentNeeds,
+    ) -> Result<(OpenedSegment, bool)> {
+        let is_warm = self
+            .materialize_segment_components(ns, seg_ref, needs)
+            .await?;
+        let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
+        let opened = self.open_local_segment_dir_with(&seg_ref.seg_id, &seg_dir, seg_ref, needs)?;
         self.record_disk_usage(ns);
         Ok((opened, is_warm))
     }
@@ -683,10 +1136,20 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         seg_ref: &SegmentRef,
     ) -> Result<OpenedSegment> {
+        self.open_local_segment_dir_with(seg_id, seg_dir, seg_ref, SegmentNeeds::ALL)
+    }
+
+    pub fn open_local_segment_dir_with(
+        &self,
+        seg_id: &str,
+        seg_dir: &Path,
+        seg_ref: &SegmentRef,
+        needs: SegmentNeeds,
+    ) -> Result<OpenedSegment> {
         let docs = MmapDocStore::open(seg_dir)?;
 
         let ft_path = ft_artifact_path(seg_dir);
-        let ft_reader = if ft_path.exists() {
+        let ft_reader = if needs.fulltext && ft_path.exists() {
             let backend = self.registry.get_fulltext(&seg_ref.fulltext_engine)?;
             Some(backend.open(&ft_path)?)
         } else {
@@ -694,12 +1157,27 @@ impl NamespaceCacheManager {
         };
 
         let vec_path = vec_artifact_path(seg_dir);
-        let vec_reader = if vec_path.exists() {
+        let vec_reader = if needs.vector && vec_path.exists() {
             let backend = self.registry.get_vector(&seg_ref.vector_engine)?;
             Some(backend.open(&vec_path)?)
         } else {
             None
         };
+
+        let (has_remote_ft, has_remote_vec, has_remote_lossless_vec) =
+            if let Some(footer) = read_cached_kseg_v2_footer(seg_dir)? {
+                (
+                    footer.has_entry(FT_ARTIFACT_FILE),
+                    footer.has_entry(VEC_ARTIFACT_FILE),
+                    footer.has_entry(DOCS_VEC_FILE),
+                )
+            } else {
+                (
+                    ft_path.exists(),
+                    vec_path.exists(),
+                    seg_dir.join(DOCS_VEC_FILE).exists(),
+                )
+            };
 
         Ok(OpenedSegment {
             seg_id: seg_id.to_string(),
@@ -707,6 +1185,9 @@ impl NamespaceCacheManager {
             docs,
             ft_reader,
             vec_reader,
+            has_remote_ft,
+            has_remote_vec,
+            has_remote_lossless_vec,
         })
     }
 
@@ -843,3 +1324,31 @@ impl NamespaceCacheManager {
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
     }
 }
+
+fn missing_entries_for_needs(
+    footer: &KsegV2Footer,
+    seg_dir: &Path,
+    needs: SegmentNeeds,
+) -> Vec<KsegEntrySpec> {
+    let mut missing = Vec::new();
+    let mut check = |name: &str| {
+        if let Some(spec) = footer.entry(name) {
+            if !seg_dir.join(name).exists() {
+                missing.push(spec.clone());
+            }
+        }
+    };
+    // Always materialize `docs.kcol` (plus `seg_meta.json` is written from footer directly).
+    check(DOCS_KCOL_FILE);
+    if needs.fulltext {
+        check(FT_ARTIFACT_FILE);
+    }
+    if needs.vector {
+        check(VEC_ARTIFACT_FILE);
+    }
+    if needs.lossless_vec {
+        check(DOCS_VEC_FILE);
+    }
+    missing
+}
+

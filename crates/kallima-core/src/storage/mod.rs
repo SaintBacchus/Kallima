@@ -1,4 +1,5 @@
 pub mod del_bitmap;
+pub mod kcol;
 pub mod kseg;
 pub mod manifest;
 pub mod wal;
@@ -148,6 +149,8 @@ fn build_opendal_cos(
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct StorageMetrics {
     pub gets: u64,
+    pub range_gets: u64,
+    pub bytes_downloaded: u64,
     pub puts: u64,
     pub lists: u64,
     pub deletes: u64,
@@ -175,12 +178,14 @@ pub struct RemoteObjectMeta {
 /// - Isolates `object_store` / `opendal` error types into `KallimaError`
 /// - Relies purely on universal `PutMode::Create` (`If-None-Match: *` on S3/R2/MinIO/LocalFS,
 ///   and `x-oss-forbid-overwrite: true` / `x-cos-forbid-overwrite: true` on Aliyun OSS / Tencent COS)
-/// - Tracks operation counts & optional simulated latency (for Single-Flight / S3 cold-start tests)
+/// - Tracks operation counts, HTTP Range gets, bytes downloaded & optional simulated latency
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
     prefix: Option<String>,
     simulated_get_delay: Option<Duration>,
     gets: AtomicU64,
+    range_gets: AtomicU64,
+    bytes_downloaded: AtomicU64,
     puts: AtomicU64,
     lists: AtomicU64,
     deletes: AtomicU64,
@@ -320,6 +325,8 @@ impl StorageClient {
             prefix: clean_prefix,
             simulated_get_delay: None,
             gets: AtomicU64::new(0),
+            range_gets: AtomicU64::new(0),
+            bytes_downloaded: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             lists: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
@@ -335,6 +342,8 @@ impl StorageClient {
     pub fn metrics(&self) -> StorageMetrics {
         StorageMetrics {
             gets: self.gets.load(Ordering::Relaxed),
+            range_gets: self.range_gets.load(Ordering::Relaxed),
+            bytes_downloaded: self.bytes_downloaded.load(Ordering::Relaxed),
             puts: self.puts.load(Ordering::Relaxed),
             lists: self.lists.load(Ordering::Relaxed),
             deletes: self.deletes.load(Ordering::Relaxed),
@@ -445,8 +454,41 @@ impl StorageClient {
                     .bytes()
                     .await
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                self.bytes_downloaded
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Ok(Some(bytes))
             }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(KallimaError::Storage(e.to_string())),
+        }
+    }
+
+    /// Bounded HTTP `Range: bytes=start-(end-1)` read universally supported across LocalFS, InMemory,
+    /// AWS S3, R2, MinIO, Aliyun OSS (OpenDAL), and Tencent COS (OpenDAL).
+    pub async fn get_range(
+        &self,
+        path: &ObjPath,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Bytes>> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.range_gets.fetch_add(1, Ordering::Relaxed);
+        if let Some(delay) = self.simulated_get_delay {
+            tokio::time::sleep(delay).await;
+        }
+        match self.store.get_range(path, range).await {
+            Ok(bytes) => {
+                self.bytes_downloaded
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                Ok(Some(bytes))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(KallimaError::Storage(e.to_string())),
+        }
+    }
+
+    pub async fn head_size(&self, path: &ObjPath) -> Result<Option<u64>> {
+        match self.store.head(path).await {
+            Ok(meta) => Ok(Some(meta.size)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(KallimaError::Storage(e.to_string())),
         }

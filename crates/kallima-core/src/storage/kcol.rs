@@ -1,0 +1,2501 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{KallimaError, Result};
+use crate::types::{AttrValue, Document, Filter};
+
+pub const KCOL_MAGIC: &[u8; 4] = b"KCOL";
+pub const KCOL_VERSION: u32 = 1;
+pub const KCOL_BLOCK_SIZE: usize = 256;
+pub const KCOL_HEADER_LEN: usize = 32;
+pub const KCOL_BITMAP_MAX_CARDINALITY: usize = 4096;
+
+/// Dense 1-bit-per-row bitset used for zero-allocation columnar filter evaluation,
+/// TTL gating, deletion masking, and Bitmap/ZoneMap index operations.
+#[derive(Debug, Clone)]
+pub struct RowBitset {
+    bits: Vec<u64>,
+    len: usize,
+}
+
+impl RowBitset {
+    pub fn empty(len: usize) -> Self {
+        Self {
+            bits: vec![0u64; len.div_ceil(64)],
+            len,
+        }
+    }
+
+    pub fn all(len: usize) -> Self {
+        let mut bits = vec![u64::MAX; len.div_ceil(64)];
+        Self::mask_tail(&mut bits, len);
+        Self { bits, len }
+    }
+
+    #[inline]
+    fn mask_tail(bits: &mut [u64], len: usize) {
+        let rem = len % 64;
+        if rem != 0 {
+            if let Some(last) = bits.last_mut() {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize) {
+        if idx < self.len {
+            self.bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self, idx: usize) {
+        if idx < self.len {
+            self.bits[idx >> 6] &= !(1u64 << (idx & 63));
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|&w| w == 0)
+    }
+
+    pub fn and_with(&mut self, other: &RowBitset) {
+        for (a, &b) in self.bits.iter_mut().zip(other.bits.iter()) {
+            *a &= b;
+        }
+    }
+
+    pub fn and_not_with(&mut self, other: &RowBitset) {
+        for (a, &b) in self.bits.iter_mut().zip(other.bits.iter()) {
+            *a &= !b;
+        }
+    }
+
+    pub fn or_with(&mut self, other: &RowBitset) {
+        for (a, &b) in self.bits.iter_mut().zip(other.bits.iter()) {
+            *a |= b;
+        }
+    }
+
+    pub fn invert(&mut self) {
+        for w in &mut self.bits {
+            *w = !*w;
+        }
+        Self::mask_tail(&mut self.bits, self.len);
+    }
+
+    /// Loads packed little-endian raw bit bytes (`(len + 7) / 8` bytes) into a `RowBitset`.
+    pub fn from_raw_bytes(raw: &[u8], len: usize) -> Self {
+        let mut out = Self::empty(len);
+        let full_words = raw.len() / 8;
+        for w in 0..full_words.min(out.bits.len()) {
+            let o = w * 8;
+            out.bits[w] = u64::from_le_bytes([
+                raw[o],
+                raw[o + 1],
+                raw[o + 2],
+                raw[o + 3],
+                raw[o + 4],
+                raw[o + 5],
+                raw[o + 6],
+                raw[o + 7],
+            ]);
+        }
+        let rem_start = full_words * 8;
+        if full_words < out.bits.len() && rem_start < raw.len() {
+            let mut buf = [0u8; 8];
+            let rem = (raw.len() - rem_start).min(8);
+            buf[..rem].copy_from_slice(&raw[rem_start..rem_start + rem]);
+            out.bits[full_words] = u64::from_le_bytes(buf);
+        }
+        Self::mask_tail(&mut out.bits, len);
+        out
+    }
+
+    pub fn iter_ones(&self) -> RowBitsetIter<'_> {
+        RowBitsetIter {
+            bits: &self.bits,
+            word_idx: 0,
+            cur_word: self.bits.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+pub struct RowBitsetIter<'a> {
+    bits: &'a [u64],
+    word_idx: usize,
+    cur_word: u64,
+}
+
+impl<'a> Iterator for RowBitsetIter<'a> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cur_word == 0 {
+            self.word_idx += 1;
+            if self.word_idx >= self.bits.len() {
+                return None;
+            }
+            self.cur_word = self.bits[self.word_idx];
+        }
+        let tz = self.cur_word.trailing_zeros();
+        self.cur_word &= self.cur_word - 1;
+        Some((self.word_idx as u32) * 64 + tz)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColKind {
+    Bool,
+    I64,
+    F64,
+    String,
+    StringList,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct ByteSpan {
+    offset: u64,
+    len: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct ChunkSpan {
+    offset: u64,
+    len: u32,
+    compressed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct I64Zone {
+    min: i64,
+    max: i64,
+    has_any: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct F64Zone {
+    min: f64,
+    max: f64,
+    has_any: bool,
+    has_nan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AttrColumnMeta {
+    name: String,
+    kind: ColKind,
+    span: ByteSpan,
+    #[serde(default)]
+    dict_cardinality: u32,
+    #[serde(default)]
+    code_width: u8,
+    #[serde(default)]
+    has_bitmap_index: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zone_i64: Vec<I64Zone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zone_f64: Vec<F64Zone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mixed_chunks: Vec<ChunkSpan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KcolFooter {
+    num_docs: u32,
+    block_size: u32,
+    ids: ByteSpan,
+    timestamps: ByteSpan,
+    any_expires: bool,
+    min_expires_at_ms: i64,
+    max_expires_at_ms: i64,
+    text_chunks: Vec<ChunkSpan>,
+    columns: Vec<AttrColumnMeta>,
+}
+
+#[inline]
+fn bit_bytes(n: usize) -> usize {
+    n.div_ceil(8)
+}
+
+#[inline]
+fn set_bit(buf: &mut [u8], idx: usize) {
+    buf[idx >> 3] |= 1u8 << (idx & 7);
+}
+
+#[inline]
+fn get_bit(buf: &[u8], idx: usize) -> bool {
+    let b = idx >> 3;
+    b < buf.len() && (buf[b] & (1u8 << (idx & 7))) != 0
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn read_f64_le(buf: &[u8], off: usize) -> f64 {
+    f64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+/// Writes `docs` into a self-contained retrieval-native mini-columnar `docs.kcol` file
+/// with dictionary-encoded strings/tags, inverted Bitmap indexes, and per-256-row ZoneMaps.
+pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let n = docs.len();
+    let mut file = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    // Write placeholder 32-byte header (patched at the end).
+    file.write_all(&[0u8; KCOL_HEADER_LEN])?;
+    let mut cursor: u64 = KCOL_HEADER_LEN as u64;
+
+    // 1. `ids` section: u32 offsets[N + 1] + packed UTF-8 bytes
+    let ids_offset = cursor;
+    {
+        let mut cur_off = 0u32;
+        file.write_all(&cur_off.to_le_bytes())?;
+        for d in docs {
+            cur_off = cur_off.checked_add(d.id.len() as u32).ok_or_else(|| {
+                KallimaError::Serialization("docs.kcol ids section exceeded u32 limit".into())
+            })?;
+            file.write_all(&cur_off.to_le_bytes())?;
+        }
+        for d in docs {
+            file.write_all(d.id.as_bytes())?;
+        }
+        cursor += ((n + 1) * 4 + cur_off as usize) as u64;
+    }
+    let ids_span = ByteSpan {
+        offset: ids_offset,
+        len: cursor - ids_offset,
+    };
+
+    // 2. `timestamps` section: created[N] + updated[N] + has_expires_bits + expires[N]
+    let ts_offset = cursor;
+    let mut any_expires = false;
+    let mut min_expires_at_ms = i64::MAX;
+    let mut max_expires_at_ms = i64::MIN;
+    {
+        let mut has_exp = vec![0u8; bit_bytes(n)];
+        for d in docs {
+            file.write_all(&d.created_at_ms.to_le_bytes())?;
+        }
+        for d in docs {
+            file.write_all(&d.updated_at_ms.to_le_bytes())?;
+        }
+        for (i, d) in docs.iter().enumerate() {
+            if let Some(exp) = d.expires_at_ms {
+                set_bit(&mut has_exp, i);
+                any_expires = true;
+                min_expires_at_ms = min_expires_at_ms.min(exp);
+                max_expires_at_ms = max_expires_at_ms.max(exp);
+            }
+        }
+        file.write_all(&has_exp)?;
+        for d in docs {
+            file.write_all(&d.expires_at_ms.unwrap_or(0).to_le_bytes())?;
+        }
+        cursor += (n * 8 * 3 + has_exp.len()) as u64;
+    }
+    if !any_expires {
+        min_expires_at_ms = 0;
+        max_expires_at_ms = 0;
+    }
+    let timestamps_span = ByteSpan {
+        offset: ts_offset,
+        len: cursor - ts_offset,
+    };
+
+    // 3. `text` section: independent 256-row zstd-compressed chunks for O(1) Top-K hydration
+    let mut text_chunks = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+    for chunk in docs.chunks(KCOL_BLOCK_SIZE) {
+        let cn = chunk.len();
+        let mut raw = Vec::new();
+        let mut present = vec![0u8; bit_bytes(cn)];
+        let mut offsets: Vec<u32> = Vec::with_capacity(cn + 1);
+        let mut off = 0u32;
+        offsets.push(0);
+        for (i, d) in chunk.iter().enumerate() {
+            if let Some(ref t) = d.text {
+                set_bit(&mut present, i);
+                off = off.checked_add(t.len() as u32).ok_or_else(|| {
+                    KallimaError::Serialization("text chunk exceeded u32 limit".into())
+                })?;
+            }
+            offsets.push(off);
+        }
+        raw.extend_from_slice(&present);
+        for o in &offsets {
+            raw.extend_from_slice(&o.to_le_bytes());
+        }
+        for d in chunk {
+            if let Some(ref t) = d.text {
+                raw.extend_from_slice(t.as_bytes());
+            }
+        }
+
+        let (payload, compressed) = maybe_compress_chunk(&raw)?;
+        let span = ChunkSpan {
+            offset: cursor,
+            len: payload.len() as u32,
+            compressed,
+        };
+        file.write_all(&payload)?;
+        cursor += payload.len() as u64;
+        text_chunks.push(span);
+    }
+
+    // 4. Discover all attribute columns and infer each column's dominant `ColKind`
+    let mut col_kinds: BTreeMap<String, ColKind> = BTreeMap::new();
+    for d in docs {
+        for (k, v) in &d.attributes {
+            let vk = attr_kind(v);
+            col_kinds
+                .entry(k.clone())
+                .and_modify(|existing| {
+                    if *existing != vk {
+                        *existing = ColKind::Mixed;
+                    }
+                })
+                .or_insert(vk);
+        }
+    }
+
+    let mut columns_meta = Vec::with_capacity(col_kinds.len());
+    for (col_name, kind) in col_kinds {
+        let col_offset = cursor;
+        match kind {
+            ColKind::Bool => {
+                let mut present = vec![0u8; bit_bytes(n)];
+                let mut values = vec![0u8; bit_bytes(n)];
+                for (i, d) in docs.iter().enumerate() {
+                    if let Some(AttrValue::Bool(v)) = d.attributes.get(&col_name) {
+                        set_bit(&mut present, i);
+                        if *v {
+                            set_bit(&mut values, i);
+                        }
+                    }
+                }
+                file.write_all(&present)?;
+                file.write_all(&values)?;
+                cursor += (present.len() + values.len()) as u64;
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: 0,
+                    code_width: 0,
+                    has_bitmap_index: false,
+                    zone_i64: Vec::new(),
+                    zone_f64: Vec::new(),
+                    mixed_chunks: Vec::new(),
+                });
+            }
+            ColKind::I64 => {
+                let mut present = vec![0u8; bit_bytes(n)];
+                let mut vals = vec![0i64; n];
+                let mut zones = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+                for (b, chunk) in docs.chunks(KCOL_BLOCK_SIZE).enumerate() {
+                    let mut zmin = i64::MAX;
+                    let mut zmax = i64::MIN;
+                    let mut any = false;
+                    let base = b * KCOL_BLOCK_SIZE;
+                    for (j, d) in chunk.iter().enumerate() {
+                        if let Some(AttrValue::I64(v)) = d.attributes.get(&col_name) {
+                            set_bit(&mut present, base + j);
+                            vals[base + j] = *v;
+                            zmin = zmin.min(*v);
+                            zmax = zmax.max(*v);
+                            any = true;
+                        }
+                    }
+                    zones.push(I64Zone {
+                        min: if any { zmin } else { 0 },
+                        max: if any { zmax } else { 0 },
+                        has_any: any,
+                    });
+                }
+                file.write_all(&present)?;
+                for v in &vals {
+                    file.write_all(&v.to_le_bytes())?;
+                }
+                cursor += (present.len() + n * 8) as u64;
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: 0,
+                    code_width: 0,
+                    has_bitmap_index: false,
+                    zone_i64: zones,
+                    zone_f64: Vec::new(),
+                    mixed_chunks: Vec::new(),
+                });
+            }
+            ColKind::F64 => {
+                let mut present = vec![0u8; bit_bytes(n)];
+                let mut vals = vec![0.0f64; n];
+                let mut zones = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+                for (b, chunk) in docs.chunks(KCOL_BLOCK_SIZE).enumerate() {
+                    let mut zmin = f64::INFINITY;
+                    let mut zmax = f64::NEG_INFINITY;
+                    let mut any = false;
+                    let mut has_nan = false;
+                    let base = b * KCOL_BLOCK_SIZE;
+                    for (j, d) in chunk.iter().enumerate() {
+                        if let Some(AttrValue::F64(v)) = d.attributes.get(&col_name) {
+                            set_bit(&mut present, base + j);
+                            vals[base + j] = *v;
+                            any = true;
+                            if v.is_nan() {
+                                has_nan = true;
+                            } else {
+                                if *v < zmin {
+                                    zmin = *v;
+                                }
+                                if *v > zmax {
+                                    zmax = *v;
+                                }
+                            }
+                        }
+                    }
+                    zones.push(F64Zone {
+                        min: if any && !zmin.is_infinite() { zmin } else { 0.0 },
+                        max: if any && !zmax.is_infinite() { zmax } else { 0.0 },
+                        has_any: any,
+                        has_nan,
+                    });
+                }
+                file.write_all(&present)?;
+                for v in &vals {
+                    file.write_all(&v.to_le_bytes())?;
+                }
+                cursor += (present.len() + n * 8) as u64;
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: 0,
+                    code_width: 0,
+                    has_bitmap_index: false,
+                    zone_i64: Vec::new(),
+                    zone_f64: zones,
+                    mixed_chunks: Vec::new(),
+                });
+            }
+            ColKind::String => {
+                // Collect sorted unique dictionary
+                let mut uniq: Vec<&str> = Vec::new();
+                for d in docs {
+                    if let Some(AttrValue::String(s)) = d.attributes.get(&col_name) {
+                        uniq.push(s.as_str());
+                    }
+                }
+                uniq.sort_unstable();
+                uniq.dedup();
+                let dict_count = uniq.len();
+                let dict_map: HashMap<&str, u32> = uniq
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, i as u32))
+                    .collect();
+
+                let mut present = vec![0u8; bit_bytes(n)];
+                let code_width: u8 = if dict_count <= u16::MAX as usize { 2 } else { 4 };
+                let has_bitmap_index = dict_count > 0 && dict_count <= KCOL_BITMAP_MAX_CARDINALITY;
+                let mut codes: Vec<u32> = vec![0u32; n];
+                let mut postings: Vec<Vec<u32>> = if has_bitmap_index {
+                    vec![Vec::new(); dict_count]
+                } else {
+                    Vec::new()
+                };
+
+                for (i, d) in docs.iter().enumerate() {
+                    if let Some(AttrValue::String(s)) = d.attributes.get(&col_name) {
+                        if let Some(&cid) = dict_map.get(s.as_str()) {
+                            set_bit(&mut present, i);
+                            codes[i] = cid;
+                            if has_bitmap_index {
+                                postings[cid as usize].push(i as u32);
+                            }
+                        }
+                    }
+                }
+
+                let mut col_buf = Vec::new();
+                col_buf.extend_from_slice(&present);
+                write_dict(&mut col_buf, &uniq)?;
+                col_buf.push(code_width);
+                if code_width == 2 {
+                    for &c in &codes {
+                        col_buf.extend_from_slice(&(c as u16).to_le_bytes());
+                    }
+                } else {
+                    for &c in &codes {
+                        col_buf.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+                if has_bitmap_index {
+                    write_postings(&mut col_buf, &postings, n);
+                }
+
+                file.write_all(&col_buf)?;
+                cursor += col_buf.len() as u64;
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: dict_count as u32,
+                    code_width,
+                    has_bitmap_index,
+                    zone_i64: Vec::new(),
+                    zone_f64: Vec::new(),
+                    mixed_chunks: Vec::new(),
+                });
+            }
+            ColKind::StringList => {
+                let mut uniq: Vec<&str> = Vec::new();
+                for d in docs {
+                    if let Some(AttrValue::StringList(items)) = d.attributes.get(&col_name) {
+                        for s in items {
+                            uniq.push(s.as_str());
+                        }
+                    }
+                }
+                uniq.sort_unstable();
+                uniq.dedup();
+                let dict_count = uniq.len();
+                let dict_map: HashMap<&str, u32> = uniq
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, i as u32))
+                    .collect();
+
+                let mut present = vec![0u8; bit_bytes(n)];
+                let has_bitmap_index = dict_count > 0 && dict_count <= KCOL_BITMAP_MAX_CARDINALITY;
+                let mut row_offsets: Vec<u32> = Vec::with_capacity(n + 1);
+                let mut tag_codes: Vec<u32> = Vec::new();
+                let mut postings: Vec<Vec<u32>> = if has_bitmap_index {
+                    vec![Vec::new(); dict_count]
+                } else {
+                    Vec::new()
+                };
+                row_offsets.push(0);
+
+                for (i, d) in docs.iter().enumerate() {
+                    if let Some(AttrValue::StringList(items)) = d.attributes.get(&col_name) {
+                        set_bit(&mut present, i);
+                        for s in items {
+                            if let Some(&cid) = dict_map.get(s.as_str()) {
+                                tag_codes.push(cid);
+                                if has_bitmap_index {
+                                    let p = &mut postings[cid as usize];
+                                    if p.last().copied() != Some(i as u32) {
+                                        p.push(i as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row_offsets.push(tag_codes.len() as u32);
+                }
+
+                let mut col_buf = Vec::new();
+                col_buf.extend_from_slice(&present);
+                write_dict(&mut col_buf, &uniq)?;
+                for &ro in &row_offsets {
+                    col_buf.extend_from_slice(&ro.to_le_bytes());
+                }
+                for &tc in &tag_codes {
+                    col_buf.extend_from_slice(&tc.to_le_bytes());
+                }
+                if has_bitmap_index {
+                    write_postings(&mut col_buf, &postings, n);
+                }
+
+                file.write_all(&col_buf)?;
+                cursor += col_buf.len() as u64;
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: dict_count as u32,
+                    code_width: 4,
+                    has_bitmap_index,
+                    zone_i64: Vec::new(),
+                    zone_f64: Vec::new(),
+                    mixed_chunks: Vec::new(),
+                });
+            }
+            ColKind::Mixed => {
+                let mut mixed_chunks = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+                for chunk in docs.chunks(KCOL_BLOCK_SIZE) {
+                    let vals: Vec<Option<&AttrValue>> = chunk
+                        .iter()
+                        .map(|d| d.attributes.get(&col_name))
+                        .collect();
+                    let raw = serde_json::to_vec(&vals)
+                        .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+                    let (payload, compressed) = maybe_compress_chunk(&raw)?;
+                    mixed_chunks.push(ChunkSpan {
+                        offset: cursor,
+                        len: payload.len() as u32,
+                        compressed,
+                    });
+                    file.write_all(&payload)?;
+                    cursor += payload.len() as u64;
+                }
+                columns_meta.push(AttrColumnMeta {
+                    name: col_name,
+                    kind,
+                    span: ByteSpan {
+                        offset: col_offset,
+                        len: cursor - col_offset,
+                    },
+                    dict_cardinality: 0,
+                    code_width: 0,
+                    has_bitmap_index: false,
+                    zone_i64: Vec::new(),
+                    zone_f64: Vec::new(),
+                    mixed_chunks,
+                });
+            }
+        }
+    }
+
+    // 5. Write checksummed JSON footer
+    let footer = KcolFooter {
+        num_docs: n as u32,
+        block_size: KCOL_BLOCK_SIZE as u32,
+        ids: ids_span,
+        timestamps: timestamps_span,
+        any_expires,
+        min_expires_at_ms,
+        max_expires_at_ms,
+        text_chunks,
+        columns: columns_meta,
+    };
+    let footer_bytes =
+        serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let footer_offset = cursor;
+    let footer_len = footer_bytes.len() as u32;
+    let footer_crc32 = crc32fast::hash(&footer_bytes);
+    file.write_all(&footer_bytes)?;
+    cursor += footer_bytes.len() as u64;
+    file.flush()?;
+
+    // 6. Patch 32-byte header at offset 0
+    let mut inner = file.into_inner().map_err(|e| KallimaError::Io(e.into_error()))?;
+    use std::io::{Seek, SeekFrom};
+    inner.seek(SeekFrom::Start(0))?;
+    let mut hdr = [0u8; KCOL_HEADER_LEN];
+    hdr[0..4].copy_from_slice(KCOL_MAGIC);
+    hdr[4..8].copy_from_slice(&KCOL_VERSION.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(KCOL_BLOCK_SIZE as u32).to_le_bytes());
+    hdr[16..24].copy_from_slice(&footer_offset.to_le_bytes());
+    hdr[24..28].copy_from_slice(&footer_len.to_le_bytes());
+    hdr[28..32].copy_from_slice(&footer_crc32.to_le_bytes());
+    inner.write_all(&hdr)?;
+    inner.flush()?;
+
+    Ok(cursor)
+}
+
+fn attr_kind(v: &AttrValue) -> ColKind {
+    match v {
+        AttrValue::Bool(_) => ColKind::Bool,
+        AttrValue::I64(_) => ColKind::I64,
+        AttrValue::F64(_) => ColKind::F64,
+        AttrValue::String(_) => ColKind::String,
+        AttrValue::StringList(_) => ColKind::StringList,
+    }
+}
+
+fn maybe_compress_chunk(raw: &[u8]) -> Result<(Vec<u8>, bool)> {
+    if raw.len() >= 128 {
+        let comp = zstd::bulk::compress(raw, 3)?;
+        if comp.len() + 16 < raw.len() {
+            return Ok((comp, true));
+        }
+    }
+    Ok((raw.to_vec(), false))
+}
+
+fn write_dict(out: &mut Vec<u8>, uniq: &[&str]) -> Result<()> {
+    out.extend_from_slice(&(uniq.len() as u32).to_le_bytes());
+    let mut off = 0u32;
+    out.extend_from_slice(&off.to_le_bytes());
+    for &s in uniq {
+        off = off.checked_add(s.len() as u32).ok_or_else(|| {
+            KallimaError::Serialization("docs.kcol dictionary exceeded u32 limit".into())
+        })?;
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for &s in uniq {
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(())
+}
+
+fn write_postings(out: &mut Vec<u8>, postings: &[Vec<u32>], num_docs: usize) {
+    let dense_len = bit_bytes(num_docs);
+    let mut encoded_entries: Vec<Vec<u8>> = Vec::with_capacity(postings.len());
+    let mut offsets: Vec<u32> = Vec::with_capacity(postings.len() + 1);
+    let mut cur = 0u32;
+    offsets.push(0);
+
+    for list in postings {
+        let mut entry = Vec::new();
+        if list.len() * 4 + 4 <= dense_len {
+            // Tag 0: sparse sorted u32 array
+            entry.push(0u8);
+            entry.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for &idx in list {
+                entry.extend_from_slice(&idx.to_le_bytes());
+            }
+        } else {
+            // Tag 1: dense bitset
+            entry.push(1u8);
+            let mut bits = vec![0u8; dense_len];
+            for &idx in list {
+                set_bit(&mut bits, idx as usize);
+            }
+            entry.extend_from_slice(&bits);
+        }
+        cur = cur.saturating_add(entry.len() as u32);
+        offsets.push(cur);
+        encoded_entries.push(entry);
+    }
+
+    for &o in &offsets {
+        out.extend_from_slice(&o.to_le_bytes());
+    }
+    for e in encoded_entries {
+        out.extend_from_slice(&e);
+    }
+}
+
+/// Zero-copy `mmap`-backed reader over `docs.kcol` with O(1) open, built-in Bitmap & ZoneMap
+/// scalar filtering, column-pruned row hydration, and dictionary-accelerated aggregations.
+pub struct KcolReader {
+    mmap: Mmap,
+    footer: KcolFooter,
+    num_docs: usize,
+    col_by_name: HashMap<String, usize>,
+    id_to_idx: HashMap<String, u32>,
+}
+
+impl KcolReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len < KCOL_HEADER_LEN {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated docs.kcol header".into(),
+            ));
+        }
+        // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
+        let mmap = unsafe { Mmap::map(&file)? };
+        if &mmap[0..4] != KCOL_MAGIC {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid docs.kcol magic".into(),
+            ));
+        }
+        let version = read_u32_le(&mmap, 4);
+        if version != KCOL_VERSION {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "unsupported docs.kcol version {version}"
+            )));
+        }
+        let footer_offset = u64::from_le_bytes([
+            mmap[16], mmap[17], mmap[18], mmap[19], mmap[20], mmap[21], mmap[22], mmap[23],
+        ]) as usize;
+        let footer_len = read_u32_le(&mmap, 24) as usize;
+        let footer_crc = read_u32_le(&mmap, 28);
+
+        let footer_end = footer_offset.saturating_add(footer_len);
+        if footer_end > mmap.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol footer out of bounds".into(),
+            ));
+        }
+        let footer_slice = &mmap[footer_offset..footer_end];
+        if crc32fast::hash(footer_slice) != footer_crc {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol footer CRC32 mismatch".into(),
+            ));
+        }
+        let footer: KcolFooter = serde_json::from_slice(footer_slice).map_err(|e| {
+            KallimaError::CorruptArtifact(format!("corrupt docs.kcol footer JSON: {e}"))
+        })?;
+        let num_docs = footer.num_docs as usize;
+
+        // Validate ids & timestamps spans eagerly so hot reads never panic on bounds.
+        let ids_end = (footer.ids.offset + footer.ids.len) as usize;
+        let ts_end = (footer.timestamps.offset + footer.timestamps.len) as usize;
+        if ids_end > mmap.len() || ts_end > mmap.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol system columns out of bounds".into(),
+            ));
+        }
+        let expected_ts_len = num_docs * 24 + bit_bytes(num_docs);
+        if (footer.timestamps.len as usize) < expected_ts_len {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol timestamps section truncated".into(),
+            ));
+        }
+        if (footer.ids.len as usize) < (num_docs + 1) * 4 {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol ids offsets truncated".into(),
+            ));
+        }
+        for col in &footer.columns {
+            let ce = (col.span.offset + col.span.len) as usize;
+            if ce > mmap.len() {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "docs.kcol column '{}' out of bounds",
+                    col.name
+                )));
+            }
+        }
+
+        let col_by_name: HashMap<String, usize> = footer
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.clone(), i))
+            .collect();
+
+        // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!).
+        let mut id_to_idx = HashMap::with_capacity(num_docs);
+        let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
+        let str_base = (num_docs + 1) * 4;
+        for i in 0..num_docs {
+            let s = read_u32_le(ids_slice, i * 4) as usize;
+            let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
+            if str_base + e > ids_slice.len() || s > e {
+                return Err(KallimaError::CorruptArtifact(
+                    "docs.kcol id slice out of bounds".into(),
+                ));
+            }
+            let id_str = std::str::from_utf8(&ids_slice[str_base + s..str_base + e])
+                .map_err(|err| KallimaError::CorruptArtifact(format!("invalid id utf8: {err}")))?;
+            id_to_idx.insert(id_str.to_string(), i as u32);
+        }
+
+        Ok(Self {
+            mmap,
+            footer,
+            num_docs,
+            col_by_name,
+            id_to_idx,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.num_docs
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_docs == 0
+    }
+
+    #[inline]
+    pub fn get_idx(&self, doc_id: &str) -> Option<u32> {
+        self.id_to_idx.get(doc_id).copied()
+    }
+
+    #[inline]
+    pub fn doc_id(&self, doc_idx: u32) -> &str {
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return "";
+        }
+        let base = self.footer.ids.offset as usize;
+        let ids_slice = &self.mmap[base..base + self.footer.ids.len as usize];
+        let str_base = (self.num_docs + 1) * 4;
+        let s = read_u32_le(ids_slice, i * 4) as usize;
+        let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
+        std::str::from_utf8(&ids_slice[str_base + s..str_base + e]).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn timestamps(&self, doc_idx: u32) -> (i64, i64, Option<i64>) {
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return (0, 0, None);
+        }
+        let n = self.num_docs;
+        let base = self.footer.timestamps.offset as usize;
+        let ts = &self.mmap[base..base + self.footer.timestamps.len as usize];
+        let created = read_i64_le(ts, i * 8);
+        let updated = read_i64_le(ts, n * 8 + i * 8);
+        let has_exp_off = n * 16;
+        let has_exp_len = bit_bytes(n);
+        let exp = if get_bit(&ts[has_exp_off..has_exp_off + has_exp_len], i) {
+            Some(read_i64_le(ts, has_exp_off + has_exp_len + i * 8))
+        } else {
+            None
+        };
+        (created, updated, exp)
+    }
+
+    pub fn iter_ids(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.id_to_idx.iter().map(|(k, &v)| (k.as_str(), v))
+    }
+
+    /// Evaluates TTL liveness (`expires_at_ms.is_none() || expires_at_ms > now_ms`) into a `RowBitset`.
+    /// O(1) fast-path when no docs have TTL or `now_ms < min_expires_at_ms`!
+    pub fn alive_bitset(&self, now_ms: i64) -> RowBitset {
+        let n = self.num_docs;
+        if !self.footer.any_expires || now_ms < self.footer.min_expires_at_ms {
+            return RowBitset::all(n);
+        }
+        let base = self.footer.timestamps.offset as usize;
+        let ts = &self.mmap[base..base + self.footer.timestamps.len as usize];
+        let has_exp_off = n * 16;
+        let has_exp_len = bit_bytes(n);
+        let has_exp = &ts[has_exp_off..has_exp_off + has_exp_len];
+        let exp_vals_off = has_exp_off + has_exp_len;
+
+        let mut out = RowBitset::all(n);
+        for i in 0..n {
+            if get_bit(has_exp, i) {
+                let exp = read_i64_le(ts, exp_vals_off + i * 8);
+                if exp <= now_ms {
+                    out.clear(i);
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates any `Filter` + mandatory TTL gate using built-in inverted Bitmaps,
+    /// per-256-row numeric ZoneMaps, and dense column slices (zero JSON parsing on typed columns!).
+    pub fn evaluate_filter_bitset(
+        &self,
+        filter: Option<&Filter>,
+        now_ms: i64,
+    ) -> Result<RowBitset> {
+        let mut alive = self.alive_bitset(now_ms);
+        if let Some(f) = filter {
+            let matched = self.eval_filter_raw(f)?;
+            alive.and_with(&matched);
+        }
+        Ok(alive)
+    }
+
+    fn eval_filter_raw(&self, filter: &Filter) -> Result<RowBitset> {
+        let n = self.num_docs;
+        match filter {
+            Filter::And(clauses) => {
+                let mut acc = RowBitset::all(n);
+                for c in clauses {
+                    let sub = self.eval_filter_raw(c)?;
+                    acc.and_with(&sub);
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                Ok(acc)
+            }
+            Filter::Or(clauses) => {
+                let mut acc = RowBitset::empty(n);
+                for c in clauses {
+                    let sub = self.eval_filter_raw(c)?;
+                    acc.or_with(&sub);
+                }
+                Ok(acc)
+            }
+            Filter::Not(inner) => {
+                let mut sub = self.eval_filter_raw(inner)?;
+                sub.invert();
+                Ok(sub)
+            }
+            Filter::Eq { field, value } => self.eval_eq(field, value, false),
+            Filter::Ne { field, value } => self.eval_eq(field, value, true),
+            Filter::Gt { field, value } => self.eval_cmp(field, value, CmpOp::Gt),
+            Filter::Gte { field, value } => self.eval_cmp(field, value, CmpOp::Gte),
+            Filter::Lt { field, value } => self.eval_cmp(field, value, CmpOp::Lt),
+            Filter::Lte { field, value } => self.eval_cmp(field, value, CmpOp::Lte),
+            Filter::In { field, values } => self.eval_in(field, values),
+            Filter::Contains { field, value } => self.eval_contains_any(field, std::slice::from_ref(value)),
+            Filter::ContainsAny { field, values } => self.eval_contains_any(field, values),
+            Filter::ContainsAll { field, values } => self.eval_contains_all(field, values),
+        }
+    }
+
+    fn eval_eq(&self, field: &str, value: &AttrValue, negate: bool) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+
+        match meta.kind {
+            ColKind::Bool => {
+                let present = RowBitset::from_raw_bytes(&col[..p_len], n);
+                let AttrValue::Bool(target) = value else {
+                    return Ok(if negate { present } else { RowBitset::empty(n) });
+                };
+                let mut vals = RowBitset::from_raw_bytes(&col[p_len..p_len * 2], n);
+                if !*target {
+                    vals.invert();
+                }
+                if negate {
+                    vals.invert();
+                }
+                vals.and_with(&present);
+                Ok(vals)
+            }
+            ColKind::I64 => {
+                let Some(target_f) = value.as_f64() else {
+                    return Ok(if negate {
+                        RowBitset::from_raw_bytes(&col[..p_len], n)
+                    } else {
+                        RowBitset::empty(n)
+                    });
+                };
+                let exact_i64 = match value {
+                    AttrValue::I64(v) => Some(*v),
+                    AttrValue::F64(f) => {
+                        if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) {
+                            Some(*f as i64)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let mut eq_bits = RowBitset::empty(n);
+                let present_bytes = &col[..p_len];
+                let block_sz = self.footer.block_size as usize;
+                for (b, z) in meta.zone_i64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    if let Some(ti) = exact_i64 {
+                        if ti < z.min || ti > z.max {
+                            continue;
+                        }
+                    } else if target_f < (z.min as f64) - 1.0 || target_f > (z.max as f64) + 1.0 {
+                        continue;
+                    }
+                    let start = b * block_sz;
+                    let end = (start + block_sz).min(n);
+                    for i in start..end {
+                        if get_bit(present_bytes, i) {
+                            let v = read_i64_le(col, p_len + i * 8);
+                            let matched = match value {
+                                AttrValue::I64(ti) => v == *ti,
+                                _ => ((v as f64) - target_f).abs() <= f64::EPSILON,
+                            };
+                            if matched {
+                                eq_bits.set(i);
+                            }
+                        }
+                    }
+                }
+                if negate {
+                    let mut present = RowBitset::from_raw_bytes(present_bytes, n);
+                    present.and_not_with(&eq_bits);
+                    Ok(present)
+                } else {
+                    Ok(eq_bits)
+                }
+            }
+            ColKind::F64 => {
+                let Some(target) = value.as_f64() else {
+                    return Ok(if negate {
+                        RowBitset::from_raw_bytes(&col[..p_len], n)
+                    } else {
+                        RowBitset::empty(n)
+                    });
+                };
+                let mut eq_bits = RowBitset::empty(n);
+                let present_bytes = &col[..p_len];
+                let block_sz = self.footer.block_size as usize;
+                for (b, z) in meta.zone_f64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    if !z.has_nan && (target < z.min - f64::EPSILON || target > z.max + f64::EPSILON)
+                    {
+                        continue;
+                    }
+                    let start = b * block_sz;
+                    let end = (start + block_sz).min(n);
+                    for i in start..end {
+                        if get_bit(present_bytes, i) {
+                            let v = read_f64_le(col, p_len + i * 8);
+                            if (v - target).abs() <= f64::EPSILON {
+                                eq_bits.set(i);
+                            }
+                        }
+                    }
+                }
+                if negate {
+                    let mut present = RowBitset::from_raw_bytes(present_bytes, n);
+                    present.and_not_with(&eq_bits);
+                    Ok(present)
+                } else {
+                    Ok(eq_bits)
+                }
+            }
+            ColKind::String => {
+                let present_bytes = &col[..p_len];
+                let AttrValue::String(target) = value else {
+                    return Ok(if negate {
+                        RowBitset::from_raw_bytes(present_bytes, n)
+                    } else {
+                        RowBitset::empty(n)
+                    });
+                };
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut eq_bits = RowBitset::empty(n);
+                if let Some(cid) = view.find_dict_id(target.as_str()) {
+                    view.or_posting_into(cid, &mut eq_bits);
+                }
+                if negate {
+                    let mut present = RowBitset::from_raw_bytes(present_bytes, n);
+                    present.and_not_with(&eq_bits);
+                    Ok(present)
+                } else {
+                    Ok(eq_bits)
+                }
+            }
+            ColKind::StringList => {
+                let present_bytes = &col[..p_len];
+                let AttrValue::StringList(target_list) = value else {
+                    return Ok(if negate {
+                        RowBitset::from_raw_bytes(present_bytes, n)
+                    } else {
+                        RowBitset::empty(n)
+                    });
+                };
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut target_codes = Vec::with_capacity(target_list.len());
+                let mut all_in_dict = true;
+                for s in target_list {
+                    if let Some(cid) = view.find_dict_id(s.as_str()) {
+                        target_codes.push(cid);
+                    } else {
+                        all_in_dict = false;
+                        break;
+                    }
+                }
+                let mut eq_bits = RowBitset::empty(n);
+                if all_in_dict {
+                    for i in 0..n {
+                        if get_bit(present_bytes, i) && view.row_equals_codes(i, &target_codes) {
+                            eq_bits.set(i);
+                        }
+                    }
+                }
+                if negate {
+                    let mut present = RowBitset::from_raw_bytes(present_bytes, n);
+                    present.and_not_with(&eq_bits);
+                    Ok(present)
+                } else {
+                    Ok(eq_bits)
+                }
+            }
+            ColKind::Mixed => {
+                let f = if negate {
+                    Filter::Ne {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    }
+                } else {
+                    Filter::Eq {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    }
+                };
+                self.eval_mixed_column(meta, &f)
+            }
+        }
+    }
+
+    fn eval_in(&self, field: &str, values: &[AttrValue]) -> Result<RowBitset> {
+        let n = self.num_docs;
+        if values.is_empty() {
+            return Ok(RowBitset::empty(n));
+        }
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        // Fast path for dictionary-encoded String column using inverted bitmaps!
+        if meta.kind == ColKind::String {
+            let col = self.col_slice(meta);
+            let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+            let mut out = RowBitset::empty(n);
+            for v in values {
+                if let AttrValue::String(s) = v {
+                    if let Some(cid) = view.find_dict_id(s.as_str()) {
+                        view.or_posting_into(cid, &mut out);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        let mut out = RowBitset::empty(n);
+        for v in values {
+            let sub = self.eval_eq(field, v, false)?;
+            out.or_with(&sub);
+        }
+        Ok(out)
+    }
+
+    fn eval_cmp(&self, field: &str, value: &AttrValue, op: CmpOp) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+        let block_sz = self.footer.block_size as usize;
+
+        match meta.kind {
+            ColKind::I64 => {
+                let Some(target_f) = value.as_f64() else {
+                    return Ok(RowBitset::empty(n));
+                };
+                let target_i64 = match value {
+                    AttrValue::I64(v) => Some(*v),
+                    _ => None,
+                };
+                let present_bytes = &col[..p_len];
+                let mut out = RowBitset::empty(n);
+                for (b, z) in meta.zone_i64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    let (can_match, all_match) = match target_i64 {
+                        Some(ti) => zone_cmp_i64(z.min, z.max, ti, op),
+                        None => zone_cmp_f64(z.min as f64, z.max as f64, target_f, op),
+                    };
+                    if !can_match {
+                        continue;
+                    }
+                    let start = b * block_sz;
+                    let end = (start + block_sz).min(n);
+                    if all_match {
+                        for i in start..end {
+                            if get_bit(present_bytes, i) {
+                                out.set(i);
+                            }
+                        }
+                    } else {
+                        for i in start..end {
+                            if get_bit(present_bytes, i) {
+                                let v = read_i64_le(col, p_len + i * 8);
+                                let ok = match target_i64 {
+                                    Some(ti) => op.eval_ord(v.cmp(&ti)),
+                                    None => (v as f64)
+                                        .partial_cmp(&target_f)
+                                        .is_some_and(|o| op.eval_ord(o)),
+                                };
+                                if ok {
+                                    out.set(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::F64 => {
+                let Some(target) = value.as_f64() else {
+                    return Ok(RowBitset::empty(n));
+                };
+                if target.is_nan() {
+                    return Ok(RowBitset::empty(n));
+                }
+                let present_bytes = &col[..p_len];
+                let mut out = RowBitset::empty(n);
+                for (b, z) in meta.zone_f64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    let (can_match, all_match) = if z.has_nan {
+                        (true, false)
+                    } else {
+                        zone_cmp_f64(z.min, z.max, target, op)
+                    };
+                    if !can_match {
+                        continue;
+                    }
+                    let start = b * block_sz;
+                    let end = (start + block_sz).min(n);
+                    if all_match {
+                        for i in start..end {
+                            if get_bit(present_bytes, i) {
+                                out.set(i);
+                            }
+                        }
+                    } else {
+                        for i in start..end {
+                            if get_bit(present_bytes, i) {
+                                let v = read_f64_le(col, p_len + i * 8);
+                                if v.partial_cmp(&target).is_some_and(|o| op.eval_ord(o)) {
+                                    out.set(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::String => {
+                let AttrValue::String(target) = value else {
+                    return Ok(RowBitset::empty(n));
+                };
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let (lo, hi) = view.dict_range_for_cmp(target.as_str(), op);
+                let mut out = RowBitset::empty(n);
+                if lo >= hi {
+                    return Ok(out);
+                }
+                if view.has_bitmap_index && (hi - lo) <= 64 {
+                    for cid in lo..hi {
+                        view.or_posting_into(cid as u32, &mut out);
+                    }
+                } else {
+                    let present_bytes = &col[..p_len];
+                    for i in 0..n {
+                        if get_bit(present_bytes, i) {
+                            let c = view.code_at(i) as usize;
+                            if c >= lo && c < hi {
+                                out.set(i);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::Mixed => {
+                let f = match op {
+                    CmpOp::Gt => Filter::Gt {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Gte => Filter::Gte {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Lt => Filter::Lt {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Lte => Filter::Lte {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                };
+                self.eval_mixed_column(meta, &f)
+            }
+            ColKind::Bool | ColKind::StringList => Ok(RowBitset::empty(n)),
+        }
+    }
+
+    fn eval_contains_any(&self, field: &str, values: &[String]) -> Result<RowBitset> {
+        let n = self.num_docs;
+        if values.is_empty() {
+            return Ok(RowBitset::empty(n));
+        }
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        match meta.kind {
+            ColKind::StringList => {
+                let col = self.col_slice(meta);
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut out = RowBitset::empty(n);
+                for target in values {
+                    if let Some(cid) = view.find_dict_id(target.as_str()) {
+                        view.or_posting_into(cid, &mut out);
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::Mixed => self.eval_mixed_column(
+                meta,
+                &Filter::ContainsAny {
+                    field: field.to_string(),
+                    values: values.to_vec(),
+                },
+            ),
+            _ => Ok(RowBitset::empty(n)),
+        }
+    }
+
+    fn eval_contains_all(&self, field: &str, values: &[String]) -> Result<RowBitset> {
+        let n = self.num_docs;
+        if values.is_empty() {
+            return Ok(RowBitset::empty(n));
+        }
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(RowBitset::empty(n));
+        };
+        let meta = &self.footer.columns[col_idx];
+        match meta.kind {
+            ColKind::StringList => {
+                let col = self.col_slice(meta);
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut acc = RowBitset::all(n);
+                for target in values {
+                    let Some(cid) = view.find_dict_id(target.as_str()) else {
+                        return Ok(RowBitset::empty(n));
+                    };
+                    let mut one = RowBitset::empty(n);
+                    view.or_posting_into(cid, &mut one);
+                    acc.and_with(&one);
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                Ok(acc)
+            }
+            ColKind::Mixed => self.eval_mixed_column(
+                meta,
+                &Filter::ContainsAll {
+                    field: field.to_string(),
+                    values: values.to_vec(),
+                },
+            ),
+            _ => Ok(RowBitset::empty(n)),
+        }
+    }
+
+    fn eval_mixed_column(&self, meta: &AttrColumnMeta, filter: &Filter) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let block_sz = self.footer.block_size as usize;
+        let mut out = RowBitset::empty(n);
+        let mut tmp_map = BTreeMap::new();
+        for (b, span) in meta.mixed_chunks.iter().enumerate() {
+            let vals: Vec<Option<AttrValue>> = self.decode_mixed_chunk(*span)?;
+            let base = b * block_sz;
+            for (j, opt_v) in vals.into_iter().enumerate() {
+                tmp_map.clear();
+                if let Some(v) = opt_v {
+                    tmp_map.insert(meta.name.clone(), v);
+                }
+                if filter.matches_attrs(&tmp_map) {
+                    out.set(base + j);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn col_slice(&self, meta: &AttrColumnMeta) -> &[u8] {
+        let s = meta.span.offset as usize;
+        let e = s + meta.span.len as usize;
+        &self.mmap[s..e]
+    }
+
+    fn decode_chunk_bytes(&self, span: ChunkSpan) -> Result<Vec<u8>> {
+        let s = span.offset as usize;
+        let e = s + span.len as usize;
+        if e > self.mmap.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "docs.kcol chunk out of bounds".into(),
+            ));
+        }
+        let raw = &self.mmap[s..e];
+        if span.compressed {
+            zstd::stream::decode_all(raw)
+                .map_err(|err| KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}")))
+        } else {
+            Ok(raw.to_vec())
+        }
+    }
+
+    fn decode_mixed_chunk(&self, span: ChunkSpan) -> Result<Vec<Option<AttrValue>>> {
+        let bytes = self.decode_chunk_bytes(span)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt mixed chunk json: {e}")))
+    }
+
+    pub fn load_text(&self, doc_idx: u32) -> Result<Option<String>> {
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return Ok(None);
+        }
+        let block_sz = self.footer.block_size as usize;
+        let b = i / block_sz;
+        let local = i % block_sz;
+        let Some(&span) = self.footer.text_chunks.get(b) else {
+            return Ok(None);
+        };
+        let rows_in_chunk = (self.num_docs - b * block_sz).min(block_sz);
+        let buf = self.decode_chunk_bytes(span)?;
+        let p_len = bit_bytes(rows_in_chunk);
+        if buf.len() < p_len + (rows_in_chunk + 1) * 4 {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated text chunk header".into(),
+            ));
+        }
+        if !get_bit(&buf[..p_len], local) {
+            return Ok(None);
+        }
+        let off_base = p_len;
+        let str_base = p_len + (rows_in_chunk + 1) * 4;
+        let s = read_u32_le(&buf, off_base + local * 4) as usize;
+        let e = read_u32_le(&buf, off_base + (local + 1) * 4) as usize;
+        if str_base + e > buf.len() || s > e {
+            return Err(KallimaError::CorruptArtifact(
+                "corrupt text chunk offsets".into(),
+            ));
+        }
+        let txt = std::str::from_utf8(&buf[str_base + s..str_base + e])
+            .map_err(|err| KallimaError::CorruptArtifact(format!("invalid text utf8: {err}")))?;
+        Ok(Some(txt.to_string()))
+    }
+
+    pub fn load_attr_by_idx(&self, col_idx: usize, doc_idx: u32) -> Result<Option<AttrValue>> {
+        let i = doc_idx as usize;
+        let n = self.num_docs;
+        if i >= n {
+            return Ok(None);
+        }
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+
+        match meta.kind {
+            ColKind::Bool => {
+                if !get_bit(&col[..p_len], i) {
+                    return Ok(None);
+                }
+                Ok(Some(AttrValue::Bool(get_bit(&col[p_len..p_len * 2], i))))
+            }
+            ColKind::I64 => {
+                if !get_bit(&col[..p_len], i) {
+                    return Ok(None);
+                }
+                Ok(Some(AttrValue::I64(read_i64_le(col, p_len + i * 8))))
+            }
+            ColKind::F64 => {
+                if !get_bit(&col[..p_len], i) {
+                    return Ok(None);
+                }
+                Ok(Some(AttrValue::F64(read_f64_le(col, p_len + i * 8))))
+            }
+            ColKind::String => {
+                if !get_bit(&col[..p_len], i) {
+                    return Ok(None);
+                }
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let cid = view.code_at(i);
+                Ok(Some(AttrValue::String(view.dict_str(cid).to_string())))
+            }
+            ColKind::StringList => {
+                if !get_bit(&col[..p_len], i) {
+                    return Ok(None);
+                }
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut items = Vec::new();
+                for cid in view.row_codes(i) {
+                    items.push(view.dict_str(cid).to_string());
+                }
+                Ok(Some(AttrValue::StringList(items)))
+            }
+            ColKind::Mixed => {
+                let block_sz = self.footer.block_size as usize;
+                let b = i / block_sz;
+                let local = i % block_sz;
+                let Some(&span) = meta.mixed_chunks.get(b) else {
+                    return Ok(None);
+                };
+                let mut vals = self.decode_mixed_chunk(span)?;
+                if local < vals.len() {
+                    Ok(vals.swap_remove(local))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    pub fn load_attr(&self, field: &str, doc_idx: u32) -> Result<Option<AttrValue>> {
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            return Ok(None);
+        };
+        self.load_attr_by_idx(col_idx, doc_idx)
+    }
+
+    /// Column-pruned single-document hydration (never decompresses `text` or unprojected columns!).
+    pub fn load_doc_projected(
+        &self,
+        doc_idx: u32,
+        include_text: bool,
+        include_attributes: bool,
+        attr_projection: Option<&HashSet<&str>>,
+    ) -> Result<Option<Document>> {
+        if (doc_idx as usize) >= self.num_docs {
+            return Ok(None);
+        }
+        let id = self.doc_id(doc_idx).to_string();
+        let (created_at_ms, updated_at_ms, expires_at_ms) = self.timestamps(doc_idx);
+        let text = if include_text {
+            self.load_text(doc_idx)?
+        } else {
+            None
+        };
+        let mut attributes = BTreeMap::new();
+        if include_attributes {
+            match attr_projection {
+                Some(proj) => {
+                    for &col_name in proj {
+                        if let Some(&col_idx) = self.col_by_name.get(col_name) {
+                            if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
+                                attributes.insert(col_name.to_string(), val);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (col_idx, meta) in self.footer.columns.iter().enumerate() {
+                        if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
+                            attributes.insert(meta.name.clone(), val);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(Document {
+            id,
+            text,
+            vector: None,
+            attributes,
+            created_at_ms,
+            updated_at_ms,
+            expires_at_ms,
+        }))
+    }
+
+    /// Fast dictionary-accelerated single-column grouped count over `visible_bits`
+    /// (zero JSON parsing, zero per-row string allocation!).
+    /// Returns `Some(counts)` for `String` / `StringList` / `Bool` / `I64` columns; `None` if caller
+    /// should fall back to generic row-level grouping (e.g., `Mixed` or missing column).
+    pub fn aggregate_single_column(
+        &self,
+        field: &str,
+        visible_bits: &RowBitset,
+        unwind_list: bool,
+    ) -> Result<Vec<(Option<AttrValue>, usize)>> {
+        let n = self.num_docs;
+        let Some(&col_idx) = self.col_by_name.get(field) else {
+            let total = visible_bits.count_ones();
+            return Ok(if total > 0 { vec![(None, total)] } else { Vec::new() });
+        };
+        let meta = &self.footer.columns[col_idx];
+        let col = self.col_slice(meta);
+        let p_len = bit_bytes(n);
+        let present_bytes = &col[..p_len];
+
+        match meta.kind {
+            ColKind::String => {
+                let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut counts = vec![0usize; view.dict_count];
+                let mut missing = 0usize;
+                for idx in visible_bits.iter_ones() {
+                    let i = idx as usize;
+                    if get_bit(present_bytes, i) {
+                        let cid = view.code_at(i) as usize;
+                        if cid < counts.len() {
+                            counts[cid] += 1;
+                        }
+                    } else {
+                        missing += 1;
+                    }
+                }
+                let mut out = Vec::new();
+                if missing > 0 {
+                    out.push((None, missing));
+                }
+                for (cid, cnt) in counts.into_iter().enumerate() {
+                    if cnt > 0 {
+                        out.push((Some(AttrValue::String(view.dict_str(cid as u32).to_string())), cnt));
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::StringList if unwind_list => {
+                let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
+                let mut counts = vec![0usize; view.dict_count];
+                let mut missing_or_empty = 0usize;
+                for idx in visible_bits.iter_ones() {
+                    let i = idx as usize;
+                    if get_bit(present_bytes, i) {
+                        let codes = view.row_codes(i);
+                        if codes.is_empty() {
+                            missing_or_empty += 1;
+                        } else {
+                            for cid in codes {
+                                if (cid as usize) < counts.len() {
+                                    counts[cid as usize] += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        missing_or_empty += 1;
+                    }
+                }
+                let mut out = Vec::new();
+                if missing_or_empty > 0 {
+                    out.push((None, missing_or_empty));
+                }
+                for (cid, cnt) in counts.into_iter().enumerate() {
+                    if cnt > 0 {
+                        out.push((Some(AttrValue::String(view.dict_str(cid as u32).to_string())), cnt));
+                    }
+                }
+                Ok(out)
+            }
+            ColKind::Bool => {
+                let mut c_true = 0usize;
+                let mut c_false = 0usize;
+                let mut c_none = 0usize;
+                let val_bytes = &col[p_len..p_len * 2];
+                for idx in visible_bits.iter_ones() {
+                    let i = idx as usize;
+                    if get_bit(present_bytes, i) {
+                        if get_bit(val_bytes, i) {
+                            c_true += 1;
+                        } else {
+                            c_false += 1;
+                        }
+                    } else {
+                        c_none += 1;
+                    }
+                }
+                let mut out = Vec::new();
+                if c_true > 0 {
+                    out.push((Some(AttrValue::Bool(true)), c_true));
+                }
+                if c_false > 0 {
+                    out.push((Some(AttrValue::Bool(false)), c_false));
+                }
+                if c_none > 0 {
+                    out.push((None, c_none));
+                }
+                Ok(out)
+            }
+            ColKind::I64 => {
+                let mut map: HashMap<Option<i64>, usize> = HashMap::new();
+                for idx in visible_bits.iter_ones() {
+                    let i = idx as usize;
+                    let key = if get_bit(present_bytes, i) {
+                        Some(read_i64_le(col, p_len + i * 8))
+                    } else {
+                        None
+                    };
+                    *map.entry(key).or_insert(0) += 1;
+                }
+                Ok(map
+                    .into_iter()
+                    .map(|(k, cnt)| (k.map(AttrValue::I64), cnt))
+                    .collect())
+            }
+            ColKind::F64 | ColKind::StringList | ColKind::Mixed => {
+                // Generic single-column fallback still avoids touching `text` or any other column!
+                let mut map: HashMap<String, (Option<AttrValue>, usize)> = HashMap::new();
+                for idx in visible_bits.iter_ones() {
+                    let v = self.load_attr_by_idx(col_idx, idx)?;
+                    let k = serde_json::to_string(&v).unwrap_or_default();
+                    map.entry(k).or_insert((v, 0)).1 += 1;
+                }
+                Ok(map.into_values().collect())
+            }
+        }
+    }
+
+    /// Reconstructs all canonical `Document`s efficiently (decompresses each text/mixed chunk once).
+    pub fn read_all_docs(&self) -> Result<Vec<Document>> {
+        let n = self.num_docs;
+        let block_sz = self.footer.block_size as usize;
+        let mut docs = Vec::with_capacity(n);
+        for i in 0..n {
+            let (created_at_ms, updated_at_ms, expires_at_ms) = self.timestamps(i as u32);
+            docs.push(Document {
+                id: self.doc_id(i as u32).to_string(),
+                text: None,
+                vector: None,
+                attributes: BTreeMap::new(),
+                created_at_ms,
+                updated_at_ms,
+                expires_at_ms,
+            });
+        }
+
+        // Batch-decode text chunks once each
+        for (b, &span) in self.footer.text_chunks.iter().enumerate() {
+            let base = b * block_sz;
+            let rows_in_chunk = (n - base).min(block_sz);
+            let buf = self.decode_chunk_bytes(span)?;
+            let p_len = bit_bytes(rows_in_chunk);
+            let str_base = p_len + (rows_in_chunk + 1) * 4;
+            for local in 0..rows_in_chunk {
+                if get_bit(&buf[..p_len], local) {
+                    let s = read_u32_le(&buf, p_len + local * 4) as usize;
+                    let e = read_u32_le(&buf, p_len + (local + 1) * 4) as usize;
+                    let txt = std::str::from_utf8(&buf[str_base + s..str_base + e]).map_err(
+                        |err| KallimaError::CorruptArtifact(format!("invalid text utf8: {err}")),
+                    )?;
+                    docs[base + local].text = Some(txt.to_string());
+                }
+            }
+        }
+
+        // Batch-decode each attribute column
+        for (col_idx, meta) in self.footer.columns.iter().enumerate() {
+            if meta.kind == ColKind::Mixed {
+                for (b, &span) in meta.mixed_chunks.iter().enumerate() {
+                    let base = b * block_sz;
+                    let vals = self.decode_mixed_chunk(span)?;
+                    for (local, opt_v) in vals.into_iter().enumerate() {
+                        if let Some(v) = opt_v {
+                            if base + local < n {
+                                docs[base + local].attributes.insert(meta.name.clone(), v);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    if let Some(val) = self.load_attr_by_idx(col_idx, i as u32)? {
+                        docs[i].attributes.insert(meta.name.clone(), val);
+                    }
+                }
+            }
+        }
+
+        Ok(docs)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CmpOp {
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl CmpOp {
+    #[inline]
+    fn eval_ord(self, ord: std::cmp::Ordering) -> bool {
+        match self {
+            CmpOp::Gt => ord.is_gt(),
+            CmpOp::Gte => ord.is_ge(),
+            CmpOp::Lt => ord.is_lt(),
+            CmpOp::Lte => ord.is_le(),
+        }
+    }
+}
+
+#[inline]
+fn zone_cmp_i64(zmin: i64, zmax: i64, target: i64, op: CmpOp) -> (bool, bool) {
+    match op {
+        CmpOp::Gt => (zmax > target, zmin > target),
+        CmpOp::Gte => (zmax >= target, zmin >= target),
+        CmpOp::Lt => (zmin < target, zmax < target),
+        CmpOp::Lte => (zmin <= target, zmax <= target),
+    }
+}
+
+#[inline]
+fn zone_cmp_f64(zmin: f64, zmax: f64, target: f64, op: CmpOp) -> (bool, bool) {
+    match op {
+        CmpOp::Gt => (zmax > target, zmin > target),
+        CmpOp::Gte => (zmax >= target, zmin >= target),
+        CmpOp::Lt => (zmin < target, zmax < target),
+        CmpOp::Lte => (zmin <= target, zmax <= target),
+    }
+}
+
+struct StringColView<'a> {
+    col: &'a [u8],
+    num_docs: usize,
+    dict_count: usize,
+    dict_offsets_pos: usize,
+    dict_bytes_pos: usize,
+    code_width: u8,
+    codes_pos: usize,
+    has_bitmap_index: bool,
+    posting_offsets_pos: usize,
+    postings_base: usize,
+}
+
+impl<'a> StringColView<'a> {
+    fn parse(col: &'a [u8], num_docs: usize, has_bitmap_index: bool) -> Result<Self> {
+        let p_len = bit_bytes(num_docs);
+        if col.len() < p_len + 8 {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated String column header".into(),
+            ));
+        }
+        let dict_count = read_u32_le(col, p_len) as usize;
+        let dict_offsets_pos = p_len + 4;
+        let dict_bytes_pos = dict_offsets_pos + (dict_count + 1) * 4;
+        if dict_bytes_pos > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated String dictionary offsets".into(),
+            ));
+        }
+        let dict_total_bytes = read_u32_le(col, dict_offsets_pos + dict_count * 4) as usize;
+        let code_width_pos = dict_bytes_pos + dict_total_bytes;
+        if code_width_pos >= col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated String dictionary bytes".into(),
+            ));
+        }
+        let code_width = col[code_width_pos];
+        let codes_pos = code_width_pos + 1;
+        let codes_len = num_docs * (code_width as usize);
+        let posting_offsets_pos = codes_pos + codes_len;
+        let postings_base = if has_bitmap_index {
+            posting_offsets_pos + (dict_count + 1) * 4
+        } else {
+            posting_offsets_pos
+        };
+        if postings_base > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated String column payload".into(),
+            ));
+        }
+        Ok(Self {
+            col,
+            num_docs,
+            dict_count,
+            dict_offsets_pos,
+            dict_bytes_pos,
+            code_width,
+            codes_pos,
+            has_bitmap_index,
+            posting_offsets_pos,
+            postings_base,
+        })
+    }
+
+    #[inline]
+    fn dict_str(&self, cid: u32) -> &'a str {
+        let i = cid as usize;
+        let s = read_u32_le(self.col, self.dict_offsets_pos + i * 4) as usize;
+        let e = read_u32_le(self.col, self.dict_offsets_pos + (i + 1) * 4) as usize;
+        std::str::from_utf8(&self.col[self.dict_bytes_pos + s..self.dict_bytes_pos + e])
+            .unwrap_or("")
+    }
+
+    fn find_dict_id(&self, target: &str) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.dict_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.dict_str(mid as u32).cmp(target) {
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn dict_range_for_cmp(&self, target: &str, op: CmpOp) -> (usize, usize) {
+        let lower_bound = |strict: bool| -> usize {
+            let mut lo = 0usize;
+            let mut hi = self.dict_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let s = self.dict_str(mid as u32);
+                let move_right = if strict { s <= target } else { s < target };
+                if move_right {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        match op {
+            CmpOp::Gt => (lower_bound(true), self.dict_count),
+            CmpOp::Gte => (lower_bound(false), self.dict_count),
+            CmpOp::Lt => (0, lower_bound(false)),
+            CmpOp::Lte => (0, lower_bound(true)),
+        }
+    }
+
+    #[inline]
+    fn code_at(&self, row: usize) -> u32 {
+        if self.code_width == 2 {
+            read_u16_le(self.col, self.codes_pos + row * 2) as u32
+        } else {
+            read_u32_le(self.col, self.codes_pos + row * 4)
+        }
+    }
+
+    fn or_posting_into(&self, cid: u32, out: &mut RowBitset) {
+        if self.has_bitmap_index {
+            let s = read_u32_le(self.col, self.posting_offsets_pos + (cid as usize) * 4) as usize;
+            let e =
+                read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
+            or_encoded_posting(&self.col[self.postings_base + s..self.postings_base + e], out);
+        } else {
+            let p_len = bit_bytes(self.num_docs);
+            let present = &self.col[..p_len];
+            for i in 0..self.num_docs {
+                if get_bit(present, i) && self.code_at(i) == cid {
+                    out.set(i);
+                }
+            }
+        }
+    }
+}
+
+struct StringListColView<'a> {
+    col: &'a [u8],
+    num_docs: usize,
+    dict_count: usize,
+    dict_offsets_pos: usize,
+    dict_bytes_pos: usize,
+    row_offsets_pos: usize,
+    tag_codes_pos: usize,
+    has_bitmap_index: bool,
+    posting_offsets_pos: usize,
+    postings_base: usize,
+}
+
+impl<'a> StringListColView<'a> {
+    fn parse(col: &'a [u8], num_docs: usize, has_bitmap_index: bool) -> Result<Self> {
+        let p_len = bit_bytes(num_docs);
+        if col.len() < p_len + 8 {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated StringList column header".into(),
+            ));
+        }
+        let dict_count = read_u32_le(col, p_len) as usize;
+        let dict_offsets_pos = p_len + 4;
+        let dict_bytes_pos = dict_offsets_pos + (dict_count + 1) * 4;
+        if dict_bytes_pos > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated StringList dictionary offsets".into(),
+            ));
+        }
+        let dict_total_bytes = read_u32_le(col, dict_offsets_pos + dict_count * 4) as usize;
+        let row_offsets_pos = dict_bytes_pos + dict_total_bytes;
+        let tag_codes_pos = row_offsets_pos + (num_docs + 1) * 4;
+        if tag_codes_pos > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated StringList row offsets".into(),
+            ));
+        }
+        let total_tags = read_u32_le(col, row_offsets_pos + num_docs * 4) as usize;
+        let posting_offsets_pos = tag_codes_pos + total_tags * 4;
+        let postings_base = if has_bitmap_index {
+            posting_offsets_pos + (dict_count + 1) * 4
+        } else {
+            posting_offsets_pos
+        };
+        if postings_base > col.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated StringList payload".into(),
+            ));
+        }
+        Ok(Self {
+            col,
+            num_docs,
+            dict_count,
+            dict_offsets_pos,
+            dict_bytes_pos,
+            row_offsets_pos,
+            tag_codes_pos,
+            has_bitmap_index,
+            posting_offsets_pos,
+            postings_base,
+        })
+    }
+
+    #[inline]
+    fn dict_str(&self, cid: u32) -> &'a str {
+        let i = cid as usize;
+        let s = read_u32_le(self.col, self.dict_offsets_pos + i * 4) as usize;
+        let e = read_u32_le(self.col, self.dict_offsets_pos + (i + 1) * 4) as usize;
+        std::str::from_utf8(&self.col[self.dict_bytes_pos + s..self.dict_bytes_pos + e])
+            .unwrap_or("")
+    }
+
+    fn find_dict_id(&self, target: &str) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.dict_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.dict_str(mid as u32).cmp(target) {
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn row_codes(&self, row: usize) -> Vec<u32> {
+        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
+        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        let mut out = Vec::with_capacity(e.saturating_sub(s));
+        for k in s..e {
+            out.push(read_u32_le(self.col, self.tag_codes_pos + k * 4));
+        }
+        out
+    }
+
+    fn row_equals_codes(&self, row: usize, target: &[u32]) -> bool {
+        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
+        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        if e.saturating_sub(s) != target.len() {
+            return false;
+        }
+        for (offset, &want) in target.iter().enumerate() {
+            if read_u32_le(self.col, self.tag_codes_pos + (s + offset) * 4) != want {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn or_posting_into(&self, cid: u32, out: &mut RowBitset) {
+        if self.has_bitmap_index {
+            let s = read_u32_le(self.col, self.posting_offsets_pos + (cid as usize) * 4) as usize;
+            let e =
+                read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
+            or_encoded_posting(&self.col[self.postings_base + s..self.postings_base + e], out);
+        } else {
+            let p_len = bit_bytes(self.num_docs);
+            let present = &self.col[..p_len];
+            for i in 0..self.num_docs {
+                if get_bit(present, i) {
+                    let s = read_u32_le(self.col, self.row_offsets_pos + i * 4) as usize;
+                    let e = read_u32_le(self.col, self.row_offsets_pos + (i + 1) * 4) as usize;
+                    for k in s..e {
+                        if read_u32_le(self.col, self.tag_codes_pos + k * 4) == cid {
+                            out.set(i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn or_encoded_posting(entry: &[u8], out: &mut RowBitset) {
+    if entry.is_empty() {
+        return;
+    }
+    match entry[0] {
+        0 => {
+            if entry.len() < 5 {
+                return;
+            }
+            let count = read_u32_le(entry, 1) as usize;
+            for k in 0..count {
+                let off = 5 + k * 4;
+                if off + 4 <= entry.len() {
+                    out.set(read_u32_le(entry, off) as usize);
+                }
+            }
+        }
+        1 => {
+            let bs = RowBitset::from_raw_bytes(&entry[1..], out.len());
+            out.or_with(&bs);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_docs(n: usize) -> Vec<Document> {
+        let cats = ["alpha", "beta", "gamma", "delta", "omega"];
+        let tags = ["rust", "s3", "oss", "memory", "vip", "agent"];
+        let mut docs = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut attrs = BTreeMap::new();
+            if i % 7 != 0 {
+                attrs.insert(
+                    "category".into(),
+                    AttrValue::String(cats[i % cats.len()].into()),
+                );
+            }
+            if i % 5 != 0 {
+                attrs.insert("priority".into(), AttrValue::I64((i % 100) as i64 - 20));
+            }
+            if i % 6 != 0 {
+                attrs.insert("score".into(), AttrValue::F64((i % 50) as f64 * 0.25));
+            }
+            if i % 4 != 0 {
+                attrs.insert("verified".into(), AttrValue::Bool(i % 2 == 0));
+            }
+            if i % 3 != 0 {
+                let t = vec![
+                    tags[i % tags.len()].to_string(),
+                    tags[(i * 7 + 1) % tags.len()].to_string(),
+                ];
+                attrs.insert("tags".into(), AttrValue::StringList(t));
+            }
+            // Mixed heterogeneous column to verify schemaless fallback parity!
+            if i % 11 == 0 {
+                attrs.insert("mixed".into(), AttrValue::I64(i as i64));
+            } else if i % 11 == 1 {
+                attrs.insert("mixed".into(), AttrValue::String(format!("m_{i}")));
+            }
+
+            docs.push(Document {
+                id: format!("doc_{i:04}"),
+                text: if i % 9 == 0 {
+                    None
+                } else {
+                    Some(format!("Agent memory #{i} 中英双语列式存储验证 payload"))
+                },
+                vector: None,
+                attributes: attrs,
+                created_at_ms: 1_700_000_000_000 + (i as i64) * 100,
+                updated_at_ms: 1_700_000_000_500 + (i as i64) * 100,
+                expires_at_ms: if i % 10 == 0 {
+                    Some(1_700_000_050_000)
+                } else if i % 10 == 1 {
+                    Some(1_700_000_200_000)
+                } else {
+                    None
+                },
+            });
+        }
+        docs
+    }
+
+    #[test]
+    fn test_kcol_roundtrip_projection_aggregate_and_full_filter_parity() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("docs.kcol");
+        let docs = sample_docs(700);
+        write_kcol(&docs, &path).unwrap();
+
+        let reader = KcolReader::open(&path).unwrap();
+        assert_eq!(reader.len(), docs.len());
+
+        // 1. Exact lossless round-trip of all documents
+        let restored = reader.read_all_docs().unwrap();
+        assert_eq!(restored, docs);
+
+        // 2. Column-pruned projection check
+        let proj: HashSet<&str> = ["category", "priority"].into_iter().collect();
+        let p_doc = reader
+            .load_doc_projected(15, false, true, Some(&proj))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_doc.id, docs[15].id);
+        assert!(p_doc.text.is_none());
+        assert_eq!(p_doc.attributes.get("category"), docs[15].attributes.get("category"));
+        assert_eq!(p_doc.attributes.get("priority"), docs[15].attributes.get("priority"));
+        assert!(!p_doc.attributes.contains_key("verified"));
+        assert!(!p_doc.attributes.contains_key("tags"));
+
+        // 3. Exhaustive differential parity across every Filter operator + TTL + Missing fields + Mixed col
+        let now_ms = 1_700_000_100_000;
+        let filters = vec![
+            Filter::Eq { field: "category".into(), value: AttrValue::String("beta".into()) },
+            Filter::Ne { field: "category".into(), value: AttrValue::String("beta".into()) },
+            Filter::Gt { field: "category".into(), value: AttrValue::String("beta".into()) },
+            Filter::Lte { field: "category".into(), value: AttrValue::String("gamma".into()) },
+            Filter::In {
+                field: "category".into(),
+                values: vec![AttrValue::String("alpha".into()), AttrValue::String("omega".into())],
+            },
+            Filter::Eq { field: "priority".into(), value: AttrValue::I64(10) },
+            Filter::Eq { field: "priority".into(), value: AttrValue::F64(10.0) },
+            Filter::Ne { field: "priority".into(), value: AttrValue::I64(10) },
+            Filter::Gt { field: "priority".into(), value: AttrValue::I64(50) },
+            Filter::Gte { field: "priority".into(), value: AttrValue::F64(50.5) },
+            Filter::Lt { field: "priority".into(), value: AttrValue::I64(0) },
+            Filter::Lte { field: "priority".into(), value: AttrValue::I64(-15) },
+            Filter::Gt { field: "score".into(), value: AttrValue::F64(7.5) },
+            Filter::Lte { field: "score".into(), value: AttrValue::I64(2) },
+            Filter::Eq { field: "verified".into(), value: AttrValue::Bool(true) },
+            Filter::Ne { field: "verified".into(), value: AttrValue::Bool(true) },
+            Filter::Contains { field: "tags".into(), value: "vip".into() },
+            Filter::ContainsAny { field: "tags".into(), values: vec!["oss".into(), "rust".into()] },
+            Filter::ContainsAll { field: "tags".into(), values: vec!["rust".into(), "s3".into()] },
+            Filter::Eq { field: "missing_col".into(), value: AttrValue::I64(1) },
+            Filter::Ne { field: "missing_col".into(), value: AttrValue::I64(1) },
+            Filter::Not(Box::new(Filter::Eq { field: "missing_col".into(), value: AttrValue::I64(1) })),
+            Filter::Eq { field: "mixed".into(), value: AttrValue::I64(22) },
+            Filter::Gt { field: "mixed".into(), value: AttrValue::I64(100) },
+            Filter::And(vec![
+                Filter::Contains { field: "tags".into(), value: "memory".into() },
+                Filter::Gte { field: "priority".into(), value: AttrValue::I64(10) },
+                Filter::Not(Box::new(Filter::Eq {
+                    field: "verified".into(),
+                    value: AttrValue::Bool(false),
+                })),
+            ]),
+            Filter::Or(vec![
+                Filter::Eq { field: "category".into(), value: AttrValue::String("alpha".into()) },
+                Filter::Lt { field: "score".into(), value: AttrValue::F64(1.0) },
+            ]),
+        ];
+
+        for f in &filters {
+            let bs = reader.evaluate_filter_bitset(Some(f), now_ms).unwrap();
+            let got: Vec<u32> = bs.iter_ones().collect();
+            let expected: Vec<u32> = docs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| f.matches_doc(d, now_ms))
+                .map(|(i, _)| i as u32)
+                .collect();
+            assert_eq!(got, expected, "Filter parity mismatch for {f:?}");
+        }
+
+        // 4. Dictionary-accelerated single-column aggregate parity (String + StringList unwind)
+        let alive = reader.alive_bitset(now_ms);
+        let cat_agg = reader
+            .aggregate_single_column("category", &alive, false)
+            .unwrap();
+        let mut expected_cat: HashMap<Option<String>, usize> = HashMap::new();
+        for d in docs.iter().filter(|d| d.is_alive(now_ms)) {
+            let k = match d.attributes.get("category") {
+                Some(AttrValue::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            *expected_cat.entry(k).or_insert(0) += 1;
+        }
+        let got_cat: HashMap<Option<String>, usize> = cat_agg
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.and_then(|av| match av {
+                        AttrValue::String(s) => Some(s),
+                        _ => None,
+                    }),
+                    v,
+                )
+            })
+            .collect();
+        assert_eq!(got_cat, expected_cat);
+
+        let tag_agg = reader
+            .aggregate_single_column("tags", &alive, true)
+            .unwrap();
+        let mut expected_tags: HashMap<Option<String>, usize> = HashMap::new();
+        for d in docs.iter().filter(|d| d.is_alive(now_ms)) {
+            match d.attributes.get("tags") {
+                Some(AttrValue::StringList(items)) if !items.is_empty() => {
+                    for it in items {
+                        *expected_tags.entry(Some(it.clone())).or_insert(0) += 1;
+                    }
+                }
+                _ => *expected_tags.entry(None).or_insert(0) += 1,
+            }
+        }
+        let got_tags: HashMap<Option<String>, usize> = tag_agg
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.and_then(|av| match av {
+                        AttrValue::String(s) => Some(s),
+                        _ => None,
+                    }),
+                    v,
+                )
+            })
+            .collect();
+        assert_eq!(got_tags, expected_tags);
+    }
+}

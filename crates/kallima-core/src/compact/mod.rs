@@ -9,15 +9,13 @@ use tokio::sync::Semaphore;
 use ulid::Ulid;
 
 use crate::cache::doc_store::MmapDocStore;
-use crate::cache::NamespaceCacheManager;
+use crate::cache::{NamespaceCacheManager, SegmentNeeds};
 use crate::clock::{Clock, SystemClock};
 use crate::config::CompactionConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{BuildBudget, EngineRegistry};
 use crate::storage::del_bitmap::DeletionBitmap;
-use crate::storage::kseg::{
-    pack_kseg, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION, SEG_META_FILE,
-};
+use crate::storage::kseg::{pack_kseg, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION};
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, SegmentRef,
     MANIFEST_SCHEMA_VERSION,
@@ -163,22 +161,14 @@ impl Compactor {
             .filter(|&s| s > base_manifest.compacted_wal_seq)
             .collect();
 
-        // 1. Open lightweight MmapDocStore metadata + current DeletionBitmap for each existing segment.
-        //    ZERO full JSON documents or float vectors are deserialized into heap RAM here!
+        // 1. Open lightweight MmapDocStore metadata (`docs.kcol` via partial Range fetch if cold) +
+        //    current DeletionBitmap for each existing segment. Untouched base tiers never download `docs_vec.bin`!
         let mut working_segs = Vec::with_capacity(segments_before);
         for seg_ref in &base_manifest.segments {
+            self.cache
+                .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                .await?;
             let seg_dir = self.cache.seg_cache_dir(ns, &seg_ref.seg_id);
-            if !seg_dir.join(SEG_META_FILE).exists() {
-                let key = self.storage.segment_key(ns, &seg_ref.seg_id);
-                let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
-                    KallimaError::CorruptArtifact(format!(
-                        "missing segment {} during compaction of namespace '{ns}'",
-                        seg_ref.seg_id
-                    ))
-                })?;
-                unpack_kseg_atomic(&bytes, &seg_dir)?;
-                self.cache.record_disk_usage(ns);
-            }
             let docs = MmapDocStore::open(&seg_dir)?;
             let (orig_del, _) = self
                 .cache
@@ -241,11 +231,23 @@ impl Compactor {
                             }
                         } else {
                             // Lookup newest unmasked version in existing segments using `orig_del`
-                            // and load ONLY that single document + vector on demand!
-                            for wseg in working_segs.iter().rev() {
+                            // and lazily materialize `docs_vec.bin` if needed so patched docs preserve vectors!
+                            for wseg in working_segs.iter_mut().rev() {
                                 if let Some(meta) = wseg.docs.get_meta(&patch.id) {
                                     if wseg.orig_del.contains(meta.doc_idx) {
                                         continue;
+                                    }
+                                    if !wseg.docs.has_lossless_vectors() {
+                                        self.cache
+                                            .materialize_segment_components(
+                                                ns,
+                                                &wseg.seg_ref,
+                                                SegmentNeeds::DOCS_AND_LOSSLESS_VEC,
+                                            )
+                                            .await?;
+                                        let seg_dir =
+                                            self.cache.seg_cache_dir(ns, &wseg.seg_ref.seg_id);
+                                        wseg.docs = MmapDocStore::open(&seg_dir)?;
                                     }
                                     if let Some(mut doc) =
                                         wseg.docs.load_doc_with_vector(&patch.id, true)?
@@ -499,6 +501,19 @@ impl Compactor {
             let mut seen_suffix_ids: HashSet<String> =
                 HashSet::with_capacity(merged_est_cap.saturating_sub(wal_upserts.len()));
             for m in (split_idx..k).rev() {
+                if !working_segs[m].docs.has_lossless_vectors() {
+                    self.cache
+                        .materialize_segment_components(
+                            ns,
+                            &working_segs[m].seg_ref,
+                            SegmentNeeds::DOCS_AND_LOSSLESS_VEC,
+                        )
+                        .await?;
+                    let seg_dir = self
+                        .cache
+                        .seg_cache_dir(ns, &working_segs[m].seg_ref.seg_id);
+                    working_segs[m].docs = MmapDocStore::open(&seg_dir)?;
+                }
                 let wseg = &working_segs[m];
                 for (id, meta) in wseg.docs.iter_meta() {
                     if wseg.working_del.contains(meta.doc_idx) {

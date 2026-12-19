@@ -8,7 +8,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
-    ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
+    ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager, SegmentNeeds,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{CompactionReport, Compactor, OrphanSweepReport};
@@ -496,7 +496,7 @@ impl KallimaEngine {
         let (handle, _) = self
             .inner
             .cache
-            .get_or_hydrate(ns, true)
+            .get_or_hydrate_with(ns, true, SegmentNeeds::DOCS_ONLY)
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
@@ -522,7 +522,12 @@ impl KallimaEngine {
             }
         }
 
-        let Some((handle, _)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let Some((handle, _)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+            .await?
+        else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
@@ -539,7 +544,12 @@ impl KallimaEngine {
             ));
         }
 
-        let Some((handle, _)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let Some((handle, _)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+            .await?
+        else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
@@ -644,7 +654,18 @@ impl KallimaEngine {
             });
         }
 
-        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let needs = SegmentNeeds {
+            fulltext: req.text.is_some(),
+            vector: req.vector.is_some(),
+            lossless_vec: req.include_vectors || (req.vector.is_some() && req.rerank_exact),
+        };
+
+        let Some((handle, cache_status)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, needs)
+            .await?
+        else {
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
                 took_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -657,7 +678,7 @@ impl KallimaEngine {
         if cache_status == CacheStatus::Hot {
             self.inner
                 .cache
-                .refresh_if_needed(&handle, req.consistency == ConsistencyLevel::Strong)
+                .refresh_if_needed_with(&handle, req.consistency == ConsistencyLevel::Strong, needs)
                 .await?;
         }
 
@@ -762,10 +783,7 @@ impl KallimaEngine {
             for (idx, seg) in segments.iter().enumerate().rev() {
                 if let Some(ref vr) = seg.reader.vec_reader {
                     let newer_segs = &segments[idx + 1..];
-                    let base_allow = match seg.reader.ft_reader.as_ref() {
-                        Some(ft) => ft.evaluate_filter(req.filter.as_ref(), now_ms)?,
-                        None => evaluate_filter_fallback(seg, req.filter.as_ref(), now_ms)?,
-                    };
+                    let base_allow = evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
                     let pred =
                         SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
                     let should_rerank = req.rerank_exact
@@ -901,13 +919,23 @@ impl KallimaEngine {
             return Ok(Vec::new());
         }
 
-        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let needs = if include_vectors {
+            SegmentNeeds::DOCS_AND_LOSSLESS_VEC
+        } else {
+            SegmentNeeds::DOCS_ONLY
+        };
+        let Some((handle, cache_status)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, needs)
+            .await?
+        else {
             return Ok(Vec::new());
         };
         if cache_status == CacheStatus::Hot {
             self.inner
                 .cache
-                .refresh_if_needed(&handle, consistency == ConsistencyLevel::Strong)
+                .refresh_if_needed_with(&handle, consistency == ConsistencyLevel::Strong, needs)
                 .await?;
         }
 
@@ -928,7 +956,8 @@ impl KallimaEngine {
         Ok(out)
     }
 
-    /// Counts alive documents in `ns` matching optional `filter` (zero JSON parsing when `filter` is `None`).
+    /// Counts alive documents in `ns` matching optional `filter` using `docs.kcol` Bitmap/ZoneMap indexes
+    /// (zero JSON parsing, zero `ft.idx`/`vec.idx`/`docs_vec.bin` download on cold `.kseg v2`!).
     pub async fn count(
         &self,
         ns: &str,
@@ -936,13 +965,22 @@ impl KallimaEngine {
         consistency: ConsistencyLevel,
     ) -> Result<usize> {
         validate_namespace_id(ns)?;
-        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let Some((handle, cache_status)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+            .await?
+        else {
             return Ok(0);
         };
         if cache_status == CacheStatus::Hot {
             self.inner
                 .cache
-                .refresh_if_needed(&handle, consistency == ConsistencyLevel::Strong)
+                .refresh_if_needed_with(
+                    &handle,
+                    consistency == ConsistencyLevel::Strong,
+                    SegmentNeeds::DOCS_ONLY,
+                )
                 .await?;
         }
 
@@ -956,10 +994,17 @@ impl KallimaEngine {
     }
 
     /// Turbopuffer-style grouped `Count` aggregation over live filtered documents.
+    /// Uses `docs.kcol` dictionary-accelerated column aggregation (zero JSON parsing, zero `text` read)
+    /// and partial `.kseg v2` HTTP `Range` hydration!
     pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
         validate_namespace_id(ns)?;
         let t0 = Instant::now();
-        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let Some((handle, cache_status)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, SegmentNeeds::DOCS_ONLY)
+            .await?
+        else {
             return Ok(AggregateResponse {
                 namespace: ns.to_string(),
                 total_matched: 0,
@@ -971,7 +1016,11 @@ impl KallimaEngine {
         if cache_status == CacheStatus::Hot {
             self.inner
                 .cache
-                .refresh_if_needed(&handle, req.consistency == ConsistencyLevel::Strong)
+                .refresh_if_needed_with(
+                    &handle,
+                    req.consistency == ConsistencyLevel::Strong,
+                    SegmentNeeds::DOCS_ONLY,
+                )
                 .await?;
         }
 
@@ -993,45 +1042,123 @@ impl KallimaEngine {
             });
         }
 
-        let matched_ids =
-            collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
-        let total_matched = matched_ids.len();
-
-        // Group deterministically using canonical JSON key serialization for map bucketing.
         let mut buckets: HashMap<String, (BTreeMap<String, Option<AttrValue>>, usize)> =
             HashMap::new();
+        let mut total_matched = 0usize;
 
-        for id in &matched_ids {
-            let Some(doc) = load_effective_live_doc(id, &segments, &delta, false, now_ms)? else {
-                continue;
-            };
-
-            if req.unwind_list && req.group_by.len() == 1 {
-                let g_field = &req.group_by[0];
-                if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
-                    if items.is_empty() {
-                        let mut kmap = BTreeMap::new();
-                        kmap.insert(g_field.clone(), None);
-                        let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-                        buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
-                    } else {
-                        for item in items {
-                            let mut kmap = BTreeMap::new();
-                            kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
-                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-                            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
-                        }
+        // Fast columnar path for single-column `group_by` when all segments have `docs.kcol`!
+        let all_kcol = segments.iter().all(|s| s.reader.docs.kcol().is_some());
+        if req.group_by.len() == 1 && all_kcol {
+            let g_field = &req.group_by[0];
+            for (idx, seg) in segments.iter().enumerate().rev() {
+                if let Some(kcol) = seg.reader.docs.kcol() {
+                    let newer_segs = &segments[idx + 1..];
+                    let visible = compute_visible_kcol_bitset(
+                        seg,
+                        kcol,
+                        newer_segs,
+                        &delta,
+                        req.filter.as_ref(),
+                        now_ms,
+                    )?;
+                    total_matched += visible.count_ones();
+                    if visible.is_empty() {
+                        continue;
                     }
-                    continue;
+                    for (val_opt, cnt) in
+                        kcol.aggregate_single_column(g_field, &visible, req.unwind_list)?
+                    {
+                        let mut kmap = BTreeMap::new();
+                        kmap.insert(g_field.clone(), val_opt);
+                        let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                        buckets.entry(kstr).or_insert((kmap, 0)).1 += cnt;
+                    }
                 }
             }
-
-            let mut kmap = BTreeMap::new();
-            for gf in &req.group_by {
-                kmap.insert(gf.clone(), doc.attributes.get(gf).cloned());
+            for doc in delta.upserts.values() {
+                if !doc.is_alive(now_ms)
+                    || !req.filter.as_ref().is_none_or(|f| f.matches_attrs(&doc.attributes))
+                {
+                    continue;
+                }
+                total_matched += 1;
+                if req.unwind_list {
+                    if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
+                        if items.is_empty() {
+                            let mut kmap = BTreeMap::new();
+                            kmap.insert(g_field.clone(), None);
+                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                        } else {
+                            for item in items {
+                                let mut kmap = BTreeMap::new();
+                                kmap.insert(
+                                    g_field.clone(),
+                                    Some(AttrValue::String(item.clone())),
+                                );
+                                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let mut kmap = BTreeMap::new();
+                kmap.insert(g_field.clone(), doc.attributes.get(g_field).cloned());
+                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
             }
-            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+        } else {
+            let matched_ids =
+                collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
+            total_matched = matched_ids.len();
+            let group_cols: HashSet<&str> = req.group_by.iter().map(String::as_str).collect();
+
+            for id in &matched_ids {
+                let Some(doc) = load_effective_live_doc_projected(
+                    id,
+                    &segments,
+                    &delta,
+                    false,
+                    false,
+                    true,
+                    Some(&group_cols),
+                    now_ms,
+                )?
+                else {
+                    continue;
+                };
+
+                if req.unwind_list && req.group_by.len() == 1 {
+                    let g_field = &req.group_by[0];
+                    if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
+                        if items.is_empty() {
+                            let mut kmap = BTreeMap::new();
+                            kmap.insert(g_field.clone(), None);
+                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                        } else {
+                            for item in items {
+                                let mut kmap = BTreeMap::new();
+                                kmap.insert(
+                                    g_field.clone(),
+                                    Some(AttrValue::String(item.clone())),
+                                );
+                                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                let mut kmap = BTreeMap::new();
+                for gf in &req.group_by {
+                    kmap.insert(gf.clone(), doc.attributes.get(gf).cloned());
+                }
+                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+            }
         }
 
         let mut ranked: Vec<(String, AggregateGroup)> = buckets
@@ -1058,7 +1185,8 @@ impl KallimaEngine {
     }
 
     /// Stateless keyset-paginated (`after_id`) & column-projected scan over live matching documents.
-    /// Powers both cursor pagination and zero-copy Arrow / DuckDB / Polars streaming exports!
+    /// Uses `docs.kcol` column pruning (never decompresses `text` or unprojected columns!) and partial
+    /// `.kseg v2` HTTP `Range` hydration!
     pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
         validate_namespace_id(ns)?;
         let t0 = Instant::now();
@@ -1072,7 +1200,17 @@ impl KallimaEngine {
             });
         }
 
-        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+        let needs = if req.include_vectors {
+            SegmentNeeds::DOCS_AND_LOSSLESS_VEC
+        } else {
+            SegmentNeeds::DOCS_ONLY
+        };
+        let Some((handle, cache_status)) = self
+            .inner
+            .cache
+            .get_or_hydrate_with(ns, false, needs)
+            .await?
+        else {
             return Ok(ScanResponse {
                 namespace: ns.to_string(),
                 documents: Vec::new(),
@@ -1084,7 +1222,7 @@ impl KallimaEngine {
         if cache_status == CacheStatus::Hot {
             self.inner
                 .cache
-                .refresh_if_needed(&handle, req.consistency == ConsistencyLevel::Strong)
+                .refresh_if_needed_with(&handle, req.consistency == ConsistencyLevel::Strong, needs)
                 .await?;
         }
 
@@ -1115,21 +1253,16 @@ impl KallimaEngine {
 
         let mut documents = Vec::with_capacity(matched_ids.len());
         for id in matched_ids {
-            if let Some(mut doc) =
-                load_effective_live_doc(&id, &segments, &delta, req.include_vectors, now_ms)?
-            {
-                if !req.include_text {
-                    doc.text = None;
-                }
-                if !req.include_vectors {
-                    doc.vector = None;
-                }
-                if !req.include_attributes {
-                    doc.attributes.clear();
-                } else if let Some(ref allow_cols) = proj_set {
-                    doc.attributes
-                        .retain(|k, _| allow_cols.contains(k.as_str()));
-                }
+            if let Some(doc) = load_effective_live_doc_projected(
+                &id,
+                &segments,
+                &delta,
+                req.include_text,
+                req.include_vectors,
+                req.include_attributes,
+                proj_set.as_ref(),
+                now_ms,
+            )? {
                 documents.push(doc);
             }
         }
@@ -1845,6 +1978,29 @@ fn load_effective_live_doc(
     include_vectors: bool,
     now_ms: i64,
 ) -> Result<Option<Document>> {
+    load_effective_live_doc_projected(
+        doc_id,
+        segments,
+        delta,
+        true,
+        include_vectors,
+        true,
+        None,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_effective_live_doc_projected(
+    doc_id: &str,
+    segments: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    include_text: bool,
+    include_vectors: bool,
+    include_attributes: bool,
+    attr_projection: Option<&HashSet<&str>>,
+    now_ms: i64,
+) -> Result<Option<Document>> {
     if delta.deleted_ids.contains(doc_id) {
         return Ok(None);
     }
@@ -1853,8 +2009,16 @@ fn load_effective_live_doc(
             return Ok(None);
         }
         let mut cloned = d.clone();
+        if !include_text {
+            cloned.text = None;
+        }
         if !include_vectors {
             cloned.vector = None;
+        }
+        if !include_attributes {
+            cloned.attributes.clear();
+        } else if let Some(proj) = attr_projection {
+            cloned.attributes.retain(|k, _| proj.contains(k.as_str()));
         }
         return Ok(Some(cloned));
     }
@@ -1866,7 +2030,13 @@ fn load_effective_live_doc(
             if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
                 return Ok(None);
             }
-            if let Some(doc) = seg.reader.docs.load_doc_with_vector(doc_id, include_vectors)? {
+            if let Some(doc) = seg.reader.docs.load_doc_projected(
+                doc_id,
+                include_text,
+                include_vectors,
+                include_attributes,
+                attr_projection,
+            )? {
                 if doc.is_alive(now_ms) {
                     return Ok(Some(doc));
                 }
@@ -1875,6 +2045,74 @@ fn load_effective_live_doc(
         }
     }
     Ok(None)
+}
+
+/// Evaluates `filter` + TTL gate on a segment, preferring `docs.kcol`'s built-in inverted
+/// Bitmap & ZoneMap scalar indexes (zero Tantivy / `ft.idx` dependency!) and falling back
+/// transparently for legacy `.kseg v1` segments.
+fn evaluate_segment_filter(
+    seg: &ActiveSegment,
+    filter: Option<&Filter>,
+    now_ms: i64,
+) -> Result<DocFilterSet> {
+    if let Some(kcol) = seg.reader.docs.kcol() {
+        let bs = kcol.evaluate_filter_bitset(filter, now_ms)?;
+        if filter.is_none() && bs.count_ones() == kcol.len() {
+            return Ok(DocFilterSet::All);
+        }
+        let mut allow = HashSet::with_capacity(bs.count_ones());
+        for idx in bs.iter_ones() {
+            if !seg.is_idx_deleted(idx) {
+                allow.insert(kcol.doc_id(idx).to_string());
+            }
+        }
+        return Ok(DocFilterSet::Allow(allow));
+    }
+    match seg.reader.ft_reader.as_ref() {
+        Some(ft) => ft.evaluate_filter(filter, now_ms),
+        None => evaluate_filter_fallback(seg, filter, now_ms),
+    }
+}
+
+/// Computes the exact bitset of visible (filter-matching, alive, non-deleted, non-shadowed)
+/// row indices inside a `docs.kcol` segment — zero `HashSet<String>` allocation!
+fn compute_visible_kcol_bitset(
+    seg: &ActiveSegment,
+    kcol: &crate::storage::kcol::KcolReader,
+    newer_segs: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    filter: Option<&Filter>,
+    now_ms: i64,
+) -> Result<crate::storage::kcol::RowBitset> {
+    let mut bs = kcol.evaluate_filter_bitset(filter, now_ms)?;
+    if bs.is_empty() {
+        return Ok(bs);
+    }
+    let has_del = !seg.del_bitmap.is_empty();
+    let has_shadow = !delta.is_empty() || !newer_segs.is_empty();
+    if has_del || has_shadow {
+        let mut to_clear = Vec::new();
+        for idx in bs.iter_ones() {
+            if has_del && seg.is_idx_deleted(idx) {
+                to_clear.push(idx as usize);
+                continue;
+            }
+            if has_shadow {
+                let id = kcol.doc_id(idx);
+                if delta.is_shadowed(id)
+                    || newer_segs
+                        .iter()
+                        .any(|ns| ns.has_live_id_unexpired_unchecked(id))
+                {
+                    to_clear.push(idx as usize);
+                }
+            }
+        }
+        for idx in to_clear {
+            bs.clear(idx);
+        }
+    }
+    Ok(bs)
 }
 
 fn count_matching_live_docs(
@@ -1887,6 +2125,13 @@ fn count_matching_live_docs(
 
     for (idx, seg) in segments.iter().enumerate().rev() {
         let newer_segs = &segments[idx + 1..];
+
+        if let Some(kcol) = seg.reader.docs.kcol() {
+            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            count += bs.count_ones();
+            continue;
+        }
+
         let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
             !delta.is_shadowed(id)
                 && !seg.is_idx_deleted(meta.doc_idx)
@@ -1905,10 +2150,7 @@ fn count_matching_live_docs(
                 }
             }
             Some(_) => {
-                let seg_set = match seg.reader.ft_reader.as_ref() {
-                    Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-                    None => evaluate_filter_fallback(seg, filter, now_ms)?,
-                };
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -1951,6 +2193,18 @@ fn collect_matching_live_ids(
 
     for (idx, seg) in segments.iter().enumerate().rev() {
         let newer_segs = &segments[idx + 1..];
+
+        if let Some(kcol) = seg.reader.docs.kcol() {
+            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            for row_idx in bs.iter_ones() {
+                let id = kcol.doc_id(row_idx);
+                if pass_cursor(id) {
+                    ids_out.push(id.to_string());
+                }
+            }
+            continue;
+        }
+
         let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
             pass_cursor(id)
                 && !delta.is_shadowed(id)
@@ -1970,10 +2224,7 @@ fn collect_matching_live_ids(
                 }
             }
             Some(_) => {
-                let seg_set = match seg.reader.ft_reader.as_ref() {
-                    Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-                    None => evaluate_filter_fallback(seg, filter, now_ms)?,
-                };
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -2046,6 +2297,16 @@ fn collect_pure_filter_candidates(
 
     for (idx, seg) in segments.iter().enumerate().rev() {
         let newer_segs = &segments[idx + 1..];
+
+        if let Some(kcol) = seg.reader.docs.kcol() {
+            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            for row_idx in bs.iter_ones() {
+                let (_, updated_at_ms, _) = kcol.timestamps(row_idx);
+                rows.push((updated_at_ms, kcol.doc_id(row_idx).to_string()));
+            }
+            continue;
+        }
+
         let is_visible = |id: &str, meta: crate::cache::doc_store::DocMetaSlot| -> bool {
             !delta.is_shadowed(id)
                 && !seg.is_idx_deleted(meta.doc_idx)
@@ -2055,10 +2316,7 @@ fn collect_pure_filter_candidates(
                 && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
         };
 
-        let seg_set = match seg.reader.ft_reader.as_ref() {
-            Some(ft) => ft.evaluate_filter(filter, now_ms)?,
-            None => evaluate_filter_fallback(seg, filter, now_ms)?,
-        };
+        let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
         match seg_set {
             DocFilterSet::All => {
                 for (id, meta) in seg.reader.docs.iter_meta() {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -6,7 +6,8 @@ use memmap2::Mmap;
 use serde::Deserialize;
 
 use crate::error::{KallimaError, Result};
-use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
+use crate::storage::kcol::KcolReader;
+use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
 use crate::types::Document;
 
 #[derive(Debug, Clone, Copy)]
@@ -100,8 +101,7 @@ impl MmapVecSidecar {
     }
 }
 
-/// Lightweight header-only deserialization when scanning `docs.jsonl` on segment open,
-/// avoiding allocating `text` or `attributes` on the heap for all N documents.
+/// Lightweight header-only deserialization for legacy `.kseg v1` `docs.jsonl`.
 #[derive(Deserialize)]
 struct DocHeaderOnly {
     id: String,
@@ -110,37 +110,56 @@ struct DocHeaderOnly {
     expires_at_ms: Option<i64>,
 }
 
-/// Zero-copy `mmap`-backed document lookup over `docs.jsonl` + lazy `docs_vec.bin`.
-/// Keeps per-hot-namespace RAM minimal on 2C2G hosts: full documents are only parsed for final Top-K hits.
+enum DocStoreBackend {
+    Empty,
+    Kcol(KcolReader),
+    Jsonl {
+        mmap: Mmap,
+        index: HashMap<String, DocMetaSlot>,
+    },
+}
+
+/// Zero-copy `mmap`-backed document store supporting:
+/// - **`.kseg v2` `docs.kcol`** (preferred): O(1) mmap open, built-in Bitmap/ZoneMap scalar filtering,
+///   dictionary-accelerated aggregations, and column-pruned row hydration;
+/// - **Legacy `.kseg v1` `docs.jsonl`** fallback;
+/// - Plus lazy `docs_vec.bin` (`KDVC`) sidecar for lossless `f32` vectors & Stage-2 SIMD reranking.
 pub struct MmapDocStore {
-    mmap: Option<Mmap>,
+    backend: DocStoreBackend,
     vec_sidecar: Option<MmapVecSidecar>,
-    index: HashMap<String, DocMetaSlot>,
 }
 
 impl MmapDocStore {
     pub fn open(seg_dir: &Path) -> Result<Self> {
+        let vec_sidecar = MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?;
+
+        let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
+        if kcol_path.exists() {
+            let reader = KcolReader::open(&kcol_path)?;
+            return Ok(Self {
+                backend: DocStoreBackend::Kcol(reader),
+                vec_sidecar,
+            });
+        }
+
         let path = seg_dir.join(DOCS_JSONL_FILE);
         if !path.exists() {
             return Ok(Self {
-                mmap: None,
-                vec_sidecar: None,
-                index: HashMap::new(),
+                backend: DocStoreBackend::Empty,
+                vec_sidecar,
             });
         }
         let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
         if file_len == 0 {
             return Ok(Self {
-                mmap: None,
-                vec_sidecar: None,
-                index: HashMap::new(),
+                backend: DocStoreBackend::Empty,
+                vec_sidecar,
             });
         }
 
         // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
-        let vec_sidecar = MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?;
         let mut index = HashMap::new();
         let bytes = &mmap[..];
         let mut start = 0usize;
@@ -173,20 +192,31 @@ impl MmapDocStore {
         }
 
         Ok(Self {
-            mmap: Some(mmap),
+            backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
-            index,
         })
     }
 
     #[inline]
+    pub fn kcol(&self) -> Option<&KcolReader> {
+        match &self.backend {
+            DocStoreBackend::Kcol(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
-        self.index.len()
+        match &self.backend {
+            DocStoreBackend::Empty => 0,
+            DocStoreBackend::Kcol(r) => r.len(),
+            DocStoreBackend::Jsonl { index, .. } => index.len(),
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 
     #[inline]
@@ -196,11 +226,45 @@ impl MmapDocStore {
 
     #[inline]
     pub fn get_meta(&self, doc_id: &str) -> Option<DocMetaSlot> {
-        self.index.get(doc_id).copied()
+        match &self.backend {
+            DocStoreBackend::Empty => None,
+            DocStoreBackend::Kcol(r) => {
+                let doc_idx = r.get_idx(doc_id)?;
+                let (created_at_ms, updated_at_ms, expires_at_ms) = r.timestamps(doc_idx);
+                Some(DocMetaSlot {
+                    doc_idx,
+                    offset: 0,
+                    len: 0,
+                    created_at_ms,
+                    updated_at_ms,
+                    expires_at_ms,
+                })
+            }
+            DocStoreBackend::Jsonl { index, .. } => index.get(doc_id).copied(),
+        }
     }
 
-    pub fn iter_meta(&self) -> impl Iterator<Item = (&str, DocMetaSlot)> {
-        self.index.iter().map(|(k, &v)| (k.as_str(), v))
+    pub fn iter_meta(&self) -> Box<dyn Iterator<Item = (&str, DocMetaSlot)> + '_> {
+        match &self.backend {
+            DocStoreBackend::Empty => Box::new(std::iter::empty()),
+            DocStoreBackend::Kcol(r) => Box::new(r.iter_ids().map(|(id, doc_idx)| {
+                let (created_at_ms, updated_at_ms, expires_at_ms) = r.timestamps(doc_idx);
+                (
+                    id,
+                    DocMetaSlot {
+                        doc_idx,
+                        offset: 0,
+                        len: 0,
+                        created_at_ms,
+                        updated_at_ms,
+                        expires_at_ms,
+                    },
+                )
+            })),
+            DocStoreBackend::Jsonl { index, .. } => {
+                Box::new(index.iter().map(|(k, &v)| (k.as_str(), v)))
+            }
+        }
     }
 
     /// Zero-allocation exact lossless `f32` similarity scoring directly over `docs_vec.bin` mmap bytes.
@@ -216,7 +280,7 @@ impl MmapDocStore {
         if vc.dim != q_prepared.len() {
             return None;
         }
-        let slot = self.index.get(doc_id)?;
+        let slot = self.get_meta(doc_id)?;
         let raw_bytes = vc.raw_vector_bytes(slot.doc_idx as usize)?;
         Some(match metric {
             crate::types::DistanceMetric::Cosine => {
@@ -238,21 +302,69 @@ impl MmapDocStore {
         doc_id: &str,
         include_vector: bool,
     ) -> Result<Option<Document>> {
-        let Some(slot) = self.index.get(doc_id) else {
-            return Ok(None);
-        };
-        let Some(ref mmap) = self.mmap else {
-            return Ok(None);
-        };
-        let s = slot.offset as usize;
-        let e = s + (slot.len as usize);
-        let mut doc: Document = serde_json::from_slice(&mmap[s..e])
-            .map_err(|err| KallimaError::CorruptArtifact(format!("corrupt doc {doc_id}: {err}")))?;
-        if include_vector && doc.vector.is_none() {
-            if let Some(ref vc) = self.vec_sidecar {
-                doc.vector = vc.read_vector(slot.doc_idx as usize);
+        self.load_doc_projected(doc_id, true, include_vector, true, None)
+    }
+
+    /// Column-pruned document hydration: on `docs.kcol` segments, skips decompressing `text` chunks
+    /// when `include_text == false` and skips unprojected attribute columns completely!
+    pub fn load_doc_projected(
+        &self,
+        doc_id: &str,
+        include_text: bool,
+        include_vector: bool,
+        include_attributes: bool,
+        attr_projection: Option<&HashSet<&str>>,
+    ) -> Result<Option<Document>> {
+        match &self.backend {
+            DocStoreBackend::Empty => Ok(None),
+            DocStoreBackend::Kcol(r) => {
+                let Some(doc_idx) = r.get_idx(doc_id) else {
+                    return Ok(None);
+                };
+                let Some(mut doc) = r.load_doc_projected(
+                    doc_idx,
+                    include_text,
+                    include_attributes,
+                    attr_projection,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if include_vector {
+                    if let Some(ref vc) = self.vec_sidecar {
+                        doc.vector = vc.read_vector(doc_idx as usize);
+                    }
+                }
+                Ok(Some(doc))
+            }
+            DocStoreBackend::Jsonl { mmap, index } => {
+                let Some(slot) = index.get(doc_id) else {
+                    return Ok(None);
+                };
+                let s = slot.offset as usize;
+                let e = s + (slot.len as usize);
+                let mut doc: Document = serde_json::from_slice(&mmap[s..e]).map_err(|err| {
+                    KallimaError::CorruptArtifact(format!("corrupt doc {doc_id}: {err}"))
+                })?;
+                if !include_text {
+                    doc.text = None;
+                }
+                if include_vector {
+                    if doc.vector.is_none() {
+                        if let Some(ref vc) = self.vec_sidecar {
+                            doc.vector = vc.read_vector(slot.doc_idx as usize);
+                        }
+                    }
+                } else {
+                    doc.vector = None;
+                }
+                if !include_attributes {
+                    doc.attributes.clear();
+                } else if let Some(proj) = attr_projection {
+                    doc.attributes.retain(|k, _| proj.contains(k.as_str()));
+                }
+                Ok(Some(doc))
             }
         }
-        Ok(Some(doc))
     }
 }
