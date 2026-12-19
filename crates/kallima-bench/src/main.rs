@@ -129,6 +129,7 @@ struct VectorBenchRow {
 #[derive(Debug, Serialize)]
 struct BenchReport {
     profile: String,
+    active_simd_isa: String,
     peak_rss_hwm_mib: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fulltext: Vec<FullTextBenchRow>,
@@ -188,6 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref path) = args.json_out {
         let report = BenchReport {
             profile: format!("{:?}", args.profile),
+            active_simd_isa: kallima_core::simd::active_simd_isa().to_string(),
             peak_rss_hwm_mib: read_hwm_mib(),
             fulltext: ft_rows,
             vector: vec_rows,
@@ -208,6 +210,7 @@ fn run_component_suite(
 
     println!("=== Kallima Suite 1 Component Micro-Benchmark ===");
     println!("Profile: {:?}", profile);
+    println!("Active SIMD ISA:              {}", kallima_core::simd::active_simd_isa());
     println!("Registered FullText backends: {:?}", registry.fulltext_ids());
     println!("Registered Vector backends:   {:?}", registry.vector_ids());
     println!("Initial RSS: {:.1} MiB\n", read_rss_mib());

@@ -498,106 +498,32 @@ pub(crate) fn quantize_sq8(src: &[f32], codes: &mut [u8]) -> (f32, f32) {
 
 #[inline]
 pub(crate) fn dot_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let chunks = q.len() / 4;
-    for i in 0..chunks {
-        let idx = i * 4;
-        let b = idx * 4;
-        let v0 = le_f32(bytes, b);
-        let v1 = le_f32(bytes, b + 4);
-        let v2 = le_f32(bytes, b + 8);
-        let v3 = le_f32(bytes, b + 12);
-        s0 += q[idx] * v0;
-        s1 += q[idx + 1] * v1;
-        s2 += q[idx + 2] * v2;
-        s3 += q[idx + 3] * v3;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for idx in (chunks * 4)..q.len() {
-        let b = idx * 4;
-        sum += q[idx] * le_f32(bytes, b);
-    }
-    sum
+    crate::simd::dot_f32_bytes(q, bytes)
 }
 
 #[inline]
-fn l2_sq_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
-    let mut sum = 0.0f32;
-    for (idx, &qv) in q.iter().enumerate() {
-        let b = idx * 4;
-        let d = qv - le_f32(bytes, b);
-        sum += d * d;
-    }
-    sum
+pub(crate) fn l2_sq_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
+    crate::simd::l2_sq_f32_bytes(q, bytes)
 }
 
 #[inline]
 fn dot_f16_bytes(q: &[f32], bytes: &[u8]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let chunks = q.len() / 4;
-    for i in 0..chunks {
-        let idx = i * 4;
-        let b = idx * 2;
-        s0 += q[idx] * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
-        s1 += q[idx + 1] * f16::from_le_bytes([bytes[b + 2], bytes[b + 3]]).to_f32();
-        s2 += q[idx + 2] * f16::from_le_bytes([bytes[b + 4], bytes[b + 5]]).to_f32();
-        s3 += q[idx + 3] * f16::from_le_bytes([bytes[b + 6], bytes[b + 7]]).to_f32();
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for idx in (chunks * 4)..q.len() {
-        let b = idx * 2;
-        sum += q[idx] * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
-    }
-    sum
+    crate::simd::dot_f16_bytes(q, bytes)
 }
 
 #[inline]
 fn l2_sq_f16_bytes(q: &[f32], bytes: &[u8]) -> f32 {
-    let mut sum = 0.0f32;
-    for (idx, &qv) in q.iter().enumerate() {
-        let b = idx * 2;
-        let d = qv - f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
-        sum += d * d;
-    }
-    sum
+    crate::simd::l2_sq_f16_bytes(q, bytes)
 }
 
 #[inline]
 pub(crate) fn dot_sq8(q: &[f32], q_sum: f32, min_v: f32, scale: f32, codes: &[u8]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let chunks = q.len() / 4;
-    for i in 0..chunks {
-        let idx = i * 4;
-        s0 += q[idx] * (codes[idx] as f32);
-        s1 += q[idx + 1] * (codes[idx + 1] as f32);
-        s2 += q[idx + 2] * (codes[idx + 2] as f32);
-        s3 += q[idx + 3] * (codes[idx + 3] as f32);
-    }
-    let mut dot_qc = (s0 + s1) + (s2 + s3);
-    for idx in (chunks * 4)..q.len() {
-        dot_qc += q[idx] * (codes[idx] as f32);
-    }
-    min_v * q_sum + scale * dot_qc
+    crate::simd::dot_sq8(q, q_sum, min_v, scale, codes)
 }
 
 #[inline]
 pub(crate) fn l2_sq_sq8(q: &[f32], min_v: f32, scale: f32, codes: &[u8]) -> f32 {
-    let mut sum = 0.0f32;
-    for (idx, &qv) in q.iter().enumerate() {
-        let v = min_v + scale * (codes[idx] as f32);
-        let d = qv - v;
-        sum += d * d;
-    }
-    sum
+    crate::simd::l2_sq_sq8(q, min_v, scale, codes)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -350,27 +350,32 @@ pub struct Document {
 }
 ```
 
-### 7.2 混合检索执行流水线
+### 7.2 混合检索执行流水线（含两阶段 `docs_vec.bin` 无损 `f32` 重排）
 
 ```mermaid
 flowchart LR
-    Req["Query Request (text, vector, filter, top_k, time_decay)"] --> PreFilter["1. TTL Gate (expires_at > now) + Scalar Filter"]
+    Req["Query Request (text, vector, filter, top_k, rerank_exact)"] --> PreFilter["1. TTL Gate (expires_at > now) + Scalar Filter"]
     PreFilter --> BM25["2a. Bilingual Bigram/Word BM25 (Top N)"]
-    PreFilter --> Vec["2b. VectorReader Pre-Filtered Search (Top N)"]
+    PreFilter --> Vec["2b. SIMD Quantized Vector Search (Stage-1 Oversample)"]
+    Vec --> Rerank["2c. Zero-Alloc Lossless f32 Rerank (docs_vec.bin mmap + AVX2/NEON)"]
     BM25 --> RRF["3. Score-Calibrated RRF Fusion"]
-    Vec --> RRF
+    Rerank --> RRF
     RRF --> Decay["4. Time-Decay Rescoring (Optional Half-Life)"]
     Decay --> TopK["5. Final Sort, MmapDocStore Hydrate & Return Top-K"]
 ```
+
+- **两阶段无损 `f32` 重排（`rerank_exact = true`，默认开启）**：
+  - 对量化向量索引（`flat-sq8-v1`、`flat-f16-v1`、`ivf-sq8-v1`），Stage-1 放大召回 `max(candidate_k * 2, 128)` 条候选，Stage-2 直接通过 `MmapDocStore::score_doc_exact` 在已 `mmap` 的二进制无损 `docs_vec.bin`（`KDVC`）字节切片上以硬件 SIMD 单遍计算精确 IEEE-754 `f32` 相似度（零堆分配、零 JSON 解析）；
+  - 既保留 SQ8/IVF 1/4 内存体积与亚毫秒级粗排速度，又消除跨段与 `DeltaOverlay` 的量化分差，将真实百炼 `text-embedding-v4` (`1024d`) 召回从 `0.962` 拉升至 **`1.0000`**（`max_f32_err = 1.79e-7`）。
 
 ### 7.3 标量过滤与 TTL 一致性
 
 - **TTL 硬过滤**：无论是否已执行 Compaction，查询阶段**必定**强制过滤 `expires_at_ms.is_none() || expires_at_ms > now_ms`，保证“逻辑上立即遗忘，物理上由 Compaction 异步回收”。
 - **支持的过滤算子**：
-  - 比较：`Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`
+  - 比较：`Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`, `Contains`, `ContainsAny`, `ContainsAll`
   - 逻辑组合：`And`, `Or`, `Not`
 - **增量 `DeltaOverlay` 融合**：
-  - 未被 Compaction 的增量 WAL 在本地内存中以轻量 `DeltaOverlay` 叠加在只读基础 Segment 之上；查询阶段自动跳过已被增量覆盖或删除的旧段文档 ID，并与增量层的实时双语 BM25 / 精确向量分数统一融合，保证写入、更新、删除毫秒级立即可见。
+  - 未被 Compaction 的增量 WAL 在本地内存中以轻量 `DeltaOverlay` 叠加在只读基础 Segment 之上；查询阶段自动跳过已被增量覆盖或删除的旧段文档 ID，并与增量层的实时双语 BM25 / SIMD 精确向量分数统一融合，保证写入、更新、删除毫秒级立即可见。
 
 ### 7.4 分数校准 RRF 融合排序（Score-Calibrated RRF）
 
@@ -411,9 +416,9 @@ Layer 3: 生命周期与分层缓存层 (cache: Single-Flight / Hot LRU / Disk L
    │  将 Segment 视为不透明产物，通过 EngineRegistry 工厂按 engine_id 打开
 Layer 2: 可插拔索引 SPI 层 (index::spi)
    │  ├── FullTextBackend + FullTextReader  (Tantivy Split / SQLite FTS5 / 自研 BM25)
-   │  └── VectorBackend   + VectorReader    (FlatSimd / IVF-SQ8 / USearch / 自研 ANN)
-Layer 1: 对象存储与持久化层 (storage: object_store / Numbered Manifest CAS / WAL / .kseg)
-Layer 0: 领域模型与基础契约层 (types / error / clock / config)
+   │  └── VectorBackend   + VectorReader    (SIMD Flat / K-Means++ IVF-SQ8 / USearch / 自研 ANN)
+Layer 1: 对象存储与持久化层 (storage: object_store / Numbered Manifest CAS / WAL / .kseg / KDEL)
+Layer 0: 领域模型与基础契约层 (types / error / clock / config / simd: AVX2+FMA+F16C & NEON)
 ```
 
 核心 SPI 契约分为**构建工厂（Backend）**与**只读查询句柄（Reader）**分离，强制将“建索引重内存路径”与“只读热服务轻内存路径”彻底隔离：
@@ -477,11 +482,13 @@ pub trait VectorReader: Send + Sync {
 ```
 
 - **零停机平滑切换机制（`EngineRegistry` + 自描述段元数据）**：
-  - 每个 `.kseg` 内的 `seg_meta.json` 明确记录 `fulltext_engine` 与 `vector_engine` ID，并保留原始规范文档 `docs.jsonl`。
+  - 每个 `.kseg` 内的 `seg_meta.json` 明确记录 `fulltext_engine` 与 `vector_engine` ID，并保留原始规范文档 `docs.jsonl` 与无损二进制向量边车 `docs_vec.bin`。
   - 更换或自研新引擎后，只需在 `EngineRegistry` 注册新 Backend 并将其设为默认写入引擎；历史旧段仍由旧 `engine_id` 只读打开，下一次 Compaction 时自动无损重建为新引擎格式。
-- **Suite 1 实测拍板的 v0.1 默认内核**：
+- **Layer 0 零依赖硬件 SIMD 内核（`simd.rs`）与实测拍板的默认引擎**：
+  - **运行时 CPU 指令集分发**：x86_64 自动检测 `AVX2 + FMA + F16C`（4 路展开 32 维/迭代 + 硬件 `_mm256_cvtph_ps` + `SQ8` 8-byte 严格加载 `_mm_loadl_epi64`），aarch64 自动启用 `NEON`，其他平台无缝退化至 4 路展开标量内核，无需特定 `-C target-cpu` 即可交付跨机可移植二进制/Wheel。
   - **全文默认：`tantivy-split-v1`**（单文件零解包 `mmap` Split，仅在 `compaction.concurrency = 1` 的 `build` 阶段瞬时使用 15 MiB `IndexWriter`，热服务仅持只读 `FullTextReader`）。
-  - **向量默认：`flat-sq8-v1`**（纯 Rust 单文件 `mmap` 8-bit 标量量化，体积为 `f32` 的 1/4，建索引速度比 HNSW 快 200×+，1% 前置过滤延迟 `< 1 ms` 且零召回塌陷）。
+  - **向量默认：`flat-sq8-v1`**（1/4 体积，AVX2 下 `10k×768d` 全量 P99 仅 **`1.35 ms`**、`50k×768d` **`9.23 ms`**，配合默认两阶段 `docs_vec.bin` 无损重排实现 `0.99–1.00` Recall@10）。
+  - **大租户 ANN：`ivf-sq8-v1`**（确定性 SIMD K-Means++ 质心初始化 + 空簇分裂 + 过滤态自适应扩展探测：`10k×768d` 构建 **`377 ms`**、无过滤 P99 **`0.41 ms`** / Recall `0.992`；`50k×768d` 构建 **`1.26 s`**、无过滤 P99 **`3.01 ms`** / Recall `0.972`，配合 `rerank_exact=true` 达 `0.99–1.00`）。
 
 ---
 
@@ -577,6 +584,7 @@ Kallima/
     │   │   ├── clock.rs        # Clock trait (SystemClock / ManualClock)
     │   │   ├── config.rs       # EngineConfig / StorageConfig / CacheConfig / CompactionConfig
     │   │   ├── error.rs        # 统一 KallimaError
+    │   │   ├── simd.rs         # Layer 0 运行时硬件 SIMD 内核 (AVX2+FMA+F16C / NEON / 标量回退)
     │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
     │   │   ├── storage/        # object_store + OpenDAL OSS/COS + Manifest CAS + WAL + .kseg (含 docs_vec.bin)
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry

@@ -142,6 +142,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 consistency: ConsistencyLevel::Strong,
                 include_attributes: true,
                 include_vectors: false,
+                rerank_exact: true,
             },
         )
         .await

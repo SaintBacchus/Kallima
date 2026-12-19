@@ -725,6 +725,7 @@ class KallimaClient:
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
+        rerank_exact: bool = True,
     ) -> QueryResponse:
         """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
 
@@ -732,6 +733,8 @@ class KallimaClient:
           automatically embeds `text` and runs full BM25 + Vector RRF hybrid search!
         - `mode="bm25"`: lexical BM25 + scalar filter only (skips embedder call, 0 tokens).
         - `mode="vector"`: vector search + scalar pre-filter only (embeds `text` if `vector` is None).
+        - `rerank_exact=True` (default): rescores quantized Stage-1 vector hits losslessly against
+          `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
         q_text = text
         q_vec = list(vector) if vector is not None else None
@@ -764,6 +767,7 @@ class KallimaClient:
             consistency=consistency,
             include_attributes=include_attributes,
             include_vectors=include_vectors,
+            rerank_exact=rerank_exact,
         )
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:

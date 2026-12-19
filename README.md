@@ -13,7 +13,8 @@
 - **Object Storage as Primary Storage**: Zero-dependency Local FS or In-Memory mode for dev/tests; one-config switch to AWS S3 / Cloudflare R2 / MinIO / Aliyun OSS / Tencent COS. Local disk is purely an ephemeral LRU cache.
 - **Lock-Free Optimistic Concurrency, Group Commit & Tiered LSM**: No Raft, no Etcd, no coordinator. Universal `PutMode::Create` (`If-None-Match: *` / `x-oss-forbid-overwrite`) WAL + optional heterogeneous **Group Commit (`group_commit_ms`)** + per-namespace/global **`DeltaOverlay` memory backpressure** + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`) + **Multi-Segment Tiered LSM with Roaring-style `KDEL` Deletion Bitmaps** (50×–750× lower write amplification) + Chroma `wal3`-style `Setsum` verification & crash-orphan GC sweeper.
 - **Agent-Memory-First Primitives**: Native bilingual BM25 + Vector Search + Scalar & Multi-Tag (`StringList`) Filter + Score-Calibrated RRF Fusion + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch` + Zero-Rebuild `branch_namespace`.
-- **Strict 5-Layer Pluggable SPI**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines are isolated behind clean traits and `EngineRegistry` (defaulting to empirically selected `tantivy-split-v1` + `flat-sq8-v1`) so backends can be swapped or hand-rolled with zero downtime.
+- **Hardware SIMD + Two-Stage Lossless Reranking**: Zero-dependency Layer 0 `AVX2+FMA+F16C` (x86_64) & `NEON` (ARM64) kernels accelerate `flat-sq8-v1` (`10k×768d` P99 `1.35 ms`, `50k×768d` `9.23 ms`) and K-Means++ `ivf-sq8-v1` (`50k×768d` build `1.26 s`, P99 `3.01 ms`). Default Stage-2 lossless `f32` reranking (`rerank_exact=True`) directly over `mmap`-ed `docs_vec.bin` pushes real Bailian 1024d SQ8 & IVF `Recall@10` from `0.962` to **`1.0000`**.
+- **Strict 5-Layer Pluggable SPI**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines are isolated behind clean traits and `EngineRegistry` (defaulting to empirically selected `tantivy-split-v1` + `flat-sq8-v1`, with `ivf-sq8-v1` for 50k+ namespaces) so backends can be swapped or hand-rolled with zero downtime.
 - **2C2G-Friendly by Design**: Builds, tests, and benchmarks comfortably on a 2 vCPU / 2 GiB RAM machine.
 
 ---
@@ -166,7 +167,7 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
-# 1. Run all 27 Rust unit, SPI parity, Tiered LSM, Group Commit/backpressure, stateful Oracle, OSS emulator & chaos tests
+# 1. Run all 31 Rust unit, SIMD differential, K-Means++ IVF, two-stage rerank, Tiered LSM, Group Commit, Oracle & chaos tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
 # 2. Build & test the in-process Python SDK (including zero-copy NumPy / PyArrow / Polars / DuckDB SQL)

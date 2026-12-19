@@ -1350,6 +1350,7 @@ impl NativeEngine {
         consistency = "strong",
         include_attributes = true,
         include_vectors = false,
+        rerank_exact = true,
     ))]
     fn query(
         &self,
@@ -1367,6 +1368,7 @@ impl NativeEngine {
         consistency: &str,
         include_attributes: bool,
         include_vectors: bool,
+        rerank_exact: bool,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
@@ -1390,6 +1392,7 @@ impl NativeEngine {
             consistency: consistency_level,
             include_attributes,
             include_vectors,
+            rerank_exact,
         };
 
         let ns = namespace.to_string();
@@ -1499,6 +1502,7 @@ impl NativeEngine {
         storage.set_item("deletes", m.storage.deletes)?;
         storage.set_item("conditional_conflicts", m.storage.conditional_conflicts)?;
 
+        root.set_item("simd_isa", kallima_core::simd::active_simd_isa())?;
         root.set_item("cache", cache)?;
         root.set_item("storage", storage)?;
         root.set_item("compactions_completed", m.compactions_completed)?;

@@ -15,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod index;
 pub mod query;
+pub mod simd;
 pub mod storage;
 pub mod types;
 

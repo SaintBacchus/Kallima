@@ -333,30 +333,16 @@ impl DeltaOverlay {
 fn score_exact(q: &[f32], v: &[f32], metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => {
-            let mut dot = 0.0f32;
-            let mut v_norm_sq = 0.0f32;
-            for (&qi, &vi) in q.iter().zip(v.iter()) {
-                dot += qi * vi;
-                v_norm_sq += vi * vi;
-            }
+            let dot = crate::simd::dot_f32(q, v);
+            let v_norm_sq = crate::simd::norm_sq_f32(v);
             if v_norm_sq > 0.0 {
                 dot / v_norm_sq.sqrt()
             } else {
                 0.0
             }
         }
-        DistanceMetric::Dot => q.iter().zip(v.iter()).map(|(a, b)| a * b).sum(),
-        DistanceMetric::L2 => {
-            let sq: f32 = q
-                .iter()
-                .zip(v.iter())
-                .map(|(a, b)| {
-                    let d = a - b;
-                    d * d
-                })
-                .sum();
-            -sq
-        }
+        DistanceMetric::Dot => crate::simd::dot_f32(q, v),
+        DistanceMetric::L2 => -crate::simd::l2_sq_f32(q, v),
     }
 }
 

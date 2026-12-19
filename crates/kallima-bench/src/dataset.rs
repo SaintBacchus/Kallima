@@ -147,12 +147,18 @@ pub fn generate_clustered_vectors(
         centers.push(c);
     }
 
+    // Scale per-dimension Gaussian jitter by 1/sqrt(dim) so noise L2 norm is ~0.65 (independent of
+    // dimensionality), yielding realistic semantic intra-cluster cosine ~0.70-0.85 across 256d..1536d.
+    let inv_sqrt_dim = 1.0f32 / (dim.max(1) as f32).sqrt();
+    let doc_sigma = 0.65 * inv_sqrt_dim;
+    let query_sigma = 0.75 * inv_sqrt_dim;
+
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
         let center = &centers[rng.gen_range(num_centers)];
         let mut vec = vec![0.0f32; dim];
         for d in 0..dim {
-            vec[d] = center[d] + 0.25 * rng.next_normal();
+            vec[d] = center[d] + doc_sigma * rng.next_normal();
         }
         normalize(&mut vec);
         records.push(VectorRecord {
@@ -167,7 +173,7 @@ pub fn generate_clustered_vectors(
         let center = &centers[rng.gen_range(num_centers)];
         let mut q = vec![0.0f32; dim];
         for d in 0..dim {
-            q[d] = center[d] + 0.30 * rng.next_normal();
+            q[d] = center[d] + query_sigma * rng.next_normal();
         }
         normalize(&mut q);
         queries.push(q);

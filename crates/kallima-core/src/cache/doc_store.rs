@@ -62,7 +62,7 @@ impl MmapVecSidecar {
         }))
     }
 
-    fn read_vector(&self, doc_idx: usize) -> Option<Vec<f32>> {
+    fn raw_vector_bytes(&self, doc_idx: usize) -> Option<&[u8]> {
         if doc_idx >= self.num_docs {
             return None;
         }
@@ -77,14 +77,23 @@ impl MmapVecSidecar {
             return None;
         }
         let base = self.slots_end + (slot as usize) * self.dim * 4;
+        let end = base + self.dim * 4;
+        if end > self.mmap.len() {
+            return None;
+        }
+        Some(&self.mmap[base..end])
+    }
+
+    fn read_vector(&self, doc_idx: usize) -> Option<Vec<f32>> {
+        let bytes = self.raw_vector_bytes(doc_idx)?;
         let mut out = Vec::with_capacity(self.dim);
         for d in 0..self.dim {
-            let fo = base + d * 4;
+            let fo = d * 4;
             out.push(f32::from_le_bytes([
-                self.mmap[fo],
-                self.mmap[fo + 1],
-                self.mmap[fo + 2],
-                self.mmap[fo + 3],
+                bytes[fo],
+                bytes[fo + 1],
+                bytes[fo + 2],
+                bytes[fo + 3],
             ]));
         }
         Some(out)
@@ -181,12 +190,43 @@ impl MmapDocStore {
     }
 
     #[inline]
+    pub fn has_lossless_vectors(&self) -> bool {
+        self.vec_sidecar.is_some()
+    }
+
+    #[inline]
     pub fn get_meta(&self, doc_id: &str) -> Option<DocMetaSlot> {
         self.index.get(doc_id).copied()
     }
 
     pub fn iter_meta(&self) -> impl Iterator<Item = (&str, DocMetaSlot)> {
         self.index.iter().map(|(k, &v)| (k.as_str(), v))
+    }
+
+    /// Zero-allocation exact lossless `f32` similarity scoring directly over `docs_vec.bin` mmap bytes.
+    /// For `Cosine`, `q_prepared` must already be L2-normalized (`||q_prepared||_2 == 1`).
+    #[inline]
+    pub fn score_doc_exact(
+        &self,
+        doc_id: &str,
+        q_prepared: &[f32],
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        let vc = self.vec_sidecar.as_ref()?;
+        if vc.dim != q_prepared.len() {
+            return None;
+        }
+        let slot = self.index.get(doc_id)?;
+        let raw_bytes = vc.raw_vector_bytes(slot.doc_idx as usize)?;
+        Some(match metric {
+            crate::types::DistanceMetric::Cosine => {
+                crate::simd::cosine_unit_q_f32_bytes(q_prepared, raw_bytes)
+            }
+            crate::types::DistanceMetric::Dot => crate::simd::dot_f32_bytes(q_prepared, raw_bytes),
+            crate::types::DistanceMetric::L2 => {
+                -crate::simd::l2_sq_f32_bytes(q_prepared, raw_bytes)
+            }
+        })
     }
 
     pub fn load_doc(&self, doc_id: &str) -> Result<Option<Document>> {

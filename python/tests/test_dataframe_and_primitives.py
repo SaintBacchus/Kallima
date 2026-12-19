@@ -379,3 +379,68 @@ def test_group_commit_coalescing_and_delta_backpressure_python_sdk(tmp_path):
     assert mb["backpressure_stalls"] >= 3
     assert mb["compactions_completed"] >= 3
     assert db_bp.count("py_bp") == 48
+
+
+def test_simd_ivf_and_lossless_rerank_python_sdk(tmp_path):
+    import math
+    import random
+
+    rng = random.Random(20260404)
+    dim = 128
+
+    def _norm(v):
+        n = math.sqrt(sum(x * x for x in v))
+        return [x / n for x in v] if n > 0 else v
+
+    centers = [_norm([rng.gauss(0, 1) for _ in range(dim)]) for _ in range(8)]
+    sigma = 0.65 / math.sqrt(dim)
+
+    docs = []
+    vec_map = {}
+    for i in range(300):
+        c = centers[i % len(centers)]
+        v = _norm([c[d] + sigma * rng.gauss(0, 1) for d in range(dim)])
+        doc_id = f"vec_{i:04d}"
+        vec_map[doc_id] = v
+        docs.append(
+            {
+                "id": doc_id,
+                "text": f"clustered semantic document {i}",
+                "vector": v,
+                "attributes": {"bucket": i % 4},
+            }
+        )
+
+    for engine in ("flat-sq8-v1", "ivf-sq8-v1"):
+        db = kallima.open(
+            tmp_path / f"rerank_{engine}",
+            vector_engine=engine,
+            wal_count_threshold=0,
+            gc_grace_period_secs=0,
+        )
+        isa = db.metrics()["simd_isa"]
+        assert isa in ("avx2+fma+f16c", "avx2+fma", "neon", "scalar")
+
+        db.upsert("ns_vec", docs)
+        db.compact("ns_vec")
+
+        q = _norm([centers[0][d] + (0.75 / math.sqrt(dim)) * rng.gauss(0, 1) for d in range(dim)])
+        resp_exact = db.query("ns_vec", vector=q, top_k=10, rerank_exact=True)
+        resp_raw = db.query("ns_vec", vector=q, top_k=10, rerank_exact=False)
+        assert len(resp_exact.results) == 10
+        assert len(resp_raw.results) == 10
+
+        # Exact lossless f32 cosine scores must match within 1e-4
+        for hit in resp_exact.results:
+            exact_cos = sum(a * b for a, b in zip(q, vec_map[hit.id]))
+            assert abs(hit.vector_score - exact_cos) < 1e-4
+
+        # Ground truth top-10 recall must be >= 0.9 with lossless rerank
+        oracle = sorted(
+            ((doc_id, sum(a * b for a, b in zip(q, v))) for doc_id, v in vec_map.items()),
+            key=lambda kv: (-kv[1], kv[0]),
+        )[:10]
+        oracle_ids = {doc_id for doc_id, _ in oracle}
+        got_ids = {h.id for h in resp_exact.results}
+        assert len(oracle_ids & got_ids) >= 9
+

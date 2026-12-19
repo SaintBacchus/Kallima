@@ -71,16 +71,17 @@ impl VectorBackend for IvfSq8VectorBackend {
             }
         }
 
-        let k = if n < 64 {
+        let k = if n < 256 {
             1
         } else {
-            ((n as f64).sqrt().round() as usize).clamp(16, 128)
+            ((n as f64).sqrt().round() as usize).clamp(8, 128)
         };
 
-        // 1. Train centroids on a deterministic subsample (<= 8192 points for fast 2C2G build).
-        let mut centroids = train_kmeans(records, dim, metric, k, 8192, 6);
+        // 1. Train centroids with SIMD-accelerated deterministic K-Means++ (40 samples/cluster, 10 Lloyd iters).
+        let max_samples = (k * 40).clamp(1024, 4096).min(n.max(1));
+        let mut centroids = train_kmeans_pp(records, dim, metric, k, max_samples, 10);
 
-        // 2. Assign every record to nearest centroid.
+        // 2. Assign every record to nearest centroid using SIMD distance kernels.
         let mut lists: Vec<Vec<usize>> = vec![Vec::new(); k];
         let mut scratch = vec![0.0f32; dim];
         for (slot, rec) in records.iter().enumerate() {
@@ -93,7 +94,7 @@ impl VectorBackend for IvfSq8VectorBackend {
         if metric == DistanceMetric::Cosine {
             for c in 0..k {
                 let slice = &mut centroids[c * dim..(c + 1) * dim];
-                let norm: f32 = slice.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let norm: f32 = crate::simd::norm_sq_f32(slice).sqrt();
                 if norm > 0.0 {
                     for x in slice.iter_mut() {
                         *x /= norm;
@@ -379,7 +380,7 @@ impl VectorReader for IvfSq8VectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>> {
-        use crate::index::vector::flat::{le_f32, le_u32, le_u64};
+        use crate::index::vector::flat::{le_u32, le_u64};
 
         if query.len() != self.dim {
             return Err(KallimaError::DimensionMismatch {
@@ -418,29 +419,32 @@ impl VectorReader for IvfSq8VectorReader {
             }
         }
 
-        // Rank centroids and probe top `nprobe`.
+        // Rank centroids via SIMD kernels and probe top `nprobe` (expanding adaptively if filtered).
         let mut c_scores: Vec<(usize, f32)> = Vec::with_capacity(self.k);
         for c in 0..self.k {
             let base = self.centroids_offset + c * self.dim * 4;
             let bytes = &self.mmap[base..base + self.dim * 4];
             let s = match self.metric {
                 DistanceMetric::Cosine | DistanceMetric::Dot => {
-                    crate::index::vector::flat::dot_f32_bytes(q, bytes)
+                    crate::simd::dot_f32_bytes(q, bytes)
                 }
-                DistanceMetric::L2 => {
-                    let mut sum = 0.0f32;
-                    for (i, &qv) in q.iter().enumerate() {
-                        let d = qv - le_f32(bytes, i * 4);
-                        sum += d * d;
-                    }
-                    -sum
-                }
+                DistanceMetric::L2 => -crate::simd::l2_sq_f32_bytes(q, bytes),
             };
             c_scores.push((c, s));
         }
         c_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        for &(c, _) in c_scores.iter().take(self.nprobe) {
+        let min_filtered_hits = if filter.is_some() {
+            (top_k.saturating_mul(8)).max(64)
+        } else {
+            0
+        };
+        let mut allowed_evaluated = 0usize;
+
+        for (probe_idx, &(c, _)) in c_scores.iter().enumerate() {
+            if probe_idx >= self.nprobe && allowed_evaluated >= min_filtered_hits {
+                break;
+            }
             let o0 = self.cluster_offsets_pos + c * 8;
             let start = le_u64(&self.mmap, o0) as usize;
             let end = le_u64(&self.mmap, o0 + 8) as usize;
@@ -452,6 +456,7 @@ impl VectorReader for IvfSq8VectorReader {
                         continue;
                     }
                 }
+                allowed_evaluated += 1;
                 let (_, score) = self.score_posting_entry(pidx, q, q_sum);
                 push_top_k(&mut heap, top_k, score, slot);
             }
@@ -488,7 +493,39 @@ fn metric_from_tag(tag: u8) -> Result<DistanceMetric> {
     }
 }
 
-fn train_kmeans(
+struct DetRng(u64);
+
+impl DetRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+#[inline]
+fn distance_for_seeding(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => (1.0 - crate::simd::dot_f32(a, b)).max(0.0),
+        DistanceMetric::Dot | DistanceMetric::L2 => crate::simd::l2_sq_f32(a, b).max(0.0),
+    }
+}
+
+/// Deterministic SIMD-accelerated K-Means++ (`D^2` weighted seeding) + Lloyd refinement
+/// with empty-cluster splitting so every Voronoi cell remains populated and well-separated.
+fn train_kmeans_pp(
     records: &[VectorRecord],
     dim: usize,
     metric: DistanceMetric,
@@ -500,6 +537,8 @@ fn train_kmeans(
     if n == 0 {
         return vec![0.0; k * dim];
     }
+
+    // Deterministic stratified subsample across the full corpus.
     let step = (n / max_samples.max(1)).max(1);
     let sample_indices: Vec<usize> = (0..n).step_by(step).take(max_samples).collect();
     let m = sample_indices.len();
@@ -512,32 +551,87 @@ fn train_kmeans(
         samples[si * dim..(si + 1) * dim].copy_from_slice(v);
     }
 
-    // Deterministic strided initial centroids.
     let mut centroids = vec![0.0f32; k * dim];
-    for c in 0..k {
-        let si = (c * m) / k;
-        centroids[c * dim..(c + 1) * dim].copy_from_slice(&samples[si * dim..(si + 1) * dim]);
-    }
-
     if k == 1 {
+        let inv = 1.0 / (m as f32);
+        for si in 0..m {
+            let v = &samples[si * dim..(si + 1) * dim];
+            for d in 0..dim {
+                centroids[d] += v[d] * inv;
+            }
+        }
+        if metric == DistanceMetric::Cosine {
+            let norm = crate::simd::norm_sq_f32(&centroids).sqrt();
+            if norm > 0.0 {
+                for x in &mut centroids {
+                    *x /= norm;
+                }
+            }
+        }
         return centroids;
     }
 
+    // 1. K-Means++ D^2-weighted seeding (deterministic seed derived from n & dim).
+    let mut rng = DetRng::new(0x4B41_4C4C_494D_4100 ^ (n as u64) ^ ((dim as u64) << 16));
+    let first = (rng.next_u64() as usize) % m;
+    centroids[0..dim].copy_from_slice(&samples[first * dim..(first + 1) * dim]);
+
+    let mut min_dist_sq = vec![f32::INFINITY; m];
+    for c in 1..k {
+        let prev_cent = &centroids[(c - 1) * dim..c * dim];
+        let mut total_weight = 0.0f64;
+        for si in 0..m {
+            let v = &samples[si * dim..(si + 1) * dim];
+            let d = distance_for_seeding(v, prev_cent, metric);
+            if d < min_dist_sq[si] {
+                min_dist_sq[si] = d;
+            }
+            total_weight += min_dist_sq[si] as f64;
+        }
+
+        let chosen = if total_weight > 1e-12 {
+            let target = rng.next_f64() * total_weight;
+            let mut acc = 0.0f64;
+            let mut pick = m - 1;
+            for (si, &w) in min_dist_sq.iter().enumerate() {
+                acc += w as f64;
+                if acc >= target {
+                    pick = si;
+                    break;
+                }
+            }
+            pick
+        } else {
+            (c * m) / k
+        };
+        centroids[c * dim..(c + 1) * dim]
+            .copy_from_slice(&samples[chosen * dim..(chosen + 1) * dim]);
+    }
+
+    // 2. Fast SIMD Lloyd iterations with empty-cluster splitting + early convergence exit.
     let mut sums = vec![0.0f32; k * dim];
     let mut counts = vec![0usize; k];
+    let mut assignments = vec![usize::MAX; m];
 
     for _ in 0..iters {
         sums.fill(0.0);
         counts.fill(0);
+        let mut changed = 0usize;
+
         for si in 0..m {
             let v = &samples[si * dim..(si + 1) * dim];
             let best = nearest_centroid(v, &centroids, dim, metric);
+            if assignments[si] != best {
+                assignments[si] = best;
+                changed += 1;
+            }
             counts[best] += 1;
             let dst = &mut sums[best * dim..(best + 1) * dim];
             for d in 0..dim {
                 dst[d] += v[d];
             }
         }
+
         for c in 0..k {
             if counts[c] > 0 {
                 let inv = 1.0 / (counts[c] as f32);
@@ -547,14 +641,45 @@ fn train_kmeans(
                     dst[d] = src[d] * inv;
                 }
                 if metric == DistanceMetric::Cosine {
-                    let norm = dst.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    let norm = crate::simd::norm_sq_f32(dst).sqrt();
                     if norm > 0.0 {
                         for x in dst.iter_mut() {
                             *x /= norm;
                         }
                     }
                 }
+            } else {
+                // Split the largest populated cluster with a slight deterministic perturbation.
+                if let Some((largest_c, &largest_cnt)) =
+                    counts.iter().enumerate().max_by_key(|(_, &cnt)| cnt)
+                {
+                    if largest_cnt >= 2 {
+                        // Pick the sample farthest from `largest_c` inside that cluster.
+                        let lcent = centroids[largest_c * dim..(largest_c + 1) * dim].to_vec();
+                        let mut farthest_si = None;
+                        let mut farthest_d = -1.0f32;
+                        for (si, &a) in assignments.iter().enumerate() {
+                            if a == largest_c {
+                                let v = &samples[si * dim..(si + 1) * dim];
+                                let d = distance_for_seeding(v, &lcent, metric);
+                                if d > farthest_d {
+                                    farthest_d = d;
+                                    farthest_si = Some(si);
+                                }
+                            }
+                        }
+                        if let Some(si) = farthest_si {
+                            centroids[c * dim..(c + 1) * dim]
+                                .copy_from_slice(&samples[si * dim..(si + 1) * dim]);
+                        }
+                    }
+                }
             }
+        }
+
+        // Stop early once < 0.5% of sample points move clusters.
+        if changed * 200 <= m {
+            break;
         }
     }
 
@@ -569,21 +694,8 @@ fn nearest_centroid(v: &[f32], centroids: &[f32], dim: usize, metric: DistanceMe
     for c in 0..k {
         let cent = &centroids[c * dim..(c + 1) * dim];
         let score = match metric {
-            DistanceMetric::Cosine | DistanceMetric::Dot => {
-                let mut s = 0.0f32;
-                for i in 0..dim {
-                    s += v[i] * cent[i];
-                }
-                s
-            }
-            DistanceMetric::L2 => {
-                let mut s = 0.0f32;
-                for i in 0..dim {
-                    let d = v[i] - cent[i];
-                    s += d * d;
-                }
-                -s
-            }
+            DistanceMetric::Cosine | DistanceMetric::Dot => crate::simd::dot_f32(v, cent),
+            DistanceMetric::L2 => -crate::simd::l2_sq_f32(v, cent),
         };
         if score > best_score {
             best_score = score;
