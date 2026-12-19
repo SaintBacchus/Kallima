@@ -620,19 +620,37 @@ impl Compactor {
 
                 ft_backend.build_with_tokenizer(&suffix_live_docs, &ft_out, &budget, &tok_id)?;
 
-                let vec_records: Vec<VectorRecord> = suffix_live_docs
+                let vector_count = suffix_live_docs
                     .iter()
-                    .filter_map(|d| {
-                        d.vector.as_ref().map(|v| VectorRecord {
-                            doc_id: d.id.clone(),
-                            vector: v.clone(),
-                        })
-                    })
-                    .collect();
+                    .filter(|d| d.vector.is_some())
+                    .count();
 
-                let vec_path_opt = if !vec_records.is_empty() {
-                    let dim = inferred_dim.unwrap_or_else(|| vec_records[0].vector.len());
-                    vec_backend.build(&vec_records, dim, metric, &vec_out, &budget)?;
+                let vec_path_opt = if vector_count > 0 {
+                    let dim = inferred_dim.unwrap_or_else(|| {
+                        suffix_live_docs
+                            .iter()
+                            .find_map(|d| d.vector.as_ref().map(Vec::len))
+                            .unwrap_or(0)
+                    });
+                    let stream_factory =
+                        || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
+                            Ok(Box::new(suffix_live_docs.iter().filter_map(|d| {
+                                d.vector.as_ref().map(|v| {
+                                    Ok(VectorRecord {
+                                        doc_id: d.id.clone(),
+                                        vector: v.clone(),
+                                    })
+                                })
+                            })))
+                        };
+                    vec_backend.build_streaming(
+                        vector_count,
+                        dim,
+                        metric,
+                        &vec_out,
+                        &budget,
+                        &stream_factory,
+                    )?;
                     Some(vec_out.as_path())
                 } else {
                     None
@@ -645,7 +663,7 @@ impl Compactor {
                     vector_engine: vec_id,
                     tokenizer_id: tok_id,
                     doc_count: suffix_live_docs.len(),
-                    vector_count: vec_records.len(),
+                    vector_count,
                     vector_dim: inferred_dim,
                     distance_metric: metric,
                     wal_seq: target_wal_seq,

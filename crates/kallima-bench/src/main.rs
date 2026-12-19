@@ -24,6 +24,9 @@ pub(crate) enum Profile {
     Lite,
     /// Larger workstation / CI profile
     Full,
+    /// Single-namespace large 100k x 768d vector profile (streaming IVF-RaBitQ / IVF-SQ8)
+    #[value(name = "large-100k")]
+    Large100k,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -218,6 +221,7 @@ fn run_component_suite(
     let ft_scales: &[usize] = match profile {
         Profile::Lite => &[1_000, 10_000, 50_000],
         Profile::Full => &[1_000, 10_000, 50_000, 100_000],
+        Profile::Large100k => &[],
     };
 
     let vec_scales: &[(usize, usize)] = match profile {
@@ -229,6 +233,7 @@ fn run_component_suite(
             (100_000, 768),
             (10_000, 1536),
         ],
+        Profile::Large100k => &[(100_000, 768)],
     };
 
     let mut ft_rows = Vec::new();
@@ -259,6 +264,11 @@ fn run_component_suite(
         let gt_sel1 = exact_ground_truth(&records, &queries, Some(&sel1), 10);
 
         for engine_id in registry.vector_ids() {
+            if matches!(profile, Profile::Large100k)
+                && matches!(engine_id, "flat-f32-v1" | "flat-f16-v1")
+            {
+                continue;
+            }
             let backend = registry.get_vector(engine_id)?;
             let row = bench_vector(
                 backend.as_ref(),
@@ -278,8 +288,10 @@ fn run_component_suite(
         drop(queries);
     }
 
-    print_fulltext_table(&ft_rows);
-    println!();
+    if !ft_rows.is_empty() {
+        print_fulltext_table(&ft_rows);
+        println!();
+    }
     print_vector_table(&vec_rows);
 
     let peak_hwm = read_hwm_mib();
@@ -558,17 +570,17 @@ fn print_fulltext_table(rows: &[FullTextBenchRow]) {
 fn print_vector_table(rows: &[VectorBenchRow]) {
     println!("### Suite 1B: Vector Backends (Cosine, Top-10)");
     println!(
-        "| {:<14} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
+        "| {:<18} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
         "Engine", "Scale", "Build ms", "Size MiB", "Open ms", "All P99", "Rec@10", "10% P99/R", "1% P99/R", "RSS MiB"
     );
     println!(
-        "|{:-<16}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",
+        "|{:-<20}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",
         "", "", "", "", "", "", "", "", "", ""
     );
     for r in rows {
         let scale = format!("{}x{}", r.docs, r.dim);
         println!(
-            "| {:<14} | {:>10} | {:>8.1} | {:>8.2} | {:>8.2} | {:>7.2}ms | {:>8.3} | {:>5.2}/{:.2} | {:>5.2}/{:.2} | {:>8.1} |",
+            "| {:<18} | {:>10} | {:>8.1} | {:>8.2} | {:>8.2} | {:>7.2}ms | {:>8.3} | {:>5.2}/{:.2} | {:>5.2}/{:.2} | {:>8.1} |",
             r.engine_id,
             scale,
             r.build_ms,

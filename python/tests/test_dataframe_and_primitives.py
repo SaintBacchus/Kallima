@@ -864,3 +864,65 @@ def test_slice9_time_travel_restore_occ_and_schema_python_sdk(tmp_path):
         assert db.unpin_snapshot("tt", "v1") is True
         db.compact("tt")
         assert db.verify_namespace("tt")["healthy"] is True
+
+
+def test_slice10_ivf_rabitq_and_partition_range_python_sdk(tmp_path):
+    """End-to-end Slice 10 Python SDK test: ivf-rabitq-v1 + partition-level Range cold search."""
+    import numpy as np
+
+    rng = np.random.default_rng(20261010)
+    n_docs = 600
+    dim = 512
+    centers = rng.normal(size=(12, dim)).astype(np.float32)
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    vecs = np.zeros((n_docs, dim), dtype=np.float32)
+    for i in range(n_docs):
+        v = centers[i % 12] + (0.65 / np.sqrt(dim)) * rng.normal(size=dim).astype(np.float32)
+        v /= np.linalg.norm(v)
+        vecs[i] = v
+
+    store = tmp_path / "store"
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_w"),
+        vector_engine="ivf-rabitq-v1",
+        gc_grace_period_secs=0,
+    ) as db_w:
+        db_w.upsert(
+            "rabitq_py",
+            [
+                {
+                    "id": f"d_{i:04d}",
+                    "text": f"rabitq python doc {i}",
+                    "vector": vecs[i].tolist(),
+                    "attributes": {"cluster": i % 12},
+                }
+                for i in range(n_docs)
+            ],
+        )
+        rep = db_w.compact("rabitq_py", force_full=True)
+        seg_size = rep.segment_size_bytes
+        assert seg_size > 1_000_000
+
+    q = vecs[17].copy()
+    exact_scores = vecs @ q
+    top_exact = np.argsort(-exact_scores)[:10]
+    gt_ids = {f"d_{int(idx):04d}" for idx in top_exact}
+
+    # Fresh cold client: partition-level Range + random-row docs_vec.bin rerank
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_cold"),
+        vector_engine="ivf-rabitq-v1",
+        gc_grace_period_secs=0,
+    ) as db_c:
+        res = db_c.query("rabitq_py", vector=q.tolist(), top_k=10, rerank_exact=True)
+        assert len(res) == 10
+        assert res[0].id == "d_0017"
+        assert abs(res[0].vector_score - 1.0) < 1e-5
+        hit_ids = {h.id for h in res}
+        assert len(hit_ids & gt_ids) >= 9
+        dl = db_c.metrics()["storage"]["bytes_downloaded"]
+        assert dl < seg_size * 0.45, f"expected cold Range savings, got {dl} / {seg_size}"
+        assert db_c.verify_namespace("rabitq_py")["healthy"] is True
+

@@ -1756,6 +1756,7 @@ impl KallimaEngine {
             fulltext: req.text.is_some(),
             vector: req.vector.is_some(),
             lossless_vec: req.include_vectors || (req.vector.is_some() && req.rerank_exact),
+            lazy_vec_ok: req.vector.is_some() && !req.include_vectors,
         };
 
         if let Some(ref as_of) = req.as_of {
@@ -1773,15 +1774,18 @@ impl KallimaEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
-            let results = self.execute_query_on_view(
-                snap_handle.manifest.vector_dim,
-                snap_handle.manifest.distance_metric,
-                snap_handle.manifest.schema.as_ref(),
-                &segments,
-                &empty_delta,
-                &req,
-                eval_now_ms,
-            )?;
+            let results = self
+                .execute_query_on_view(
+                    ns,
+                    snap_handle.manifest.vector_dim,
+                    snap_handle.manifest.distance_metric,
+                    snap_handle.manifest.schema.as_ref(),
+                    &segments,
+                    &empty_delta,
+                    &req,
+                    eval_now_ms,
+                )
+                .await?;
             self.inner.usage.record_read(
                 ns,
                 results.len() as u64,
@@ -1825,15 +1829,18 @@ impl KallimaEngine {
                 st.delta.clone(),
             )
         };
-        let results = self.execute_query_on_view(
-            manifest_dim,
-            metric,
-            schema.as_ref(),
-            &segments,
-            &delta,
-            &req,
-            now_ms,
-        )?;
+        let results = self
+            .execute_query_on_view(
+                ns,
+                manifest_dim,
+                metric,
+                schema.as_ref(),
+                &segments,
+                &delta,
+                &req,
+                now_ms,
+            )
+            .await?;
         self.inner
             .usage
             .record_read(ns, results.len() as u64, cache_status, Some(storage_bytes));
@@ -1847,8 +1854,9 @@ impl KallimaEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_query_on_view(
+    async fn execute_query_on_view(
         &self,
+        ns: &str,
         manifest_dim: Option<usize>,
         metric: DistanceMetric,
         schema: Option<&NamespaceSchema>,
@@ -1922,13 +1930,14 @@ impl KallimaEngine {
             Vec::new()
         };
 
-        // 2. Optional Vector branch across LSM segments (newest -> oldest) + DeltaOverlay
-        //    When `req.rerank_exact` is enabled (default), quantized indices (`flat-sq8-v1`,
-        //    `flat-f16-v1`, `ivf-sq8-v1`) oversample Stage-1 candidates and rescore them
-        //    losslessly against the `mmap`-ed IEEE-754 `f32` `docs_vec.bin` sidecar via SIMD.
+        // 2. Optional Vector branch across LSM segments (newest -> oldest) + DeltaOverlay.
+        //    - Large `ivf-rabitq*` `.kseg v2` segments execute partition-level HTTP `Range` search
+        //      + error-bound-pruned random-row `docs_vec.bin` Range reranking via `LazyRabitqHandle`.
+        //    - Local mmap indices (`flat-sq8-v1`, `flat-f16-v1`, `ivf-sq8-v1`, unpacked `ivf-rabitq*`)
+        //      oversample Stage-1 candidates and rescore losslessly over `docs_vec.bin` mmap via SIMD.
         let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
             let mut q_unit_buf = Vec::new();
-            let q_prepared: &[f32] = if req.rerank_exact && metric == DistanceMetric::Cosine {
+            let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
                 let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
                 if norm > 0.0 {
                     let inv = 1.0 / norm;
@@ -1966,6 +1975,29 @@ impl KallimaEngine {
                             h.score
                         };
                         merged.entry(h.doc_id).or_insert(score);
+                    }
+                } else if let Some(ref lazy) = seg.reader.lazy_rabitq {
+                    let newer_segs = &segments[idx + 1..];
+                    let base_allow = evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
+                    let pred =
+                        SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, delta);
+                    let (hits, wrote_cache) = lazy
+                        .search_async(
+                            q_vec,
+                            q_prepared,
+                            metric,
+                            candidate_k,
+                            req.top_k,
+                            req.rerank_exact,
+                            &seg.reader.docs,
+                            &pred,
+                        )
+                        .await?;
+                    if wrote_cache {
+                        self.inner.cache.record_disk_usage(ns);
+                    }
+                    for h in hits {
+                        merged.entry(h.doc_id).or_insert(h.score);
                     }
                 }
             }

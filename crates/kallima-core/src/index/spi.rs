@@ -167,6 +167,25 @@ pub trait VectorBackend: Send + Sync {
         budget: &BuildBudget,
     ) -> Result<IndexArtifact>;
 
+    /// Streaming out-of-core index builder for large namespaces under 2C2G memory budgets.
+    /// Backends that do not override this fall back to collecting the stream into `build`.
+    fn build_streaming<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+    ) -> Result<IndexArtifact> {
+        let mut records = Vec::with_capacity(total_hint);
+        for item in stream_factory()? {
+            records.push(item?);
+        }
+        self.build(&records, dim, metric, output_path, budget)
+    }
+
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>>;
 }
 

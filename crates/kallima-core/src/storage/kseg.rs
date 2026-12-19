@@ -166,6 +166,63 @@ fn append_v2_entry_bytes(
     Ok(())
 }
 
+/// Size in bytes of the fixed `KDVC` (`docs_vec.bin`) file header before `vec_slots: [i32; num_docs]`.
+pub const DOCS_VEC_HEADER_SIZE: usize = 20;
+
+/// Threshold above which `docs_vec.bin` is stored `EntryEncoding::Raw` inside `.kseg v2`
+/// so individual `f32` vector rows are directly byte-addressable via HTTP `Range` GETs.
+pub const DOCS_VEC_RAW_RANGE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Computes the byte range inside a `.kseg v2` object for exact `f32` row `vec_slot`
+/// inside a `Raw`-encoded `docs_vec.bin` entry.
+#[inline]
+pub fn docs_vec_row_byte_range(
+    docs_vec_entry_offset: u64,
+    num_docs: usize,
+    dim: usize,
+    vec_slot: usize,
+) -> std::ops::Range<u64> {
+    let slots_end = (DOCS_VEC_HEADER_SIZE as u64).saturating_add((num_docs as u64) * 4);
+    let row_bytes = (dim as u64).saturating_mul(4);
+    let start = docs_vec_entry_offset
+        .saturating_add(slots_end)
+        .saturating_add((vec_slot as u64).saturating_mul(row_bytes));
+    start..start.saturating_add(row_bytes)
+}
+
+fn append_v2_raw_file_streaming(
+    out: &mut BufWriter<File>,
+    cursor: &mut u64,
+    name: &str,
+    path: &Path,
+    entries: &mut Vec<KsegEntrySpec>,
+) -> Result<()> {
+    let offset = *cursor;
+    let mut reader = File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        total = total.saturating_add(n as u64);
+    }
+    *cursor = cursor.saturating_add(total);
+    entries.push(KsegEntrySpec {
+        name: name.to_string(),
+        offset,
+        compressed_len: total,
+        raw_len: total,
+        encoding: EntryEncoding::Raw,
+        crc32: hasher.finalize(),
+    });
+    Ok(())
+}
+
 fn append_v2_path(
     out: &mut BufWriter<File>,
     cursor: &mut u64,
@@ -175,9 +232,12 @@ fn append_v2_path(
     entries: &mut Vec<KsegEntrySpec>,
 ) -> Result<()> {
     if path.is_file() {
+        if zstd_level <= 0 {
+            return append_v2_raw_file_streaming(out, cursor, name, path, entries);
+        }
         let raw = fs::read(path)?;
         let raw_len = raw.len() as u64;
-        if zstd_level > 0 && raw.len() >= 128 {
+        if raw.len() >= 128 {
             let comp = zstd::bulk::compress(&raw, zstd_level)?;
             if comp.len() + 16 < raw.len() {
                 return append_v2_entry_bytes(
@@ -261,6 +321,7 @@ pub fn pack_kseg(
         let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_kseg)?);
         let mut cursor = 0u64;
         let mut entries = Vec::with_capacity(5);
+        let is_rabitq = v2_meta.vector_engine.starts_with("ivf-rabitq");
 
         append_v2_entry_bytes(
             &mut out,
@@ -276,10 +337,34 @@ pub fn pack_kseg(
             append_v2_path(&mut out, &mut cursor, FT_ARTIFACT_FILE, ft_path, 3, &mut entries)?;
         }
         if let Some(vec_path) = vec_artifact {
-            append_v2_path(&mut out, &mut cursor, VEC_ARTIFACT_FILE, vec_path, 3, &mut entries)?;
+            // `ivf-rabitq*` stores `KRBQ` Raw so partitions are individually HTTP-Range addressable!
+            let vec_zstd = if is_rabitq { 0 } else { 3 };
+            append_v2_path(
+                &mut out,
+                &mut cursor,
+                VEC_ARTIFACT_FILE,
+                vec_path,
+                vec_zstd,
+                &mut entries,
+            )?;
         }
         if has_vec_bin {
-            append_v2_path(&mut out, &mut cursor, DOCS_VEC_FILE, &vec_bin_path, 1, &mut entries)?;
+            // Store `docs_vec.bin` Raw for `ivf-rabitq*` or large (> 2 MiB) segments so exact
+            // `f32` rerank can fetch only 20-64 individual rows via coalesced HTTP Range GETs!
+            let vec_bin_len = fs::metadata(&vec_bin_path)?.len();
+            let docs_vec_zstd = if is_rabitq || vec_bin_len > DOCS_VEC_RAW_RANGE_THRESHOLD_BYTES {
+                0
+            } else {
+                1
+            };
+            append_v2_path(
+                &mut out,
+                &mut cursor,
+                DOCS_VEC_FILE,
+                &vec_bin_path,
+                docs_vec_zstd,
+                &mut entries,
+            )?;
         }
 
         // 5. Write checksummed JSON footer + fixed 24-byte `KSG2` trailer

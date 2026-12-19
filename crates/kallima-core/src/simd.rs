@@ -256,6 +256,214 @@ pub fn l2_sq_sq8(q: &[f32], min_v: f32, scale: f32, codes: &[u8]) -> f32 {
     scalar::l2_sq_sq8_scalar(q, min_v, scale, codes)
 }
 
+/// Returns the power-of-2 padded dimension (`>= 16`) used by [`fwht_rotate_f32`] and RaBitQ.
+#[inline]
+pub fn fwht_padded_dim(dim: usize) -> usize {
+    dim.max(16).next_power_of_two()
+}
+
+/// Deterministic 2-round randomized Fast Walsh-Hadamard Transform (`H D2 H D1 / padded_dim`).
+///
+/// Properties:
+/// - $O(D_{\text{pad}} \log D_{\text{pad}})$ compute, **0 bytes** of stored rotation matrix.
+/// - Exact orthogonal embedding $\mathbb{R}^D \hookrightarrow \mathbb{R}^{D_{\text{pad}}}$:
+///   $\|Rx\|_2 = \|x\|_2$ and $\langle Rx, Ry \rangle = \langle x, y \rangle$.
+/// - `dst.len()` must be a power of two `>= src.len()`.
+pub fn fwht_rotate_f32(src: &[f32], dst: &mut [f32], seed_lo: u64, seed_hi: u64) {
+    let pad = dst.len();
+    debug_assert!(pad.is_power_of_two() && pad >= src.len());
+    let copy_len = src.len().min(pad);
+    dst[..copy_len].copy_from_slice(&src[..copy_len]);
+    dst[copy_len..].fill(0.0);
+    if pad == 0 {
+        return;
+    }
+
+    apply_sign_flips_f32(dst, seed_lo);
+    fwht_inplace_f32(dst);
+    apply_sign_flips_f32(dst, seed_hi);
+    fwht_inplace_f32(dst);
+
+    let inv = 1.0 / (pad as f32);
+    for x in dst.iter_mut() {
+        *x *= inv;
+    }
+}
+
+#[inline]
+fn apply_sign_flips_f32(buf: &mut [f32], seed: u64) {
+    let mut state = seed;
+    let n = buf.len();
+    let mut i = 0usize;
+    while i < n {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let bits = z ^ (z >> 31);
+        let chunk = (n - i).min(64);
+        for b in 0..chunk {
+            if ((bits >> b) & 1) != 0 {
+                buf[i + b] = -buf[i + b];
+            }
+        }
+        i += chunk;
+    }
+}
+
+#[inline]
+fn fwht_inplace_f32(buf: &mut [f32]) {
+    let n = buf.len();
+    let mut half = 1usize;
+    while half < n {
+        let step = half * 2;
+        let mut i = 0usize;
+        while i < n {
+            let (left, right) = buf[i..i + step].split_at_mut(half);
+            for j in 0..half {
+                let a = left[j];
+                let b = right[j];
+                left[j] = a + b;
+                right[j] = a - b;
+            }
+            i += step;
+        }
+        half = step;
+    }
+}
+
+/// Builds a 4-dim-group 16-entry `u8` FastScan lookup table for rotated query `q_rot`.
+///
+/// `q_rot.len()` must be a multiple of 4, and `lut_out.len()` must be `(q_rot.len() / 4) * 16`.
+/// Returns `(sum_min, delta)` such that for any binary bit-plane vector $b \in \{0, 1\}^{D_{\text{pad}}}$:
+/// $$\sum_{d=0}^{D_{\text{pad}}-1} q_{\text{rot}}[d] \cdot b_d \approx \text{sum\_min} + \Delta \cdot \sum_{g=0}^{D_{\text{pad}}/4 - 1} \text{lut}[g][n_g]$$
+/// where $n_g \in \{0..15\}$ packs the 4 bits of group $g$.
+pub fn rabitq_build_lut4(q_rot: &[f32], lut_out: &mut [u8]) -> (f32, f32) {
+    let num_groups = q_rot.len() / 4;
+    debug_assert_eq!(q_rot.len(), num_groups * 4);
+    debug_assert!(lut_out.len() >= num_groups * 16);
+
+    let mut sum_min = 0.0f32;
+    let mut max_span = 0.0f32;
+    for g in 0..num_groups {
+        let base = g * 4;
+        let q0 = q_rot[base];
+        let q1 = q_rot[base + 1];
+        let q2 = q_rot[base + 2];
+        let q3 = q_rot[base + 3];
+        let g_min = q0.min(0.0) + q1.min(0.0) + q2.min(0.0) + q3.min(0.0);
+        let g_max = q0.max(0.0) + q1.max(0.0) + q2.max(0.0) + q3.max(0.0);
+        sum_min += g_min;
+        let span = g_max - g_min;
+        if span > max_span {
+            max_span = span;
+        }
+    }
+
+    if max_span <= 1e-12 {
+        lut_out[..num_groups * 16].fill(0);
+        return (sum_min, 0.0);
+    }
+
+    let delta = max_span / 255.0;
+    let inv_delta = 255.0 / max_span;
+
+    for g in 0..num_groups {
+        let base = g * 4;
+        let q0 = q_rot[base];
+        let q1 = q_rot[base + 1];
+        let q2 = q_rot[base + 2];
+        let q3 = q_rot[base + 3];
+        let g_min = q0.min(0.0) + q1.min(0.0) + q2.min(0.0) + q3.min(0.0);
+        let dst = &mut lut_out[g * 16..(g + 1) * 16];
+        for mask in 0usize..16 {
+            let mut val = 0.0f32;
+            if (mask & 1) != 0 {
+                val += q0;
+            }
+            if (mask & 2) != 0 {
+                val += q1;
+            }
+            if (mask & 4) != 0 {
+                val += q2;
+            }
+            if (mask & 8) != 0 {
+                val += q3;
+            }
+            dst[mask] = ((val - g_min) * inv_delta).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    (sum_min, delta)
+}
+
+/// Evaluates 16 consecutive vectors' transposed 4-dim nibble bit-plane against `lut` using
+/// hardware FastScan (`AVX2 _mm256_shuffle_epi8` / `NEON vqtbl1q_u8` / bit-exact scalar fallback).
+///
+/// Layout of `packed_plane`:
+/// - Groups are paired `(2k, 2k+1)` into 16-byte blocks (1 byte per vector `j in 0..16`):
+///   - low nibble `packed_plane[k * 16 + j] & 0x0F` = 4-bit code of vector `j` in group `2k`
+///   - high nibble `packed_plane[k * 16 + j] >> 4`   = 4-bit code of vector `j` in group `2k + 1`
+/// - `packed_plane.len()` must be `>= num_groups.div_ceil(2) * 16`.
+/// - `lut.len()` must be `>= num_groups * 16`.
+/// - Writes exact accumulated `u32` sums into `out[0..16]` (overwriting previous contents).
+#[inline]
+pub fn rabitq4_lut_scan_block16(
+    packed_plane: &[u8],
+    lut: &[u8],
+    num_groups: usize,
+    out: &mut [u32; 16],
+) {
+    if num_groups == 0 {
+        *out = [0u32; 16];
+        return;
+    }
+    let pairs = num_groups / 2;
+    debug_assert!(packed_plane.len() >= num_groups.div_ceil(2) * 16);
+    debug_assert!(lut.len() >= num_groups * 16);
+
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime; buffer lengths checked against `num_groups`.
+            unsafe {
+                x86_avx2::rabitq4_lut_scan_block16_avx2(packed_plane, lut, num_groups, pairs, out);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64; buffer lengths checked against `num_groups`.
+        unsafe {
+            arm_neon::rabitq4_lut_scan_block16_neon(packed_plane, lut, num_groups, pairs, out);
+        }
+        return;
+    }
+    scalar::rabitq4_lut_scan_block16_scalar(packed_plane, lut, num_groups, out);
+}
+
+/// Bitwise binary inner product `popcnt(q_bits & v_bits)` across packed `u64` words
+/// (used for 1-bit RaBitQ 32x ultra-compact mode).
+#[inline]
+pub fn rabitq1_dot_u64(q_bits: &[u64], v_bits: &[u64]) -> u32 {
+    let n = q_bits.len().min(v_bits.len());
+    let mut sum = 0u32;
+    let chunks = n / 4;
+    for c in 0..chunks {
+        let i = c * 4;
+        sum += (q_bits[i] & v_bits[i]).count_ones()
+            + (q_bits[i + 1] & v_bits[i + 1]).count_ones()
+            + (q_bits[i + 2] & v_bits[i + 2]).count_ones()
+            + (q_bits[i + 3] & v_bits[i + 3]).count_ones();
+    }
+    for i in (chunks * 4)..n {
+        sum += (q_bits[i] & v_bits[i]).count_ones();
+    }
+    sum
+}
+
+
 pub(crate) mod scalar {
     use super::f16;
 
@@ -410,6 +618,36 @@ pub(crate) mod scalar {
             sum += d * d;
         }
         sum
+    }
+
+    pub fn rabitq4_lut_scan_block16_scalar(
+        packed_plane: &[u8],
+        lut: &[u8],
+        num_groups: usize,
+        out: &mut [u32; 16],
+    ) {
+        *out = [0u32; 16];
+        let pairs = num_groups / 2;
+        for k in 0..pairs {
+            let p_base = k * 16;
+            let l0 = (2 * k) * 16;
+            let l1 = (2 * k + 1) * 16;
+            for j in 0..16 {
+                let b = packed_plane[p_base + j];
+                let lo = (b & 0x0F) as usize;
+                let hi = (b >> 4) as usize;
+                out[j] += lut[l0 + lo] as u32 + lut[l1 + hi] as u32;
+            }
+        }
+        if (num_groups & 1) != 0 {
+            let g = num_groups - 1;
+            let p_base = pairs * 16;
+            let l0 = g * 16;
+            for j in 0..16 {
+                let lo = (packed_plane[p_base + j] & 0x0F) as usize;
+                out[j] += lut[l0 + lo] as u32;
+            }
+        }
     }
 }
 
@@ -820,6 +1058,78 @@ mod x86_avx2 {
         }
         sum
     }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn rabitq4_lut_scan_block16_avx2(
+        packed_plane: &[u8],
+        lut: &[u8],
+        num_groups: usize,
+        pairs: usize,
+        out: &mut [u32; 16],
+    ) {
+        let pp = packed_plane.as_ptr();
+        let pl = lut.as_ptr();
+        let mask0f = _mm_set1_epi8(0x0F);
+
+        let mut acc32_0 = _mm256_setzero_si256();
+        let mut acc32_1 = _mm256_setzero_si256();
+        let mut acc16 = _mm256_setzero_si256();
+        let mut batch = 0usize;
+
+        for k in 0..pairs {
+            let p = _mm_loadu_si128(pp.add(k * 16) as *const __m128i);
+            let lo_idx = _mm_and_si128(p, mask0f);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(p, 4), mask0f);
+            let idx256 = _mm256_set_m128i(hi_idx, lo_idx);
+            let lut256 = _mm256_loadu_si256(pl.add(k * 32) as *const __m256i);
+            let res256 = _mm256_shuffle_epi8(lut256, idx256);
+
+            let res_lo = _mm256_castsi256_si128(res256);
+            let res_hi = _mm256_extracti128_si256::<1>(res256);
+            let u16_lo = _mm256_cvtepu8_epi16(res_lo);
+            let u16_hi = _mm256_cvtepu8_epi16(res_hi);
+            acc16 = _mm256_add_epi16(acc16, _mm256_add_epi16(u16_lo, u16_hi));
+            batch += 1;
+
+            // Flush every 64 pairs (= 128 groups, max 128 * 255 = 32,640 < u16::MAX).
+            if batch == 64 {
+                acc32_0 = _mm256_add_epi32(
+                    acc32_0,
+                    _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc16)),
+                );
+                acc32_1 = _mm256_add_epi32(
+                    acc32_1,
+                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(acc16)),
+                );
+                acc16 = _mm256_setzero_si256();
+                batch = 0;
+            }
+        }
+
+        if batch > 0 {
+            acc32_0 = _mm256_add_epi32(
+                acc32_0,
+                _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc16)),
+            );
+            acc32_1 = _mm256_add_epi32(
+                acc32_1,
+                _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(acc16)),
+            );
+        }
+
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, acc32_0);
+        _mm256_storeu_si256(out.as_mut_ptr().add(8) as *mut __m256i, acc32_1);
+
+        if (num_groups & 1) != 0 {
+            let g = num_groups - 1;
+            let p_base = pairs * 16;
+            let l0 = g * 16;
+            for j in 0..16 {
+                let lo = (*pp.add(p_base + j) & 0x0F) as usize;
+                out[j] += *pl.add(l0 + lo) as u32;
+            }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -1030,6 +1340,74 @@ mod arm_neon {
         }
         sum
     }
+
+    pub unsafe fn rabitq4_lut_scan_block16_neon(
+        packed_plane: &[u8],
+        lut: &[u8],
+        num_groups: usize,
+        pairs: usize,
+        out: &mut [u32; 16],
+    ) {
+        let pp = packed_plane.as_ptr();
+        let pl = lut.as_ptr();
+        let mask0f = vdupq_n_u8(0x0F);
+
+        let mut acc32_0 = vdupq_n_u32(0);
+        let mut acc32_1 = vdupq_n_u32(0);
+        let mut acc32_2 = vdupq_n_u32(0);
+        let mut acc32_3 = vdupq_n_u32(0);
+        let mut acc16_lo = vdupq_n_u16(0);
+        let mut acc16_hi = vdupq_n_u16(0);
+        let mut batch = 0usize;
+
+        for k in 0..pairs {
+            let p = vld1q_u8(pp.add(k * 16));
+            let lo_idx = vandq_u8(p, mask0f);
+            let hi_idx = vshrq_n_u8(p, 4);
+            let lut0 = vld1q_u8(pl.add((2 * k) * 16));
+            let lut1 = vld1q_u8(pl.add((2 * k + 1) * 16));
+            let r0 = vqtbl1q_u8(lut0, lo_idx);
+            let r1 = vqtbl1q_u8(lut1, hi_idx);
+
+            acc16_lo = vaddw_u8(acc16_lo, vget_low_u8(r0));
+            acc16_hi = vaddw_high_u8(acc16_hi, r0);
+            acc16_lo = vaddw_u8(acc16_lo, vget_low_u8(r1));
+            acc16_hi = vaddw_high_u8(acc16_hi, r1);
+            batch += 1;
+
+            if batch == 64 {
+                acc32_0 = vaddw_u16(acc32_0, vget_low_u16(acc16_lo));
+                acc32_1 = vaddw_high_u16(acc32_1, acc16_lo);
+                acc32_2 = vaddw_u16(acc32_2, vget_low_u16(acc16_hi));
+                acc32_3 = vaddw_high_u16(acc32_3, acc16_hi);
+                acc16_lo = vdupq_n_u16(0);
+                acc16_hi = vdupq_n_u16(0);
+                batch = 0;
+            }
+        }
+
+        if batch > 0 {
+            acc32_0 = vaddw_u16(acc32_0, vget_low_u16(acc16_lo));
+            acc32_1 = vaddw_high_u16(acc32_1, acc16_lo);
+            acc32_2 = vaddw_u16(acc32_2, vget_low_u16(acc16_hi));
+            acc32_3 = vaddw_high_u16(acc32_3, acc16_hi);
+        }
+
+        vst1q_u32(out.as_mut_ptr(), acc32_0);
+        vst1q_u32(out.as_mut_ptr().add(4), acc32_1);
+        vst1q_u32(out.as_mut_ptr().add(8), acc32_2);
+        vst1q_u32(out.as_mut_ptr().add(12), acc32_3);
+
+        if (num_groups & 1) != 0 {
+            let g = num_groups - 1;
+            let p_base = pairs * 16;
+            let l0 = g * 16;
+            for j in 0..16 {
+                let lo = (*pp.add(p_base + j) & 0x0F) as usize;
+                out[j] += *pl.add(l0 + lo) as u32;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1108,6 +1486,139 @@ mod tests {
                     <= tol,
                 "l2_sq_sq8 mismatch at n={n}"
             );
+        }
+    }
+
+    #[test]
+    fn test_fwht_rotate_f32_orthogonality_and_inner_product_preservation() {
+        let dims = [4usize, 15, 16, 17, 128, 384, 512, 768, 1024, 1536];
+        let seed_lo = 0x517C_C1B7_2722_0A95u64;
+        let seed_hi = 0x9E37_79B9_7F4A_7C15u64;
+
+        for &dim in &dims {
+            let pad = fwht_padded_dim(dim);
+            assert!(pad.is_power_of_two() && pad >= dim && pad >= 16);
+
+            let mut x = Vec::with_capacity(dim);
+            let mut y = Vec::with_capacity(dim);
+            for i in 0..dim {
+                x.push(((i as f32 * 0.41 + 0.1).sin()) * 0.8);
+                y.push(((i as f32 * 0.73 - 0.3).cos()) * 0.9);
+            }
+            // Normalize to realistic unit norms
+            let nx = norm_sq_f32(&x).sqrt();
+            let ny = norm_sq_f32(&y).sqrt();
+            for v in &mut x {
+                *v /= nx;
+            }
+            for v in &mut y {
+                *v /= ny;
+            }
+
+            let mut rx = vec![0.0f32; pad];
+            let mut ry = vec![0.0f32; pad];
+            fwht_rotate_f32(&x, &mut rx, seed_lo, seed_hi);
+            fwht_rotate_f32(&y, &mut ry, seed_lo, seed_hi);
+
+            let orig_dot = dot_f32(&x, &y);
+            let rot_dot = dot_f32(&rx, &ry);
+            let orig_nx = norm_sq_f32(&x).sqrt();
+            let rot_nx = norm_sq_f32(&rx).sqrt();
+            let orig_l2 = l2_sq_f32(&x, &y);
+            let rot_l2 = l2_sq_f32(&rx, &ry);
+
+            assert!(
+                (rot_dot - orig_dot).abs() < 1e-4,
+                "FWHT inner product drift at dim={dim}: orig={orig_dot}, rot={rot_dot}"
+            );
+            assert!(
+                (rot_nx - orig_nx).abs() < 1e-4,
+                "FWHT norm drift at dim={dim}: orig={orig_nx}, rot={rot_nx}"
+            );
+            assert!(
+                (rot_l2 - orig_l2).abs() < 1e-4,
+                "FWHT L2 drift at dim={dim}: orig={orig_l2}, rot={rot_l2}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rabitq4_lut_scan_block16_bit_exact_and_rabitq1_dot_u64() {
+        let group_counts = [0usize, 1, 2, 7, 15, 16, 17, 33, 64, 100, 128, 129, 256, 384, 512];
+        for &num_groups in &group_counts {
+            let pairs = num_groups.div_ceil(2);
+            // Intentionally unaligned offsets (+3 for packed, +5 for lut)
+            let mut packed_buf = vec![0xEEu8; 3 + pairs * 16];
+            let mut lut_buf = vec![0xBBu8; 5 + num_groups * 16];
+
+            for i in 0..(pairs * 16) {
+                packed_buf[3 + i] = ((i.wrapping_mul(73) ^ (i >> 2) ^ 0x5A) & 0xFF) as u8;
+            }
+            for i in 0..(num_groups * 16) {
+                lut_buf[5 + i] = ((i.wrapping_mul(37).wrapping_add(19)) & 0xFF) as u8;
+            }
+
+            let packed = &packed_buf[3..];
+            let lut = &lut_buf[5..];
+
+            let mut actual = [0xDEAD_BEEFu32; 16];
+            let mut expected = [0xDEAD_BEEFu32; 16];
+            rabitq4_lut_scan_block16(packed, lut, num_groups, &mut actual);
+            scalar::rabitq4_lut_scan_block16_scalar(packed, lut, num_groups, &mut expected);
+            assert_eq!(
+                actual, expected,
+                "rabitq4_lut_scan_block16 mismatch at num_groups={num_groups}"
+            );
+        }
+
+        // Verify `rabitq_build_lut4` + `rabitq4_lut_scan_block16` matches exact binary inner product!
+        let pad = 256usize;
+        let q_rot: Vec<f32> = (0..pad).map(|i| ((i as f32 * 0.29).sin()) * 0.1).collect();
+        let num_groups = pad / 4;
+        let mut lut = vec![0u8; num_groups * 16];
+        let (sum_min, delta) = rabitq_build_lut4(&q_rot, &mut lut);
+
+        let mut bits = [[0u8; 256]; 16];
+        let mut packed = vec![0u8; (num_groups / 2) * 16];
+        for j in 0..16 {
+            for d in 0..pad {
+                bits[j][d] = (((j * 31 + d * 17 + 5) >> 3) & 1) as u8;
+            }
+            for k in 0..(num_groups / 2) {
+                let g0 = 2 * k;
+                let g1 = g0 + 1;
+                let n0 = bits[j][g0 * 4]
+                    | (bits[j][g0 * 4 + 1] << 1)
+                    | (bits[j][g0 * 4 + 2] << 2)
+                    | (bits[j][g0 * 4 + 3] << 3);
+                let n1 = bits[j][g1 * 4]
+                    | (bits[j][g1 * 4 + 1] << 1)
+                    | (bits[j][g1 * 4 + 2] << 2)
+                    | (bits[j][g1 * 4 + 3] << 3);
+                packed[k * 16 + j] = n0 | (n1 << 4);
+            }
+        }
+        let mut sums = [0u32; 16];
+        rabitq4_lut_scan_block16(&packed, &lut, num_groups, &mut sums);
+        for j in 0..16 {
+            let exact: f32 = (0..pad).map(|d| q_rot[d] * (bits[j][d] as f32)).sum();
+            let est = sum_min + delta * (sums[j] as f32);
+            assert!(
+                (est - exact).abs() < 0.02,
+                "LUT binary dot mismatch for vec {j}: exact={exact}, est={est}"
+            );
+        }
+
+        // Verify `rabitq1_dot_u64` across edge word counts
+        for &words in &[0usize, 1, 2, 3, 4, 5, 7, 16, 17] {
+            let a: Vec<u64> = (0..words)
+                .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xAAAA_5555_1234_5678)
+                .collect();
+            let b: Vec<u64> = (0..words)
+                .map(|i| (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xF0F0_0F0F_8765_4321)
+                .collect();
+            let expected: u32 = a.iter().zip(&b).map(|(x, y)| (x & y).count_ones()).sum();
+            assert_eq!(rabitq1_dot_u64(&a, &b), expected);
         }
     }
 }

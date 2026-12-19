@@ -1,6 +1,6 @@
 # Kallima Embedded Engine Configuration (2C2G Safe Defaults)
 default_fulltext_engine = "tantivy-split-v1"
-default_vector_engine = "flat-sq8-v1"
+default_vector_engine = "flat-sq8-v1"        # "flat-sq8-v1" | "flat-f16-v1" | "flat-f32-v1" | "ivf-sq8-v1" | "ivf-rabitq-v1" | "ivf-rabitq-1bit-v1"
 default_tokenizer = "bilingual-bigram-v1" # "bilingual-bigram-v1" | "en-stem-v1" | "jieba-v1" (with feature tokenizer-jieba)
 usage_max_tracked_namespaces = 4096        # Bounded LRU cap for per-namespace usage metering & sliding rate windows
 
