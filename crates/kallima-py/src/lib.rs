@@ -1,12 +1,16 @@
+pub mod arrow_c;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow_c::{import_arrow_c_stream, try_extract_buffer_vectors, PyArrowStream};
 use kallima_core::cache::CacheStatus;
 use kallima_core::compact::CompactionReport;
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
-    AttrValue, ConsistencyLevel, EngineConfig, Filter, KallimaEngine, KallimaError, QueryRequest,
-    QueryResponse, ScoredDoc, UpsertDoc, WriteResult,
+    AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
+    EngineConfig, Filter, KallimaEngine, KallimaError, PatchDoc, PatchTtl, QueryRequest,
+    QueryResponse, ScanRequest, ScanResponse, ScoredDoc, UpsertDoc, WriteResult,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -23,6 +27,26 @@ fn to_py_err(err: KallimaError) -> PyErr {
     }
 }
 
+fn parse_consistency(consistency: &str) -> PyResult<ConsistencyLevel> {
+    match consistency.to_ascii_lowercase().as_str() {
+        "strong" => Ok(ConsistencyLevel::Strong),
+        "eventual" => Ok(ConsistencyLevel::Eventual),
+        other => Err(PyValueError::new_err(format!(
+            "consistency must be 'strong' or 'eventual', got '{other}'"
+        ))),
+    }
+}
+
+fn parse_filter_json(filter_json: Option<&str>) -> PyResult<Option<Filter>> {
+    match filter_json {
+        Some(s) if !s.trim().is_empty() => Ok(Some(
+            serde_json::from_str(s)
+                .map_err(|e| PyValueError::new_err(format!("invalid filter JSON: {e}")))?,
+        )),
+        _ => Ok(None),
+    }
+}
+
 fn cache_status_str(st: CacheStatus) -> &'static str {
     match st {
         CacheStatus::Hot => "hot",
@@ -31,18 +55,23 @@ fn cache_status_str(st: CacheStatus) -> &'static str {
     }
 }
 
+fn attr_to_py_obj(py: Python<'_>, val: &AttrValue) -> PyResult<PyObject> {
+    Ok(match val {
+        AttrValue::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+        AttrValue::I64(i) => i.into_pyobject(py)?.into_any().unbind(),
+        AttrValue::F64(f) => f.into_pyobject(py)?.into_any().unbind(),
+        AttrValue::String(s) => s.as_str().into_pyobject(py)?.into_any().unbind(),
+        AttrValue::StringList(items) => items.clone().into_pyobject(py)?.into_any().unbind(),
+    })
+}
+
 fn attrs_to_py_dict<'py>(
     py: Python<'py>,
     attrs: &BTreeMap<String, AttrValue>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     for (k, v) in attrs {
-        match v {
-            AttrValue::Bool(b) => d.set_item(k, *b)?,
-            AttrValue::I64(i) => d.set_item(k, *i)?,
-            AttrValue::F64(f) => d.set_item(k, *f)?,
-            AttrValue::String(s) => d.set_item(k, s.as_str())?,
-        }
+        d.set_item(k, attr_to_py_obj(py, v)?)?;
     }
     Ok(d)
 }
@@ -56,11 +85,25 @@ fn extract_attr_value(val: &Bound<'_, PyAny>) -> PyResult<AttrValue> {
         Ok(AttrValue::F64(f))
     } else if let Ok(s) = val.extract::<String>() {
         Ok(AttrValue::String(s))
+    } else if let Ok(items) = val.extract::<Vec<String>>() {
+        Ok(AttrValue::StringList(items))
     } else {
         Err(PyTypeError::new_err(
-            "attribute value must be bool, int, float, or str",
+            "attribute value must be bool, int, float, str, or list[str]",
         ))
     }
+}
+
+fn extract_attr_dict(ad: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, AttrValue>> {
+    let mut attributes = BTreeMap::new();
+    for (k_any, v_any) in ad.iter() {
+        if v_any.is_none() {
+            continue;
+        }
+        let k: String = k_any.extract()?;
+        attributes.insert(k, extract_attr_value(&v_any)?);
+    }
+    Ok(attributes)
 }
 
 fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
@@ -83,21 +126,17 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         _ => None,
     };
 
-    let mut attributes = BTreeMap::new();
-    if let Some(attrs_any) = d.get_item("attributes")? {
-        if !attrs_any.is_none() {
+    let attributes = match d.get_item("attributes")? {
+        Some(attrs_any) if !attrs_any.is_none() => {
             let ad = attrs_any.downcast::<PyDict>().map_err(|_| {
-                PyTypeError::new_err("document 'attributes' must be a dict[str, bool|int|float|str]")
+                PyTypeError::new_err(
+                    "document 'attributes' must be a dict[str, bool|int|float|str|list[str]]",
+                )
             })?;
-            for (k_any, v_any) in ad.iter() {
-                if v_any.is_none() {
-                    continue;
-                }
-                let k: String = k_any.extract()?;
-                attributes.insert(k, extract_attr_value(&v_any)?);
-            }
+            extract_attr_dict(ad)?
         }
-    }
+        _ => BTreeMap::new(),
+    };
 
     let ttl_secs: Option<u64> = match d.get_item("ttl_secs")? {
         Some(v) if !v.is_none() => Some(v.extract()?),
@@ -117,6 +156,153 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         ttl_secs,
         created_at_ms,
     })
+}
+
+fn extract_patch_doc(item: &Bound<'_, PyAny>) -> PyResult<PatchDoc> {
+    let d = item
+        .downcast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("each patch in patch() must be a dict"))?;
+
+    let id_any = d
+        .get_item("id")?
+        .ok_or_else(|| PyValueError::new_err("patch dict missing required key 'id'"))?;
+    let id: String = id_any.extract()?;
+
+    let text: Option<String> = match d.get_item("text")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
+    let mut set_attributes = BTreeMap::new();
+    for key_name in ["attributes", "set", "set_attributes"] {
+        if let Some(attrs_any) = d.get_item(key_name)? {
+            if !attrs_any.is_none() {
+                let ad = attrs_any.downcast::<PyDict>().map_err(|_| {
+                    PyTypeError::new_err(format!("patch '{key_name}' must be a dict"))
+                })?;
+                for (k, v) in extract_attr_dict(ad)? {
+                    set_attributes.insert(k, v);
+                }
+            }
+        }
+    }
+
+    let mut unset_attributes: Vec<String> = Vec::new();
+    for key_name in ["unset", "unset_attributes"] {
+        if let Some(u_any) = d.get_item(key_name)? {
+            if !u_any.is_none() {
+                let extra: Vec<String> = u_any.extract()?;
+                unset_attributes.extend(extra);
+            }
+        }
+    }
+
+    let clear_ttl: bool = match d.get_item("clear_ttl")? {
+        Some(v) if !v.is_none() => v.extract()?,
+        _ => false,
+    };
+
+    let ttl = if clear_ttl {
+        PatchTtl::Clear
+    } else if let Some(v) = d.get_item("ttl_secs")? {
+        if v.is_none() {
+            PatchTtl::Keep
+        } else if let Ok(s) = v.extract::<String>() {
+            if s.eq_ignore_ascii_case("clear") {
+                PatchTtl::Clear
+            } else {
+                return Err(PyValueError::new_err(
+                    "patch ttl_secs string must be 'clear' or an integer",
+                ));
+            }
+        } else {
+            let secs: u64 = v.extract()?;
+            if secs == 0 {
+                PatchTtl::Clear
+            } else {
+                PatchTtl::SetSecs(secs)
+            }
+        }
+    } else {
+        PatchTtl::Keep
+    };
+
+    Ok(PatchDoc {
+        id,
+        text,
+        set_attributes,
+        unset_attributes,
+        ttl,
+    })
+}
+
+#[pyclass(name = "Document")]
+#[derive(Clone)]
+pub struct PyDocument {
+    inner: Document,
+}
+
+#[pymethods]
+impl PyDocument {
+    #[getter]
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    #[getter]
+    fn text(&self) -> Option<&str> {
+        self.inner.text.as_deref()
+    }
+
+    #[getter]
+    fn vector(&self) -> Option<Vec<f32>> {
+        self.inner.vector.clone()
+    }
+
+    #[getter]
+    fn attributes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        attrs_to_py_dict(py, &self.inner.attributes)
+    }
+
+    #[getter]
+    fn created_at_ms(&self) -> i64 {
+        self.inner.created_at_ms
+    }
+
+    #[getter]
+    fn updated_at_ms(&self) -> i64 {
+        self.inner.updated_at_ms
+    }
+
+    #[getter]
+    fn expires_at_ms(&self) -> Option<i64> {
+        self.inner.expires_at_ms
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("id", &self.inner.id)?;
+        d.set_item("text", &self.inner.text)?;
+        if let Some(ref v) = self.inner.vector {
+            d.set_item("vector", v.clone())?;
+        } else {
+            d.set_item("vector", py.None())?;
+        }
+        d.set_item("attributes", attrs_to_py_dict(py, &self.inner.attributes)?)?;
+        d.set_item("created_at_ms", self.inner.created_at_ms)?;
+        d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
+        d.set_item("expires_at_ms", self.inner.expires_at_ms)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Document(id={:?}, text={:?}, has_vector={})",
+            self.inner.id,
+            self.inner.text,
+            self.inner.vector.is_some()
+        )
+    }
 }
 
 #[pyclass(name = "ScoredDoc")]
@@ -252,6 +438,48 @@ impl PyQueryResponse {
         })
     }
 
+    fn arrow_stream(&self) -> PyArrowStream {
+        let has_vecs = self.inner.results.iter().any(|d| d.vector.is_some());
+        PyArrowStream::from_query_results(self.inner.results.clone(), has_vecs)
+    }
+
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__(
+        &self,
+        py: Python<'_>,
+        requested_schema: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let stream = self.arrow_stream();
+        stream.into_pyobject(py)?.call_method1(
+            "__arrow_c_stream__",
+            (requested_schema.map_or_else(|| py.None(), |s| s.clone().unbind()),),
+        ).map(|b| b.unbind())
+    }
+
+    fn to_arrow(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let pa = py.import("pyarrow")?;
+        let reader = pa
+            .getattr("RecordBatchReader")?
+            .call_method1("from_stream", (self.arrow_stream(),))?;
+        Ok(reader.call_method0("read_all")?.unbind())
+    }
+
+    fn to_polars(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let pl = py.import("polars")?;
+        let obj = pl.call_method1("from_arrow", (self.arrow_stream(),))?;
+        let series_cls = pl.getattr("Series")?;
+        if obj.is_instance(&series_cls)? {
+            Ok(obj.getattr("struct")?.call_method0("unnest")?.unbind())
+        } else {
+            Ok(obj.unbind())
+        }
+    }
+
+    fn to_pandas(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let tbl = self.to_arrow(py)?;
+        Ok(tbl.bind(py).call_method0("to_pandas")?.unbind())
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("namespace", &self.inner.namespace)?;
@@ -273,6 +501,195 @@ impl PyQueryResponse {
             self.inner.results.len(),
             self.cache_status(),
             self.inner.took_ms
+        )
+    }
+}
+
+#[pyclass(name = "ScanResponse")]
+#[derive(Clone)]
+pub struct PyScanResponse {
+    inner: ScanResponse,
+}
+
+#[pymethods]
+impl PyScanResponse {
+    #[getter]
+    fn namespace(&self) -> &str {
+        &self.inner.namespace
+    }
+
+    #[getter]
+    fn next_cursor(&self) -> Option<&str> {
+        self.inner.next_cursor.as_deref()
+    }
+
+    #[getter]
+    fn took_ms(&self) -> f64 {
+        self.inner.took_ms
+    }
+
+    #[getter]
+    fn cache_status(&self) -> &'static str {
+        cache_status_str(self.inner.cache_status)
+    }
+
+    #[getter]
+    fn documents(&self) -> Vec<PyDocument> {
+        self.inner
+            .documents
+            .iter()
+            .cloned()
+            .map(|inner| PyDocument { inner })
+            .collect()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.documents.len()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("namespace", &self.inner.namespace)?;
+        d.set_item("next_cursor", &self.inner.next_cursor)?;
+        d.set_item("cache_status", self.cache_status())?;
+        d.set_item("took_ms", self.inner.took_ms)?;
+        let items = PyList::empty(py);
+        for doc in &self.inner.documents {
+            items.append((PyDocument { inner: doc.clone() }).to_dict(py)?)?;
+        }
+        d.set_item("documents", items)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ScanResponse(namespace={:?}, docs={}, next_cursor={:?}, took_ms={:.2})",
+            self.inner.namespace,
+            self.inner.documents.len(),
+            self.inner.next_cursor,
+            self.inner.took_ms
+        )
+    }
+}
+
+#[pyclass(name = "AggregateResponse")]
+#[derive(Clone)]
+pub struct PyAggregateResponse {
+    inner: AggregateResponse,
+}
+
+#[pymethods]
+impl PyAggregateResponse {
+    #[getter]
+    fn namespace(&self) -> &str {
+        &self.inner.namespace
+    }
+
+    #[getter]
+    fn total_matched(&self) -> usize {
+        self.inner.total_matched
+    }
+
+    #[getter]
+    fn cache_status(&self) -> &'static str {
+        cache_status_str(self.inner.cache_status)
+    }
+
+    #[getter]
+    fn took_ms(&self) -> f64 {
+        self.inner.took_ms
+    }
+
+    #[getter]
+    fn groups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for g in &self.inner.groups {
+            let gd = PyDict::new(py);
+            let kd = PyDict::new(py);
+            for (k, v_opt) in &g.key {
+                match v_opt {
+                    Some(av) => kd.set_item(k, attr_to_py_obj(py, av)?)?,
+                    None => kd.set_item(k, py.None())?,
+                }
+            }
+            gd.set_item("key", kd)?;
+            gd.set_item("count", g.count)?;
+            out.append(gd)?;
+        }
+        Ok(out)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("namespace", &self.inner.namespace)?;
+        d.set_item("total_matched", self.inner.total_matched)?;
+        d.set_item("groups", self.groups(py)?)?;
+        d.set_item("cache_status", self.cache_status())?;
+        d.set_item("took_ms", self.inner.took_ms)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AggregateResponse(namespace={:?}, total_matched={}, groups={})",
+            self.inner.namespace,
+            self.inner.total_matched,
+            self.inner.groups.len()
+        )
+    }
+}
+
+#[pyclass(name = "BranchReport")]
+#[derive(Clone)]
+pub struct PyBranchReport {
+    inner: BranchReport,
+}
+
+#[pymethods]
+impl PyBranchReport {
+    #[getter]
+    fn source_namespace(&self) -> &str {
+        &self.inner.source_namespace
+    }
+
+    #[getter]
+    fn target_namespace(&self) -> &str {
+        &self.inner.target_namespace
+    }
+
+    #[getter]
+    fn copied_segment_id(&self) -> Option<&str> {
+        self.inner.copied_segment_id.as_deref()
+    }
+
+    #[getter]
+    fn copied_wal_count(&self) -> usize {
+        self.inner.copied_wal_count
+    }
+
+    #[getter]
+    fn copied_bytes(&self) -> u64 {
+        self.inner.copied_bytes
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("source_namespace", &self.inner.source_namespace)?;
+        d.set_item("target_namespace", &self.inner.target_namespace)?;
+        d.set_item("copied_segment_id", &self.inner.copied_segment_id)?;
+        d.set_item("copied_wal_count", self.inner.copied_wal_count)?;
+        d.set_item("copied_bytes", self.inner.copied_bytes)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BranchReport(source={:?}, target={:?}, segment={:?}, wals={}, bytes={})",
+            self.inner.source_namespace,
+            self.inner.target_namespace,
+            self.inner.copied_segment_id,
+            self.inner.copied_wal_count,
+            self.inner.copied_bytes
         )
     }
 }
@@ -424,7 +841,12 @@ impl NativeEngine {
         Self::from_engine_config(cfg, worker_threads)
     }
 
-    fn upsert(&self, py: Python<'_>, namespace: &str, docs: &Bound<'_, PyAny>) -> PyResult<PyWriteResult> {
+    fn upsert(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        docs: &Bound<'_, PyAny>,
+    ) -> PyResult<PyWriteResult> {
         let seq = docs
             .try_iter()
             .map_err(|_| PyTypeError::new_err("docs must be an iterable of dicts"))?;
@@ -443,6 +865,218 @@ impl NativeEngine {
         Ok(PyWriteResult { inner: res })
     }
 
+    /// Turbopuffer-style columnar batch write with zero-copy `Py_buffer` (`numpy.ndarray` / `memoryview`)
+    /// extraction for `vectors` (zero Python float boxing!).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        ids,
+        texts = None,
+        vectors = None,
+        attributes = None,
+        ttl_secs = None,
+        created_at_ms = None,
+    ))]
+    fn upsert_columns(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        ids: Vec<String>,
+        texts: Option<Vec<Option<String>>>,
+        vectors: Option<&Bound<'_, PyAny>>,
+        attributes: Option<&Bound<'_, PyAny>>,
+        ttl_secs: Option<Vec<Option<u64>>>,
+        created_at_ms: Option<Vec<Option<i64>>>,
+    ) -> PyResult<PyWriteResult> {
+        let n = ids.len();
+        if n == 0 {
+            return Err(PyValueError::new_err("upsert_columns 'ids' cannot be empty"));
+        }
+        if let Some(ref ts) = texts {
+            if ts.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "'texts' length ({}) must match 'ids' length ({n})",
+                    ts.len()
+                )));
+            }
+        }
+        if let Some(ref ttls) = ttl_secs {
+            if ttls.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "'ttl_secs' length ({}) must match 'ids' length ({n})",
+                    ttls.len()
+                )));
+            }
+        }
+        if let Some(ref cms) = created_at_ms {
+            if cms.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "'created_at_ms' length ({}) must match 'ids' length ({n})",
+                    cms.len()
+                )));
+            }
+        }
+
+        let extracted_vecs: Vec<Option<Vec<f32>>> = match vectors {
+            None => vec![None; n],
+            Some(v_obj) if v_obj.is_none() => vec![None; n],
+            Some(v_obj) => {
+                if let Some(zero_copy_vecs) = try_extract_buffer_vectors(py, v_obj, n)? {
+                    zero_copy_vecs
+                } else {
+                    let v_list: Vec<Option<Vec<f32>>> = v_obj.extract()?;
+                    if v_list.len() != n {
+                        return Err(PyValueError::new_err(format!(
+                            "'vectors' length ({}) must match 'ids' length ({n})",
+                            v_list.len()
+                        )));
+                    }
+                    v_list
+                }
+            }
+        };
+
+        let mut row_attrs: Vec<BTreeMap<String, AttrValue>> = vec![BTreeMap::new(); n];
+        if let Some(attr_obj) = attributes {
+            if !attr_obj.is_none() {
+                if let Ok(col_dict) = attr_obj.downcast::<PyDict>() {
+                    // Columnar dict: {"category": ["pref", "infra"], "importance": [5, 4], ...}
+                    for (k_any, col_vals_any) in col_dict.iter() {
+                        let col_name: String = k_any.extract()?;
+                        let vals: Vec<Bound<'_, PyAny>> = col_vals_any
+                            .try_iter()
+                            .map_err(|_| {
+                                PyTypeError::new_err(format!(
+                                    "attribute column '{col_name}' must be a sequence of length {n}"
+                                ))
+                            })?
+                            .collect::<PyResult<Vec<_>>>()?;
+                        if vals.len() != n {
+                            return Err(PyValueError::new_err(format!(
+                                "attribute column '{col_name}' length ({}) must match 'ids' length ({n})",
+                                vals.len()
+                            )));
+                        }
+                        for (r, v_any) in vals.into_iter().enumerate() {
+                            if !v_any.is_none() {
+                                row_attrs[r].insert(col_name.clone(), extract_attr_value(&v_any)?);
+                            }
+                        }
+                    }
+                } else {
+                    // Row-wise sequence of attribute dicts
+                    let dicts: Vec<Bound<'_, PyAny>> = attr_obj
+                        .try_iter()
+                        .map_err(|_| {
+                            PyTypeError::new_err(
+                                "'attributes' must be a columnar dict[str, Sequence] or list[dict]",
+                            )
+                        })?
+                        .collect::<PyResult<Vec<_>>>()?;
+                    if dicts.len() != n {
+                        return Err(PyValueError::new_err(format!(
+                            "'attributes' list length ({}) must match 'ids' length ({n})",
+                            dicts.len()
+                        )));
+                    }
+                    for (r, d_any) in dicts.into_iter().enumerate() {
+                        if !d_any.is_none() {
+                            let ad = d_any.downcast::<PyDict>().map_err(|_| {
+                                PyTypeError::new_err("each row in 'attributes' list must be a dict")
+                            })?;
+                            row_attrs[r] = extract_attr_dict(ad)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut parsed_docs = Vec::with_capacity(n);
+        let mut texts_iter = texts.map(Vec::into_iter);
+        let mut ttls_iter = ttl_secs.map(Vec::into_iter);
+        let mut created_iter = created_at_ms.map(Vec::into_iter);
+
+        for ((id, vec_opt), attrs) in ids
+            .into_iter()
+            .zip(extracted_vecs.into_iter())
+            .zip(row_attrs.into_iter())
+        {
+            parsed_docs.push(UpsertDoc {
+                id,
+                text: texts_iter.as_mut().and_then(|it| it.next().flatten()),
+                vector: vec_opt,
+                attributes: attrs,
+                ttl_secs: ttls_iter.as_mut().and_then(|it| it.next().flatten()),
+                created_at_ms: created_iter.as_mut().and_then(|it| it.next().flatten()),
+            });
+        }
+
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.upsert(&ns, parsed_docs)))
+            .map_err(to_py_err)?;
+        Ok(PyWriteResult { inner: res })
+    }
+
+    /// Zero-copy Arrow C Stream DataFrame ingestion (`__arrow_c_stream__` PyCapsule):
+    /// Consumes PyArrow Tables, Polars DataFrames, Pandas DataFrames, DuckDB relations, or `kallima.ArrowStream`.
+    #[pyo3(signature = (
+        namespace,
+        stream_obj,
+        id_col = "id",
+        text_col = Some("text"),
+        vector_col = Some("vector"),
+        ttl_col = None,
+        created_at_col = None,
+    ))]
+    fn upsert_arrow(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        stream_obj: &Bound<'_, PyAny>,
+        id_col: &str,
+        text_col: Option<&str>,
+        vector_col: Option<&str>,
+        ttl_col: Option<&str>,
+        created_at_col: Option<&str>,
+    ) -> PyResult<PyWriteResult> {
+        let parsed_docs =
+            import_arrow_c_stream(stream_obj, id_col, text_col, vector_col, ttl_col, created_at_col)?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.upsert(&ns, parsed_docs)))
+            .map_err(to_py_err)?;
+        Ok(PyWriteResult { inner: res })
+    }
+
+    fn patch(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        patches: &Bound<'_, PyAny>,
+    ) -> PyResult<PyWriteResult> {
+        let seq = patches
+            .try_iter()
+            .map_err(|_| PyTypeError::new_err("patches must be an iterable of dicts"))?;
+        let mut parsed_patches = Vec::new();
+        for item_res in seq {
+            let item = item_res?;
+            parsed_patches.push(extract_patch_doc(&item)?);
+        }
+
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.patch(&ns, parsed_patches)))
+            .map_err(to_py_err)?;
+        Ok(PyWriteResult { inner: res })
+    }
+
     fn delete(&self, py: Python<'_>, namespace: &str, ids: Vec<String>) -> PyResult<PyWriteResult> {
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -451,6 +1085,175 @@ impl NativeEngine {
             .allow_threads(move || rt.block_on(eng.delete(&ns, ids)))
             .map_err(to_py_err)?;
         Ok(PyWriteResult { inner: res })
+    }
+
+    #[pyo3(signature = (namespace, ids, include_vectors = false, consistency = "strong"))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        ids: Vec<String>,
+        include_vectors: bool,
+        consistency: &str,
+    ) -> PyResult<Vec<PyDocument>> {
+        let cons = parse_consistency(consistency)?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let docs = py
+            .allow_threads(move || rt.block_on(eng.get(&ns, &ids, include_vectors, cons)))
+            .map_err(to_py_err)?;
+        Ok(docs.into_iter().map(|inner| PyDocument { inner }).collect())
+    }
+
+    #[pyo3(signature = (namespace, filter_json = None, consistency = "strong"))]
+    fn count(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        filter_json: Option<&str>,
+        consistency: &str,
+    ) -> PyResult<usize> {
+        let filter = parse_filter_json(filter_json)?;
+        let cons = parse_consistency(consistency)?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.count(&ns, filter, cons)))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (
+        namespace,
+        filter_json = None,
+        group_by = Vec::new(),
+        unwind_list = false,
+        limit = 100,
+        consistency = "strong",
+    ))]
+    fn aggregate(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        filter_json: Option<&str>,
+        group_by: Vec<String>,
+        unwind_list: bool,
+        limit: usize,
+        consistency: &str,
+    ) -> PyResult<PyAggregateResponse> {
+        let filter = parse_filter_json(filter_json)?;
+        let cons = parse_consistency(consistency)?;
+        let req = AggregateRequest {
+            filter,
+            group_by,
+            unwind_list,
+            limit,
+            consistency: cons,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let resp = py
+            .allow_threads(move || rt.block_on(eng.aggregate(&ns, req)))
+            .map_err(to_py_err)?;
+        Ok(PyAggregateResponse { inner: resp })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        filter_json = None,
+        after_id = None,
+        limit = 1024,
+        include_text = true,
+        include_vectors = false,
+        include_attributes = true,
+        columns = None,
+        consistency = "strong",
+    ))]
+    fn scan(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        filter_json: Option<&str>,
+        after_id: Option<String>,
+        limit: usize,
+        include_text: bool,
+        include_vectors: bool,
+        include_attributes: bool,
+        columns: Option<Vec<String>>,
+        consistency: &str,
+    ) -> PyResult<PyScanResponse> {
+        let filter = parse_filter_json(filter_json)?;
+        let cons = parse_consistency(consistency)?;
+        let req = ScanRequest {
+            filter,
+            after_id,
+            limit,
+            include_text,
+            include_vectors,
+            include_attributes,
+            attribute_projection: columns,
+            consistency: cons,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let resp = py
+            .allow_threads(move || rt.block_on(eng.scan(&ns, req)))
+            .map_err(to_py_err)?;
+        Ok(PyScanResponse { inner: resp })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        filter_json = None,
+        batch_size = 2048,
+        include_text = true,
+        include_vectors = false,
+        columns = None,
+        consistency = "strong",
+    ))]
+    fn scan_arrow(
+        &self,
+        namespace: &str,
+        filter_json: Option<&str>,
+        batch_size: usize,
+        include_text: bool,
+        include_vectors: bool,
+        columns: Option<Vec<String>>,
+        consistency: &str,
+    ) -> PyResult<PyArrowStream> {
+        let filter = parse_filter_json(filter_json)?;
+        let cons = parse_consistency(consistency)?;
+        Ok(PyArrowStream::from_namespace_scan(
+            self.rt.clone(),
+            self.engine.clone(),
+            namespace.to_string(),
+            filter,
+            batch_size,
+            include_text,
+            include_vectors,
+            cons,
+            columns,
+        ))
+    }
+
+    fn branch_namespace(
+        &self,
+        py: Python<'_>,
+        source_namespace: &str,
+        target_namespace: &str,
+    ) -> PyResult<PyBranchReport> {
+        let src = source_namespace.to_string();
+        let dst = target_namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.branch_namespace(&src, &dst)))
+            .map_err(to_py_err)?;
+        Ok(PyBranchReport { inner: rep })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,23 +1289,8 @@ impl NativeEngine {
         include_attributes: bool,
         include_vectors: bool,
     ) -> PyResult<PyQueryResponse> {
-        let filter: Option<Filter> = match filter_json {
-            Some(s) if !s.trim().is_empty() => Some(
-                serde_json::from_str(s)
-                    .map_err(|e| PyValueError::new_err(format!("invalid filter JSON: {e}")))?,
-            ),
-            _ => None,
-        };
-
-        let consistency_level = match consistency.to_ascii_lowercase().as_str() {
-            "strong" => ConsistencyLevel::Strong,
-            "eventual" => ConsistencyLevel::Eventual,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "consistency must be 'strong' or 'eventual', got '{other}'"
-                )))
-            }
-        };
+        let filter = parse_filter_json(filter_json)?;
+        let consistency_level = parse_consistency(consistency)?;
 
         let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
             half_life_secs: hl,
@@ -601,9 +1389,14 @@ impl NativeEngine {
 #[pymodule]
 fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeEngine>()?;
+    m.add_class::<PyDocument>()?;
     m.add_class::<PyScoredDoc>()?;
     m.add_class::<PyQueryResponse>()?;
+    m.add_class::<PyScanResponse>()?;
+    m.add_class::<PyAggregateResponse>()?;
+    m.add_class::<PyBranchReport>()?;
     m.add_class::<PyWriteResult>()?;
     m.add_class::<PyCompactionReport>()?;
+    m.add_class::<PyArrowStream>()?;
     Ok(())
 }

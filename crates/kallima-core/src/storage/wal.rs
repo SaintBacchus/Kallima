@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{KallimaError, Result};
 use crate::storage::StorageClient;
-use crate::types::Document;
+use crate::types::{Document, PatchDoc};
 
 const WAL_MAGIC: &[u8; 4] = b"KWAL";
 const WAL_VERSION: u16 = 1;
@@ -45,6 +45,7 @@ fn splitmix64(mut x: u64) -> u64 {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WalOp {
     Upsert { document: Document },
+    Patch { patch: PatchDoc },
     Delete { id: String },
 }
 

@@ -42,31 +42,57 @@ db.upsert(
             "id": "mem_001",
             "text": "Alice orders oat milk cortado before the 9am standup 爱丽丝早上喝燕麦奶短笛咖啡",
             "vector": [0.12, -0.44, 0.89, 0.05],
-            "attributes": {"category": "preference", "importance": 5, "verified": True},
+            "attributes": {
+                "category": "preference",
+                "importance": 5,
+                "verified": True,
+                "tags": ["coffee", "morning", "routine"],
+            },
             "ttl_secs": 30 * 86400,
         }
     ],
 )
 
-# 3. Hybrid Search: Bilingual BM25 + Vector + Dict Filter DSL + Score-Calibrated RRF + Time-Decay
+# 3. Vector-preserving partial patch (updates attributes/tags/TTL WITHOUT re-sending or re-embedding vectors!)
+db.patch("agent_alice", [{"id": "mem_001", "set": {"importance": 10, "tags": ["coffee", "vip"]}}])
+
+# 4. Hybrid Search: Bilingual BM25 + Vector + Multi-Tag & Scalar Filter DSL + Score-Calibrated RRF + Time-Decay
 hits = db.query(
     "agent_alice",
     text="燕麦奶咖啡",
     vector=[0.10, -0.40, 0.90, 0.04],
     filter={
         "category": {"$in": ["preference", "fact"]},
+        "tags": {"$contains": "vip"},
         "importance": {"$gte": 4},
-        "verified": True,
     },
     time_decay_half_life_secs=7 * 86400,
     top_k=5,
 )
-
 for h in hits:
     print(f"[{h.score:.4f}] {h.id}: {h.text} (tier={hits.cache_status}, {hits.took_ms:.2f}ms)")
 ```
 
-Asyncio (`await db.aupsert(...)`, `await db.aquery(...)`) and built-in `OpenAIEmbedder` / `BailianEmbedder` (with automatic batching and `max_budget_rmb` spend cap) are included out of the box.
+### Zero-Copy NumPy, Polars, PyArrow & DuckDB SQL Interchange (`__arrow_c_stream__`)
+
+Because `kallima` runs **in-process** and implements the standard **Apache Arrow C Stream `PyCapsule` ABI (`__arrow_c_stream__`)** plus CPython's `Py_buffer` protocol (with zero Cargo dependency bloat), you can ingest and query DataFrames or run DuckDB SQL with zero Python float boxing:
+
+```python
+import duckdb, numpy as np, polars as pl
+
+# Zero-copy Polars / PyArrow / Pandas DataFrame or 2D NumPy float32 matrix ingestion
+db.upsert_df("analytics_ns", pl_df)
+db.upsert_columns("analytics_ns", ids=["n1", "n2"], vectors=np.zeros((2, 4), dtype=np.float32))
+
+# Export query hits or filtered namespace scans directly to Polars / PyArrow / Pandas
+df = db.to_polars("agent_alice", filter={"verified": True}, columns=["category", "importance", "tags"])
+
+# Or run ad-hoc DuckDB SQL directly over a pushed-down Kallima Arrow stream!
+rel = db.scan_arrow("agent_alice", filter={"verified": True})
+duckdb.sql("SELECT category, COUNT(*), AVG(importance) FROM rel GROUP BY 1").show()
+```
+
+Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` zero-rebuild namespace cloning, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
 
 ---
 

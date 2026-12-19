@@ -72,6 +72,7 @@ impl FullTextBackend for SqliteFtsBackend {
             CREATE TABLE doc_attrs (
                 doc_rowid INTEGER NOT NULL,
                 field TEXT NOT NULL,
+                is_list INTEGER NOT NULL DEFAULT 0,
                 val_str TEXT,
                 val_num REAL,
                 val_bool INTEGER
@@ -96,8 +97,8 @@ impl FullTextBackend for SqliteFtsBackend {
                     .map_err(map_err)?;
                 let mut stmt_attr = tx
                     .prepare(
-                        "INSERT INTO doc_attrs (doc_rowid, field, val_str, val_num, val_bool)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO doc_attrs (doc_rowid, field, is_list, val_str, val_num, val_bool)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )
                     .map_err(map_err)?;
 
@@ -116,15 +117,48 @@ impl FullTextBackend for SqliteFtsBackend {
                     }
 
                     for (field, val) in &doc.attributes {
-                        let (vs, vn, vb): (Option<&str>, Option<f64>, Option<i64>) = match val {
-                            AttrValue::String(s) => (Some(s.as_str()), None, None),
-                            AttrValue::I64(i) => (None, Some(*i as f64), None),
-                            AttrValue::F64(f) => (None, Some(*f), None),
-                            AttrValue::Bool(b) => (None, None, Some(if *b { 1 } else { 0 })),
-                        };
-                        stmt_attr
-                            .execute(rusqlite::params![rowid, field, vs, vn, vb])
-                            .map_err(map_err)?;
+                        match val {
+                            AttrValue::StringList(items) => {
+                                let canonical = serde_json::to_string(items).unwrap_or_default();
+                                stmt_attr
+                                    .execute(rusqlite::params![
+                                        rowid,
+                                        field,
+                                        2i64,
+                                        Some(canonical.as_str()),
+                                        Option::<f64>::None,
+                                        Option::<i64>::None
+                                    ])
+                                    .map_err(map_err)?;
+                                for item in items {
+                                    stmt_attr
+                                        .execute(rusqlite::params![
+                                            rowid,
+                                            field,
+                                            1i64,
+                                            Some(item.as_str()),
+                                            Option::<f64>::None,
+                                            Option::<i64>::None
+                                        ])
+                                        .map_err(map_err)?;
+                                }
+                            }
+                            scalar => {
+                                let (vs, vn, vb): (Option<&str>, Option<f64>, Option<i64>) =
+                                    match scalar {
+                                        AttrValue::String(s) => (Some(s.as_str()), None, None),
+                                        AttrValue::I64(i) => (None, Some(*i as f64), None),
+                                        AttrValue::F64(f) => (None, Some(*f), None),
+                                        AttrValue::Bool(b) => {
+                                            (None, None, Some(if *b { 1 } else { 0 }))
+                                        }
+                                        AttrValue::StringList(_) => (None, None, None),
+                                    };
+                                stmt_attr
+                                    .execute(rusqlite::params![rowid, field, 0i64, vs, vn, vb])
+                                    .map_err(map_err)?;
+                            }
+                        }
                     }
                 }
             }
@@ -135,9 +169,9 @@ impl FullTextBackend for SqliteFtsBackend {
         conn.execute_batch(
             "
             CREATE INDEX idx_docs_exp ON docs(expires_at_ms);
-            CREATE INDEX idx_attr_str ON doc_attrs(field, val_str, doc_rowid) WHERE val_str IS NOT NULL;
-            CREATE INDEX idx_attr_num ON doc_attrs(field, val_num, doc_rowid) WHERE val_num IS NOT NULL;
-            CREATE INDEX idx_attr_bool ON doc_attrs(field, val_bool, doc_rowid) WHERE val_bool IS NOT NULL;
+            CREATE INDEX idx_attr_str ON doc_attrs(field, is_list, val_str, doc_rowid) WHERE val_str IS NOT NULL;
+            CREATE INDEX idx_attr_num ON doc_attrs(field, val_num, doc_rowid) WHERE val_num IS NOT NULL AND is_list = 0;
+            CREATE INDEX idx_attr_bool ON doc_attrs(field, val_bool, doc_rowid) WHERE val_bool IS NOT NULL AND is_list = 0;
             INSERT INTO docs_fts(docs_fts) VALUES('optimize');
             ANALYZE;
             ",
@@ -276,9 +310,12 @@ fn build_filter_sql(filter: &Filter, sql: &mut String, params: &mut Vec<SqlValue
     match filter {
         Filter::Eq { field, value } => cmp_attr_sql(field, "=", value, sql, params),
         Filter::Ne { field, value } => {
-            sql.push_str("NOT (");
+            let fp = push_param(params, SqlValue::Text(field.clone()));
+            sql.push_str(&format!(
+                "(EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp}) AND NOT ("
+            ));
             cmp_attr_sql(field, "=", value, sql, params);
-            sql.push(')');
+            sql.push_str("))");
         }
         Filter::Gt { field, value } => cmp_attr_sql(field, ">", value, sql, params),
         Filter::Gte { field, value } => cmp_attr_sql(field, ">=", value, sql, params),
@@ -295,6 +332,35 @@ fn build_filter_sql(filter: &Filter, sql: &mut String, params: &mut Vec<SqlValue
                     sql.push_str(" OR ");
                 }
                 cmp_attr_sql(field, "=", v, sql, params);
+            }
+            sql.push(')');
+        }
+        Filter::Contains { field, value } => list_elem_sql(field, value, sql, params),
+        Filter::ContainsAny { field, values } => {
+            if values.is_empty() {
+                sql.push_str("0=1");
+                return;
+            }
+            sql.push('(');
+            for (i, v) in values.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                list_elem_sql(field, v, sql, params);
+            }
+            sql.push(')');
+        }
+        Filter::ContainsAll { field, values } => {
+            if values.is_empty() {
+                sql.push_str("0=1");
+                return;
+            }
+            sql.push('(');
+            for (i, v) in values.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                list_elem_sql(field, v, sql, params);
             }
             sql.push(')');
         }
@@ -334,6 +400,14 @@ fn build_filter_sql(filter: &Filter, sql: &mut String, params: &mut Vec<SqlValue
     }
 }
 
+fn list_elem_sql(field: &str, item: &str, sql: &mut String, params: &mut Vec<SqlValue>) {
+    let fp = push_param(params, SqlValue::Text(field.to_string()));
+    let vp = push_param(params, SqlValue::Text(item.to_string()));
+    sql.push_str(&format!(
+        "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.is_list = 1 AND a.val_str = {vp})"
+    ));
+}
+
 fn cmp_attr_sql(
     field: &str,
     op: &str,
@@ -341,17 +415,26 @@ fn cmp_attr_sql(
     sql: &mut String,
     params: &mut Vec<SqlValue>,
 ) {
+    if op != "=" && matches!(value, AttrValue::Bool(_) | AttrValue::StringList(_)) {
+        sql.push_str("0=1");
+        return;
+    }
     let fp = push_param(params, SqlValue::Text(field.to_string()));
-    let (col, vp) = match value {
-        AttrValue::String(s) => ("val_str", push_param(params, SqlValue::Text(s.clone()))),
-        AttrValue::I64(i) => ("val_num", push_param(params, SqlValue::Real(*i as f64))),
-        AttrValue::F64(f) => ("val_num", push_param(params, SqlValue::Real(*f))),
+    let (is_list, col, vp) = match value {
+        AttrValue::String(s) => (0i64, "val_str", push_param(params, SqlValue::Text(s.clone()))),
+        AttrValue::I64(i) => (0i64, "val_num", push_param(params, SqlValue::Real(*i as f64))),
+        AttrValue::F64(f) => (0i64, "val_num", push_param(params, SqlValue::Real(*f))),
         AttrValue::Bool(b) => (
+            0i64,
             "val_bool",
             push_param(params, SqlValue::Integer(if *b { 1 } else { 0 })),
         ),
+        AttrValue::StringList(items) => {
+            let canonical = serde_json::to_string(items).unwrap_or_default();
+            (2i64, "val_str", push_param(params, SqlValue::Text(canonical)))
+        }
     };
     sql.push_str(&format!(
-        "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.{col} {op} {vp})"
+        "EXISTS (SELECT 1 FROM doc_attrs a WHERE a.doc_rowid = d.id AND a.field = {fp} AND a.is_list = {is_list} AND a.{col} {op} {vp})"
     ));
 }

@@ -515,10 +515,11 @@ engine.delete_namespace("agent_alice").await?;
 
 因为 `kallima-core` 是零网络依赖的纯嵌入式引擎，所有生态入口均直接在宿主进程内嵌入：
 
-- **进程内 Python SDK（`crates/kallima-py` + `python/kallima`）**：
+- **进程内 Python SDK 与零拷贝 Arrow / DataFrame 生态桥接（`crates/kallima-py` + `python/kallima`）**：
   - 基于 `PyO3 + maturin` 直接将 `KallimaEngine` 编译为原生 CPython 扩展包（`pip install .`），零独立守护进程、零本地 HTTP 序列化开销；
-  - 所有 Rust I/O 与索引计算均通过 `py.allow_threads` 释放 Python GIL，同时提供同步 API（`db.upsert` / `db.query`）与 `asyncio` 并发 API（`await db.aupsert` / `await db.aquery`）；
-  - Python 层提供一行 URI 打开（本地路径 / `memory://` / `oss://` / `cos://` / `s3://`）、MongoDB/Chroma 风格字典过滤 DSL（`$eq/$ne/$gt/$gte/$lt/$lte/$in/$and/$or/$not`）以及零额外依赖的 `OpenAIEmbedder` / `BailianEmbedder`（内置百炼 `batch_size=10` 自动分批与 `max_budget_rmb` 成本硬护栏）。
+  - 所有 Rust I/O 与索引计算均通过 `py.allow_threads` 释放 Python GIL，同时提供同步 API 与 `asyncio` 并发 API；
+  - **高频数据与多租户原语全覆盖**：支持按 ID 直接点查 `get`、免重传原向量的局部属性/TTL 更新 `patch`（`WalOp::Patch` 配合 `docs_vec.bin` 无损向量保留）、`StringList` 多标签数组过滤（`$contains / $contains_any / $contains_all`）、`count` 与 `aggregate` 分组/展开计数、无状态游标列裁剪扫描 `scan` 以及零索引重建的 `branch_namespace` 沙盒克隆；
+  - **零重型依赖的 Arrow C Data/Stream ABI（`arrow_c.rs`）与 `Py_buffer` 直读**：在无需向 Cargo 引入 `DataFusion` 或重型 `arrow-*` 依赖的前提下，直接实现标准 `PyCapsule("arrow_array_stream")`（`__arrow_c_stream__`，兼容 `Utf8View` / `LargeUtf8` / `List<Float32>` / 切片偏移）与 CPython 连续 `float32/float64` 矩阵直读，原生打通 **NumPy、Polars、PyArrow、Pandas 以及 DuckDB SQL 零拷贝分析查询**。
 - **TypeScript SDK 与原生 MCP stdio 工具（Phase 2 演进）**：
   - 后续通过 `napi-rs` 提供 Node.js 原生扩展，并通过极薄的本地 stdio MCP 工具直接链接 `kallima-core` 挂载至 Claude / Cursor / IDE Agent。
 

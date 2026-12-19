@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::cache::doc_store::MmapDocStore;
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{tokenize_bilingual, DistanceMetric, Document, Filter, TextHit, VectorHit};
@@ -24,7 +25,13 @@ impl DeltaOverlay {
         }
     }
 
-    pub fn apply_wal_batch(&mut self, batch: &WalBatch, encoded_bytes: usize, crc32: u32) {
+    pub fn apply_wal_batch(
+        &mut self,
+        batch: &WalBatch,
+        encoded_bytes: usize,
+        crc32: u32,
+        base_docs: Option<&MmapDocStore>,
+    ) {
         if batch.seq <= self.latest_wal_seq {
             return;
         }
@@ -33,6 +40,23 @@ impl DeltaOverlay {
                 WalOp::Upsert { document } => {
                     self.deleted_ids.remove(&document.id);
                     self.upserts.insert(document.id.clone(), document.clone());
+                }
+                WalOp::Patch { patch } => {
+                    if self.deleted_ids.contains(&patch.id) {
+                        continue;
+                    }
+                    if let Some(doc) = self.upserts.get_mut(&patch.id) {
+                        if doc.is_alive(batch.written_at_ms) {
+                            patch.apply_to(doc, batch.written_at_ms);
+                        }
+                    } else if let Some(b_docs) = base_docs {
+                        if let Ok(Some(mut doc)) = b_docs.load_doc_with_vector(&patch.id, true) {
+                            if doc.is_alive(batch.written_at_ms) {
+                                patch.apply_to(&mut doc, batch.written_at_ms);
+                                self.upserts.insert(doc.id.clone(), doc);
+                            }
+                        }
+                    }
                 }
                 WalOp::Delete { id } => {
                     self.upserts.remove(id);

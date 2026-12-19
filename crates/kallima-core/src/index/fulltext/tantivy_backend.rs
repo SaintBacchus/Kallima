@@ -146,7 +146,28 @@ fn build_tantivy_dir(
         if !doc.attributes.is_empty() {
             let mut obj = BTreeMap::new();
             for (k, v) in &doc.attributes {
-                obj.insert(k.clone(), attr_to_owned_value(v));
+                obj.insert(present_key(k), tantivy::schema::OwnedValue::Bool(true));
+                match v {
+                    AttrValue::StringList(items) => {
+                        let arr = items
+                            .iter()
+                            .map(|s| tantivy::schema::OwnedValue::Str(s.clone()))
+                            .collect();
+                        obj.insert(
+                            list_elem_key(k),
+                            tantivy::schema::OwnedValue::Array(arr),
+                        );
+                        obj.insert(
+                            list_exact_key(k),
+                            tantivy::schema::OwnedValue::Str(
+                                serde_json::to_string(items).unwrap_or_default(),
+                            ),
+                        );
+                    }
+                    scalar => {
+                        obj.insert(k.clone(), attr_to_owned_value(scalar));
+                    }
+                }
             }
             tdoc.add_object(fields.attrs, obj);
         }
@@ -182,12 +203,30 @@ fn build_tantivy_dir(
     Ok(())
 }
 
+#[inline]
+fn present_key(field: &str) -> String {
+    format!("{field}__kallima_present__")
+}
+
+#[inline]
+fn list_elem_key(field: &str) -> String {
+    format!("{field}__kallima_list__")
+}
+
+#[inline]
+fn list_exact_key(field: &str) -> String {
+    format!("{field}__kallima_list_eq__")
+}
+
 fn attr_to_owned_value(v: &AttrValue) -> tantivy::schema::OwnedValue {
     match v {
         AttrValue::Bool(b) => tantivy::schema::OwnedValue::Bool(*b),
         AttrValue::I64(i) => tantivy::schema::OwnedValue::I64(*i),
         AttrValue::F64(f) => tantivy::schema::OwnedValue::F64(*f),
         AttrValue::String(s) => tantivy::schema::OwnedValue::Str(s.clone()),
+        AttrValue::StringList(items) => tantivy::schema::OwnedValue::Str(
+            serde_json::to_string(items).unwrap_or_default(),
+        ),
     }
 }
 
@@ -404,7 +443,11 @@ impl FullTextReader for TantivyReader {
 fn json_term(attrs_field: Field, field: &str, value: &AttrValue) -> Term {
     let mut term = Term::from_field_bytes(attrs_field, &[]);
     term.clear_with_type(tantivy::schema::Type::Json);
-    term.append_path(field.as_bytes());
+    let target_key = match value {
+        AttrValue::StringList(_) => list_exact_key(field),
+        _ => field.to_string(),
+    };
+    term.append_path(target_key.as_bytes());
     term.add_json_path_separator();
     term.set_json_path_end();
     match value {
@@ -427,7 +470,24 @@ fn json_term(attrs_field: Field, field: &str, value: &AttrValue) -> Term {
             term.append_bytes(&[tantivy::schema::Type::Str.to_code()]);
             term.append_bytes(s.as_bytes());
         }
+        AttrValue::StringList(items) => {
+            let canonical = serde_json::to_string(items).unwrap_or_default();
+            term.append_bytes(&[tantivy::schema::Type::Str.to_code()]);
+            term.append_bytes(canonical.as_bytes());
+        }
     }
+    term
+}
+
+fn list_elem_term(attrs_field: Field, field: &str, elem: &str) -> Term {
+    let key = list_elem_key(field);
+    let mut term = Term::from_field_bytes(attrs_field, &[]);
+    term.clear_with_type(tantivy::schema::Type::Json);
+    term.append_path(key.as_bytes());
+    term.add_json_path_separator();
+    term.set_json_path_end();
+    term.append_bytes(&[tantivy::schema::Type::Str.to_code()]);
+    term.append_bytes(elem.as_bytes());
     term
 }
 
@@ -438,6 +498,9 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
             Box::new(TermQuery::new(term, IndexRecordOption::Basic))
         }
         Filter::Ne { field, value } => {
+            let pres_term = json_term(attrs_field, &present_key(field), &AttrValue::Bool(true));
+            let pres_q: Box<dyn Query> =
+                Box::new(TermQuery::new(pres_term, IndexRecordOption::Basic));
             let eq_q = filter_to_tantivy_query(
                 &Filter::Eq {
                     field: field.clone(),
@@ -446,7 +509,7 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                 attrs_field,
             );
             Box::new(BooleanQuery::new(vec![
-                (Occur::Must, Box::new(AllQuery)),
+                (Occur::Must, pres_q),
                 (Occur::MustNot, eq_q),
             ]))
         }
@@ -470,6 +533,40 @@ fn filter_to_tantivy_query(filter: &Filter, attrs_field: Field) -> Box<dyn Query
                     let q: Box<dyn Query> =
                         Box::new(TermQuery::new(term, IndexRecordOption::Basic));
                     (Occur::Should, q)
+                })
+                .collect();
+            Box::new(BooleanQuery::new(clauses))
+        }
+        Filter::Contains { field, value } => {
+            let term = list_elem_term(attrs_field, field, value);
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic))
+        }
+        Filter::ContainsAny { field, values } => {
+            if values.is_empty() {
+                return Box::new(BooleanQuery::new(Vec::new()));
+            }
+            let clauses: Vec<(Occur, Box<dyn Query>)> = values
+                .iter()
+                .map(|v| {
+                    let term = list_elem_term(attrs_field, field, v);
+                    let q: Box<dyn Query> =
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic));
+                    (Occur::Should, q)
+                })
+                .collect();
+            Box::new(BooleanQuery::new(clauses))
+        }
+        Filter::ContainsAll { field, values } => {
+            if values.is_empty() {
+                return Box::new(BooleanQuery::new(Vec::new()));
+            }
+            let clauses: Vec<(Occur, Box<dyn Query>)> = values
+                .iter()
+                .map(|v| {
+                    let term = list_elem_term(attrs_field, field, v);
+                    let q: Box<dyn Query> =
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic));
+                    (Occur::Must, q)
                 })
                 .collect();
             Box::new(BooleanQuery::new(clauses))
@@ -512,7 +609,7 @@ fn range_query_json(
             AttrValue::F64(f64::NEG_INFINITY),
             AttrValue::F64(f64::INFINITY),
         ),
-        _ => return Box::new(AllQuery),
+        _ => return Box::new(BooleanQuery::new(Vec::new())),
     };
 
     let lo = match lower {

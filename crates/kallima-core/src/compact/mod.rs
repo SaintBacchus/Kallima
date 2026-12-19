@@ -270,6 +270,13 @@ impl Compactor {
                         }
                         doc_map.insert(document.id.clone(), document);
                     }
+                    WalOp::Patch { patch } => {
+                        if let Some(doc) = doc_map.get_mut(&patch.id) {
+                            if doc.is_alive(batch.written_at_ms) {
+                                patch.apply_to(doc, batch.written_at_ms);
+                            }
+                        }
+                    }
                     WalOp::Delete { id } => {
                         doc_map.remove(&id);
                     }
@@ -512,11 +519,12 @@ impl Compactor {
             // Only swap if our epoch is still the latest (or catch up via refresh_if_needed).
             if latest_listing.latest_manifest_epoch == Some(new_epoch) {
                 let mut post_delta = DeltaOverlay::new(target_wal_seq);
+                let base_docs_ref = opened_base.as_ref().map(|b| &b.docs);
                 for &seq in &latest_listing.wal_seqs {
                     if seq > target_wal_seq {
                         if let Some((b, len, crc)) = read_wal_batch(&self.storage, ns, seq).await?
                         {
-                            post_delta.apply_wal_batch(&b, len, crc);
+                            post_delta.apply_wal_batch(&b, len, crc, base_docs_ref);
                         }
                     }
                 }

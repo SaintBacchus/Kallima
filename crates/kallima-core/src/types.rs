@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Scalar attribute value attached to a Document.
+/// Scalar or multi-tag attribute value attached to a Document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AttrValue {
@@ -10,6 +10,7 @@ pub enum AttrValue {
     I64(i64),
     F64(f64),
     String(String),
+    StringList(Vec<String>),
 }
 
 impl AttrValue {
@@ -23,7 +24,7 @@ impl AttrValue {
 }
 
 /// Core memory / search document stored in Kallima.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
     pub text: Option<String>,
@@ -43,6 +44,65 @@ impl Document {
     }
 }
 
+/// TTL mutation policy for partial document patches (`KallimaEngine::patch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "secs")]
+pub enum PatchTtl {
+    /// Preserve the existing `expires_at_ms` unchanged.
+    #[default]
+    Keep,
+    /// Clear TTL so the document never expires (`expires_at_ms = None`).
+    Clear,
+    /// Set a new TTL relative to the patch timestamp (`written_at_ms + secs * 1000`).
+    SetSecs(u64),
+}
+
+/// Vector-preserving partial update payload for `KallimaEngine::patch`.
+/// Updates selected attributes, optional text, and optional TTL without re-sending or losing the vector.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchDoc {
+    pub id: String,
+    /// Optional replacement text (`None` keeps existing `doc.text`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Attributes to insert or overwrite.
+    #[serde(default)]
+    pub set_attributes: BTreeMap<String, AttrValue>,
+    /// Attribute keys to remove.
+    #[serde(default)]
+    pub unset_attributes: Vec<String>,
+    /// TTL update policy (`Keep` by default).
+    #[serde(default)]
+    pub ttl: PatchTtl,
+}
+
+impl PatchDoc {
+    /// Single source of truth for applying a partial patch onto an existing live `Document`
+    /// across Hot `DeltaOverlay`, Cold WAL replay, Compaction, and reference-oracle tests.
+    pub fn apply_to(&self, doc: &mut Document, written_at_ms: i64) {
+        if let Some(ref new_text) = self.text {
+            doc.text = Some(new_text.clone());
+        }
+        for key in &self.unset_attributes {
+            doc.attributes.remove(key);
+        }
+        for (k, v) in &self.set_attributes {
+            doc.attributes.insert(k.clone(), v.clone());
+        }
+        match self.ttl {
+            PatchTtl::Keep => {}
+            PatchTtl::Clear => {
+                doc.expires_at_ms = None;
+            }
+            PatchTtl::SetSecs(secs) => {
+                doc.expires_at_ms =
+                    Some(written_at_ms.saturating_add((secs as i64).saturating_mul(1000)));
+            }
+        }
+        doc.updated_at_ms = written_at_ms;
+    }
+}
+
 /// Lightweight input record for VectorBackend builds (decoupled from full text/attributes).
 #[derive(Debug, Clone)]
 pub struct VectorRecord {
@@ -59,7 +119,7 @@ pub enum DistanceMetric {
     L2,
 }
 
-/// Scalar filter expression evaluated together with the mandatory TTL gate.
+/// Scalar and multi-tag filter expression evaluated together with the mandatory TTL gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
@@ -70,6 +130,12 @@ pub enum Filter {
     Lt { field: String, value: AttrValue },
     Lte { field: String, value: AttrValue },
     In { field: String, values: Vec<AttrValue> },
+    /// True when `field` is an `AttrValue::StringList` containing `value`.
+    Contains { field: String, value: String },
+    /// True when `field` is an `AttrValue::StringList` containing at least one of `values`.
+    ContainsAny { field: String, values: Vec<String> },
+    /// True when `field` is an `AttrValue::StringList` containing every element of `values` (non-empty).
+    ContainsAll { field: String, values: Vec<String> },
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Not(Box<Filter>),
@@ -100,6 +166,32 @@ impl Filter {
             Filter::In { field, values } => attrs
                 .get(field)
                 .is_some_and(|v| values.iter().any(|cand| attr_eq(v, cand))),
+            Filter::Contains { field, value } => match attrs.get(field) {
+                Some(AttrValue::StringList(items)) => items.iter().any(|x| x == value),
+                _ => false,
+            },
+            Filter::ContainsAny { field, values } => {
+                if values.is_empty() {
+                    return false;
+                }
+                match attrs.get(field) {
+                    Some(AttrValue::StringList(items)) => {
+                        values.iter().any(|target| items.iter().any(|x| x == target))
+                    }
+                    _ => false,
+                }
+            }
+            Filter::ContainsAll { field, values } => {
+                if values.is_empty() {
+                    return false;
+                }
+                match attrs.get(field) {
+                    Some(AttrValue::StringList(items)) => {
+                        values.iter().all(|target| items.iter().any(|x| x == target))
+                    }
+                    _ => false,
+                }
+            }
             Filter::And(clauses) => clauses.iter().all(|c| c.matches_attrs(attrs)),
             Filter::Or(clauses) => clauses.iter().any(|c| c.matches_attrs(attrs)),
             Filter::Not(inner) => !inner.matches_attrs(attrs),
@@ -115,6 +207,7 @@ fn attr_eq(a: &AttrValue, b: &AttrValue) -> bool {
     match (a, b) {
         (AttrValue::Bool(x), AttrValue::Bool(y)) => x == y,
         (AttrValue::String(x), AttrValue::String(y)) => x == y,
+        (AttrValue::StringList(x), AttrValue::StringList(y)) => x == y,
         (AttrValue::I64(x), AttrValue::I64(y)) => x == y,
         _ => match (a.as_f64(), b.as_f64()) {
             (Some(x), Some(y)) => (x - y).abs() <= f64::EPSILON,

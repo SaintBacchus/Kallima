@@ -13,10 +13,10 @@ use crate::error::{KallimaError, Result};
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
-use crate::storage::manifest::write_tombstone;
+use crate::storage::manifest::{commit_next_manifest, load_manifest_epoch, write_tombstone, Manifest};
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use crate::storage::{validate_namespace_id, StorageClient, StorageMetrics};
-use crate::types::{AttrValue, Document, Filter, TextHit, VectorHit};
+use crate::types::{AttrValue, Document, Filter, PatchDoc, TextHit, VectorHit};
 
 const MAX_OCC_RETRIES: usize = 32;
 
@@ -48,7 +48,7 @@ pub struct UpsertDoc {
     pub created_at_ms: Option<i64>,
 }
 
-/// Read consistency mode for `KallimaEngine::query`.
+/// Read consistency mode for read/query/scan/aggregate operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsistencyLevel {
@@ -79,6 +79,14 @@ pub struct QueryRequest {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scan_limit() -> usize {
+    1024
+}
+
+fn default_agg_limit() -> usize {
+    100
 }
 
 impl Default for QueryRequest {
@@ -124,6 +132,101 @@ pub struct WriteResult {
     pub namespace: String,
     pub wal_seq: u64,
     pub affected_count: usize,
+}
+
+/// Turbopuffer-style grouped count aggregation request (`KallimaEngine::aggregate`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregateRequest {
+    pub filter: Option<Filter>,
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    /// When true and grouping by a `StringList` tag field, counts each tag element separately.
+    #[serde(default)]
+    pub unwind_list: bool,
+    #[serde(default = "default_agg_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub consistency: ConsistencyLevel,
+}
+
+impl Default for AggregateRequest {
+    fn default() -> Self {
+        Self {
+            filter: None,
+            group_by: Vec::new(),
+            unwind_list: false,
+            limit: 100,
+            consistency: ConsistencyLevel::Strong,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AggregateGroup {
+    pub key: BTreeMap<String, Option<AttrValue>>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregateResponse {
+    pub namespace: String,
+    pub total_matched: usize,
+    pub groups: Vec<AggregateGroup>,
+    pub cache_status: CacheStatus,
+    pub took_ms: f64,
+}
+
+/// Stateless keyset-paginated & column-pruned scan request (`KallimaEngine::scan`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRequest {
+    pub filter: Option<Filter>,
+    /// Keyset cursor (`doc.id > after_id` in ascending lexicographical order).
+    pub after_id: Option<String>,
+    #[serde(default = "default_scan_limit")]
+    pub limit: usize,
+    #[serde(default = "default_true")]
+    pub include_text: bool,
+    #[serde(default)]
+    pub include_vectors: bool,
+    #[serde(default = "default_true")]
+    pub include_attributes: bool,
+    /// Optional attribute column whitelist (when set, keeps only matching keys in `doc.attributes`).
+    pub attribute_projection: Option<Vec<String>>,
+    #[serde(default)]
+    pub consistency: ConsistencyLevel,
+}
+
+impl Default for ScanRequest {
+    fn default() -> Self {
+        Self {
+            filter: None,
+            after_id: None,
+            limit: 1024,
+            include_text: true,
+            include_vectors: false,
+            include_attributes: true,
+            attribute_projection: None,
+            consistency: ConsistencyLevel::Strong,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanResponse {
+    pub namespace: String,
+    pub documents: Vec<Document>,
+    pub next_cursor: Option<String>,
+    pub cache_status: CacheStatus,
+    pub took_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchReport {
+    pub source_namespace: String,
+    pub target_namespace: String,
+    pub copied_segment_id: Option<String>,
+    pub copied_wal_count: usize,
+    pub copied_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -294,16 +397,29 @@ impl KallimaEngine {
                         }
                     }
 
-                    // Preserve original created_at_ms on updates unless caller specified one.
-                    let prev_created = ud
-                        .created_at_ms
-                        .or_else(|| st.delta.upserts.get(&ud.id).map(|d| d.created_at_ms))
-                        .or_else(|| {
-                            st.base
-                                .as_ref()
-                                .and_then(|b| b.docs.get_meta(&ud.id).map(|m| m.created_at_ms))
-                        })
-                        .unwrap_or(now_ms);
+                    // Preserve original created_at_ms ONLY when updating a currently alive document
+                    // (never resurrect created_at_ms across a delta Delete tombstone or expired TTL!).
+                    let prev_created = if let Some(explicit) = ud.created_at_ms {
+                        explicit
+                    } else if st.delta.deleted_ids.contains(&ud.id) {
+                        now_ms
+                    } else if let Some(d) = st.delta.upserts.get(&ud.id) {
+                        if d.is_alive(now_ms) {
+                            d.created_at_ms
+                        } else {
+                            now_ms
+                        }
+                    } else if let Some(m) =
+                        st.base.as_ref().and_then(|b| b.docs.get_meta(&ud.id))
+                    {
+                        if m.expires_at_ms.map_or(true, |exp| exp > now_ms) {
+                            m.created_at_ms
+                        } else {
+                            now_ms
+                        }
+                    } else {
+                        now_ms
+                    };
 
                     let expires_at_ms = ud
                         .ttl_secs
@@ -339,7 +455,13 @@ impl KallimaEngine {
                         if st.manifest.vector_dim.is_none() {
                             st.manifest.vector_dim = expected_dim;
                         }
-                        st.delta.apply_wal_batch(&batch, encoded_len, crc);
+                        let base_clone = st.base.clone();
+                        st.delta.apply_wal_batch(
+                            &batch,
+                            encoded_len,
+                            crc,
+                            base_clone.as_ref().map(|b| &b.docs),
+                        );
                         st.last_sync_ms = now_ms;
                         self.should_auto_compact(&st.delta)
                     };
@@ -364,6 +486,93 @@ impl KallimaEngine {
 
         Err(KallimaError::ConflictExhausted(format!(
             "exceeded {MAX_OCC_RETRIES} conditional WAL retries for namespace '{ns}'"
+        )))
+    }
+
+    /// Partially updates attributes, optional text, and optional TTL of existing live documents
+    /// WITHOUT re-sending or overwriting their existing vectors!
+    /// Non-existent, deleted, or already-expired document IDs are safely ignored.
+    pub async fn patch(&self, ns: &str, patches: Vec<PatchDoc>) -> Result<WriteResult> {
+        validate_namespace_id(ns)?;
+        if patches.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "patch documents batch cannot be empty".into(),
+            ));
+        }
+        for p in &patches {
+            if p.id.is_empty() {
+                return Err(KallimaError::InvalidArgument(
+                    "patch document id cannot be empty".into(),
+                ));
+            }
+        }
+
+        let Some((handle, _)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+
+        let _wguard = handle.write_lock.lock().await;
+        if handle.deleted.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+
+        for _attempt in 0..MAX_OCC_RETRIES {
+            let now_ms = self.inner.clock.now_ms();
+            let (next_seq, affected_count) = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                let mut alive_targets = HashSet::new();
+                for p in &patches {
+                    if is_candidate_alive(&p.id, st.base.as_deref(), &st.delta, now_ms) {
+                        alive_targets.insert(p.id.as_str());
+                    }
+                }
+                (st.delta.latest_wal_seq + 1, alive_targets.len())
+            };
+
+            let batch = WalBatch {
+                seq: next_seq,
+                written_at_ms: now_ms,
+                ops: patches
+                    .iter()
+                    .cloned()
+                    .map(|patch| WalOp::Patch { patch })
+                    .collect(),
+            };
+
+            match append_wal_conditional(&self.inner.storage, ns, &batch).await {
+                Ok((encoded_len, crc)) => {
+                    let should_compact = {
+                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                        let base_clone = st.base.clone();
+                        st.delta.apply_wal_batch(
+                            &batch,
+                            encoded_len,
+                            crc,
+                            base_clone.as_ref().map(|b| &b.docs),
+                        );
+                        st.last_sync_ms = now_ms;
+                        self.should_auto_compact(&st.delta)
+                    };
+                    drop(_wguard);
+                    if should_compact {
+                        self.spawn_background_compaction(ns);
+                    }
+                    return Ok(WriteResult {
+                        namespace: ns.to_string(),
+                        wal_seq: next_seq,
+                        affected_count,
+                    });
+                }
+                Err(KallimaError::AlreadyExists(_)) => {
+                    occ_conflict_backoff(_attempt, Arc::as_ptr(&self.inner) as usize).await;
+                    self.inner.cache.refresh_while_write_locked(&handle).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(KallimaError::ConflictExhausted(format!(
+            "exceeded {MAX_OCC_RETRIES} conditional WAL patch retries for namespace '{ns}'"
         )))
     }
 
@@ -406,7 +615,13 @@ impl KallimaEngine {
                 Ok((encoded_len, crc)) => {
                     let should_compact = {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        st.delta.apply_wal_batch(&batch, encoded_len, crc);
+                        let base_clone = st.base.clone();
+                        st.delta.apply_wal_batch(
+                            &batch,
+                            encoded_len,
+                            crc,
+                            base_clone.as_ref().map(|b| &b.docs),
+                        );
                         st.last_sync_ms = now_ms;
                         self.should_auto_compact(&st.delta)
                     };
@@ -653,6 +868,401 @@ impl KallimaEngine {
         Ok(out)
     }
 
+    /// Direct $O(|ids|)$ document lookup by ID (merges `DeltaOverlay` + `MmapDocStore` + optional `docs_vec.bin`).
+    /// Enforces mandatory TTL gate (`doc.is_alive(now_ms)`) and preserves requested ID order for found live docs.
+    pub async fn get(
+        &self,
+        ns: &str,
+        ids: &[String],
+        include_vectors: bool,
+        consistency: ConsistencyLevel,
+    ) -> Result<Vec<Document>> {
+        validate_namespace_id(ns)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+            return Ok(Vec::new());
+        };
+        if cache_status == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed(&handle, consistency == ConsistencyLevel::Strong)
+                .await?;
+        }
+
+        let now_ms = self.inner.clock.now_ms();
+        let (base, delta) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.base.clone(), st.delta.clone())
+        };
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if delta.deleted_ids.contains(id) {
+                continue;
+            }
+            if let Some(d) = delta.upserts.get(id) {
+                if d.is_alive(now_ms) {
+                    let mut cloned = d.clone();
+                    if !include_vectors {
+                        cloned.vector = None;
+                    }
+                    out.push(cloned);
+                }
+            } else if let Some(ref b) = base {
+                if let Some(doc) = b.docs.load_doc_with_vector(id, include_vectors)? {
+                    if doc.is_alive(now_ms) {
+                        out.push(doc);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts alive documents in `ns` matching optional `filter` (zero JSON parsing when `filter` is `None`).
+    pub async fn count(
+        &self,
+        ns: &str,
+        filter: Option<Filter>,
+        consistency: ConsistencyLevel,
+    ) -> Result<usize> {
+        validate_namespace_id(ns)?;
+        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+            return Ok(0);
+        };
+        if cache_status == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed(&handle, consistency == ConsistencyLevel::Strong)
+                .await?;
+        }
+
+        let now_ms = self.inner.clock.now_ms();
+        let (base, delta) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.base.clone(), st.delta.clone())
+        };
+
+        count_matching_live_docs(base.as_deref(), &delta, filter.as_ref(), now_ms)
+    }
+
+    /// Turbopuffer-style grouped `Count` aggregation over live filtered documents.
+    pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
+        validate_namespace_id(ns)?;
+        let t0 = Instant::now();
+        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+            return Ok(AggregateResponse {
+                namespace: ns.to_string(),
+                total_matched: 0,
+                groups: Vec::new(),
+                cache_status: CacheStatus::Cold,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+        if cache_status == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed(&handle, req.consistency == ConsistencyLevel::Strong)
+                .await?;
+        }
+
+        let now_ms = self.inner.clock.now_ms();
+        let (base, delta) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.base.clone(), st.delta.clone())
+        };
+
+        if req.group_by.is_empty() {
+            let total_matched =
+                count_matching_live_docs(base.as_deref(), &delta, req.filter.as_ref(), now_ms)?;
+            return Ok(AggregateResponse {
+                namespace: ns.to_string(),
+                total_matched,
+                groups: Vec::new(),
+                cache_status,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let matched_ids = collect_matching_live_ids(
+            base.as_deref(),
+            &delta,
+            req.filter.as_ref(),
+            None,
+            now_ms,
+        )?;
+        let total_matched = matched_ids.len();
+
+        // Group deterministically using canonical JSON key serialization for map bucketing.
+        let mut buckets: HashMap<String, (BTreeMap<String, Option<AttrValue>>, usize)> =
+            HashMap::new();
+
+        for id in &matched_ids {
+            let doc_opt = if let Some(d) = delta.upserts.get(id) {
+                Some(d.clone())
+            } else if let Some(ref b) = base {
+                b.docs.load_doc_with_vector(id, false)?
+            } else {
+                None
+            };
+            let Some(doc) = doc_opt else {
+                continue;
+            };
+
+            if req.unwind_list && req.group_by.len() == 1 {
+                let g_field = &req.group_by[0];
+                if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
+                    if items.is_empty() {
+                        let mut kmap = BTreeMap::new();
+                        kmap.insert(g_field.clone(), None);
+                        let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                        buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                    } else {
+                        for item in items {
+                            let mut kmap = BTreeMap::new();
+                            kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
+                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let mut kmap = BTreeMap::new();
+            for gf in &req.group_by {
+                kmap.insert(gf.clone(), doc.attributes.get(gf).cloned());
+            }
+            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+        }
+
+        let mut ranked: Vec<(String, AggregateGroup)> = buckets
+            .into_iter()
+            .map(|(kstr, (key, count))| (kstr, AggregateGroup { key, count }))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.count
+                .cmp(&a.1.count)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        if req.limit > 0 && ranked.len() > req.limit {
+            ranked.truncate(req.limit);
+        }
+        let groups = ranked
+            .into_iter()
+            .take(if req.limit == 0 { 0 } else { usize::MAX })
+            .map(|(_, g)| g)
+            .collect();
+
+        Ok(AggregateResponse {
+            namespace: ns.to_string(),
+            total_matched,
+            groups,
+            cache_status,
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Stateless keyset-paginated (`after_id`) & column-projected scan over live matching documents.
+    /// Powers both cursor pagination and zero-copy Arrow / DuckDB / Polars streaming exports!
+    pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
+        validate_namespace_id(ns)?;
+        let t0 = Instant::now();
+        if req.limit == 0 {
+            return Ok(ScanResponse {
+                namespace: ns.to_string(),
+                documents: Vec::new(),
+                next_cursor: None,
+                cache_status: CacheStatus::Hot,
+                took_ms: 0.0,
+            });
+        }
+
+        let Some((handle, cache_status)) = self.inner.cache.get_or_hydrate(ns, false).await? else {
+            return Ok(ScanResponse {
+                namespace: ns.to_string(),
+                documents: Vec::new(),
+                next_cursor: None,
+                cache_status: CacheStatus::Cold,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+        if cache_status == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed(&handle, req.consistency == ConsistencyLevel::Strong)
+                .await?;
+        }
+
+        let now_ms = self.inner.clock.now_ms();
+        let (base, delta) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.base.clone(), st.delta.clone())
+        };
+
+        let mut matched_ids = collect_matching_live_ids(
+            base.as_deref(),
+            &delta,
+            req.filter.as_ref(),
+            req.after_id.as_deref(),
+            now_ms,
+        )?;
+        matched_ids.sort_unstable();
+
+        let has_more = matched_ids.len() > req.limit;
+        if has_more {
+            matched_ids.truncate(req.limit);
+        }
+
+        let proj_set: Option<HashSet<&str>> = req
+            .attribute_projection
+            .as_ref()
+            .map(|cols| cols.iter().map(String::as_str).collect());
+
+        let mut documents = Vec::with_capacity(matched_ids.len());
+        for id in matched_ids {
+            let doc_opt = if let Some(d) = delta.upserts.get(&id) {
+                Some(d.clone())
+            } else if let Some(ref b) = base {
+                b.docs.load_doc_with_vector(&id, req.include_vectors)?
+            } else {
+                None
+            };
+            if let Some(mut doc) = doc_opt {
+                if !doc.is_alive(now_ms) {
+                    continue;
+                }
+                if !req.include_text {
+                    doc.text = None;
+                }
+                if !req.include_vectors {
+                    doc.vector = None;
+                }
+                if !req.include_attributes {
+                    doc.attributes.clear();
+                } else if let Some(ref allow_cols) = proj_set {
+                    doc.attributes.retain(|k, _| allow_cols.contains(k.as_str()));
+                }
+                documents.push(doc);
+            }
+        }
+
+        let next_cursor = if has_more {
+            documents.last().map(|d| d.id.clone())
+        } else {
+            None
+        };
+
+        Ok(ScanResponse {
+            namespace: ns.to_string(),
+            documents,
+            next_cursor,
+            cache_status,
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Turbopuffer-style zero-rebuild Namespace Clone (`branch_namespace`):
+    /// Clones `source_ns`'s immutable `.kseg` + uncompacted `.wal` objects into a brand-new isolated
+    /// `target_ns` prefix with **0 index rebuild CPU** and **0 embedding API calls**.
+    pub async fn branch_namespace(&self, source_ns: &str, target_ns: &str) -> Result<BranchReport> {
+        validate_namespace_id(source_ns)?;
+        validate_namespace_id(target_ns)?;
+        if source_ns == target_ns {
+            return Err(KallimaError::InvalidArgument(
+                "source_ns and target_ns must be distinct".into(),
+            ));
+        }
+
+        let target_listing = self.inner.storage.inspect_namespace(target_ns).await?;
+        if target_listing.has_tombstone
+            || target_listing.latest_manifest_epoch.is_some()
+            || !target_listing.wal_seqs.is_empty()
+        {
+            return Err(KallimaError::AlreadyExists(format!(
+                "target namespace '{target_ns}' already exists"
+            )));
+        }
+
+        let src_listing = self.inner.storage.inspect_namespace(source_ns).await?;
+        if src_listing.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(source_ns.to_string()));
+        }
+        if src_listing.latest_manifest_epoch.is_none() && src_listing.wal_seqs.is_empty() {
+            return Err(KallimaError::NamespaceNotFound(source_ns.to_string()));
+        }
+
+        let now_ms = self.inner.clock.now_ms();
+        let src_manifest = match src_listing.latest_manifest_epoch {
+            Some(ep) => load_manifest_epoch(&self.inner.storage, source_ns, ep)
+                .await?
+                .unwrap_or_else(|| Manifest::new_empty(source_ns, now_ms)),
+            None => Manifest::new_empty(source_ns, now_ms),
+        };
+
+        let mut copied_bytes = 0u64;
+        let mut copied_segment_id = None;
+
+        if let Some(ref seg_ref) = src_manifest.active_segment {
+            let src_seg_key = self.inner.storage.segment_key(source_ns, &seg_ref.seg_id);
+            let seg_bytes = self
+                .inner
+                .storage
+                .get_bytes(&src_seg_key)
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing source segment '{}' while branching '{source_ns}'",
+                        seg_ref.seg_id
+                    ))
+                })?;
+            copied_bytes += seg_bytes.len() as u64;
+            let dst_seg_key = self.inner.storage.segment_key(target_ns, &seg_ref.seg_id);
+            let _ = self.inner.storage.put_create(&dst_seg_key, seg_bytes).await?;
+            copied_segment_id = Some(seg_ref.seg_id.clone());
+        }
+
+        let mut copied_wal_count = 0usize;
+        for &seq in &src_listing.wal_seqs {
+            if seq > src_manifest.compacted_wal_seq {
+                let src_wal_key = self.inner.storage.wal_key(source_ns, seq);
+                if let Some(wal_bytes) = self.inner.storage.get_bytes(&src_wal_key).await? {
+                    copied_bytes += wal_bytes.len() as u64;
+                    let dst_wal_key = self.inner.storage.wal_key(target_ns, seq);
+                    let _ = self.inner.storage.put_create(&dst_wal_key, wal_bytes).await?;
+                    copied_wal_count += 1;
+                }
+            }
+        }
+
+        let target_manifest = Manifest {
+            schema_version: src_manifest.schema_version,
+            namespace_id: target_ns.to_string(),
+            epoch: 1,
+            compacted_wal_seq: src_manifest.compacted_wal_seq,
+            active_segment: src_manifest.active_segment.clone(),
+            vector_dim: src_manifest.vector_dim,
+            distance_metric: src_manifest.distance_metric,
+            compacted_setsum: src_manifest.compacted_setsum,
+            pending_gc: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let _ = commit_next_manifest(&self.inner.storage, target_ns, &target_manifest, 0).await?;
+
+        Ok(BranchReport {
+            source_namespace: source_ns.to_string(),
+            target_namespace: target_ns.to_string(),
+            copied_segment_id,
+            copied_wal_count,
+            copied_bytes,
+        })
+    }
+
     /// Manually triggers a bounded compaction for `ns`.
     pub async fn compact(&self, ns: &str) -> Result<CompactionReport> {
         validate_namespace_id(ns)?;
@@ -720,6 +1330,129 @@ impl KallimaEngine {
                 .remove(&ns_owned);
         });
     }
+}
+
+fn count_matching_live_docs(
+    base: Option<&OpenedSegment>,
+    delta: &DeltaOverlay,
+    filter: Option<&Filter>,
+    now_ms: i64,
+) -> Result<usize> {
+    let mut count = 0usize;
+    if let Some(b) = base {
+        match filter {
+            None => {
+                for (id, meta) in b.docs.iter_meta() {
+                    if !delta.is_shadowed(id)
+                        && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            Some(_) => {
+                let base_set = match b.ft_reader.as_ref() {
+                    Some(ft) => ft.evaluate_filter(filter, now_ms)?,
+                    None => evaluate_filter_fallback(b, filter, now_ms)?,
+                };
+                match base_set {
+                    DocFilterSet::All => {
+                        for (id, meta) in b.docs.iter_meta() {
+                            if !delta.is_shadowed(id)
+                                && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    DocFilterSet::Allow(ids) => {
+                        for id in ids {
+                            if !delta.is_shadowed(&id)
+                                && b.docs
+                                    .get_meta(&id)
+                                    .is_some_and(|m| m.expires_at_ms.map_or(true, |e| e > now_ms))
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for doc in delta.upserts.values() {
+        if doc.is_alive(now_ms) && filter.is_none_or(|f| f.matches_attrs(&doc.attributes)) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn collect_matching_live_ids(
+    base: Option<&OpenedSegment>,
+    delta: &DeltaOverlay,
+    filter: Option<&Filter>,
+    after_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<String>> {
+    let mut ids_out = Vec::new();
+    let pass_cursor = |id: &str| after_id.map_or(true, |cur| id > cur);
+
+    if let Some(b) = base {
+        match filter {
+            None => {
+                for (id, meta) in b.docs.iter_meta() {
+                    if pass_cursor(id)
+                        && !delta.is_shadowed(id)
+                        && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
+                    {
+                        ids_out.push(id.to_string());
+                    }
+                }
+            }
+            Some(_) => {
+                let base_set = match b.ft_reader.as_ref() {
+                    Some(ft) => ft.evaluate_filter(filter, now_ms)?,
+                    None => evaluate_filter_fallback(b, filter, now_ms)?,
+                };
+                match base_set {
+                    DocFilterSet::All => {
+                        for (id, meta) in b.docs.iter_meta() {
+                            if pass_cursor(id)
+                                && !delta.is_shadowed(id)
+                                && meta.expires_at_ms.map_or(true, |exp| exp > now_ms)
+                            {
+                                ids_out.push(id.to_string());
+                            }
+                        }
+                    }
+                    DocFilterSet::Allow(ids) => {
+                        for id in ids {
+                            if pass_cursor(&id)
+                                && !delta.is_shadowed(&id)
+                                && b.docs
+                                    .get_meta(&id)
+                                    .is_some_and(|m| m.expires_at_ms.map_or(true, |e| e > now_ms))
+                            {
+                                ids_out.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for doc in delta.upserts.values() {
+        if pass_cursor(&doc.id)
+            && doc.is_alive(now_ms)
+            && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
+        {
+            ids_out.push(doc.id.clone());
+        }
+    }
+    Ok(ids_out)
 }
 
 fn evaluate_filter_fallback(

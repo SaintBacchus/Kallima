@@ -293,10 +293,11 @@ impl NamespaceCacheManager {
 
         // 7. Replay uncompacted WALs (`seq > manifest.compacted_wal_seq`).
         let mut delta = DeltaOverlay::new(manifest.compacted_wal_seq);
+        let base_docs_ref = base_seg.as_ref().map(|b| &b.docs);
         for &seq in &listing.wal_seqs {
             if seq > manifest.compacted_wal_seq {
                 if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                    delta.apply_wal_batch(&batch, len, crc);
+                    delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
                 }
             }
         }
@@ -398,7 +399,7 @@ impl NamespaceCacheManager {
     }
 
     /// Refreshes remote WALs / Manifest while the caller ALREADY holds `handle.write_lock`
-    /// (used on OCC `AlreadyExists` retry inside `upsert` and `delete`).
+    /// (used on OCC `AlreadyExists` retry inside `upsert`, `patch`, and `delete`).
     pub async fn refresh_while_write_locked(&self, handle: &HotNamespace) -> Result<()> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
@@ -444,12 +445,13 @@ impl NamespaceCacheManager {
                         None => None,
                     };
                     let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
+                    let base_docs_ref = new_base.as_ref().map(|b| &b.docs);
                     for &seq in &listing.wal_seqs {
                         if seq > new_manifest.compacted_wal_seq {
                             if let Some((batch, len, crc)) =
                                 read_wal_batch(&self.storage, ns, seq).await?
                             {
-                                new_delta.apply_wal_batch(&batch, len, crc);
+                                new_delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
                             }
                         }
                     }
@@ -473,8 +475,10 @@ impl NamespaceCacheManager {
         }
         {
             let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+            let base_clone = st.base.clone();
+            let base_docs_ref = base_clone.as_ref().map(|b| &b.docs);
             for (batch, len, crc) in new_batches {
-                st.delta.apply_wal_batch(&batch, len, crc);
+                st.delta.apply_wal_batch(&batch, len, crc, base_docs_ref);
             }
             st.last_sync_ms = now;
         }

@@ -42,8 +42,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from ._kallima import (
+    AggregateResponse,
+    ArrowStream,
+    BranchReport,
     CompactionReport,
+    Document,
     QueryResponse,
+    ScanResponse,
     ScoredDoc,
     WriteResult,
     _NativeEngine,
@@ -55,8 +60,13 @@ __all__ = [
     "OpenAIEmbedder",
     "BailianEmbedder",
     "parse_filter",
+    "Document",
     "ScoredDoc",
     "QueryResponse",
+    "ScanResponse",
+    "AggregateResponse",
+    "BranchReport",
+    "ArrowStream",
     "WriteResult",
     "CompactionReport",
 ]
@@ -65,7 +75,21 @@ __version__ = "0.1.0"
 
 EmbedFn = Callable[[Sequence[str]], Sequence[Sequence[float]]]
 
-_RAW_FILTER_OPS = {"eq", "ne", "gt", "gte", "lt", "lte", "in", "and", "or", "not"}
+_RAW_FILTER_OPS = {
+    "eq",
+    "ne",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "in",
+    "contains",
+    "contains_any",
+    "contains_all",
+    "and",
+    "or",
+    "not",
+}
 _FIELD_OP_MAP = {
     "$eq": "eq",
     "$ne": "ne",
@@ -74,24 +98,41 @@ _FIELD_OP_MAP = {
     "$lt": "lt",
     "$lte": "lte",
     "$in": "in",
+    "$contains": "contains",
+    "$contains_any": "contains_any",
+    "$any": "contains_any",
+    "$contains_all": "contains_all",
+    "$all": "contains_all",
 }
 
 
-def _check_scalar_attr(val: Any) -> Any:
+def _check_attr_val(val: Any) -> Any:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float, str)):
         return val
-    raise TypeError(f"Filter scalar value must be bool, int, float, or str; got {type(val).__name__}")
+    if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+        out = []
+        for item in val:
+            if not isinstance(item, str):
+                raise TypeError(f"List attribute items must be str; got {type(item).__name__}")
+            out.append(item)
+        return out
+    raise TypeError(
+        f"Filter attribute value must be bool, int, float, str, or list[str]; got {type(val).__name__}"
+    )
 
 
 def parse_filter(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Compiles a MongoDB/Chroma-style Python dict filter into Kallima's Filter AST.
+    """Compiles a MongoDB/Chroma/Turbopuffer-style Python dict filter into Kallima's Filter AST.
 
     Supported syntax examples::
 
         {"category": "preference", "verified": True}
         {"importance": {"$gte": 4}, "category": {"$in": ["preference", "fact"]}}
+        {"tags": {"$contains": "rust"}}
+        {"tags": {"$contains_any": ["rust", "python"]}}
+        {"tags": {"$contains_all": ["rust", "oss"]}}
         {"$or": [{"category": "preference"}, {"importance": {"$gt": 3}}]}
         {"$not": {"category": "archived"}}
     """
@@ -152,16 +193,29 @@ def parse_filter(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
                         {
                             "in": {
                                 "field": str(key),
-                                "values": [_check_scalar_attr(x) for x in op_val],
+                                "values": [_check_attr_val(x) for x in op_val],
                             }
                         }
                     )
+                elif mapped == "contains":
+                    if not isinstance(op_val, str):
+                        raise TypeError(f"$contains on field {key!r} requires a str value")
+                    clauses.append({"contains": {"field": str(key), "value": op_val}})
+                elif mapped in ("contains_any", "contains_all"):
+                    if not isinstance(op_val, Sequence) or isinstance(op_val, (str, bytes)):
+                        raise ValueError(f"{op_key} on field {key!r} requires a list[str]")
+                    str_list: list[str] = []
+                    for item in op_val:
+                        if not isinstance(item, str):
+                            raise TypeError(f"{op_key} items must be str; got {type(item).__name__}")
+                        str_list.append(item)
+                    clauses.append({mapped: {"field": str(key), "values": str_list}})
                 else:
                     clauses.append(
-                        {mapped: {"field": str(key), "value": _check_scalar_attr(op_val)}}
+                        {mapped: {"field": str(key), "value": _check_attr_val(op_val)}}
                     )
         else:
-            clauses.append({"eq": {"field": str(key), "value": _check_scalar_attr(val)}})
+            clauses.append({"eq": {"field": str(key), "value": _check_attr_val(val)}})
 
     if not clauses:
         return None
@@ -377,9 +431,280 @@ class KallimaClient:
 
         return self._native.upsert(namespace, doc_list)
 
+    def upsert_columns(
+        self,
+        namespace: str,
+        *,
+        ids: Sequence[str],
+        texts: Sequence[str | None] | None = None,
+        vectors: Any = None,
+        attributes: Mapping[str, Sequence[Any]] | Sequence[Mapping[str, Any]] | None = None,
+        ttl_secs: Sequence[int | None] | None = None,
+        created_at_ms: Sequence[int | None] | None = None,
+        auto_embed: bool = True,
+    ) -> WriteResult:
+        """Turbopuffer-style columnar batch write with zero-copy `numpy.ndarray` / `memoryview` vector ingestion.
+
+        `vectors` may be a C-contiguous 2D `float32`/`float64` `numpy.ndarray` of shape `(N, D)`,
+        a 1D `array.array('f')` / `memoryview` of length `N * D`, or a Python `Sequence[Sequence[float] | None]`.
+        """
+        id_list = [str(x) for x in ids]
+        text_list = [None if t is None else str(t) for t in texts] if texts is not None else None
+        vec_arg = vectors
+
+        if vec_arg is None and auto_embed and self.embedder is not None and text_list is not None:
+            need_idx = [i for i, t in enumerate(text_list) if t]
+            if need_idx:
+                embedded = self.embedder([text_list[i] for i in need_idx])  # type: ignore[misc]
+                out_vecs: list[list[float] | None] = [None] * len(id_list)
+                for idx, v in zip(need_idx, embedded):
+                    out_vecs[idx] = list(v)
+                vec_arg = out_vecs
+
+        ttl_list = [None if x is None else int(x) for x in ttl_secs] if ttl_secs is not None else None
+        created_list = (
+            [None if x is None else int(x) for x in created_at_ms]
+            if created_at_ms is not None
+            else None
+        )
+
+        return self._native.upsert_columns(
+            namespace,
+            id_list,
+            texts=text_list,
+            vectors=vec_arg,
+            attributes=attributes,
+            ttl_secs=ttl_list,
+            created_at_ms=created_list,
+        )
+
+    def upsert_df(
+        self,
+        namespace: str,
+        df: Any,
+        *,
+        id_col: str = "id",
+        text_col: str | None = "text",
+        vector_col: str | None = "vector",
+        ttl_col: str | None = "ttl_secs",
+        created_at_col: str | None = "created_at_ms",
+    ) -> WriteResult:
+        """Zero-copy Arrow C Stream DataFrame ingestion (`__arrow_c_stream__` PyCapsule).
+
+        Directly accepts:
+        - `polars.DataFrame`
+        - `pyarrow.Table` / `pyarrow.RecordBatch` / `pyarrow.RecordBatchReader`
+        - `pandas.DataFrame`
+        - `duckdb.DuckDBPyRelation`
+        - `kallima.ArrowStream` (e.g. `db.upsert_df("copy_ns", db.scan_arrow("src_ns", include_vectors=True))`)
+        - Columnar `dict[str, Sequence | np.ndarray]`
+        """
+        if hasattr(df, "__arrow_c_stream__"):
+            return self._native.upsert_arrow(
+                namespace,
+                df,
+                id_col=id_col,
+                text_col=text_col,
+                vector_col=vector_col,
+                ttl_col=ttl_col,
+                created_at_col=created_at_col,
+            )
+
+        # Fallback for older Pandas DataFrames without `__arrow_c_stream__`
+        if hasattr(df, "columns") and hasattr(df, "to_dict"):
+            try:
+                import pyarrow as pa  # type: ignore[import-not-found]
+
+                tbl = pa.Table.from_pandas(df, preserve_index=False)
+                return self._native.upsert_arrow(
+                    namespace,
+                    tbl,
+                    id_col=id_col,
+                    text_col=text_col,
+                    vector_col=vector_col,
+                    ttl_col=ttl_col,
+                    created_at_col=created_at_col,
+                )
+            except ImportError:
+                col_map = {str(c): df[c].tolist() for c in df.columns}
+                df = col_map
+
+        if isinstance(df, Mapping):
+            if id_col not in df:
+                raise ValueError(f"Columnar mapping missing required id column {id_col!r}")
+            ids = df[id_col]
+            texts = df.get(text_col) if text_col else None
+            vectors = df.get(vector_col) if vector_col else None
+            ttls = df.get(ttl_col) if ttl_col else None
+            created = df.get(created_at_col) if created_at_col else None
+            reserved = {id_col, text_col, vector_col, ttl_col, created_at_col}
+            attrs = {str(k): v for k, v in df.items() if k not in reserved}
+            return self.upsert_columns(
+                namespace,
+                ids=ids,
+                texts=texts,
+                vectors=vectors,
+                attributes=attrs or None,
+                ttl_secs=ttls,
+                created_at_ms=created,
+            )
+
+        raise TypeError(
+            f"Unsupported DataFrame type {type(df).__name__}; expected an object implementing "
+            "'__arrow_c_stream__' (Polars, PyArrow, Pandas, DuckDB, Kallima ArrowStream) or a columnar dict"
+        )
+
+    def patch(self, namespace: str, patches: Iterable[Mapping[str, Any]]) -> WriteResult:
+        """Partially updates attributes, optional text, and optional TTL of live documents WITHOUT
+        re-sending or losing their existing vectors!
+
+        Example patch dict::
+
+            {
+                "id": "mem_1",
+                "set": {"importance": 5, "tags": ["rust", "verified"]},
+                "unset": ["draft_note"],
+                "ttl_secs": 86400, # or "clear" / clear_ttl=True to remove TTL
+            }
+        """
+        return self._native.patch(namespace, [dict(p) for p in patches])
+
     def delete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
         """Deletes documents by ID in `namespace` via lock-free WAL tombstones."""
         return self._native.delete(namespace, list(ids))
+
+    def get(
+        self,
+        namespace: str,
+        ids: Sequence[str],
+        *,
+        include_vectors: bool = False,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> list[Document]:
+        """Direct $O(|ids|)$ lookup by document ID (enforces TTL and merges uncompacted WAL delta)."""
+        return self._native.get(
+            namespace,
+            list(ids),
+            include_vectors=include_vectors,
+            consistency=consistency,
+        )
+
+    def count(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> int:
+        """Exact count of alive documents in `namespace` matching optional `filter`."""
+        compiled = parse_filter(filter)
+        filter_json = json.dumps(compiled) if compiled is not None else None
+        return self._native.count(namespace, filter_json=filter_json, consistency=consistency)
+
+    def aggregate(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        group_by: str | Sequence[str] | None = None,
+        unwind_list: bool = False,
+        limit: int = 100,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> AggregateResponse:
+        """Turbopuffer-style grouped `Count` aggregation over live filtered documents."""
+        compiled = parse_filter(filter)
+        filter_json = json.dumps(compiled) if compiled is not None else None
+        if group_by is None:
+            groups: list[str] = []
+        elif isinstance(group_by, str):
+            groups = [group_by]
+        else:
+            groups = [str(g) for g in group_by]
+        return self._native.aggregate(
+            namespace,
+            filter_json=filter_json,
+            group_by=groups,
+            unwind_list=unwind_list,
+            limit=limit,
+            consistency=consistency,
+        )
+
+    def scan(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        after_id: str | None = None,
+        limit: int = 1024,
+        include_text: bool = True,
+        include_vectors: bool = False,
+        include_attributes: bool = True,
+        columns: Sequence[str] | None = None,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> ScanResponse:
+        """Keyset-paginated (`after_id`) & column-projected scan over live matching documents."""
+        compiled = parse_filter(filter)
+        filter_json = json.dumps(compiled) if compiled is not None else None
+        cols = [str(c) for c in columns] if columns is not None else None
+        return self._native.scan(
+            namespace,
+            filter_json=filter_json,
+            after_id=after_id,
+            limit=limit,
+            include_text=include_text,
+            include_vectors=include_vectors,
+            include_attributes=include_attributes,
+            columns=cols,
+            consistency=consistency,
+        )
+
+    def scan_arrow(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        batch_size: int = 2048,
+        include_text: bool = True,
+        include_vectors: bool = False,
+        columns: Sequence[str] | None = None,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> ArrowStream:
+        """Returns a zero-copy Arrow C Stream (`__arrow_c_stream__`) with filter & column pushdown.
+
+        Directly queryable by DuckDB SQL, Polars, PyArrow, or Pandas::
+
+            rel = db.scan_arrow("agent_alice", filter={"verified": True})
+            duckdb.sql("SELECT category, count(*), avg(importance) FROM rel GROUP BY 1").show()
+            df = rel.to_polars()
+        """
+        compiled = parse_filter(filter)
+        filter_json = json.dumps(compiled) if compiled is not None else None
+        cols = [str(c) for c in columns] if columns is not None else None
+        return self._native.scan_arrow(
+            namespace,
+            filter_json=filter_json,
+            batch_size=batch_size,
+            include_text=include_text,
+            include_vectors=include_vectors,
+            columns=cols,
+            consistency=consistency,
+        )
+
+    def to_arrow(self, namespace: str, **kwargs: Any) -> Any:
+        """Exports `namespace` (with optional `filter=`, `columns=`, `include_vectors=`) to a `pyarrow.Table`."""
+        return self.scan_arrow(namespace, **kwargs).to_arrow()
+
+    def to_polars(self, namespace: str, **kwargs: Any) -> Any:
+        """Exports `namespace` (with optional `filter=`, `columns=`, `include_vectors=`) to a `polars.DataFrame`."""
+        return self.scan_arrow(namespace, **kwargs).to_polars()
+
+    def to_pandas(self, namespace: str, **kwargs: Any) -> Any:
+        """Exports `namespace` (with optional `filter=`, `columns=`, `include_vectors=`) to a `pandas.DataFrame`."""
+        return self.scan_arrow(namespace, **kwargs).to_pandas()
+
+    def branch_namespace(self, source_namespace: str, target_namespace: str) -> BranchReport:
+        """Instantly clones `source_namespace` into an isolated `target_namespace` with 0 index rebuild."""
+        return self._native.branch_namespace(source_namespace, target_namespace)
 
     def query(
         self,
@@ -468,8 +793,32 @@ class KallimaClient:
     async def aupsert(self, namespace: str, docs: Iterable[Mapping[str, Any]]) -> WriteResult:
         return await asyncio.to_thread(self.upsert, namespace, list(docs))
 
+    async def aupsert_columns(self, namespace: str, **kwargs: Any) -> WriteResult:
+        return await asyncio.to_thread(self.upsert_columns, namespace, **kwargs)
+
+    async def aupsert_df(self, namespace: str, df: Any, **kwargs: Any) -> WriteResult:
+        return await asyncio.to_thread(self.upsert_df, namespace, df, **kwargs)
+
+    async def apatch(self, namespace: str, patches: Iterable[Mapping[str, Any]]) -> WriteResult:
+        return await asyncio.to_thread(self.patch, namespace, list(patches))
+
     async def adelete(self, namespace: str, ids: Sequence[str]) -> WriteResult:
         return await asyncio.to_thread(self.delete, namespace, list(ids))
+
+    async def aget(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> list[Document]:
+        return await asyncio.to_thread(self.get, namespace, list(ids), **kwargs)
+
+    async def acount(self, namespace: str, **kwargs: Any) -> int:
+        return await asyncio.to_thread(self.count, namespace, **kwargs)
+
+    async def aaggregate(self, namespace: str, **kwargs: Any) -> AggregateResponse:
+        return await asyncio.to_thread(self.aggregate, namespace, **kwargs)
+
+    async def ascan(self, namespace: str, **kwargs: Any) -> ScanResponse:
+        return await asyncio.to_thread(self.scan, namespace, **kwargs)
+
+    async def abranch_namespace(self, source_namespace: str, target_namespace: str) -> BranchReport:
+        return await asyncio.to_thread(self.branch_namespace, source_namespace, target_namespace)
 
     async def aquery(self, namespace: str, **kwargs: Any) -> QueryResponse:
         return await asyncio.to_thread(self.query, namespace, **kwargs)

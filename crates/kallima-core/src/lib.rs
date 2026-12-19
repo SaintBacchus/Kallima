@@ -20,8 +20,9 @@ pub mod types;
 
 pub use config::{CacheConfig, CompactionConfig, EngineConfig, StorageConfig};
 pub use engine::{
-    ConsistencyLevel, EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScoredDoc,
-    UpsertDoc, WriteResult,
+    AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
+    EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
+    ScoredDoc, UpsertDoc, WriteResult,
 };
 pub use error::{KallimaError, Result};
-pub use types::{AttrValue, DistanceMetric, Document, Filter};
+pub use types::{AttrValue, DistanceMetric, Document, Filter, PatchDoc, PatchTtl};
