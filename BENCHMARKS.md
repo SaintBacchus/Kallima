@@ -533,3 +533,28 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **WAL 零 ID 分配 + 256 动态键上限 + `_overflow` (`id = 0`)** | 多实例并发 WAL 写入同名新列零冲突、零 Manifest 写入，并发 Compaction CAS 收敛出唯一规范 `ColumnId`；320 动态键 + 2 Schema 声明列自动提升 Top-256 频繁动态列并将长尾打包入 `_overflow`（`ColumnId = 0`），全 13 类过滤算子/查询/投影/聚合/单键 `drop_column` 与冷重启 100% 精确 | 兼顾 Serverless Schemaless 无锁并发写与长尾元数据防列爆炸 |
 | **KCOL v2 物理绑定 + 跨语言门禁** | `KcolV2Writer`/`KcolV2Reader` 支持 `ColumnId` 绑定、在线 `RENAME`/`DROP+ADD` 与 Slice 15 前未标记旧段（`column_id == 0`）无损回退；Rust **112/112** + Python **20/20**（含同步与 `aadd_column`/`arename_column`/`adrop_column`/`acolumn_catalog`）全绿 | Phase 3A 内核底座全部验收闭环，零历史格式破坏 |
 
+---
+
+## 15. Phase 3B（Slice 16）验证基线：端到端 2C2G 全流式 Compaction、`KRBQ` 分区 Bloom 剪枝与 `warm`/`pin`/`multi_query`
+
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite compact-100k
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **端到端 `100k × 768d` 全流式 `compact_full`（`--suite compact-100k`）** | 原始 `f32` 约 `307 MiB` → 产出 `348.7 MiB` `.kseg v2`（`31.20 s`、`10` 次 `5 MiB` Multipart 流式上传）；全进程峰值 **`VmHWM = 244.3 MiB`**（严守 `< 256 MiB` 2C2G 红线，无需任何外部环境变量），合并后稳态 `VmRSS = 90.0 MiB`、`RssFile = 13.9 MiB`（`0` `docs_vec.bin` 缺页污染） | 通过 WAL 向量落盘 `wal_vecs.bin`、文件句柄 `SegmentDocsVecFileReader`、写完 `docs.kcol` 即释放 `Vec<Document>` 后零堆 `KcolReader::open_sequential` 串行流式构建 `ft.idx`/`vec.idx` + 64 KiB 流式打包/解包与限速 Multipart 上传，彻底打通 2C2G 大段 Compaction 端到端低内存闭环 |
+| **`1M × 768d` `KRBQ` Flag `1 << 3` 分区 Bloom 剪枝（`--profile 1m`, `3,465.7 MiB` 段）** | `1%` 过滤冷查 Recall@10 由 Slice 10 的 `0.8300` 跃升至 **`1.0000`**（`P99 = 149.39 ms`），发起任何分区 Range GET 前即裁剪 **`85.4%`** 无关分区；`10%` 过滤 Recall@10 **`1.0000`**（`P99 = 76.05 ms`）；无过滤 Q1 冷查下载 **`31.28 MiB / 3465.7 MiB`（`0.90%`，节省 `99.10%`）**、`Recall@10 = 1.0000`；`1M` 流式外排构建 **`VmHWM = 43.1 MiB`**（`15 MiB` 预算，保持跨预算逐字节确定性） | 每分区仅增 80B（512-bit 2-hash Split-Block Bloom + `[min, max] created_at_ms`）并绑定 Slice 15 不可变 `#<col_id>`，在线 `RENAME COLUMN` 免重建段零漏召，同时与选择率感知双波探测彻底根治极低选择率过滤召回断崖 |
+| **2C2G `--profile lite` 基线与热路径零回退** | `VmHWM = 322.1 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`0.98 ms`** / 1% Flt P99 **`1.30 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P99 **`1.51 / 1.78 ms`** | 零热路径回退，保持 2C2G 默认档轻量化特性 |
+| **`warm_namespace` / `pin_namespace` / `multi_query` 与跨语言门禁** | `WarmMode::{MetadataOnly, VectorCoarse, Full}` 走 P2 `IoPriority::Prewarm` + Single-Flight（8 路并发冷预热折叠为 1 次冷加载）；`pin_namespace` 受 `max_pinned_namespaces = 8` 熔断上限保护并豁免 Hot LRU / 空闲卸载 / 内存驱逐 / Disk LRU 且映射至 `__sys_namespaces.pinned`；`multi_query` 有界并发扇出（`1..=16`）+ Slice 13 `multi_query_fanout` 熔断器 + 确定性加权 RRF + 逐租户缓存档遥测；Rust **117/117** + Python **21/21**（含同步与 `awarm_namespace`/`apin_namespace`/`aunpin_namespace`/`amulti_query`）全绿 | 补齐 Serverless 多租户可控冷预热、VIP 驻留保障与跨租户有界并发联合检索闭环 |
+
+

@@ -108,6 +108,24 @@ pub trait FullTextBackend: Send + Sync {
         self.build(docs, output_path, budget)
     }
 
+    /// Streaming variant of [`FullTextBackend::build_with_tokenizer`] consuming documents one by one
+    /// (e.g., straight from `KcolReader::open_sequential`) so callers can release bulk `Vec<Document>`
+    /// memory before full-text indexing runs on 2C2G hosts.
+    fn build_streaming_with_tokenizer(
+        &self,
+        doc_count_hint: usize,
+        docs_iter: &mut dyn Iterator<Item = Result<Document>>,
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+    ) -> Result<IndexArtifact> {
+        let mut docs = Vec::with_capacity(doc_count_hint);
+        for item in docs_iter {
+            docs.push(item?);
+        }
+        self.build_with_tokenizer(&docs, output_path, budget, tokenizer_id)
+    }
+
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>>;
 
     /// Opens a built artifact using the tokenizer ID recorded in `SegmentMeta` / `SegmentRef`.
@@ -150,6 +168,76 @@ pub trait FullTextReader: Send + Sync {
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet>;
 }
 
+/// Canonical discrete filter tokens + creation timestamp for a single vector slot,
+/// passed to [`VectorBackend::build_streaming_with_summaries`] so partitioned vector indexes
+/// (e.g. `KRBQ` Flag `1 << 3`) populate per-partition Bloom & time-range summaries during
+/// streaming index construction without retaining full `Document` payloads in RAM.
+#[derive(Debug, Clone, Default)]
+pub struct VectorFilterSummaryRecord {
+    pub created_at_ms: i64,
+    /// Pre-canonicalized `(field_key, value_tag)` pairs (using immutable physical `#<col_id>`
+    /// for catalog columns and raw attribute name for `_overflow` keys).
+    pub tokens: Vec<(String, String)>,
+}
+
+/// Formats canonical discrete Bloom value tag(s) for an [`crate::types::AttrValue`].
+/// Integral `F64` values (e.g. `42.0`) normalize to the same `"i:42"` tag as `I64(42)` so
+/// cross-type `I64 <-> F64` equality queries never suffer false negatives.
+pub fn canonical_attr_value_tags(val: &crate::types::AttrValue, out: &mut Vec<String>) {
+    use crate::types::AttrValue;
+    match val {
+        AttrValue::Bool(b) => out.push(if *b { "b:1".into() } else { "b:0".into() }),
+        AttrValue::I64(i) => out.push(format!("i:{i}")),
+        AttrValue::F64(f) => {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i64::MIN as f64)
+                && *f <= (i64::MAX as f64)
+            {
+                out.push(format!("i:{}", *f as i64));
+            } else if f.is_finite() {
+                let norm = if *f == 0.0 { 0.0f64 } else { *f };
+                out.push(format!("f:{:016x}", norm.to_bits()));
+            }
+        }
+        AttrValue::String(s) => out.push(format!("s:{s}")),
+        AttrValue::StringList(list) => {
+            for item in list {
+                out.push(format!("s:{item}"));
+            }
+        }
+    }
+}
+
+/// Extracts canonical `(field_key, value_tag)` Bloom tokens + `created_at_ms` from `doc`.
+/// Uses immutable physical `#<col_id>` for active catalog columns so online `RENAME COLUMN`
+/// retains 100% zero-false-negative Bloom pruning without rebuilding vector indexes.
+pub fn extract_doc_filter_summary(
+    doc: &Document,
+    catalog: Option<&crate::schema::ColumnCatalog>,
+) -> VectorFilterSummaryRecord {
+    let mut tokens = Vec::with_capacity(doc.attributes.len());
+    let mut tags = Vec::new();
+    for (field, val) in &doc.attributes {
+        tags.clear();
+        canonical_attr_value_tags(val, &mut tags);
+        if tags.is_empty() {
+            continue;
+        }
+        let field_key = match catalog.and_then(|c| c.active_id_for_name(field)) {
+            Some(cid) => format!("#{cid}"),
+            None => field.clone(),
+        };
+        for tag in tags.drain(..) {
+            tokens.push((field_key.clone(), tag));
+        }
+    }
+    VectorFilterSummaryRecord {
+        created_at_ms: doc.created_at_ms,
+        tokens,
+    }
+}
+
 /// Layer 2 SPI: Factory for building and opening a pluggable Vector engine.
 pub trait VectorBackend: Send + Sync {
     fn engine_id(&self) -> &'static str;
@@ -180,6 +268,24 @@ pub trait VectorBackend: Send + Sync {
             records.push(item?);
         }
         self.build(&records, dim, metric, output_path, budget)
+    }
+
+    /// Streaming out-of-core index builder with optional per-slot filter summary callback
+    /// (`slot_idx -> VectorFilterSummaryRecord`) for zero-false-negative partition pruning.
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_with_summaries<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+    ) -> Result<IndexArtifact> {
+        let _ = summary_for_slot;
+        self.build_streaming(total_hint, dim, metric, output_path, budget, stream_factory)
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>>;

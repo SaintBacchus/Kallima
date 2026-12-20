@@ -141,13 +141,17 @@ fn attr_field_prefix(field: &str) -> String {
     out
 }
 
-fn build_tantivy_dir(
+fn build_tantivy_dir<D, I>(
     engine_id: &'static str,
-    docs: &[Document],
+    docs: I,
     work_dir: &Path,
     budget: &BuildBudget,
     tokenizer_id: &str,
-) -> Result<()> {
+) -> Result<usize>
+where
+    D: std::borrow::Borrow<Document>,
+    I: IntoIterator<Item = Result<D>>,
+{
     fs::create_dir_all(work_dir)?;
     let (schema, fields) = build_schema();
     let index = Index::create_in_dir(work_dir, schema).map_err(|e| KallimaError::Backend {
@@ -167,7 +171,10 @@ fn build_tantivy_dir(
             message: e.to_string(),
         })?;
 
-    for doc in docs {
+    let mut doc_count = 0usize;
+    for item in docs {
+        let doc_holder = item?;
+        let doc = doc_holder.borrow();
         let mut tdoc = TantivyDocument::new();
         tdoc.add_text(fields.doc_id, &doc.id);
         if let Some(ref text) = doc.text {
@@ -237,6 +244,7 @@ fn build_tantivy_dir(
                 engine: engine_id,
                 message: e.to_string(),
             })?;
+        doc_count += 1;
     }
 
     writer.commit().map_err(|e| KallimaError::Backend {
@@ -262,7 +270,7 @@ fn build_tantivy_dir(
         })?;
     // Persist tokenizer metadata alongside Tantivy files so standalone open() is self-describing.
     fs::write(work_dir.join(TOKENIZER_META_FILE), tokenizer_id.as_bytes())?;
-    Ok(())
+    Ok(doc_count)
 }
 
 #[inline]
@@ -292,6 +300,55 @@ fn attr_to_owned_value(v: &AttrValue) -> tantivy::schema::OwnedValue {
     }
 }
 
+impl TantivyBackend {
+    fn build_from_iter<D, I>(
+        &self,
+        docs: I,
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+    ) -> Result<IndexArtifact>
+    where
+        D: std::borrow::Borrow<Document>,
+        I: IntoIterator<Item = Result<D>>,
+    {
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_dir = output_path.with_extension("tantivy_build_tmp");
+        if tmp_dir.exists() {
+            fs::remove_dir_all(&tmp_dir)?;
+        }
+
+        let doc_count =
+            match build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+            };
+
+        match self.packaging {
+            TantivyPackaging::TarZst => {
+                pack_dir_tar_zst(&tmp_dir, output_path)?;
+            }
+            TantivyPackaging::SingleFileSplit => {
+                pack_dir_split_file(&tmp_dir, output_path)?;
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let size_bytes = fs::metadata(output_path)?.len();
+        Ok(IndexArtifact {
+            engine_id: self.engine_id().to_string(),
+            path: output_path.to_path_buf(),
+            size_bytes,
+            doc_count,
+        })
+    }
+}
+
 impl FullTextBackend for TantivyBackend {
     fn engine_id(&self) -> &'static str {
         self.packaging.engine_id()
@@ -313,37 +370,18 @@ impl FullTextBackend for TantivyBackend {
         budget: &BuildBudget,
         tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_dir = output_path.with_extension("tantivy_build_tmp");
-        if tmp_dir.exists() {
-            fs::remove_dir_all(&tmp_dir)?;
-        }
+        self.build_from_iter(docs.iter().map(Ok), output_path, budget, tokenizer_id)
+    }
 
-        let build_res = build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id);
-        if let Err(e) = build_res {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(e);
-        }
-
-        match self.packaging {
-            TantivyPackaging::TarZst => {
-                pack_dir_tar_zst(&tmp_dir, output_path)?;
-            }
-            TantivyPackaging::SingleFileSplit => {
-                pack_dir_split_file(&tmp_dir, output_path)?;
-            }
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
-
-        let size_bytes = fs::metadata(output_path)?.len();
-        Ok(IndexArtifact {
-            engine_id: self.engine_id().to_string(),
-            path: output_path.to_path_buf(),
-            size_bytes,
-            doc_count: docs.len(),
-        })
+    fn build_streaming_with_tokenizer(
+        &self,
+        _doc_count_hint: usize,
+        docs_iter: &mut dyn Iterator<Item = Result<Document>>,
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+    ) -> Result<IndexArtifact> {
+        self.build_from_iter(docs_iter, output_path, budget, tokenizer_id)
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>> {

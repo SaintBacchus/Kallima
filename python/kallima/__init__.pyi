@@ -512,6 +512,55 @@ class KallimaClient:
     async def arename_column(self, namespace: str, old_name: str, new_name: str) -> int: ...
     async def adrop_column(self, namespace: str, name: str) -> int: ...
     async def acolumn_catalog(self, namespace: str) -> dict[str, Any]: ...
+    def warm_namespace(
+        self,
+        namespace: str,
+        *,
+        mode: Literal["metadata_only", "vector_coarse", "full"] = "vector_coarse",
+    ) -> dict[str, Any]: ...
+    def pin_namespace(self, namespace: str) -> bool: ...
+    def unpin_namespace(self, namespace: str) -> bool: ...
+    def pinned_namespaces(self) -> list[str]: ...
+    def multi_query(
+        self,
+        targets: Sequence[str | Mapping[str, Any]],
+        *,
+        text: str | None = None,
+        vector: Sequence[float] | None = None,
+        top_k: int = 10,
+        filter: Mapping[str, Any] | None = None,
+        per_namespace_top_k: int | None = None,
+        rrf_k: float = 60.0,
+        max_concurrency: int = 8,
+        bm25_weight: float = 1.0,
+        vector_weight: float = 1.0,
+        time_decay_half_life_secs: float | None = None,
+        time_decay_weight: float = 0.35,
+        consistency: Literal["strong", "eventual"] = "strong",
+        include_attributes: bool = True,
+        include_vectors: bool = False,
+        rerank_exact: bool = True,
+        fulltext_mode: Literal["standard", "phrase", "prefix", "fuzzy"] = "standard",
+        phrase_slop: int = 0,
+        fuzzy_distance: int = 1,
+        field_boosts: Mapping[str, float] | None = None,
+        include_snippets: bool = False,
+        snippet_max_chars: int = 160,
+        skip_missing: bool = False,
+        timeout_ms: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    async def awarm_namespace(
+        self,
+        namespace: str,
+        *,
+        mode: Literal["metadata_only", "vector_coarse", "full"] = "vector_coarse",
+    ) -> dict[str, Any]: ...
+    async def apin_namespace(self, namespace: str) -> bool: ...
+    async def aunpin_namespace(self, namespace: str) -> bool: ...
+    async def amulti_query(
+        self, targets: Sequence[str | Mapping[str, Any]], **kwargs: Any
+    ) -> dict[str, Any]: ...
     def close(self) -> None: ...
     @property
     def closed(self) -> bool: ...
@@ -556,6 +605,7 @@ def open(
     idle_unload_secs: int = 45,
     eventual_window_ms: int = 5000,
     max_snapshot_handles: int = 16,
+    max_pinned_namespaces: int = 8,
     compaction_concurrency: int = 1,
     writer_memory_bytes: int = 15728640,
     wal_count_threshold: int = 16,

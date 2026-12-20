@@ -36,8 +36,9 @@ pub use dtype::{
 };
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
-    EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
-    ScoredDoc, UpsertDoc, WriteResult,
+    EngineMetrics, KallimaEngine, MultiQueryHit, MultiQueryNamespaceTelemetry, MultiQueryRequest,
+    MultiQueryResponse, MultiQueryTarget, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
+    ScoredDoc, UpsertDoc, WarmMode, WarmReport, WriteResult, MAX_MULTI_QUERY_CONCURRENCY,
 };
 pub use error::{
     format_did_you_mean, suggest_did_you_mean, ErrorCode, ErrorEnvelope, KallimaError, Result,

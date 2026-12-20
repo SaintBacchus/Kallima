@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,156 @@ struct DocJsonlRecord<'a> {
     expires_at_ms: Option<i64>,
 }
 
+/// Streams lossless `docs_vec.bin` (`KDVC`) to `path` using a bounded `256 KiB` write buffer
+/// without holding all `f32` vectors in heap RAM.
+///
+/// `vec_slots` has length `num_docs`, storing `vec_slot >= 0` for docs with a vector and `-1` otherwise.
+/// `stream_vec_bytes` yields raw little-endian `f32` bytes (`dim * 4` bytes) for each doc with a vector
+/// in ascending `doc_idx` order (`0..num_vecs`).
+pub fn write_docs_vec_bin_streaming<'a, I>(
+    num_docs: usize,
+    dim: usize,
+    vec_slots: &[i32],
+    stream_vec_bytes: I,
+    path: &Path,
+) -> Result<bool>
+where
+    I: IntoIterator<Item = Result<Cow<'a, [u8]>>>,
+{
+    if vec_slots.len() != num_docs {
+        return Err(KallimaError::InvalidArgument(format!(
+            "vec_slots length {} != num_docs {}",
+            vec_slots.len(),
+            num_docs
+        )));
+    }
+    let vec_count = vec_slots.iter().filter(|&&s| s >= 0).count();
+    if vec_count == 0 || dim == 0 {
+        return Ok(false);
+    }
+
+    let expected_row_bytes = dim
+        .checked_mul(4)
+        .ok_or_else(|| KallimaError::InvalidArgument("vector row byte size overflow".into()))?;
+
+    let mut vw = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    vw.write_all(DOCS_VEC_MAGIC)?;
+    vw.write_all(&1u32.to_le_bytes())?;
+    vw.write_all(&(dim as u32).to_le_bytes())?;
+    vw.write_all(&(num_docs as u32).to_le_bytes())?;
+    vw.write_all(&(vec_count as u32).to_le_bytes())?;
+    for &slot in vec_slots {
+        vw.write_all(&slot.to_le_bytes())?;
+    }
+
+    let mut written_vecs = 0usize;
+    for item in stream_vec_bytes {
+        let raw = item?;
+        if raw.len() != expected_row_bytes {
+            return Err(KallimaError::DimensionMismatch {
+                expected: dim,
+                actual: raw.len() / 4,
+            });
+        }
+        vw.write_all(&raw)?;
+        written_vecs += 1;
+    }
+    if written_vecs != vec_count {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "streaming docs_vec.bin vector count mismatch: expected {vec_count}, wrote {written_vecs}"
+        )));
+    }
+    vw.flush()?;
+    Ok(true)
+}
+
+enum DocIdLookup<'a> {
+    Slice(&'a [String]),
+    Fn(&'a (dyn Fn(usize) -> &'a str + 'a)),
+}
+
+/// Sequential zero-heap-matrix iterator reading staged `docs_vec.bin` (`KDVC`) rows with a
+/// bounded `256 KiB` `BufReader` buffer for `VectorBackend::build_streaming`.
+pub struct StreamingDocsVecReader<'a> {
+    reader: BufReader<File>,
+    dim: usize,
+    total_vecs: usize,
+    next_slot: usize,
+    raw_buf: Vec<u8>,
+    doc_ids: DocIdLookup<'a>,
+}
+
+impl<'a> StreamingDocsVecReader<'a> {
+    /// Opens a staged `docs_vec.bin` positioned right at vector slot `0`.
+    /// `doc_ids` must have length `num_vecs`, mapping `vec_slot -> doc_id`.
+    pub fn open(path: &Path, doc_ids: &'a [String]) -> Result<Self> {
+        Self::open_inner(path, doc_ids.len(), DocIdLookup::Slice(doc_ids))
+    }
+
+    /// Opens a staged `docs_vec.bin` using a zero-allocation `slot -> &str` lookup (such as
+    /// `KcolReader::doc_id`) so large compactions avoid holding a `Vec<String>` of all IDs in RAM.
+    pub fn open_with_id_lookup(
+        path: &Path,
+        expected_vecs: usize,
+        id_fn: &'a (dyn Fn(usize) -> &'a str + 'a),
+    ) -> Result<Self> {
+        Self::open_inner(path, expected_vecs, DocIdLookup::Fn(id_fn))
+    }
+
+    fn open_inner(path: &Path, expected_vecs: usize, doc_ids: DocIdLookup<'a>) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let mut hdr = [0u8; DOCS_VEC_HEADER_SIZE];
+        file.read_exact(&mut hdr)?;
+        if &hdr[0..4] != DOCS_VEC_MAGIC {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid staged docs_vec.bin magic".into(),
+            ));
+        }
+        let dim = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let num_docs = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        let num_vecs = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+        if expected_vecs != num_vecs {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "staged docs_vec.bin slot doc_ids mismatch: expected {num_vecs}, got {expected_vecs}"
+            )));
+        }
+        let data_offset = (DOCS_VEC_HEADER_SIZE as u64).saturating_add((num_docs as u64) * 4);
+        file.seek(SeekFrom::Start(data_offset))?;
+        Ok(Self {
+            reader: BufReader::with_capacity(256 * 1024, file),
+            dim,
+            total_vecs: num_vecs,
+            next_slot: 0,
+            raw_buf: vec![0u8; dim * 4],
+            doc_ids,
+        })
+    }
+}
+
+impl Iterator for StreamingDocsVecReader<'_> {
+    type Item = Result<crate::types::VectorRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_slot >= self.total_vecs {
+            return None;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        if let Err(e) = self.reader.read_exact(&mut self.raw_buf) {
+            return Some(Err(e.into()));
+        }
+        let mut vector = Vec::with_capacity(self.dim);
+        for chunk in self.raw_buf.as_chunks::<4>().0 {
+            vector.push(f32::from_le_bytes(*chunk));
+        }
+        let doc_id = match self.doc_ids {
+            DocIdLookup::Slice(s) => s[slot].clone(),
+            DocIdLookup::Fn(f) => f(slot).to_string(),
+        };
+        Some(Ok(crate::types::VectorRecord { doc_id, vector }))
+    }
+}
+
 fn write_docs_vec_bin(docs: &[Document], meta_dim: Option<usize>, path: &Path) -> Result<bool> {
     let mut vec_slots: Vec<i32> = Vec::with_capacity(docs.len());
     let mut vec_dim: Option<usize> = meta_dim;
@@ -115,30 +266,56 @@ fn write_docs_vec_bin(docs: &[Document], meta_dim: Option<usize>, path: &Path) -
         }
     }
 
-    let has_vec_bin = vec_count > 0 && vec_dim.unwrap_or(0) > 0;
-    if !has_vec_bin {
+    let dim = vec_dim.unwrap_or(0);
+    if vec_count == 0 || dim == 0 {
         return Ok(false);
     }
 
-    let dim = vec_dim.unwrap_or(0) as u32;
-    let mut vw = BufWriter::with_capacity(64 * 1024, File::create(path)?);
-    vw.write_all(DOCS_VEC_MAGIC)?;
-    vw.write_all(&1u32.to_le_bytes())?;
-    vw.write_all(&dim.to_le_bytes())?;
-    vw.write_all(&(docs.len() as u32).to_le_bytes())?;
-    vw.write_all(&vec_count.to_le_bytes())?;
-    for &slot in &vec_slots {
-        vw.write_all(&slot.to_le_bytes())?;
-    }
-    for doc in docs {
-        if let Some(ref v) = doc.vector {
+    let stream = docs.iter().filter_map(|doc| {
+        doc.vector.as_ref().map(|v| {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
             for &f in v {
-                vw.write_all(&f.to_le_bytes())?;
+                bytes.extend_from_slice(&f.to_le_bytes());
             }
+            Ok(Cow::Owned(bytes))
+        })
+    });
+    write_docs_vec_bin_streaming(docs.len(), dim, &vec_slots, stream, path)
+}
+
+/// Thin pass-through `Write` adapter computing CRC32 and exact byte count on the fly so
+/// zstd and tar.zstd streams pack directly into `.kseg v2` with constant 64 KiB memory.
+struct CrcCountingWriter<W> {
+    inner: W,
+    hasher: crc32fast::Hasher,
+    written: u64,
+}
+
+impl<W: Write> CrcCountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            written: 0,
         }
     }
-    vw.flush()?;
-    Ok(true)
+
+    fn finish(self) -> (W, u64, u32) {
+        (self.inner, self.written, self.hasher.finalize())
+    }
+}
+
+impl<W: Write> Write for CrcCountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn append_v2_entry_bytes(
@@ -203,7 +380,7 @@ fn append_v2_raw_file_streaming(
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = std::io::Read::read(&mut reader, &mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -223,6 +400,8 @@ fn append_v2_raw_file_streaming(
     Ok(())
 }
 
+/// Streams a single file or directory into `.kseg v2` using constant 64 KiB buffers
+/// (never reading large files or compressed tar archives fully into heap RAM).
 fn append_v2_path(
     out: &mut BufWriter<File>,
     cursor: &mut u64,
@@ -232,12 +411,13 @@ fn append_v2_path(
     entries: &mut Vec<KsegEntrySpec>,
 ) -> Result<()> {
     if path.is_file() {
-        if zstd_level <= 0 {
+        let raw_len = fs::metadata(path)?.len();
+        if zstd_level <= 0 || raw_len < 128 {
             return append_v2_raw_file_streaming(out, cursor, name, path, entries);
         }
-        let raw = fs::read(path)?;
-        let raw_len = raw.len() as u64;
-        if raw.len() >= 128 {
+        // For tiny files (<= 256 KiB), check whether zstd actually saves space before writing.
+        if raw_len <= 256 * 1024 {
+            let raw = fs::read(path)?;
             let comp = zstd::bulk::compress(&raw, zstd_level)?;
             if comp.len() + 16 < raw.len() {
                 return append_v2_entry_bytes(
@@ -250,38 +430,164 @@ fn append_v2_path(
                     entries,
                 );
             }
+            return append_v2_entry_bytes(
+                out,
+                cursor,
+                name,
+                raw_len,
+                EntryEncoding::Raw,
+                &raw,
+                entries,
+            );
         }
-        append_v2_entry_bytes(
-            out,
-            cursor,
-            name,
+        // Large files (> 256 KiB): stream straight through `zstd::Encoder` + `CrcCountingWriter` (64 KiB buf).
+        let offset = *cursor;
+        let mut reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
+        let mut enc = zstd::Encoder::new(CrcCountingWriter::new(out), zstd_level)?;
+        std::io::copy(&mut reader, &mut enc)?;
+        let crc_w = enc.finish()?;
+        let (_, compressed_len, crc32) = crc_w.finish();
+        *cursor = cursor.saturating_add(compressed_len);
+        entries.push(KsegEntrySpec {
+            name: name.to_string(),
+            offset,
+            compressed_len,
             raw_len,
-            EntryEncoding::Raw,
-            &raw,
-            entries,
-        )
+            encoding: EntryEncoding::Zstd,
+            crc32,
+        });
+        Ok(())
     } else if path.is_dir() {
-        let mut tar_buf = Vec::new();
-        {
-            let enc = zstd::Encoder::new(&mut tar_buf, zstd_level.max(1))?;
-            let mut tar_builder = tar::Builder::new(enc);
-            tar_builder.append_dir_all(".", path)?;
-            let enc = tar_builder.into_inner()?;
-            enc.finish()?;
-        }
+        // Stream `tar | zstd` straight into `out` via `CrcCountingWriter` (zero full-archive Vec in RAM!).
+        let offset = *cursor;
         let raw_len = dir_size_bytes(path);
-        append_v2_entry_bytes(
-            out,
-            cursor,
-            name,
+        let enc = zstd::Encoder::new(CrcCountingWriter::new(out), zstd_level.max(1))?;
+        let mut tar_builder = tar::Builder::new(enc);
+        tar_builder.append_dir_all(".", path)?;
+        let enc = tar_builder.into_inner()?;
+        let crc_w = enc.finish()?;
+        let (_, compressed_len, crc32) = crc_w.finish();
+        *cursor = cursor.saturating_add(compressed_len);
+        entries.push(KsegEntrySpec {
+            name: name.to_string(),
+            offset,
+            compressed_len,
             raw_len,
-            EntryEncoding::TarZstd,
-            &tar_buf,
-            entries,
-        )
+            encoding: EntryEncoding::TarZstd,
+            crc32,
+        });
+        Ok(())
     } else {
         Ok(())
     }
+}
+
+/// Streams pre-staged artifact files (`docs.kcol`, `ft.idx`, `vec.idx`, `docs_vec.bin`) into a
+/// `.kseg v2` (`KSG2`) container using constant `64 KiB` buffers (zero full-segment RAM load).
+pub fn pack_kseg_from_staged_files(
+    meta: &SegmentMeta,
+    kcol_path: &Path,
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    docs_vec_path: Option<&Path>,
+    output_kseg: &Path,
+) -> Result<u64> {
+    if let Some(parent) = output_kseg.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut v2_meta = meta.clone();
+    v2_meta.schema_version = KSEG_SCHEMA_VERSION;
+    let meta_bytes = serde_json::to_vec_pretty(&v2_meta)
+        .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_kseg)?);
+    let mut cursor = 0u64;
+    let mut entries = Vec::with_capacity(5);
+    let is_rabitq = v2_meta.vector_engine.starts_with("ivf-rabitq");
+
+    append_v2_entry_bytes(
+        &mut out,
+        &mut cursor,
+        SEG_META_FILE,
+        meta_bytes.len() as u64,
+        EntryEncoding::Raw,
+        &meta_bytes,
+        &mut entries,
+    )?;
+    append_v2_path(
+        &mut out,
+        &mut cursor,
+        DOCS_KCOL_FILE,
+        kcol_path,
+        3,
+        &mut entries,
+    )?;
+    if let Some(ft_path) = ft_artifact {
+        append_v2_path(
+            &mut out,
+            &mut cursor,
+            FT_ARTIFACT_FILE,
+            ft_path,
+            3,
+            &mut entries,
+        )?;
+    }
+    if let Some(vec_path) = vec_artifact {
+        let vec_zstd = if is_rabitq { 0 } else { 3 };
+        append_v2_path(
+            &mut out,
+            &mut cursor,
+            VEC_ARTIFACT_FILE,
+            vec_path,
+            vec_zstd,
+            &mut entries,
+        )?;
+    }
+    if let Some(vec_bin_path) = docs_vec_path {
+        if vec_bin_path.exists() {
+            let vec_bin_len = fs::metadata(vec_bin_path)?.len();
+            let docs_vec_zstd = if is_rabitq || vec_bin_len > DOCS_VEC_RAW_RANGE_THRESHOLD_BYTES {
+                0
+            } else {
+                1
+            };
+            append_v2_path(
+                &mut out,
+                &mut cursor,
+                DOCS_VEC_FILE,
+                vec_bin_path,
+                docs_vec_zstd,
+                &mut entries,
+            )?;
+        }
+    }
+
+    let footer = KsegV2Footer {
+        schema_version: KSEG_SCHEMA_VERSION,
+        meta: v2_meta,
+        entries,
+    };
+    let footer_bytes =
+        serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let footer_offset = cursor;
+    let footer_len = footer_bytes.len() as u32;
+    let footer_crc32 = crc32fast::hash(&footer_bytes);
+
+    out.write_all(&footer_bytes)?;
+    cursor = cursor.saturating_add(footer_bytes.len() as u64);
+
+    let mut trailer = [0u8; KSEG_V2_TRAILER_LEN];
+    trailer[0..4].copy_from_slice(KSEG_V2_MAGIC);
+    trailer[4..8].copy_from_slice(&KSEG_SCHEMA_VERSION.to_le_bytes());
+    trailer[8..16].copy_from_slice(&footer_offset.to_le_bytes());
+    trailer[16..20].copy_from_slice(&footer_len.to_le_bytes());
+    trailer[20..24].copy_from_slice(&footer_crc32.to_le_bytes());
+    out.write_all(&trailer)?;
+    cursor = cursor.saturating_add(KSEG_V2_TRAILER_LEN as u64);
+
+    out.flush()?;
+    Ok(cursor)
 }
 
 /// Packs a `.kseg v2` (`KSG2`) indexed container containing independently HTTP-Range-addressable
@@ -315,111 +621,23 @@ pub fn pack_kseg_with_catalog(
     fs::create_dir_all(&tmp_dir)?;
 
     let res = (|| -> Result<u64> {
-        let mut v2_meta = meta.clone();
-        v2_meta.schema_version = KSEG_SCHEMA_VERSION;
-
         // 1. Build `docs.kcol` (retrieval-native mini-columnar store + Bitmap/ZoneMap + ColumnId/_overflow)
         let kcol_path = tmp_dir.join(DOCS_KCOL_FILE);
         crate::storage::kcol::write_kcol_with_catalog(docs, &kcol_path, catalog)?;
 
         // 2. Build lossless binary `docs_vec.bin` (KDVC)
         let vec_bin_path = tmp_dir.join(DOCS_VEC_FILE);
-        let has_vec_bin = write_docs_vec_bin(docs, v2_meta.vector_dim, &vec_bin_path)?;
+        let has_vec_bin = write_docs_vec_bin(docs, meta.vector_dim, &vec_bin_path)?;
 
-        // 3. Serialize `seg_meta.json`
-        let meta_bytes = serde_json::to_vec_pretty(&v2_meta)
-            .map_err(|e| KallimaError::Serialization(e.to_string()))?;
-
-        // 4. Write indexed `.kseg v2` stream in contiguous range-coalescing order
-        let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_kseg)?);
-        let mut cursor = 0u64;
-        let mut entries = Vec::with_capacity(5);
-        let is_rabitq = v2_meta.vector_engine.starts_with("ivf-rabitq");
-
-        append_v2_entry_bytes(
-            &mut out,
-            &mut cursor,
-            SEG_META_FILE,
-            meta_bytes.len() as u64,
-            EntryEncoding::Raw,
-            &meta_bytes,
-            &mut entries,
-        )?;
-        append_v2_path(
-            &mut out,
-            &mut cursor,
-            DOCS_KCOL_FILE,
+        // 3. Stream all staged artifacts into `.kseg v2` (`KSG2`) with constant 64 KiB buffers
+        pack_kseg_from_staged_files(
+            meta,
             &kcol_path,
-            3,
-            &mut entries,
-        )?;
-        if let Some(ft_path) = ft_artifact {
-            append_v2_path(
-                &mut out,
-                &mut cursor,
-                FT_ARTIFACT_FILE,
-                ft_path,
-                3,
-                &mut entries,
-            )?;
-        }
-        if let Some(vec_path) = vec_artifact {
-            // `ivf-rabitq*` stores `KRBQ` Raw so partitions are individually HTTP-Range addressable!
-            let vec_zstd = if is_rabitq { 0 } else { 3 };
-            append_v2_path(
-                &mut out,
-                &mut cursor,
-                VEC_ARTIFACT_FILE,
-                vec_path,
-                vec_zstd,
-                &mut entries,
-            )?;
-        }
-        if has_vec_bin {
-            // Store `docs_vec.bin` Raw for `ivf-rabitq*` or large (> 2 MiB) segments so exact
-            // `f32` rerank can fetch only 20-64 individual rows via coalesced HTTP Range GETs!
-            let vec_bin_len = fs::metadata(&vec_bin_path)?.len();
-            let docs_vec_zstd = if is_rabitq || vec_bin_len > DOCS_VEC_RAW_RANGE_THRESHOLD_BYTES {
-                0
-            } else {
-                1
-            };
-            append_v2_path(
-                &mut out,
-                &mut cursor,
-                DOCS_VEC_FILE,
-                &vec_bin_path,
-                docs_vec_zstd,
-                &mut entries,
-            )?;
-        }
-
-        // 5. Write checksummed JSON footer + fixed 24-byte `KSG2` trailer
-        let footer = KsegV2Footer {
-            schema_version: KSEG_SCHEMA_VERSION,
-            meta: v2_meta,
-            entries,
-        };
-        let footer_bytes =
-            serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
-        let footer_offset = cursor;
-        let footer_len = footer_bytes.len() as u32;
-        let footer_crc32 = crc32fast::hash(&footer_bytes);
-
-        out.write_all(&footer_bytes)?;
-        cursor = cursor.saturating_add(footer_bytes.len() as u64);
-
-        let mut trailer = [0u8; KSEG_V2_TRAILER_LEN];
-        trailer[0..4].copy_from_slice(KSEG_V2_MAGIC);
-        trailer[4..8].copy_from_slice(&KSEG_SCHEMA_VERSION.to_le_bytes());
-        trailer[8..16].copy_from_slice(&footer_offset.to_le_bytes());
-        trailer[16..20].copy_from_slice(&footer_len.to_le_bytes());
-        trailer[20..24].copy_from_slice(&footer_crc32.to_le_bytes());
-        out.write_all(&trailer)?;
-        cursor = cursor.saturating_add(KSEG_V2_TRAILER_LEN as u64);
-
-        out.flush()?;
-        Ok(cursor)
+            ft_artifact,
+            vec_artifact,
+            has_vec_bin.then_some(vec_bin_path.as_path()),
+            output_kseg,
+        )
     })();
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -689,6 +907,219 @@ pub fn unpack_kseg_atomic(kseg_bytes: &[u8], target_dir: &Path) -> Result<Segmen
         } else {
             // Legacy `.kseg v1` (`tar.zst`) unpack path
             let dec = zstd::Decoder::new(Cursor::new(kseg_bytes))?;
+            let mut archive = tar::Archive::new(dec);
+            archive.unpack(&tmp_dir)?;
+
+            let meta_path = tmp_dir.join(SEG_META_FILE);
+            let meta_bytes = fs::read(&meta_path).map_err(|e| {
+                KallimaError::CorruptArtifact(format!("missing {SEG_META_FILE} in .kseg: {e}"))
+            })?;
+            serde_json::from_slice(&meta_bytes).map_err(|e| {
+                KallimaError::CorruptArtifact(format!("corrupt {SEG_META_FILE} in .kseg: {e}"))
+            })?
+        };
+
+        if target_dir.exists() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Ok(meta);
+        }
+
+        match fs::rename(&tmp_dir, target_dir) {
+            Ok(()) => Ok(meta),
+            Err(e) => {
+                if target_dir.join(SEG_META_FILE).exists() {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    Ok(meta)
+                } else {
+                    Err(KallimaError::Io(e))
+                }
+            }
+        }
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    res
+}
+
+struct CrcCountingReader<R> {
+    inner: R,
+    hasher: crc32fast::Hasher,
+    read_bytes: u64,
+}
+
+impl<R: Read> CrcCountingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            read_bytes: 0,
+        }
+    }
+
+    fn drain_remaining(&mut self) -> std::io::Result<()> {
+        let mut sink = [0u8; 8192];
+        loop {
+            let n = self.read(&mut sink)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> (u64, u32) {
+        (self.read_bytes, self.hasher.finalize())
+    }
+}
+
+impl<R: Read> Read for CrcCountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn extract_kseg_v2_entry_from_file_atomic(
+    file: &mut File,
+    entry: &KsegEntrySpec,
+    target_dir: &Path,
+) -> Result<()> {
+    fs::create_dir_all(target_dir)?;
+    let final_path = target_dir.join(&entry.name);
+    if final_path.exists() {
+        return Ok(());
+    }
+
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let tmp_path = target_dir.join(format!(".tmp_{}_{}", entry.name, Ulid::new()));
+    let res = (|| -> Result<()> {
+        let mut crc_reader = CrcCountingReader::new(file.take(entry.compressed_len));
+        match entry.encoding {
+            EntryEncoding::Raw => {
+                let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = crc_reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+                out.flush()?;
+            }
+            EntryEncoding::Zstd => {
+                {
+                    let mut dec = zstd::Decoder::new(&mut crc_reader)?;
+                    let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
+                    std::io::copy(&mut dec, &mut out)?;
+                    out.flush()?;
+                }
+                crc_reader.drain_remaining()?;
+            }
+            EntryEncoding::TarZstd => {
+                fs::create_dir_all(&tmp_path)?;
+                {
+                    let dec = zstd::Decoder::new(&mut crc_reader)?;
+                    let mut archive = tar::Archive::new(dec);
+                    archive.unpack(&tmp_path)?;
+                }
+                crc_reader.drain_remaining()?;
+            }
+        }
+        let (bytes_read, actual_crc) = crc_reader.finish();
+        if bytes_read != entry.compressed_len {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "kseg v2 entry '{}' length mismatch: expected {}, got {bytes_read}",
+                entry.name, entry.compressed_len
+            )));
+        }
+        if actual_crc != entry.crc32 {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "kseg v2 entry '{}' CRC32 mismatch: expected {:#x}, got {actual_crc:#x}",
+                entry.name, entry.crc32
+            )));
+        }
+        match fs::rename(&tmp_path, &final_path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if final_path.exists() {
+                    Ok(())
+                } else {
+                    Err(KallimaError::Io(e))
+                }
+            }
+        }
+    })();
+
+    if res.is_err() || tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_dir_all(&tmp_path);
+    }
+    res
+}
+
+/// Streams a staged `.kseg` file directly from disk into `target_dir` using constant `64 KiB`
+/// buffers + CRC32 verification (zero full-`.kseg` RAM allocation).
+pub fn unpack_kseg_file_atomic(kseg_path: &Path, target_dir: &Path) -> Result<SegmentMeta> {
+    if let Some(parent) = target_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(
+        ".tmp_{}_{}",
+        target_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seg"),
+        Ulid::new()
+    );
+    let tmp_dir = target_dir.with_file_name(tmp_name);
+    fs::create_dir_all(&tmp_dir)?;
+
+    let res = (|| -> Result<SegmentMeta> {
+        let mut file = File::open(kseg_path)?;
+        let file_len = file.metadata()?.len();
+
+        let v2_trailer = if file_len >= KSEG_V2_TRAILER_LEN as u64 {
+            file.seek(SeekFrom::End(-(KSEG_V2_TRAILER_LEN as i64)))?;
+            let mut tail = [0u8; KSEG_V2_TRAILER_LEN];
+            file.read_exact(&mut tail)?;
+            parse_kseg_v2_trailer(&tail)
+        } else {
+            None
+        };
+
+        let meta = if let Some((footer_offset, footer_len, footer_crc)) = v2_trailer {
+            let f_end = footer_offset.saturating_add(footer_len as u64);
+            if f_end.saturating_add(KSEG_V2_TRAILER_LEN as u64) > file_len {
+                return Err(KallimaError::CorruptArtifact(
+                    "kseg v2 footer out of bounds".into(),
+                ));
+            }
+            file.seek(SeekFrom::Start(footer_offset))?;
+            let mut footer_bytes = vec![0u8; footer_len as usize];
+            file.read_exact(&mut footer_bytes)?;
+            let footer = parse_kseg_v2_footer(&footer_bytes, footer_crc)?;
+            for entry in &footer.entries {
+                if entry.end() > footer_offset {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "kseg v2 entry '{}' out of bounds",
+                        entry.name
+                    )));
+                }
+                extract_kseg_v2_entry_from_file_atomic(&mut file, entry, &tmp_dir)?;
+            }
+            write_cached_kseg_v2_footer_atomic(&tmp_dir, &footer)?;
+            footer.meta
+        } else {
+            file.seek(SeekFrom::Start(0))?;
+            let dec = zstd::Decoder::new(BufReader::with_capacity(64 * 1024, file))?;
             let mut archive = tar::Archive::new(dec);
             archive.unpack(&tmp_dir)?;
 

@@ -423,6 +423,7 @@ pub struct NamespaceCacheManager {
     metadata_disk_reserve_ratio: f64,
 
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
+    pinned: Mutex<HashSet<String>>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
     snapshot_inflight: SnapshotInflightMap,
@@ -468,6 +469,7 @@ impl NamespaceCacheManager {
             block_cache,
             metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
             hot: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             snapshot_inflight: Mutex::new(HashMap::new()),
@@ -482,6 +484,59 @@ impl NamespaceCacheManager {
         };
         mgr.scan_existing_disk_cache();
         Ok(mgr)
+    }
+
+    /// Pins `ns` so it is exempt from Hot LRU, idle unload, memory-pressure eviction, and Disk LRU.
+    /// Enforces `CacheConfig::max_pinned_namespaces` (`default = 8`). Returns `Ok(true)` if newly
+    /// pinned or `Ok(false)` if already pinned.
+    pub fn pin_namespace(&self, ns: &str) -> Result<bool> {
+        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        if pinned.contains(ns) {
+            return Ok(false);
+        }
+        let cap = self.cfg.max_pinned_namespaces;
+        if cap == 0 || pinned.len() >= cap {
+            return Err(KallimaError::QuotaExceeded {
+                namespace: ns.to_string(),
+                resource: "pinned_namespaces",
+                current: pinned.len() as u64,
+                limit: cap as u64,
+            });
+        }
+        pinned.insert(ns.to_string());
+        Ok(true)
+    }
+
+    /// Unpins `ns`, returning `true` if it was previously pinned.
+    pub fn unpin_namespace(&self, ns: &str) -> bool {
+        self.pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns)
+    }
+
+    #[inline]
+    pub fn is_pinned(&self, ns: &str) -> bool {
+        self.pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(ns)
+    }
+
+    pub fn pinned_namespaces(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub fn max_pinned_namespaces(&self) -> usize {
+        self.cfg.max_pinned_namespaces
     }
 
     pub fn block_cache(&self) -> &Arc<SegmentedBlockCache> {
@@ -1756,13 +1811,14 @@ impl NamespaceCacheManager {
 
     fn insert_hot_with_lru(&self, ns: &str, handle: Arc<HotNamespace>) {
         let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         hot.insert(ns.to_string(), handle);
 
         let cap = self.cfg.max_hot_namespaces.max(1);
         while hot.len() > cap {
             let victim = hot
                 .iter()
-                .filter(|(k, _)| k.as_str() != ns)
+                .filter(|(k, _)| k.as_str() != ns && !pinned.contains(k.as_str()))
                 .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone());
             if let Some(v) = victim {
@@ -1779,9 +1835,13 @@ impl NamespaceCacheManager {
         let idle_ms = (self.cfg.idle_unload_secs as i64) * 1000;
         let count = {
             let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
             let victims: Vec<String> = hot
                 .iter()
-                .filter(|(_, h)| now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms)
+                .filter(|(k, h)| {
+                    !pinned.contains(k.as_str())
+                        && now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             let c = victims.len();
@@ -1937,12 +1997,14 @@ impl NamespaceCacheManager {
                 let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
                 let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
                 let blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
+                let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
                 let total: u64 = blocks.values().map(|e| e.size_bytes).sum();
                 if total <= self.cfg.max_disk_bytes {
                     None
                 } else {
                     let is_cold_ns = |ns: &str| {
                         !hot.contains_key(ns)
+                            && !pinned.contains(ns)
                             && !snaps.keys().any(|(s_ns, _)| s_ns == ns)
                             && protected_ns != Some(ns)
                     };
@@ -1955,12 +2017,16 @@ impl NamespaceCacheManager {
                         .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes));
 
                     // Pass 1b: Evict coldest `evictable_while_hot` `Data` block (e.g. `partitions/p_*.bin`)
-                    // so a 2 GiB NVMe cache gracefully pages out cold partitions of a 3.5 GiB segment
-                    // while keeping `kseg_v2_footer.json`, `vec_header.bin`, and `docs.kcol` pinned!
+                    // belonging to unpinned namespaces so a 2 GiB NVMe cache gracefully pages out cold
+                    // partitions of a 3.5 GiB segment while keeping metadata & pinned namespaces intact!
                     let data_hot_part = if data_cold.is_none() {
                         blocks
                             .iter()
-                            .filter(|(_, e)| e.tier == DiskBlockTier::Data && e.evictable_while_hot)
+                            .filter(|(_, e)| {
+                                e.tier == DiskBlockTier::Data
+                                    && e.evictable_while_hot
+                                    && !pinned.contains(e.ns.as_str())
+                            })
                             .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
                             .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes))
                     } else {
@@ -2031,6 +2097,11 @@ impl NamespaceCacheManager {
             let guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
             guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
+        let pinned_set: HashSet<String> = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let disk_map: HashMap<String, DiskCacheEntry> = self
             .disk_lru
             .lock()
@@ -2063,7 +2134,7 @@ impl NamespaceCacheManager {
             ns_rows.push(NamespaceCacheSnapshot {
                 namespace: ns.clone(),
                 state: "hot",
-                pinned: false,
+                pinned: pinned_set.contains(&ns),
                 epoch: st.manifest.epoch,
                 live_docs,
                 segment_count: st.manifest.segments.len() as u64,
@@ -2131,10 +2202,11 @@ impl NamespaceCacheManager {
             if seen_ns.contains(&ns) {
                 continue;
             }
+            let is_pinned = pinned_set.contains(&ns);
             ns_rows.push(NamespaceCacheSnapshot {
                 namespace: ns,
                 state: "warm",
-                pinned: false,
+                pinned: is_pinned,
                 epoch: 0,
                 live_docs: 0,
                 segment_count: 0,
@@ -2158,6 +2230,10 @@ impl NamespaceCacheManager {
 
     pub fn purge_local(&self, ns: &str) {
         self.hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
+        self.pinned
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(ns);
@@ -2211,12 +2287,14 @@ impl MemoryEvictor for NamespaceCacheManager {
                 }
             }
         }
-        // 2. Evict coldest Hot namespace handles (releasing their RAII MemoryReservation on drop).
+        // 2. Evict coldest UNPINNED Hot namespace handles (releasing their RAII MemoryReservation on drop).
         while freed < target_bytes {
             let removed = {
                 let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+                let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
                 let victim = hot
                     .iter()
+                    .filter(|(k, _)| !pinned.contains(k.as_str()))
                     .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone());
                 victim.and_then(|k| hot.remove(&k))

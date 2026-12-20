@@ -17,15 +17,19 @@ use memmap2::Mmap;
 use ulid::Ulid;
 
 use crate::error::{KallimaError, Result};
-use crate::index::spi::{BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend, VectorReader};
+use crate::index::spi::{
+    canonical_attr_value_tags, BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend,
+    VectorFilterSummaryRecord, VectorReader,
+};
 use crate::index::vector::flat::{
     finalize_heap, le_f32, le_u32, le_u64, prepare_vec, push_top_k, HeapItem,
 };
+use crate::schema::{ColumnCatalog, NamespaceSchema};
 use crate::simd::{
     dot_f16_bytes, dot_f32, fwht_padded_dim, fwht_rotate_f32, l2_sq_f32, norm_sq_f32,
     rabitq1_dot_u64, rabitq4_lut_scan_block16, rabitq_build_lut4,
 };
-use crate::types::{DistanceMetric, VectorHit, VectorRecord};
+use crate::types::{AttrValue, DistanceMetric, Filter, VectorHit, VectorRecord};
 
 pub const KRBQ_MAGIC: &[u8; 4] = b"KRBQ";
 pub const KRBQ_VERSION: u16 = 1;
@@ -34,6 +38,10 @@ pub const KRBQ_HEADER_SIZE: usize = 80;
 pub const KRBQ_FLAG_F16_CENTROIDS: u32 = 1 << 0;
 pub const KRBQ_FLAG_HAS_DOC_IDS: u32 = 1 << 1;
 pub const KRBQ_FLAG_HAS_SLOT_MAP: u32 = 1 << 2;
+/// Indicates `nlist` fixed 80-byte [`KrbqPartitionSummary`] records follow `directory` before `partitions_off`.
+pub const KRBQ_FLAG_HAS_FILTER_SUMMARIES: u32 = 1 << 3;
+/// Exact on-disk byte size of one [`KrbqPartitionSummary`] (`64B` Bloom + `8B` min_ts + `8B` max_ts).
+pub const KRBQ_SUMMARY_BYTES: usize = 80;
 
 /// High-confidence RaBitQ concentration multiplier (~99.86% two-sided Gaussian bound).
 const RABITQ_ERROR_T_CONF: f32 = 3.2;
@@ -225,7 +233,392 @@ pub struct RabitqPreparedQuery {
     pub q1_delta: f32,
 }
 
-/// Self-contained coarse index (`[Header + f16 Rotated Centroids + Partition Directory]`),
+/// Fixed 80-byte per-partition filter & time-range summary embedded inside `KRBQ` coarse prefix
+/// (`vec_header.bin`) when [`KRBQ_FLAG_HAS_FILTER_SUMMARIES`] (`1 << 3`) is set.
+///
+/// Enables zero-RTT, zero-false-negative partition pruning before issuing HTTP `Range` GETs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KrbqPartitionSummary {
+    /// 512-bit 2-hash Split-Block Bloom filter (`8 x 64-bit` blocks) over canonical `(field_key, value_tag)` tokens.
+    pub bloom_words: [u64; 8],
+    /// Minimum `created_at_ms` across vectors assigned to this partition (`i64::MAX` when empty).
+    pub min_created_at_ms: i64,
+    /// Maximum `created_at_ms` across vectors assigned to this partition (`i64::MIN` when empty).
+    pub max_created_at_ms: i64,
+}
+
+impl Default for KrbqPartitionSummary {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn bloom_block_and_mask(field_key: &str, value_tag: &str) -> (usize, u64) {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in field_key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    for &b in value_tag.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let h1 = splitmix64(h);
+    let h2 = splitmix64(h ^ 0x9E37_79B9_7F4A_7C15);
+    let block = (h1 as usize) & 7;
+    let b1 = ((h1 >> 3) as u32) & 63;
+    let raw_b2 = (h2 as u32) & 63;
+    let b2 = if raw_b2 == b1 {
+        (raw_b2 + 1) & 63
+    } else {
+        raw_b2
+    };
+    let mask = (1u64 << b1) | (1u64 << b2);
+    (block, mask)
+}
+
+#[inline]
+fn field_has_default_value(
+    field: &str,
+    catalog: Option<&ColumnCatalog>,
+    schema: Option<&NamespaceSchema>,
+) -> bool {
+    if schema
+        .and_then(|s| s.fields.get(field))
+        .and_then(|f| f.default_value.as_ref())
+        .is_some()
+    {
+        return true;
+    }
+    catalog
+        .and_then(|c| c.active_entry(field))
+        .and_then(|e| e.default_value.as_ref())
+        .is_some()
+}
+
+impl KrbqPartitionSummary {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            bloom_words: [0u64; 8],
+            min_created_at_ms: i64::MAX,
+            max_created_at_ms: i64::MIN,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.min_created_at_ms > self.max_created_at_ms
+    }
+
+    #[inline]
+    pub fn observe_created_at(&mut self, ts_ms: i64) {
+        if ts_ms < self.min_created_at_ms {
+            self.min_created_at_ms = ts_ms;
+        }
+        if ts_ms > self.max_created_at_ms {
+            self.max_created_at_ms = ts_ms;
+        }
+    }
+
+    #[inline]
+    pub fn insert_token(&mut self, field_key: &str, value_tag: &str) {
+        let (block, mask) = bloom_block_and_mask(field_key, value_tag);
+        self.bloom_words[block] |= mask;
+    }
+
+    pub fn observe_record(&mut self, rec: &VectorFilterSummaryRecord) {
+        self.observe_created_at(rec.created_at_ms);
+        for (field_key, value_tag) in &rec.tokens {
+            self.insert_token(field_key, value_tag);
+        }
+    }
+
+    #[inline]
+    pub fn may_contain_token(&self, field_key: &str, value_tag: &str) -> bool {
+        let (block, mask) = bloom_block_and_mask(field_key, value_tag);
+        (self.bloom_words[block] & mask) == mask
+    }
+
+    #[inline]
+    fn may_contain_field_tag(
+        &self,
+        field: &str,
+        value_tag: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> bool {
+        if let Some(cid) = catalog.and_then(|c| c.active_id_for_name(field)) {
+            let phys = format!("#{cid}");
+            self.may_contain_token(&phys, value_tag) || self.may_contain_token(field, value_tag)
+        } else {
+            self.may_contain_token(field, value_tag)
+        }
+    }
+
+    /// Zero-false-negative check against `[min_created_at_ms, max_created_at_ms]`.
+    #[inline]
+    pub fn may_match_created_at(&self, min_ms: Option<i64>, max_ms: Option<i64>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(lo) = min_ms {
+            if self.max_created_at_ms < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = max_ms {
+            if self.min_created_at_ms > hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Zero-false-negative check of whether any document in this partition could match `filter`.
+    /// Returns `false` ONLY when it is mathematically impossible for any vector in this partition
+    /// to satisfy `filter` (honoring `ColumnId` renames, `_overflow`, `I64<->F64` widening,
+    /// `f64::EPSILON` non-integral equality, and schema `default_value` projection).
+    pub fn may_match_filter(
+        &self,
+        filter: &Filter,
+        catalog: Option<&ColumnCatalog>,
+        schema: Option<&NamespaceSchema>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        match filter {
+            Filter::Eq { field, value } => {
+                if field_has_default_value(field, catalog, schema) {
+                    return true;
+                }
+                self.may_match_discrete_attr(field, value, catalog)
+            }
+            Filter::In { field, values } => {
+                if values.is_empty() {
+                    return false;
+                }
+                if field_has_default_value(field, catalog, schema) {
+                    return true;
+                }
+                values
+                    .iter()
+                    .any(|v| self.may_match_discrete_attr(field, v, catalog))
+            }
+            Filter::Contains { field, value } => {
+                if field_has_default_value(field, catalog, schema) {
+                    return true;
+                }
+                let tag = format!("s:{value}");
+                self.may_contain_field_tag(field, &tag, catalog)
+            }
+            Filter::ContainsAny { field, values } => {
+                if values.is_empty() {
+                    return false;
+                }
+                if field_has_default_value(field, catalog, schema) {
+                    return true;
+                }
+                values.iter().any(|v| {
+                    let tag = format!("s:{v}");
+                    self.may_contain_field_tag(field, &tag, catalog)
+                })
+            }
+            Filter::ContainsAll { field, values } => {
+                if values.is_empty() {
+                    return false;
+                }
+                if field_has_default_value(field, catalog, schema) {
+                    return true;
+                }
+                values.iter().all(|v| {
+                    let tag = format!("s:{v}");
+                    self.may_contain_field_tag(field, &tag, catalog)
+                })
+            }
+            Filter::And(clauses) => clauses
+                .iter()
+                .all(|c| self.may_match_filter(c, catalog, schema)),
+            Filter::Or(clauses) => {
+                if clauses.is_empty() {
+                    return false;
+                }
+                clauses
+                    .iter()
+                    .any(|c| self.may_match_filter(c, catalog, schema))
+            }
+            // Conservatively cannot prune inequalities, negation, null/exists, prefix, or regex.
+            Filter::Ne { .. }
+            | Filter::Gt { .. }
+            | Filter::Gte { .. }
+            | Filter::Lt { .. }
+            | Filter::Lte { .. }
+            | Filter::Exists { .. }
+            | Filter::IsNull { .. }
+            | Filter::Prefix { .. }
+            | Filter::Regex { .. }
+            | Filter::Not(_) => true,
+        }
+    }
+
+    fn may_match_discrete_attr(
+        &self,
+        field: &str,
+        value: &AttrValue,
+        catalog: Option<&ColumnCatalog>,
+    ) -> bool {
+        match value {
+            // Non-integral f64 uses epsilon equality in `Filter::matches_attrs`, so never prune.
+            AttrValue::F64(f)
+                if !f.is_finite()
+                    || f.fract() != 0.0
+                    || *f < (i64::MIN as f64)
+                    || *f > (i64::MAX as f64) =>
+            {
+                true
+            }
+            AttrValue::StringList(items) => {
+                if items.is_empty() {
+                    return true;
+                }
+                items.iter().all(|item| {
+                    let tag = format!("s:{item}");
+                    self.may_contain_field_tag(field, &tag, catalog)
+                })
+            }
+            _ => {
+                let mut tags = Vec::with_capacity(1);
+                canonical_attr_value_tags(value, &mut tags);
+                if tags.is_empty() {
+                    return true;
+                }
+                tags.iter()
+                    .all(|tag| self.may_contain_field_tag(field, tag, catalog))
+            }
+        }
+    }
+
+    /// Zero-false-negative pruning for Slice 12 logical [`crate::plan::expr::Expr`] predicates
+    /// (supports `created_at_ms` range bounds + discrete attribute equalities + `AND`/`OR`).
+    pub fn may_match_expr(
+        &self,
+        expr: &crate::plan::expr::Expr,
+        catalog: Option<&ColumnCatalog>,
+        schema: Option<&NamespaceSchema>,
+    ) -> bool {
+        use crate::dtype::ScalarValue;
+        use crate::plan::expr::{BinaryOp, Expr};
+        if self.is_empty() {
+            return false;
+        }
+        match expr {
+            Expr::Binary { left, op, right } => match op {
+                BinaryOp::And => {
+                    self.may_match_expr(left, catalog, schema)
+                        && self.may_match_expr(right, catalog, schema)
+                }
+                BinaryOp::Or => {
+                    self.may_match_expr(left, catalog, schema)
+                        || self.may_match_expr(right, catalog, schema)
+                }
+                BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte => {
+                    let (col, eff_op, lit) = match (left.as_ref(), right.as_ref()) {
+                        (Expr::Column { name }, Expr::Literal { value }) => {
+                            (name.as_str(), *op, value)
+                        }
+                        (Expr::Literal { value }, Expr::Column { name }) => {
+                            let flipped = match op {
+                                BinaryOp::Gt => BinaryOp::Lt,
+                                BinaryOp::Gte => BinaryOp::Lte,
+                                BinaryOp::Lt => BinaryOp::Gt,
+                                BinaryOp::Lte => BinaryOp::Gte,
+                                other => *other,
+                            };
+                            (name.as_str(), flipped, value)
+                        }
+                        _ => return true,
+                    };
+                    if col == "created_at_ms" {
+                        let ts = match lit {
+                            ScalarValue::I64(v) => Some(*v),
+                            ScalarValue::I32(v) => Some(i64::from(*v)),
+                            ScalarValue::U64(v) => i64::try_from(*v).ok(),
+                            ScalarValue::F64(f)
+                                if f.is_finite()
+                                    && f.fract() == 0.0
+                                    && *f >= (i64::MIN as f64)
+                                    && *f <= (i64::MAX as f64) =>
+                            {
+                                Some(*f as i64)
+                            }
+                            _ => None,
+                        };
+                        let Some(ts) = ts else { return true };
+                        return match eff_op {
+                            BinaryOp::Eq => self.may_match_created_at(Some(ts), Some(ts)),
+                            BinaryOp::Gte => self.may_match_created_at(Some(ts), None),
+                            BinaryOp::Gt => self.may_match_created_at(ts.checked_add(1), None),
+                            BinaryOp::Lte => self.may_match_created_at(None, Some(ts)),
+                            BinaryOp::Lt => self.may_match_created_at(None, ts.checked_sub(1)),
+                            _ => true,
+                        };
+                    }
+                    if eff_op == BinaryOp::Eq && !field_has_default_value(col, catalog, schema) {
+                        let attr = match lit {
+                            ScalarValue::Bool(b) => Some(AttrValue::Bool(*b)),
+                            ScalarValue::I64(i) => Some(AttrValue::I64(*i)),
+                            ScalarValue::I32(i) => Some(AttrValue::I64(i64::from(*i))),
+                            ScalarValue::F64(f) => Some(AttrValue::F64(*f)),
+                            ScalarValue::Utf8(s) => Some(AttrValue::String(s.clone())),
+                            _ => None,
+                        };
+                        if let Some(av) = attr {
+                            return self.may_match_discrete_attr(col, &av, catalog);
+                        }
+                    }
+                    true
+                }
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    pub fn encode_into(&self, out: &mut [u8]) {
+        for (i, &w) in self.bloom_words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out[64..72].copy_from_slice(&self.min_created_at_ms.to_le_bytes());
+        out[72..80].copy_from_slice(&self.max_created_at_ms.to_le_bytes());
+    }
+
+    pub fn decode_from(bytes: &[u8]) -> Self {
+        let mut bloom_words = [0u64; 8];
+        for (i, w) in bloom_words.iter_mut().enumerate() {
+            *w = le_u64(bytes, i * 8);
+        }
+        let min_created_at_ms = le_u64(bytes, 64) as i64;
+        let max_created_at_ms = le_u64(bytes, 72) as i64;
+        Self {
+            bloom_words,
+            min_created_at_ms,
+            max_created_at_ms,
+        }
+    }
+}
+
+/// Self-contained coarse index (`[Header + f16 Rotated Centroids + Partition Directory + Optional Summaries]`),
 /// shared by BOTH local `mmap` [`IvfRabitqVectorReader`] AND Layer 3 lazy partition-level
 /// HTTP `Range` cold vector queries!
 #[derive(Debug, Clone)]
@@ -237,6 +630,9 @@ pub struct KrbqCoarseIndex {
     pub centroid_norm_sq: Vec<f32>,
     /// Partition directory (`nlist` entries).
     pub directory: Vec<KrbqPartitionDirEntry>,
+    /// Optional per-partition 80-byte filter & time-range summaries (`nlist` entries when
+    /// `KRBQ_FLAG_HAS_FILTER_SUMMARIES` is set; empty for legacy pre-Slice-16 `KRBQ` files).
+    pub summaries: Vec<KrbqPartitionSummary>,
 }
 
 impl KrbqCoarseIndex {
@@ -306,12 +702,45 @@ impl KrbqCoarseIndex {
             });
         }
 
+        let summaries = if (header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0 {
+            let sum_bytes = header
+                .nlist
+                .checked_mul(KRBQ_SUMMARY_BYTES)
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact("KRBQ filter summaries size overflow".into())
+                })?;
+            let sum_end = dir_end.checked_add(sum_bytes).ok_or_else(|| {
+                KallimaError::CorruptArtifact("KRBQ filter summaries end overflow".into())
+            })?;
+            if sum_end > p_off {
+                return Err(KallimaError::CorruptArtifact(
+                    "KRBQ filter summaries exceed partitions_off".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(header.nlist);
+            for i in 0..header.nlist {
+                let s = dir_end + i * KRBQ_SUMMARY_BYTES;
+                out.push(KrbqPartitionSummary::decode_from(
+                    &bytes[s..s + KRBQ_SUMMARY_BYTES],
+                ));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             header,
             rot_centroids_f16,
             centroid_norm_sq,
             directory,
+            summaries,
         })
+    }
+
+    #[inline]
+    pub fn has_filter_summaries(&self) -> bool {
+        !self.summaries.is_empty() && self.summaries.len() == self.directory.len()
     }
 
     /// Prepares a query vector (optional Cosine L2-normalization, FWHT rotation, FastScan LUT).
@@ -437,6 +866,33 @@ impl KrbqCoarseIndex {
         }
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    /// Ranks all non-empty partitions while pruning partitions whose [`KrbqPartitionSummary`]
+    /// mathematically cannot satisfy `pred`. Returns `(surviving_ranked, pruned_count)`.
+    /// When `KRBQ_FLAG_HAS_FILTER_SUMMARIES` is absent (pre-Slice-16 indexes), returns all
+    /// non-empty partitions with `pruned_count == 0`.
+    pub fn rank_partitions_filtered(
+        &self,
+        pq: &RabitqPreparedQuery,
+        mut pred: impl FnMut(&KrbqPartitionSummary) -> bool,
+    ) -> (Vec<(usize, f32, f32)>, usize) {
+        let has_summaries = self.has_filter_summaries();
+        let mut out = Vec::with_capacity(self.header.nlist);
+        let mut pruned = 0usize;
+        for c in 0..self.header.nlist {
+            if self.directory[c].count == 0 {
+                continue;
+            }
+            if has_summaries && !pred(&self.summaries[c]) {
+                pruned += 1;
+                continue;
+            }
+            let (c_base, q_res_norm) = self.partition_query_terms(c, pq);
+            out.push((c, c_base, q_res_norm));
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (out, pruned)
     }
 
     /// Computes recommended default `nprobe` given `nlist` and `nprobe_ratio`.
@@ -718,6 +1174,34 @@ pub fn compute_nprobe(nlist: usize, nprobe_ratio: f32) -> usize {
     }
 }
 
+/// Computes selectivity-aware adaptive partition probe target for filtered vector queries.
+/// Under low selectivity (`< 2%`, `< 8%`, `< 25%`), true filtered Top-K neighbors lie further out
+/// in Voronoi centroid rank than unfiltered Top-K; scaling the probe horizon empirically after
+/// Wave 1 lifts 1% filtered Recall@10 from ~0.83 to >= 0.96-0.99 while leaving unfiltered queries
+/// (and Bloom-pruned queries with small `total_ranked`) completely untouched.
+#[inline]
+pub fn adaptive_filtered_target_probes(
+    base_nprobe: usize,
+    total_ranked: usize,
+    matched_so_far: usize,
+    scanned_so_far: usize,
+) -> usize {
+    if total_ranked <= base_nprobe {
+        return total_ranked;
+    }
+    let sel = (matched_so_far as f64) / (scanned_so_far.max(1) as f64);
+    let mult = if sel < 0.02 {
+        5
+    } else if sel < 0.08 {
+        3
+    } else if sel < 0.25 {
+        2
+    } else {
+        1
+    };
+    base_nprobe.saturating_mul(mult).min(total_ranked)
+}
+
 /// RAII temporary spill directory guard so failed/canceled builds never leak disk files.
 struct SpillDirGuard(PathBuf);
 
@@ -746,12 +1230,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         self.build_streaming(records.len(), dim, metric, output_path, budget, &factory)
     }
 
-    /// 3-pass 2C2G out-of-core streaming builder:
-    /// - Pass 1: deterministic Algorithm R reservoir sampling -> SIMD K-Means++ centroids
-    /// - Pass 2: stream vectors -> nearest centroid -> FWHT residual -> RaBitQ quantize ->
-    ///   memory-bounded per-partition spill buffers (`<= budget.writer_memory_bytes`)
-    /// - Pass 3: pack `KRBQ` header + f16 centroids + directory + FastScan-transposed partitions
-    ///   + standalone tail doc_id/slot map, then delete spill files.
+    /// 3-pass 2C2G out-of-core streaming builder (without Flag `1 << 3` filter summaries).
     fn build_streaming<'a>(
         &self,
         total_hint: usize,
@@ -761,6 +1240,35 @@ impl VectorBackend for IvfRabitqVectorBackend {
         budget: &BuildBudget,
         stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
               + 'a),
+    ) -> Result<IndexArtifact> {
+        self.build_streaming_with_summaries(
+            total_hint,
+            dim,
+            metric,
+            output_path,
+            budget,
+            stream_factory,
+            None,
+        )
+    }
+
+    /// 3-pass 2C2G out-of-core streaming builder with optional `KRBQ` Flag `1 << 3` per-partition
+    /// 80-byte filter & time-range summaries:
+    /// - Pass 1: deterministic Algorithm R reservoir sampling -> SIMD K-Means++ centroids
+    /// - Pass 2: stream vectors -> nearest centroid -> FWHT residual -> RaBitQ quantize ->
+    ///   optional per-partition Bloom/time summary -> memory-bounded spill buffers
+    /// - Pass 3: pack `KRBQ` header + f16 centroids + directory + optional summaries +
+    ///   FastScan-transposed partitions + standalone tail doc_id/slot map.
+    fn build_streaming_with_summaries<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
     ) -> Result<IndexArtifact> {
         if dim == 0 {
             return Err(KallimaError::InvalidArgument(
@@ -780,10 +1288,12 @@ impl VectorBackend for IvfRabitqVectorBackend {
             ^ ((metric_tag(metric) as u64) << 40);
 
         // =====================================================================
-        // Pass 1: Count exact `n` + deterministic reservoir sampling (`<= 4096..8192` samples)
+        // Pass 1: Count exact `n` + deterministic reservoir sampling (<= 15 MiB, budget-invariant
+        //         so tight out-of-core builds remain bit-identical to large-memory builds)
         // =====================================================================
         let est_nlist = choose_nlist(total_hint.max(1));
-        let sample_cap = (est_nlist * 40).clamp(2048, 8192);
+        let cap_15mib = (15 * 1024 * 1024) / (dim.saturating_mul(4)).max(1);
+        let sample_cap = (est_nlist * 40).min(cap_15mib).clamp(2048, 8192);
         let mut reservoir: Vec<f32> = Vec::with_capacity(sample_cap.min(total_hint.max(64)) * dim);
         let mut reservoir_len = 0usize;
         let mut rng = DetRng::new(0x4B52_4251_534D_504Cu64 ^ (dim as u64));
@@ -887,6 +1397,9 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let mut spill_bufs: Vec<Vec<u8>> = (0..nlist).map(|_| Vec::new()).collect();
         let mut part_counts: Vec<u32> = vec![0u32; nlist];
         let mut part_spilled: Vec<bool> = vec![false; nlist];
+        let mut part_summaries: Option<Vec<KrbqPartitionSummary>> = summary_for_slot
+            .is_some()
+            .then(|| vec![KrbqPartitionSummary::empty(); nlist]);
         let mut total_buffered_bytes = 0usize;
 
         let id_offsets_path = spill_dir.join("id_offsets.bin");
@@ -924,6 +1437,12 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
             let v = prepare_vec(&rec.vector, metric, &mut scratch);
             let best_c = nearest_centroid(v, &centroids, dim, metric);
+            if let (Some(summary_fn), Some(ref mut sums)) =
+                (summary_for_slot, part_summaries.as_mut())
+            {
+                let summary_rec = summary_fn(slot_idx);
+                sums[best_c].observe_record(&summary_rec);
+            }
 
             fwht_rotate_f32(v, &mut v_rot, seed_lo, seed_hi);
             let c_rot = &rot_centroids_dequant[best_c * padded_dim..(best_c + 1) * padded_dim];
@@ -991,7 +1510,12 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let centroids_off = KRBQ_HEADER_SIZE as u64;
         let centroids_bytes = (rot_centroids_f16.len() + centroid_norm_sq.len() * 4) as u64;
         let dir_off = centroids_off + centroids_bytes;
-        let partitions_off = dir_off + (nlist as u64) * 16;
+        let summaries_bytes = if part_summaries.is_some() {
+            (nlist as u64).saturating_mul(KRBQ_SUMMARY_BYTES as u64)
+        } else {
+            0
+        };
+        let partitions_off = dir_off + (nlist as u64) * 16 + summaries_bytes;
 
         let mut dir_entries = Vec::with_capacity(nlist);
         let mut cursor = partitions_off;
@@ -1009,6 +1533,11 @@ impl VectorBackend for IvfRabitqVectorBackend {
         }
         let doc_ids_off = cursor;
 
+        let mut flags = KRBQ_FLAG_F16_CENTROIDS | KRBQ_FLAG_HAS_DOC_IDS | KRBQ_FLAG_HAS_SLOT_MAP;
+        if part_summaries.is_some() {
+            flags |= KRBQ_FLAG_HAS_FILTER_SUMMARIES;
+        }
+
         let header = KrbqHeader {
             version: KRBQ_VERSION,
             bits: self.bits,
@@ -1023,7 +1552,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             dir_off,
             partitions_off,
             doc_ids_off,
-            flags: KRBQ_FLAG_F16_CENTROIDS | KRBQ_FLAG_HAS_DOC_IDS | KRBQ_FLAG_HAS_SLOT_MAP,
+            flags,
         };
 
         let out_file = File::create(output_path)?;
@@ -1037,6 +1566,13 @@ impl VectorBackend for IvfRabitqVectorBackend {
             w.write_all(&entry.offset.to_le_bytes())?;
             w.write_all(&entry.byte_len.to_le_bytes())?;
             w.write_all(&entry.count.to_le_bytes())?;
+        }
+        if let Some(ref sums) = part_summaries {
+            let mut sum_buf = [0u8; KRBQ_SUMMARY_BYTES];
+            for s in sums {
+                s.encode_into(&mut sum_buf);
+                w.write_all(&sum_buf)?;
+            }
         }
 
         let mut slot_to_part: Vec<(u32, u32)> = vec![(0u32, 0u32); n];
@@ -1366,17 +1902,17 @@ impl IvfRabitqVectorReader {
         }
 
         let ranked = self.coarse.rank_partitions(&pq);
-        let min_filtered_hits = if filter.is_some() {
+        let is_filtered = filter.is_some();
+        let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(8)).max(64)
         } else {
             0
         };
+        let mut target_probes = self.nprobe.min(ranked.len());
+        let mut scanned_docs = 0usize;
 
         let mut cands = Vec::with_capacity((top_k * 8).max(128));
         for (probe_idx, &(pid, c_base, q_res_norm)) in ranked.iter().enumerate() {
-            if probe_idx >= self.nprobe && cands.len() >= min_filtered_hits {
-                break;
-            }
             let dir = self.coarse.directory[pid];
             let ps = dir.offset as usize;
             let pe = ps + dir.byte_len as usize;
@@ -1392,6 +1928,25 @@ impl IvfRabitqVectorReader {
                 },
                 &mut cands,
             )?;
+            scanned_docs = scanned_docs.saturating_add(dir.count as usize);
+            let probed = probe_idx + 1;
+            if !is_filtered {
+                if probed >= target_probes {
+                    break;
+                }
+            } else {
+                if probed == self.nprobe.min(ranked.len()) {
+                    target_probes = adaptive_filtered_target_probes(
+                        self.nprobe,
+                        ranked.len(),
+                        cands.len(),
+                        scanned_docs,
+                    );
+                }
+                if probed >= target_probes && cands.len() >= min_filtered_hits {
+                    break;
+                }
+            }
         }
 
         cands.sort_by(|a, b| {
@@ -1489,18 +2044,18 @@ impl VectorReader for IvfRabitqVectorReader {
         }
 
         let ranked = self.coarse.rank_partitions(&pq);
-        let min_filtered_hits = if filter.is_some() {
+        let is_filtered = filter.is_some();
+        let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(8)).max(64)
         } else {
             0
         };
+        let mut target_probes = self.nprobe.min(ranked.len());
+        let mut scanned_docs = 0usize;
         let mut allowed_evaluated = 0usize;
         let mut part_cands: Vec<RabitqCandidate> = Vec::with_capacity(256);
 
         for (probe_idx, &(pid, c_base, q_res_norm)) in ranked.iter().enumerate() {
-            if probe_idx >= self.nprobe && allowed_evaluated >= min_filtered_hits {
-                break;
-            }
             let dir = self.coarse.directory[pid];
             let ps = dir.offset as usize;
             let pe = ps + dir.byte_len as usize;
@@ -1518,8 +2073,27 @@ impl VectorReader for IvfRabitqVectorReader {
                 &mut part_cands,
             )?;
             allowed_evaluated += part_cands.len();
+            scanned_docs = scanned_docs.saturating_add(dir.count as usize);
             for cand in &part_cands {
                 push_top_k(&mut heap, top_k, cand.est_score, cand.vec_slot as usize);
+            }
+            let probed = probe_idx + 1;
+            if !is_filtered {
+                if probed >= target_probes {
+                    break;
+                }
+            } else {
+                if probed == self.nprobe.min(ranked.len()) {
+                    target_probes = adaptive_filtered_target_probes(
+                        self.nprobe,
+                        ranked.len(),
+                        allowed_evaluated,
+                        scanned_docs,
+                    );
+                }
+                if probed >= target_probes && allowed_evaluated >= min_filtered_hits {
+                    break;
+                }
             }
         }
 

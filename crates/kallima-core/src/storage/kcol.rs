@@ -1016,6 +1016,16 @@ pub struct KcolReader {
 
 impl KcolReader {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_internal(path, true)
+    }
+
+    /// Opens `docs.kcol` without building the in-memory `id_to_idx: HashMap<String, u32>` lookup table.
+    /// Ideal for streaming compaction passes that access rows strictly by `doc_idx` with ~0 heap overhead.
+    pub fn open_sequential(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
+    }
+
+    fn open_internal(path: &Path, build_id_index: bool) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         if len < KCOL_HEADER_LEN {
@@ -1104,21 +1114,29 @@ impl KcolReader {
             }
         }
 
-        // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!).
-        let mut id_to_idx = HashMap::with_capacity(num_docs);
-        let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
-        let str_base = (num_docs + 1) * 4;
-        for i in 0..num_docs {
-            let s = read_u32_le(ids_slice, i * 4) as usize;
-            let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
-            if str_base + e > ids_slice.len() || s > e {
-                return Err(KallimaError::CorruptArtifact(
-                    "docs.kcol id slice out of bounds".into(),
-                ));
+        // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!) when requested.
+        let mut id_to_idx = if build_id_index {
+            HashMap::with_capacity(num_docs)
+        } else {
+            HashMap::new()
+        };
+        if build_id_index {
+            let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
+            let str_base = (num_docs + 1) * 4;
+            for i in 0..num_docs {
+                let s = read_u32_le(ids_slice, i * 4) as usize;
+                let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
+                if str_base + e > ids_slice.len() || s > e {
+                    return Err(KallimaError::CorruptArtifact(
+                        "docs.kcol id slice out of bounds".into(),
+                    ));
+                }
+                let id_str =
+                    std::str::from_utf8(&ids_slice[str_base + s..str_base + e]).map_err(|err| {
+                        KallimaError::CorruptArtifact(format!("invalid id utf8: {err}"))
+                    })?;
+                id_to_idx.insert(id_str.to_string(), i as u32);
             }
-            let id_str = std::str::from_utf8(&ids_slice[str_base + s..str_base + e])
-                .map_err(|err| KallimaError::CorruptArtifact(format!("invalid id utf8: {err}")))?;
-            id_to_idx.insert(id_str.to_string(), i as u32);
         }
 
         Ok(Self {

@@ -37,7 +37,7 @@
 - [x] **Slice 15（不可变 `ColumnId: u32` 与在线安全 Schema 演进）**：WAL 保持按列名无锁写入、`ColumnId` 仅在 Manifest CAS/Compaction 分配、上限 `256` 高频提升列 + `_overflow` 动态列，历史 `as_of` 按 epoch 映射安全隔离，彻底杜绝 `RENAME` / `DROP+ADD` 错读。
 
 ### Phase 3B：百万/千万级冷查性能与 Agent 长期记忆护城河（Slices 16–19）
-- [ ] **Slice 16（端到端 2C2G 全流式 Compaction + `KRBQ` 分区 Bloom 剪枝 + `warm`/`pin`/`multi_query`）**：全链路流式合并 + 限速 Multipart 上传（`100k×768d` `VmHWM < 256 MiB`）；`KRBQ` 80B/分区 Bloom + 时间摘要将 `1M` `1%` 过滤召回拉至 `>= 0.96` 并节省 `>= 50%` 过滤流量；新增 `warm_namespace`、`pin_namespace`、`multi_query`。
+- [x] **Slice 16（端到端 2C2G 全流式 Compaction + `KRBQ` 分区 Bloom 剪枝 + `warm`/`pin`/`multi_query`）**：全链路流式合并 + `5 MiB` 限速 Multipart 上传（`100k×768d` 实测 `VmHWM = 244.3 MiB < 256 MiB`，稳态 `90.0 MiB`）；`KRBQ` Flag `1 << 3` 80B/分区 Bloom + 时间摘要将 `1M × 768d` `1%` 过滤召回由 `0.830` 拉至 **`1.0000`** 并裁剪 **`85.4%`** 无关分区（兼容在线 `RENAME COLUMN`）；新增 `warm_namespace`、`pin_namespace`/`unpin_namespace`/`pinned_namespaces`、`multi_query` 及 Python 同步/异步 SDK。
 - [ ] **Slice 17（Agent 双时间轴 + 原子 `supersede` + 条件批量 DML + ACT-R 衰减）**：`valid_from_ms`/`valid_until_ms` 与 `as_of` 构成真 2D 双时间轴、原子 `WalOp::Supersede` + `lineage` + 可选 `idempotency_key`、`delete_where`/`patch_where` 条件批操作、ACT-R 访问强化衰减（读热路径 `0` 额外 OSS PUT）。
 - [ ] **Slice 18（嵌入式轻量图记忆 `edges.kcol` + 命名多向量空间）**：可选列式 CSR 边表支持双时间轴 1–2 跳子图扩展与 BM25-Vector-Graph 三路 RRF（无图 `0 B` 开销）；异构命名多向量列（`FixedSizeList<F32, D>`）与独立 HTTP `Range` 冷查。
 - [ ] **Slice 19（千万级冷查：`tantivy-split-v2` `Hotcache` + 两级 `KRBQ v2`/`AVX-512` + 分块 AEAD BYOK 加密）**：Quickwit 式冷态 BM25（`< 5%` `ft.idx` 下载）；两级分层聚类突破 `nlist = 1024` + 多核 Pass 2（`~40s` `1M` 构建）+ `AVX-512 VPOPCNTDQ`；`KENC v1` 64 KiB 分块 AEAD 保留完整 HTTP `Range` 冷查与租户加密销毁。

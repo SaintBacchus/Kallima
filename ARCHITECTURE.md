@@ -626,6 +626,7 @@ max_disk_bytes = 2147483648    # 2 GiB（2C2G 默认值；块级 Disk LRU + 15% 
 max_hot_namespaces = 64        # 2C2G 默认 64；大内存机器可调至 256–1024
 idle_unload_secs = 45          # 空闲 45s 释放内存句柄回到 Warm 态
 eventual_window_ms = 5000      # Eventual 一致性免 RTT 窗口
+max_pinned_namespaces = 8      # `pin_namespace` 驻留上限（豁免 Hot LRU/空闲卸载/内存驱逐/Disk LRU）
 
 [compaction]
 concurrency = 1                # 2C2G 严格串行 Compaction，避免多 Writer 叠加 OOM
@@ -733,7 +734,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A Slices 11–15）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–16）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -776,10 +777,14 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 0/1 新增持久化在 `Manifest.column_catalog` 的无冲突 `ColumnCatalog`（`next_column_id: u32`、`max_promoted_columns = 256`、`columns`、`dropped_columns`、`dropped_overflow_names`）：**铁律——WAL 永不分配 `ColumnId`**（继续按可读列名无锁并发写入，100% 保持多写者免协调）；`ColumnId` 仅在在线 DDL Manifest CAS 或 Compaction 期间单调分配，且被 `DROP` 的 `ColumnId` 永久退役绝不复用；超过 `256` 的长尾动态键自动打包至保留列 `_overflow`（`ColumnId = 0`）并完整支持全部 13 类 `Filter` 算子、投影与聚合；
     - Layer 1/3 `KCOL v1`（`docs.kcol`）、`KCOL v2`（`storage::layout`）、`.kseg v2` 与 `MmapDocStore` 物理列元数据全面绑定不可变 `ColumnId` 并向后兼容 Slice 15 之前的未标记旧段（`column_id == None`）；只读 `OpenedSegment` 句柄保持无状态不可变，由各读路径按当前或 `as_of` 历史 `Manifest.column_catalog` 零缓存失效动态投影；
     - Layer 4 `KallimaEngine` 与 Python SDK 新增在线零段重写 DDL（`add_column` / `rename_column` / `drop_column` / `get_column_catalog` 及 Python 同步/异步封装）：`rename_column` 与 `drop_column` 自动执行 WAL Seal Barrier 后单次 Manifest CAS 提交，全链路 6 条读路径（`query` 含 BM25/Vector 安全过滤回退、`get`、`count`、`aggregate`、`scan`、`table_stats`/`explain`）与 `as_of` Time Travel / `restore_namespace` / `branch_namespace` 严格按 epoch `ColumnId` 隔离，彻底杜绝 `RENAME` 或 `DROP+ADD` 同名异类型脏读串台。
+  - **Slice 16（端到端 2C2G 全流式 Compaction、`KRBQ` 分区 Bloom 剪枝与 `warm`/`pin`/`multi_query`，已交付，零外部新增 crate 依赖）**：
+    - Layer 1/2/4 彻底打通端到端流式 Compaction 管线：WAL 回放向量实时溢写 `wal_vecs.bin`、旧段向量经文件句柄 `SegmentDocsVecFileReader` 按需流式拷贝至 `docs_vec.bin`（`0` `docs_vec.bin` mmap 缺页污染 `RssFile`）；写完 `docs.kcol` 后立即释放 `Vec<Document>`，依托零堆 `KcolReader::open_sequential` 串行流式构建 `ft.idx`（`FullTextBackend::build_streaming_with_tokenizer`）与 `vec.idx`（`VectorBackend::build_streaming_with_summaries`），经恒定 `64 KiB` 缓冲流式打包/解包 `.kseg v2` 与 `5 MiB` 限速 Multipart 上传（失败自动 `abort()`，零损坏残留）；实测 `100k × 768d`（`348.7 MiB` `.kseg`）`compact_full` 峰值 **`VmHWM = 244.3 MiB < 256 MiB`**、稳态 `VmRSS = 90.0 MiB`；
+    - Layer 2/3 新增 `KRBQ` Flag `1 << 3` 80B/分区 `KrbqPartitionSummary`（512-bit 2-hash Split-Block Bloom + `[min, max] created_at_ms`），物理列按 Slice 15 `#<col_id>` 哈希确保在线 `RENAME COLUMN` 免重建零假阴性，并完全向后兼容旧版 `KRBQ`；结合选择率感知双波探测，`1M × 768d` `1%` 过滤冷查 Recall@10 由 `0.830` 跃升至 **`1.0000`** 且在发起分区 Range GET 前即裁剪 **`85.4%`** 无关分区；
+    - Layer 3/4 与 Python SDK 新增 `warm_namespace(ns, WarmMode::{MetadataOnly, VectorCoarse, Full})`（P2 `IoPriority::Prewarm` + Single-Flight 去重）、`pin_namespace`/`unpin_namespace`/`pinned_namespaces`（受 `CacheConfig::max_pinned_namespaces = 8` 限制、全面豁免 Hot LRU/空闲卸载/内存驱逐/Disk LRU 并反映于 `__sys_namespaces.pinned`）与有界并发 `multi_query`（`1..=16`、受 Slice 13 `multi_query_fanout` 熔断保护、确定性加权 RRF 融合与逐租户缓存档遥测）及完整 Python 同步/异步绑定。
 
 ### 11.2 后续演进（Phase 3B–3C 与 Phase 4 生态）
 
-- **Phase 3B–3C 后续切片（Slices 16–21）**：全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3B–3C 后续切片（Slices 17–21）**：Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

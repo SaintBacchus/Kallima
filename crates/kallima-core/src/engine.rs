@@ -207,6 +207,185 @@ pub struct QueryResponse {
     pub profile: Option<QueryProfile>,
 }
 
+/// Prewarming hydration depth for [`KallimaEngine::warm_namespace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmMode {
+    /// Loads Manifest, WAL `DeltaOverlay`, deletion bitmaps, and `docs.kcol` metadata only.
+    MetadataOnly,
+    /// Loads metadata + `KRBQ` coarse centroids/directory/summaries (`vec_header.bin`) without
+    /// downloading full `vec.idx` or `docs_vec.bin` (ideal for 1M+ cold vector namespaces).
+    #[default]
+    VectorCoarse,
+    /// Full hydration: metadata + `ft.idx` + full `vec.idx` + lossless `docs_vec.bin`.
+    Full,
+}
+
+/// Telemetry returned by [`KallimaEngine::warm_namespace`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarmReport {
+    pub namespace: String,
+    pub mode: WarmMode,
+    pub cache_status: CacheStatus,
+    pub epoch: u64,
+    pub segment_count: usize,
+    pub live_docs: usize,
+    pub bytes_downloaded: u64,
+    pub took_ms: f64,
+}
+
+/// Hard upper bound on concurrent per-namespace tasks spawned by [`KallimaEngine::multi_query`].
+pub const MAX_MULTI_QUERY_CONCURRENCY: usize = 16;
+
+fn default_multi_query_weight() -> f32 {
+    1.0
+}
+
+fn default_multi_query_top_k() -> usize {
+    10
+}
+
+fn default_multi_query_rrf_k() -> f32 {
+    60.0
+}
+
+fn default_multi_query_concurrency() -> usize {
+    8
+}
+
+/// One target namespace in a [`MultiQueryRequest`] with optional relative fusion weight and
+/// optional per-namespace filter override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryTarget {
+    pub namespace: String,
+    /// Relative fusion weight applied to this namespace's ranked hits (`default = 1.0`, must be `> 0.0`).
+    #[serde(default = "default_multi_query_weight")]
+    pub weight: f32,
+    /// Optional per-namespace filter overriding [`MultiQueryRequest::filter`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+}
+
+impl MultiQueryTarget {
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            weight: 1.0,
+            filter: None,
+        }
+    }
+
+    pub fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn with_filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+}
+
+/// Bounded parallel fan-out search across multiple namespaces with weighted cross-namespace RRF fusion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryRequest {
+    pub targets: Vec<MultiQueryTarget>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    #[serde(default)]
+    pub filter: Option<Filter>,
+    #[serde(default = "default_multi_query_top_k")]
+    pub top_k: usize,
+    /// Per-namespace `top_k` retrieved before cross-namespace RRF fusion (`default = (top_k * 2).max(20)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_namespace_top_k: Option<usize>,
+    /// RRF constant `k` for cross-namespace weighted fusion (`default = 60.0`).
+    #[serde(default = "default_multi_query_rrf_k")]
+    pub rrf_k: f32,
+    /// Maximum concurrent namespace queries (`clamped to 1..=MAX_MULTI_QUERY_CONCURRENCY`, default `8`).
+    #[serde(default = "default_multi_query_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub rrf: RrfConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_decay: Option<TimeDecayConfig>,
+    #[serde(default)]
+    pub consistency: ConsistencyLevel,
+    #[serde(default = "default_true")]
+    pub include_attributes: bool,
+    #[serde(default)]
+    pub include_vectors: bool,
+    #[serde(default = "default_true")]
+    pub rerank_exact: bool,
+    #[serde(default)]
+    pub fulltext_options: FullTextOptions,
+    /// When `true`, missing or deleted namespaces are marked `skipped = true` in telemetry instead of failing.
+    #[serde(default)]
+    pub skip_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<QueryGuardrailsOverride>,
+}
+
+impl Default for MultiQueryRequest {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            text: None,
+            vector: None,
+            filter: None,
+            top_k: default_multi_query_top_k(),
+            per_namespace_top_k: None,
+            rrf_k: default_multi_query_rrf_k(),
+            max_concurrency: default_multi_query_concurrency(),
+            rrf: RrfConfig::default(),
+            time_decay: None,
+            consistency: ConsistencyLevel::Strong,
+            include_attributes: true,
+            include_vectors: false,
+            rerank_exact: true,
+            fulltext_options: FullTextOptions::default(),
+            skip_missing: false,
+            timeout_ms: None,
+            guardrails: None,
+        }
+    }
+}
+
+/// Single fused document hit returned by [`KallimaEngine::multi_query`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryHit {
+    pub namespace: String,
+    /// Cross-namespace weighted RRF score (`weight / (rrf_k + rank)`).
+    pub fused_score: f32,
+    /// Original within-namespace score from [`KallimaEngine::query`].
+    pub namespace_score: f32,
+    pub doc: ScoredDoc,
+}
+
+/// Per-namespace execution & cache-tier telemetry returned with [`MultiQueryResponse`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryNamespaceTelemetry {
+    pub namespace: String,
+    pub weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_status: Option<CacheStatus>,
+    pub hits_returned: usize,
+    pub took_ms: f64,
+    pub skipped: bool,
+}
+
+/// Response returned by [`KallimaEngine::multi_query`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryResponse {
+    pub took_ms: f64,
+    pub results: Vec<MultiQueryHit>,
+    pub per_namespace: Vec<MultiQueryNamespaceTelemetry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteResult {
     pub namespace: String,
@@ -910,6 +1089,286 @@ impl KallimaEngine {
     ) -> Result<()> {
         let limits = self.inner.cfg.guardrails.apply_override(override_cfg);
         self.inner.circuit_breakers.check_fanout(&limits, fanout)
+    }
+
+    /// Prewarms `ns` into the Hot/Warm cache tiers using `IoPriority::Prewarm` (P2) and
+    /// per-namespace Single-Flight deduplication so concurrent warmers never stampede storage.
+    pub async fn warm_namespace(&self, ns: &str, mode: WarmMode) -> Result<WarmReport> {
+        use tracing::Instrument;
+        validate_namespace_id(ns)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+        let needs = match mode {
+            WarmMode::MetadataOnly => SegmentNeeds::DOCS_ONLY,
+            WarmMode::VectorCoarse => SegmentNeeds {
+                fulltext: false,
+                vector: true,
+                lossless_vec: true,
+                lazy_vec_ok: true,
+            },
+            WarmMode::Full => SegmentNeeds::ALL,
+        };
+        let span = tracing::info_span!("kallima.warm_namespace", ns, ?mode);
+        let t0 = Instant::now();
+        let before_bytes = self.inner.storage.metrics().bytes_downloaded;
+        let hydrated = crate::storage::with_io_priority(
+            crate::storage::IoPriority::Prewarm,
+            self.inner.cache.get_or_hydrate_with(ns, false, needs),
+        )
+        .instrument(span)
+        .await?;
+
+        let Some((handle, cache_status)) = hydrated else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+        let after_bytes = self.inner.storage.metrics().bytes_downloaded;
+        let (epoch, segment_count, live_docs) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let seg_live: usize = st.manifest.segments.iter().map(|s| s.live_docs()).sum();
+            let live = seg_live
+                .saturating_add(st.delta.upserts.len())
+                .saturating_sub(st.delta.deleted_ids.len());
+            (st.manifest.epoch, st.manifest.segments.len(), live)
+        };
+        Ok(WarmReport {
+            namespace: ns.to_string(),
+            mode,
+            cache_status,
+            epoch,
+            segment_count,
+            live_docs,
+            bytes_downloaded: after_bytes.saturating_sub(before_bytes),
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Pins `ns` in Hot RAM (hydrating via [`WarmMode::VectorCoarse`] if currently Cold/Warm),
+    /// exempting it from Hot LRU, idle unload, memory-pressure eviction, and Disk LRU.
+    /// Enforces `CacheConfig::max_pinned_namespaces` (`default = 8`). Returns `Ok(true)` if
+    /// newly pinned or `Ok(false)` if already pinned.
+    pub async fn pin_namespace(&self, ns: &str) -> Result<bool> {
+        validate_namespace_id(ns)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+        if self.inner.cache.is_pinned(ns) {
+            if self.inner.cache.peek_hot(ns).is_none() {
+                let _ = self.warm_namespace(ns, WarmMode::VectorCoarse).await?;
+            }
+            return Ok(false);
+        }
+        let cap = self.inner.cache.max_pinned_namespaces();
+        let current_pinned = self.inner.cache.pinned_namespaces().len();
+        if cap == 0 || current_pinned >= cap {
+            return Err(KallimaError::QuotaExceeded {
+                namespace: ns.to_string(),
+                resource: "pinned_namespaces",
+                current: current_pinned as u64,
+                limit: cap as u64,
+            });
+        }
+        if self.inner.cache.peek_hot(ns).is_none() {
+            let _ = self.warm_namespace(ns, WarmMode::VectorCoarse).await?;
+        }
+        self.inner.cache.pin_namespace(ns)
+    }
+
+    /// Unpins `ns`, making it eligible again for normal Hot LRU, idle unload, and Disk LRU eviction.
+    /// Returns `Ok(true)` if `ns` was previously pinned.
+    pub fn unpin_namespace(&self, ns: &str) -> Result<bool> {
+        validate_namespace_id(ns)?;
+        Ok(self.inner.cache.unpin_namespace(ns))
+    }
+
+    /// Returns the sorted list of currently pinned namespace IDs.
+    pub fn pinned_namespaces(&self) -> Vec<String> {
+        self.inner.cache.pinned_namespaces()
+    }
+
+    /// Executes a bounded parallel multi-namespace search fan-out (`max_concurrency` clamped to
+    /// `1..=MAX_MULTI_QUERY_CONCURRENCY`) with deterministic weighted cross-namespace RRF fusion
+    /// and per-namespace cache-tier telemetry.
+    pub async fn multi_query(&self, req: MultiQueryRequest) -> Result<MultiQueryResponse> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        use tracing::Instrument;
+
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+        let t0 = Instant::now();
+        if req.targets.is_empty() {
+            return Ok(MultiQueryResponse {
+                took_ms: 0.0,
+                results: Vec::new(),
+                per_namespace: Vec::new(),
+            });
+        }
+
+        // Enforce Slice 13 pre-allocation fan-out & top_k circuit breakers BEFORE spawning tasks!
+        let limits = self
+            .inner
+            .cfg
+            .guardrails
+            .apply_override(req.guardrails.as_ref());
+        self.inner
+            .circuit_breakers
+            .check_fanout(&limits, req.targets.len())?;
+        self.inner
+            .circuit_breakers
+            .check_top_k(&limits, req.top_k)?;
+
+        if !req.rrf_k.is_finite() || req.rrf_k <= 0.0 {
+            return Err(KallimaError::InvalidArgument(format!(
+                "multi_query rrf_k must be finite and > 0, got {}",
+                req.rrf_k
+            )));
+        }
+
+        let mut seen_ns = HashSet::with_capacity(req.targets.len());
+        for target in &req.targets {
+            validate_namespace_id(&target.namespace)?;
+            if !target.weight.is_finite() || target.weight <= 0.0 {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "multi_query weight for '{}' must be finite and > 0, got {}",
+                    target.namespace, target.weight
+                )));
+            }
+            if !seen_ns.insert(target.namespace.as_str()) {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "duplicate target namespace '{}' in multi_query",
+                    target.namespace
+                )));
+            }
+        }
+
+        let conc = req
+            .max_concurrency
+            .clamp(1, MAX_MULTI_QUERY_CONCURRENCY)
+            .min(req.targets.len());
+        let mut per_ns_k = req
+            .per_namespace_top_k
+            .unwrap_or_else(|| req.top_k.saturating_mul(2).max(20))
+            .max(req.top_k);
+        if limits.max_top_k > 0 {
+            per_ns_k = per_ns_k.min(limits.max_top_k.max(req.top_k));
+        }
+
+        let span = tracing::info_span!(
+            "kallima.multi_query",
+            targets = req.targets.len(),
+            concurrency = conc,
+            top_k = req.top_k
+        );
+
+        let shared_req = Arc::new(req);
+        let engine = self.clone();
+
+        let mut gathered: Vec<(usize, MultiQueryTarget, Option<QueryResponse>)> =
+            stream::iter(
+                shared_req
+                    .targets
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(idx, target)| {
+                let engine = engine.clone();
+                let shared = shared_req.clone();
+                async move {
+                    let q_req = QueryRequest {
+                        text: shared.text.clone(),
+                        vector: shared.vector.clone(),
+                        top_k: per_ns_k,
+                        filter: target.filter.clone().or_else(|| shared.filter.clone()),
+                        rrf: shared.rrf,
+                        time_decay: shared.time_decay,
+                        consistency: shared.consistency,
+                        include_attributes: shared.include_attributes,
+                        include_vectors: shared.include_vectors,
+                        rerank_exact: shared.rerank_exact,
+                        fulltext_options: shared.fulltext_options.clone(),
+                        as_of: None,
+                        profile: false,
+                        timeout_ms: shared.timeout_ms,
+                        guardrails: shared.guardrails.clone(),
+                    };
+                    match engine
+                        .query_with_existence(&target.namespace, q_req, true)
+                        .await
+                    {
+                        Ok(resp) => Ok((idx, target, Some(resp))),
+                        Err(
+                            KallimaError::NamespaceNotFound(_) | KallimaError::NamespaceDeleted(_),
+                        ) if shared.skip_missing => Ok((idx, target, None)),
+                        Err(e) => Err(e),
+                    }
+                }
+            })
+            .buffer_unordered(conc)
+            .try_collect()
+            .instrument(span)
+            .await?;
+
+        gathered.sort_by_key(|(idx, _, _)| *idx);
+
+        let rrf_k = shared_req.rrf_k;
+        let top_k = shared_req.top_k;
+        let mut per_namespace = Vec::with_capacity(gathered.len());
+        let mut all_hits: Vec<MultiQueryHit> = Vec::new();
+
+        for (_idx, target, resp_opt) in gathered {
+            match resp_opt {
+                Some(resp) => {
+                    let hits_returned = resp.results.len();
+                    per_namespace.push(MultiQueryNamespaceTelemetry {
+                        namespace: target.namespace.clone(),
+                        weight: target.weight,
+                        cache_status: Some(resp.cache_status),
+                        hits_returned,
+                        took_ms: resp.took_ms,
+                        skipped: false,
+                    });
+                    for (rank_0, doc) in resp.results.into_iter().enumerate() {
+                        let rank = (rank_0 + 1) as f32;
+                        let fused_score = target.weight / (rrf_k + rank);
+                        let namespace_score = doc.score;
+                        all_hits.push(MultiQueryHit {
+                            namespace: target.namespace.clone(),
+                            fused_score,
+                            namespace_score,
+                            doc,
+                        });
+                    }
+                }
+                None => {
+                    per_namespace.push(MultiQueryNamespaceTelemetry {
+                        namespace: target.namespace,
+                        weight: target.weight,
+                        cache_status: None,
+                        hits_returned: 0,
+                        took_ms: 0.0,
+                        skipped: true,
+                    });
+                }
+            }
+        }
+
+        all_hits.sort_by(|a, b| {
+            b.fused_score
+                .total_cmp(&a.fused_score)
+                .then_with(|| b.namespace_score.total_cmp(&a.namespace_score))
+                .then_with(|| a.namespace.cmp(&b.namespace))
+                .then_with(|| a.doc.id.cmp(&b.doc.id))
+        });
+        all_hits.truncate(top_k);
+
+        Ok(MultiQueryResponse {
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            results: all_hits,
+            per_namespace,
+        })
     }
 
     /// Direct reference to the engine's [`CircuitBreakerRegistry`].
@@ -2501,6 +2960,15 @@ impl KallimaEngine {
     /// Supports read-only point-in-time queries when `req.as_of` is set, stage-level Query/Fetch
     /// profiling when `req.profile` is true, and cooperative deadlines/guardrails.
     pub async fn query(&self, ns: &str, req: QueryRequest) -> Result<QueryResponse> {
+        self.query_with_existence(ns, req, false).await
+    }
+
+    async fn query_with_existence(
+        &self,
+        ns: &str,
+        req: QueryRequest,
+        require_exists: bool,
+    ) -> Result<QueryResponse> {
         let now_ms = self.inner.clock.now_ms();
         let trace_id = ulid::Ulid::new().to_string();
         let collector = Arc::new(QueryProfileCollector::new(
@@ -2522,7 +2990,8 @@ impl KallimaEngine {
             .profile(Some(collector))
             .guardrails(Some(tracker))
             .build();
-        self.query_with_context(ns, req, ctx).await
+        self.query_with_context_inner(ns, req, ctx, require_exists)
+            .await
     }
 
     /// Executes Hybrid Search bound to a caller-supplied [`ExecutionContext`] (enabling external
@@ -2532,6 +3001,16 @@ impl KallimaEngine {
         ns: &str,
         req: QueryRequest,
         ctx: Arc<ExecutionContext>,
+    ) -> Result<QueryResponse> {
+        self.query_with_context_inner(ns, req, ctx, false).await
+    }
+
+    async fn query_with_context_inner(
+        &self,
+        ns: &str,
+        req: QueryRequest,
+        ctx: Arc<ExecutionContext>,
+        require_exists: bool,
     ) -> Result<QueryResponse> {
         use tracing::Instrument;
         let ctx = if ctx.guardrails.is_some() {
@@ -2567,9 +3046,12 @@ impl KallimaEngine {
             top_k = req.top_k
         );
         let ctx_clone = ctx.clone();
-        let res = with_exec_context(ctx, Box::pin(self.query_inner(ns, req, ctx_clone)))
-            .instrument(span)
-            .await;
+        let res = with_exec_context(
+            ctx,
+            Box::pin(self.query_inner(ns, req, ctx_clone, require_exists)),
+        )
+        .instrument(span)
+        .await;
         if matches!(res, Err(KallimaError::DeadlineExceeded { .. })) {
             self.inner.circuit_breakers.record_trip("max_execution_ms");
         }
@@ -2581,6 +3063,7 @@ impl KallimaEngine {
         ns: &str,
         req: QueryRequest,
         ctx: Arc<ExecutionContext>,
+        require_exists: bool,
     ) -> Result<QueryResponse> {
         validate_namespace_id(ns)?;
         let limits = ctx
@@ -2702,6 +3185,9 @@ impl KallimaEngine {
         }
 
         let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
+            if require_exists {
+                return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+            }
             let total_us = t0.elapsed().as_micros() as u64;
             let prof = collector.finalize(CacheStatus::Cold, total_us, 0, total_us, 0);
             self.inner.observability.record_query_profile(&prof);
@@ -2852,6 +3338,9 @@ impl KallimaEngine {
                                     req.rerank_exact,
                                     &seg.reader.docs,
                                     &pred,
+                                    req.filter.as_ref(),
+                                    Some(&catalog),
+                                    schema.as_ref(),
                                 )
                                 .await?;
                             if wrote_cache {

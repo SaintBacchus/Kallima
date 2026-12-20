@@ -244,6 +244,9 @@ pub struct CacheConfig {
     /// Max concurrently open read-only historical snapshot handles for `as_of` queries (default: 16).
     #[serde(default = "default_max_snapshot_handles")]
     pub max_snapshot_handles: usize,
+    /// Maximum number of namespaces allowed to be pinned in Hot RAM simultaneously (default: 8).
+    #[serde(default = "default_max_pinned_namespaces")]
+    pub max_pinned_namespaces: usize,
 }
 
 fn default_eventual_window_ms() -> i64 {
@@ -252,6 +255,10 @@ fn default_eventual_window_ms() -> i64 {
 
 fn default_max_snapshot_handles() -> usize {
     16
+}
+
+fn default_max_pinned_namespaces() -> usize {
+    8
 }
 
 impl Default for CacheConfig {
@@ -263,6 +270,7 @@ impl Default for CacheConfig {
             idle_unload_secs: 45,
             eventual_window_ms: default_eventual_window_ms(),
             max_snapshot_handles: default_max_snapshot_handles(),
+            max_pinned_namespaces: default_max_pinned_namespaces(),
         }
     }
 }

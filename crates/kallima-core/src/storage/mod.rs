@@ -180,7 +180,16 @@ pub struct StorageMetrics {
     /// Cumulative microseconds spent throttling background IO bandwidth.
     #[serde(default)]
     pub bg_throttled_us: u64,
+    /// Number of large objects uploaded via streaming multipart (`> 8 MiB`).
+    #[serde(default)]
+    pub multipart_uploads: u64,
 }
+
+/// Default size threshold above which `StorageClient::put_create_file` switches from single-shot
+/// atomic `PutMode::Create` to streaming bandwidth-throttled multipart upload (`8 MiB`).
+pub const MULTIPART_UPLOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+/// Streaming multipart part size (`5 MiB`, exact S3/OSS/COS/R2 minimum part size for 2C2G RSS discipline).
+pub const MULTIPART_PART_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Summary of all remote objects under `ns/{ns}/` discovered in a single `LIST` call.
 #[derive(Debug, Clone, Default)]
@@ -217,6 +226,7 @@ pub struct StorageClient {
     peak_parallel_ranges: AtomicU64,
     bytes_downloaded: AtomicU64,
     puts: AtomicU64,
+    multipart_uploads: AtomicU64,
     lists: AtomicU64,
     deletes: AtomicU64,
     conflicts: AtomicU64,
@@ -390,6 +400,7 @@ impl StorageClient {
             peak_parallel_ranges: AtomicU64::new(0),
             bytes_downloaded: AtomicU64::new(0),
             puts: AtomicU64::new(0),
+            multipart_uploads: AtomicU64::new(0),
             lists: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
             conflicts: AtomicU64::new(0),
@@ -507,6 +518,7 @@ impl StorageClient {
             range_dedup_hits: self.io.range_dedup_hits(),
             hedged_reads: self.io.hedged_reads(),
             bg_throttled_us: self.io.bg_throttled_us(),
+            multipart_uploads: self.multipart_uploads.load(Ordering::Relaxed),
         }
     }
 
@@ -826,6 +838,131 @@ impl StorageClient {
                     }
                 })
                 .await
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Streams a staged local file into object storage without loading the entire object into RAM.
+    ///
+    /// - Files `<= MULTIPART_UPLOAD_THRESHOLD_BYTES` (`8 MiB`) use single-shot atomic `PutMode::Create`.
+    /// - Files `> MULTIPART_UPLOAD_THRESHOLD_BYTES` stream in `8 MiB` parts via `ObjectStore::put_multipart`
+    ///   with `IoScheduler v2` priority & background bandwidth throttling, calling `abort()` on any error.
+    ///   Segment visibility atomicity is strictly guaranteed by Manifest `PutMode::Create` CAS.
+    pub async fn put_create_file(
+        &self,
+        path: &ObjPath,
+        file_path: &std::path::Path,
+    ) -> Result<u64> {
+        self.put_create_file_with_threshold(
+            path,
+            file_path,
+            MULTIPART_UPLOAD_THRESHOLD_BYTES,
+            MULTIPART_PART_SIZE_BYTES,
+        )
+        .await
+    }
+
+    /// Streaming file upload with configurable multipart threshold and part size (for testing & tuning).
+    pub async fn put_create_file_with_threshold(
+        &self,
+        path: &ObjPath,
+        file_path: &std::path::Path,
+        threshold_bytes: u64,
+        part_size_bytes: usize,
+    ) -> Result<u64> {
+        use tracing::Instrument;
+        let file_len = fs::metadata(file_path)?.len();
+        if file_len <= threshold_bytes {
+            let raw = tokio::fs::read(file_path).await?;
+            self.put_create(path, Bytes::from(raw)).await?;
+            return Ok(file_len);
+        }
+
+        let priority = current_io_priority();
+        let part_size = part_size_bytes.max(4096);
+        let span = tracing::debug_span!(
+            "kallima.storage.put_create_file_multipart",
+            key = path.as_ref(),
+            bytes = file_len,
+            part_size = part_size,
+            prio = priority.as_str()
+        );
+        async move {
+            use tokio::io::AsyncReadExt;
+
+            crate::runtime::context::check_current_interrupt_now()?;
+            if self.exists(path).await? {
+                self.conflicts.fetch_add(1, Ordering::Relaxed);
+                return Err(KallimaError::AlreadyExists(path.to_string()));
+            }
+
+            let mut upload = self
+                .io
+                .execute(priority, || async {
+                    self.store
+                        .put_multipart(path)
+                        .await
+                        .map_err(|e| KallimaError::Storage(format!("put_multipart init: {e}")))
+                })
+                .await?;
+
+            let upload_res: Result<u64> = async {
+                let mut file = tokio::fs::File::open(file_path).await?;
+                let mut uploaded_bytes = 0u64;
+                // Read in 256 KiB increments so Tokio's internal fs pool never allocates multi-MiB
+                // per-thread glibc buffers while assembling each `part_size` (5 MiB) upload part.
+                const READ_CHUNK: usize = 256 * 1024;
+                loop {
+                    crate::runtime::context::check_current_interrupt_now()?;
+                    let mut buf = vec![0u8; part_size];
+                    let mut filled = 0usize;
+                    while filled < part_size {
+                        let step = (part_size - filled).min(READ_CHUNK);
+                        let n = file.read(&mut buf[filled..filled + step]).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    buf.truncate(filled);
+                    let chunk_len = buf.len() as u64;
+                    let _permit = self.io.acquire(priority).await?;
+                    self.io
+                        .throttle_background_bytes(priority, chunk_len)
+                        .await?;
+                    upload
+                        .put_part(PutPayload::from_bytes(Bytes::from(buf)))
+                        .await
+                        .map_err(|e| {
+                            KallimaError::Storage(format!("multipart put_part failed: {e}"))
+                        })?;
+                    uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
+                }
+
+                crate::runtime::context::check_current_interrupt_now()?;
+                let _permit = self.io.acquire(priority).await?;
+                upload.complete().await.map_err(|e| {
+                    KallimaError::Storage(format!("multipart complete failed: {e}"))
+                })?;
+                Ok(uploaded_bytes)
+            }
+            .await;
+
+            match upload_res {
+                Ok(bytes) => {
+                    self.puts.fetch_add(1, Ordering::Relaxed);
+                    self.multipart_uploads.fetch_add(1, Ordering::Relaxed);
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    let _ = upload.abort().await;
+                    Err(err)
+                }
+            }
         }
         .instrument(span)
         .await

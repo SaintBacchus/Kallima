@@ -10,10 +10,11 @@ use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport, ColumnBatch,
     ConsistencyLevel, Document, EngineConfig, Expr, FieldSpec, FieldType, Filter, FullTextOptions,
-    KallimaEngine, KallimaError, NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc,
-    PatchTtl, QueryGuardrailsOverride, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue,
-    ScanRequest, ScanResponse, SchemaMode, ScoredDoc, SnapshotRef, SortKey, TextMatchMode,
-    UpsertDoc, VerifyOptions, WriteCondition, WriteResult,
+    KallimaEngine, KallimaError, MultiQueryRequest, MultiQueryTarget, NamespaceQuota,
+    NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryGuardrailsOverride,
+    QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest, ScanResponse, SchemaMode,
+    ScoredDoc, SnapshotRef, SortKey, TextMatchMode, UpsertDoc, VerifyOptions, WarmMode,
+    WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -2878,6 +2879,163 @@ impl NativeEngine {
             .allow_threads(move || rt.block_on(eng.explain(&ns, req, analyze)))
             .map_err(to_py_err)?;
         serde_to_py_obj(py, &report)
+    }
+
+    #[pyo3(signature = (namespace, mode = "vector_coarse"))]
+    fn warm_namespace(&self, py: Python<'_>, namespace: &str, mode: &str) -> PyResult<PyObject> {
+        let warm_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "metadata_only" | "metadata" => WarmMode::MetadataOnly,
+            "vector_coarse" | "coarse" => WarmMode::VectorCoarse,
+            "full" => WarmMode::Full,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "warm mode must be 'metadata_only', 'vector_coarse', or 'full', got '{other}'"
+                )));
+            }
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let report = py
+            .allow_threads(move || rt.block_on(eng.warm_namespace(&ns, warm_mode)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &report)
+    }
+
+    fn pin_namespace(&self, py: Python<'_>, namespace: &str) -> PyResult<bool> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.pin_namespace(&ns)))
+            .map_err(to_py_err)
+    }
+
+    fn unpin_namespace(&self, namespace: &str) -> PyResult<bool> {
+        self.engine.unpin_namespace(namespace).map_err(to_py_err)
+    }
+
+    fn pinned_namespaces(&self) -> Vec<String> {
+        self.engine.pinned_namespaces()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        targets_json,
+        text = None,
+        vector = None,
+        top_k = 10,
+        filter_json = None,
+        per_namespace_top_k = None,
+        rrf_k = 60.0,
+        max_concurrency = 8,
+        bm25_weight = 1.0,
+        vector_weight = 1.0,
+        time_decay_half_life_secs = None,
+        time_decay_weight = 0.35,
+        consistency = "strong",
+        include_attributes = true,
+        include_vectors = false,
+        rerank_exact = true,
+        fulltext_mode = "standard",
+        phrase_slop = 0,
+        fuzzy_distance = 1,
+        field_boosts = None,
+        include_snippets = false,
+        snippet_max_chars = 160,
+        skip_missing = false,
+        timeout_ms = None,
+        guardrails = None,
+    ))]
+    fn multi_query(
+        &self,
+        py: Python<'_>,
+        targets_json: &str,
+        text: Option<String>,
+        vector: Option<Vec<f32>>,
+        top_k: usize,
+        filter_json: Option<&str>,
+        per_namespace_top_k: Option<usize>,
+        rrf_k: f32,
+        max_concurrency: usize,
+        bm25_weight: f32,
+        vector_weight: f32,
+        time_decay_half_life_secs: Option<f64>,
+        time_decay_weight: f64,
+        consistency: &str,
+        include_attributes: bool,
+        include_vectors: bool,
+        rerank_exact: bool,
+        fulltext_mode: &str,
+        phrase_slop: u32,
+        fuzzy_distance: u8,
+        field_boosts: Option<BTreeMap<String, f32>>,
+        include_snippets: bool,
+        snippet_max_chars: usize,
+        skip_missing: bool,
+        timeout_ms: Option<u64>,
+        guardrails: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let targets: Vec<MultiQueryTarget> = serde_json::from_str(targets_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid multi_query targets JSON: {e}")))?;
+        let filter = parse_filter_json(filter_json)?;
+        let consistency_level = parse_consistency(consistency)?;
+        let gr = parse_guardrails_override(py, guardrails)?;
+
+        let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
+            "standard" => TextMatchMode::Standard,
+            "phrase" => TextMatchMode::Phrase { slop: phrase_slop },
+            "prefix" => TextMatchMode::Prefix,
+            "fuzzy" => TextMatchMode::Fuzzy {
+                distance: fuzzy_distance,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "fulltext_mode must be 'standard', 'phrase', 'prefix', or 'fuzzy', got '{other}'"
+                )));
+            }
+        };
+
+        let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
+            half_life_secs: hl,
+            weight: time_decay_weight,
+        });
+
+        let req = MultiQueryRequest {
+            targets,
+            text,
+            vector,
+            filter,
+            top_k,
+            per_namespace_top_k,
+            rrf_k,
+            max_concurrency,
+            rrf: RrfConfig {
+                k: rrf_k,
+                bm25_weight,
+                vector_weight,
+            },
+            time_decay,
+            consistency: consistency_level,
+            include_attributes,
+            include_vectors,
+            rerank_exact,
+            fulltext_options: FullTextOptions {
+                mode: ft_mode,
+                field_boosts: field_boosts.unwrap_or_default(),
+                include_snippets,
+                snippet_max_chars,
+            },
+            skip_missing,
+            timeout_ms,
+            guardrails: gr,
+        };
+
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let resp = py
+            .allow_threads(move || rt.block_on(eng.multi_query(req)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &resp)
     }
 }
 

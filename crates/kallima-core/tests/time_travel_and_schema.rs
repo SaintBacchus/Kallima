@@ -38,6 +38,7 @@ fn open_test_engine(
             idle_unload_secs: 0,
             eventual_window_ms: 0,
             max_snapshot_handles: 4,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,

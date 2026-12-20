@@ -13,7 +13,7 @@ use kallima_core::index::spi::{BuildBudget, DocFilterSet, FullTextBackend, Vecto
 use kallima_core::types::{AttrValue, DistanceMetric, Filter};
 use serde::Serialize;
 
-use bench_1m::run_1m_streaming_bench;
+use bench_1m::{run_1m_streaming_bench, run_compact_100k_bench};
 use dataset::{generate_clustered_vectors, generate_documents, BASE_NOW_MS};
 use real_cloud::{run_real_cloud_suite, RealCloudOptions};
 use scale_and_oss::{run_oss_smoke_suite, run_scale_suite, ScaleBenchReport};
@@ -44,6 +44,9 @@ enum Suite {
     OssSmoke,
     /// Suite 4: Real Embedding (Bailian text-embedding-v4) + Live Cloud OSS benchmark (cached on OSS)
     RealCloud,
+    /// Slice 16 exit gate: End-to-end KallimaEngine 100k x 768d streaming compact_full VmHWM check
+    #[value(name = "compact-100k")]
+    Compact100k,
     /// Run both Suite 1 (component) and Suite 3 (scale)
     All,
 }
@@ -170,6 +173,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_live_oss: args.skip_live_oss,
         })
         .await?;
+        if let Some(ref path) = args.json_out {
+            fs::write(path, serde_json::to_string_pretty(&rep)?)?;
+            println!("Saved JSON report to {path}");
+        }
+        return Ok(());
+    }
+
+    if args.suite == Suite::Compact100k {
+        let rep = run_compact_100k_bench().await?;
         if let Some(ref path) = args.json_out {
             fs::write(path, serde_json::to_string_pretty(&rep)?)?;
             println!("Saved JSON report to {path}");

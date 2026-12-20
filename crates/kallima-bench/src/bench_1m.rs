@@ -10,14 +10,14 @@ use kallima_core::cache::lazy_rabitq::{ensure_krbq_coarse_header, LazyRabitqHand
 use kallima_core::config::StorageConfig;
 use kallima_core::error::Result as CoreResult;
 use kallima_core::index::default_registry;
-use kallima_core::index::spi::BuildBudget;
+use kallima_core::index::spi::{BuildBudget, VectorFilterSummaryRecord};
 use kallima_core::simd::dot_f32;
 use kallima_core::storage::kseg::{
     EntryEncoding, KsegEntrySpec, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
     VEC_ARTIFACT_FILE,
 };
 use kallima_core::storage::StorageClient;
-use kallima_core::types::{DistanceMetric, VectorRecord};
+use kallima_core::types::{AttrValue, DistanceMetric, Filter, VectorRecord};
 use serde::Serialize;
 
 use crate::dataset::Rng;
@@ -58,6 +58,7 @@ pub(crate) struct OneMillionBenchReport {
     pub range_sel10_recall10: f64,
     pub range_sel1_p99_ms: f64,
     pub range_sel1_recall10: f64,
+    pub range_sel1_bloom_pruned_pct: f64,
     pub mmap_cold_open_ms: f64,
     pub mmap_all_p50_ms: f64,
     pub mmap_all_p99_ms: f64,
@@ -330,7 +331,11 @@ pub(crate) async fn run_1m_streaming_bench(
     // -------------------------------------------------------------------------
     let vec_idx_path = dir.path().join(VEC_ARTIFACT_FILE);
     let t_build = Instant::now();
-    let art = backend.build_streaming(
+    let summary_for_slot = |slot_idx: usize| VectorFilterSummaryRecord {
+        created_at_ms: slot_idx as i64,
+        tokens: vec![("bucket100".to_string(), format!("i:{}", slot_idx % 100))],
+    };
+    let art = backend.build_streaming_with_summaries(
         NUM_VECS_1M,
         DIM_1M,
         DistanceMetric::Cosine,
@@ -343,6 +348,7 @@ pub(crate) async fn run_1m_streaming_bench(
                 DIM_1M,
             )?))
         },
+        Some(&summary_for_slot),
     )?;
     let streaming_build_secs = t_build.elapsed().as_secs_f64();
     let vec_index_mib = art.size_bytes as f64 / (1024.0 * 1024.0);
@@ -508,18 +514,38 @@ pub(crate) async fn run_1m_streaming_bench(
         sel10_rec += slot_recall(&hits, &gt_10_slots[qi], TOP_K_1M);
     }
 
+    let sel1_filter = Filter::Eq {
+        field: "bucket100".into(),
+        value: AttrValue::I64(0),
+    };
+    let sel1_summary_pred =
+        |sum: &kallima_core::index::vector::ivf_rabitq::KrbqPartitionSummary| {
+            sum.may_match_filter(&sel1_filter, None, None)
+        };
     let mut sel1_lats = Vec::with_capacity(NUM_QUERIES_1M);
     let mut sel1_rec = 0.0;
+    let mut sel1_bloom_pruned_total = 0usize;
+    let nlist_1m = lazy.nlist().max(1);
     for (qi, q) in queries.iter().enumerate() {
         let t = Instant::now();
-        let (hits, _) = lazy
-            .search_dense_slots_async(q, q, DistanceMetric::Cosine, TOP_K_1M, true, true, |s| {
-                s % 100 == 0
-            })
+        let (hits, st) = lazy
+            .search_dense_slots_with_summary_async(
+                q,
+                q,
+                DistanceMetric::Cosine,
+                TOP_K_1M,
+                true,
+                true,
+                Some(&sel1_summary_pred),
+                |s| s % 100 == 0,
+            )
             .await?;
         sel1_lats.push(t.elapsed().as_secs_f64() * 1000.0);
         sel1_rec += slot_recall(&hits, &gt_1_slots[qi], TOP_K_1M);
+        sel1_bloom_pruned_total += st.partitions_pruned_bloom;
     }
+    let range_sel1_bloom_pruned_pct =
+        (sel1_bloom_pruned_total as f64 / (NUM_QUERIES_1M * nlist_1m) as f64) * 100.0;
 
     drop(lazy);
     drop(storage);
@@ -527,7 +553,7 @@ pub(crate) async fn run_1m_streaming_bench(
     let _ = fs::remove_dir_all(&cold_cache_dir);
 
     println!(
-        "[Step 3] Cold Partition-Range ({:.1} MiB seg): Q1 dl={:.2} MiB ({:.2}%), {:.1} ms, R@10={:.3} | 20Q avg R@10={:.4}, prune={:.1}%, max_err={:.2e}",
+        "[Step 3] Cold Partition-Range ({:.1} MiB seg): Q1 dl={:.2} MiB ({:.2}%), {:.1} ms, R@10={:.3} | 20Q avg R@10={:.4}, prune={:.1}%, max_err={:.2e} | 1% Bloom-pruned={:.1}%",
         combined_seg_mib,
         cold_q1_download_mib,
         cold_q1_download_pct,
@@ -535,7 +561,8 @@ pub(crate) async fn run_1m_streaming_bench(
         cold_q1_recall10,
         range_rerank_recall10,
         range_error_bound_prune_pct,
-        max_f32_err
+        max_f32_err,
+        range_sel1_bloom_pruned_pct
     );
 
     // -------------------------------------------------------------------------
@@ -608,6 +635,7 @@ pub(crate) async fn run_1m_streaming_bench(
         range_sel10_recall10: sel10_rec / NUM_QUERIES_1M as f64,
         range_sel1_p99_ms: percentile(&mut sel1_lats, 99.0),
         range_sel1_recall10: sel1_rec / NUM_QUERIES_1M as f64,
+        range_sel1_bloom_pruned_pct,
         mmap_cold_open_ms,
         mmap_all_p50_ms: percentile(&mut mmap_all_lats, 50.0),
         mmap_all_p99_ms: percentile(&mut mmap_all_lats, 99.0),
@@ -619,7 +647,7 @@ pub(crate) async fn run_1m_streaming_bench(
 
     println!("\n### 1M x 768d Summary Table");
     println!(
-        "| Metric | Value |\n| :--- | ---: |\n| Scale / Segment Size | 1,000,000 x 768d ({:.1} MiB raw f32 + {:.1} MiB KRBQ = {:.1} MiB) |\n| Streaming Build (15 MiB budget) | {:.2} s (VmHWM after build: {:.1} MiB) |\n| Cold Query #1 HTTP Range Download | {:.2} MiB / {:.1} MiB ({:.2}%, saved {:.2}%) |\n| Cold Query #1 Latency / Recall@10 | {:.2} ms / {:.4} |\n| 20Q Partition-Range Rerank Recall@10 | {:.4} (pruned {:.1}% candidates, max_err {:.2e}) |\n| Warm Partition-Cache P50 / P99 | {:.2} ms / {:.2} ms |\n| Range 10% Filter P99 / Recall@10 | {:.2} ms / {:.4} |\n| Range 1% Filter P99 / Recall@10 | {:.2} ms / {:.4} |\n| Local mmap All P50 / P99 (Raw R@10) | {:.2} ms / {:.2} ms ({:.4}) |\n| Local mmap 1% Filter P99 (Raw R@10) | {:.2} ms ({:.4}) |\n| Final Whole-Process Peak RSS (VmHWM) | {:.1} MiB |",
+        "| Metric | Value |\n| :--- | ---: |\n| Scale / Segment Size | 1,000,000 x 768d ({:.1} MiB raw f32 + {:.1} MiB KRBQ = {:.1} MiB) |\n| Streaming Build (15 MiB budget) | {:.2} s (VmHWM after build: {:.1} MiB) |\n| Cold Query #1 HTTP Range Download | {:.2} MiB / {:.1} MiB ({:.2}%, saved {:.2}%) |\n| Cold Query #1 Latency / Recall@10 | {:.2} ms / {:.4} |\n| 20Q Partition-Range Rerank Recall@10 | {:.4} (pruned {:.1}% candidates, max_err {:.2e}) |\n| Warm Partition-Cache P50 / P99 | {:.2} ms / {:.2} ms |\n| Range 10% Filter P99 / Recall@10 | {:.2} ms / {:.4} |\n| Range 1% Filter P99 / Recall@10 (Bloom pruned) | {:.2} ms / {:.4} ({:.1}% parts pruned) |\n| Local mmap All P50 / P99 (Raw R@10) | {:.2} ms / {:.2} ms ({:.4}) |\n| Local mmap 1% Filter P99 (Raw R@10) | {:.2} ms ({:.4}) |\n| Final Whole-Process Peak RSS (VmHWM) | {:.1} MiB |",
         report.raw_docs_vec_mib,
         report.vec_index_mib,
         report.combined_seg_mib,
@@ -640,6 +668,7 @@ pub(crate) async fn run_1m_streaming_bench(
         report.range_sel10_recall10,
         report.range_sel1_p99_ms,
         report.range_sel1_recall10,
+        report.range_sel1_bloom_pruned_pct,
         report.mmap_all_p50_ms,
         report.mmap_all_p99_ms,
         report.mmap_raw_recall10,
@@ -649,4 +678,163 @@ pub(crate) async fn run_1m_streaming_bench(
     );
 
     Ok(report)
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Compact100kBenchReport {
+    pub num_docs: usize,
+    pub dim: usize,
+    pub engine_id: String,
+    pub ingest_secs: f64,
+    pub compact_full_secs: f64,
+    pub output_kseg_mib: f64,
+    pub multipart_uploads: u64,
+    pub rss_before_compact_mib: f64,
+    pub rss_after_compact_mib: f64,
+    pub peak_hwm_mib: f64,
+}
+
+/// End-to-end `KallimaEngine` `100,000 x 768d` streaming `compact_full` 2C2G memory red-line benchmark:
+/// ingests 100k x 768d docs via streaming WAL batches (never accumulating a full vector matrix in RAM),
+/// then runs `KallimaEngine::compact_full` producing a ~370 MiB `.kseg v2` via streaming multipart upload
+/// while proving whole-process `VmHWM < 256 MiB`!
+pub(crate) async fn run_compact_100k_bench(
+) -> Result<Compact100kBenchReport, Box<dyn std::error::Error>> {
+    use kallima_core::config::{CacheConfig, CompactionConfig, EngineConfig, WriteConfig};
+    use kallima_core::{AttrValue, KallimaEngine, UpsertDoc};
+    use std::collections::BTreeMap;
+
+    const NUM_DOCS: usize = 100_000;
+    const DIM: usize = 768;
+    const BATCH_SIZE: usize = 500;
+    const COMPACT_EVERY_DOCS: usize = 10_000;
+
+    let dir = tempfile::tempdir()?;
+    let obj_root = dir.path().join("objects");
+    let cache_dir = dir.path().join("cache");
+
+    let cfg = EngineConfig {
+        storage: StorageConfig::Local {
+            local_root: obj_root.clone(),
+        },
+        cache: CacheConfig {
+            dir: cache_dir.clone(),
+            max_disk_bytes: 2 * 1024 * 1024 * 1024,
+            max_hot_namespaces: 4,
+            idle_unload_secs: 45,
+            ..CacheConfig::default()
+        },
+        compaction: CompactionConfig {
+            concurrency: 1,
+            writer_memory_bytes: 15 * 1024 * 1024,
+            wal_count_threshold: 0,
+            wal_bytes_threshold: 0,
+            gc_grace_period_secs: 0,
+            max_segments: 16,
+            tier_size_ratio: 1,
+        },
+        write: WriteConfig {
+            max_delta_bytes_per_ns: 0,
+            max_total_delta_bytes: 0,
+            ..WriteConfig::default()
+        },
+        default_vector_engine: "ivf-rabitq-v1".to_string(),
+        ..EngineConfig::default()
+    };
+
+    let engine = KallimaEngine::open(cfg)?;
+    let ns = "compact_100k";
+
+    println!("=== Kallima Slice 16 Exit Gate: End-to-End 100k x 768d Streaming compact_full ===");
+    println!(
+        "Scale: {NUM_DOCS} x {DIM}d (~307 MiB raw f32 vectors) | Initial RSS: {:.1} MiB | VmHWM: {:.1} MiB",
+        read_rss_mib(),
+        read_hwm_mib()
+    );
+
+    let t_ingest = Instant::now();
+    let mut rng = Rng::new(SEED ^ 0x100_768);
+    let mut centers = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let mut c = vec![0.0f32; DIM];
+        for x in &mut c {
+            *x = fast_gaussian(&mut rng);
+        }
+        normalize_in_place(&mut c);
+        centers.push(c);
+    }
+    let sigma = 0.65 / (DIM as f32).sqrt();
+
+    let mut written = 0usize;
+    while written < NUM_DOCS {
+        let end = (written + BATCH_SIZE).min(NUM_DOCS);
+        let mut batch = Vec::with_capacity(end - written);
+        for i in written..end {
+            let center = &centers[i % 64];
+            let mut v = vec![0.0f32; DIM];
+            for (d, val) in v.iter_mut().enumerate() {
+                *val = center[d] + sigma * fast_gaussian(&mut rng);
+            }
+            normalize_in_place(&mut v);
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "tenant".into(),
+                AttrValue::String(format!("t_{:02}", i % 64)),
+            );
+            batch.push(UpsertDoc {
+                id: format!("d_{i:06}"),
+                text: Some(format!("agent memory {i}")),
+                vector: Some(v),
+                attributes: attrs,
+                ttl_secs: None,
+                created_at_ms: None,
+            });
+        }
+        engine.upsert(ns, batch).await?;
+        written = end;
+        if written.is_multiple_of(COMPACT_EVERY_DOCS) && written < NUM_DOCS {
+            // Flush each 10k wave into an L0 segment so DeltaOverlay stays <= ~30 MiB
+            let _ = engine.compact(ns).await?;
+        }
+    }
+    drop(centers);
+    let ingest_secs = t_ingest.elapsed().as_secs_f64();
+    let rss_before_compact_mib = read_rss_mib();
+    println!(
+        "[Step 1] Ingested {NUM_DOCS} x {DIM}d in {:.2}s | RSS: {:.1} MiB | VmHWM: {:.1} MiB",
+        ingest_secs,
+        rss_before_compact_mib,
+        read_hwm_mib()
+    );
+
+    let t_cmp = Instant::now();
+    let report = engine.compact_full(ns).await?;
+    let compact_full_secs = t_cmp.elapsed().as_secs_f64();
+    let rss_after_compact_mib = read_rss_mib();
+    let peak_hwm_mib = read_hwm_mib();
+    let output_kseg_mib = report.segment_size_bytes as f64 / (1024.0 * 1024.0);
+    let multipart_uploads = engine.metrics().storage.multipart_uploads;
+
+    println!(
+        "[Step 2] compact_full done in {:.2}s | live_docs={} | output .kseg={:.1} MiB | multipart_uploads={} | RSS={:.1} MiB | VmHWM={:.1} MiB",
+        compact_full_secs,
+        report.live_docs,
+        output_kseg_mib,
+        multipart_uploads,
+        rss_after_compact_mib,
+        peak_hwm_mib
+    );
+
+    Ok(Compact100kBenchReport {
+        num_docs: report.live_docs,
+        dim: DIM,
+        engine_id: "ivf-rabitq-v1".to_string(),
+        ingest_secs,
+        compact_full_secs,
+        output_kseg_mib,
+        multipart_uploads,
+        rss_before_compact_mib,
+        rss_after_compact_mib,
+        peak_hwm_mib,
+    })
 }

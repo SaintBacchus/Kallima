@@ -225,6 +225,29 @@ impl MmapDocStore {
     }
 
     #[inline]
+    pub fn vector_dim(&self) -> Option<usize> {
+        self.vec_sidecar.as_ref().map(|s| s.dim)
+    }
+
+    /// Returns `true` if `doc_idx` has a lossless `f32` vector in the mmap'd `docs_vec.bin` sidecar
+    /// (O(1) zero-allocation check).
+    #[inline]
+    pub fn has_vector_at(&self, doc_idx: u32) -> bool {
+        self.vec_sidecar
+            .as_ref()
+            .and_then(|s| s.raw_vector_bytes(doc_idx as usize))
+            .is_some()
+    }
+
+    /// Zero-copy slice of the raw little-endian `f32` vector bytes (`dim * 4` bytes) for `doc_idx`.
+    #[inline]
+    pub fn raw_vector_bytes_by_idx(&self, doc_idx: u32) -> Option<&[u8]> {
+        self.vec_sidecar
+            .as_ref()
+            .and_then(|s| s.raw_vector_bytes(doc_idx as usize))
+    }
+
+    #[inline]
     pub fn get_meta(&self, doc_id: &str) -> Option<DocMetaSlot> {
         match &self.backend {
             DocStoreBackend::Empty => None,

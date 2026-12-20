@@ -1528,3 +1528,130 @@ def test_slice15_column_id_and_schema_evolution_python_sdk(tmp_path):
         assert "author" not in d1_v1.attributes
         assert db2.verify_namespace("evo_py")["healthy"] is True
 
+
+def test_slice16_streaming_bloom_warm_pin_and_multi_query_python_sdk(tmp_path):
+    """End-to-end Slice 16 Python SDK test: KRBQ Flag 1<<3 Bloom pruning, warm_namespace modes,
+    pin_namespace/unpin_namespace/pinned_namespaces + cap enforcement, weighted multi_query
+    fan-out with per-target filter + guardrail breaker, and async wrappers."""
+    import asyncio
+
+    store = tmp_path / "store_s16"
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_write"),
+        vector_engine="ivf-rabitq-v1",
+        max_pinned_namespaces=2,
+        guardrails={"max_multi_query_fanout": 4},
+    ) as writer:
+        writer.upsert(
+            "s16_a",
+            [
+                {
+                    "id": "a1",
+                    "text": "serverless memory hybrid search",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"tenant": "acme", "tier": "vip"},
+                },
+                {
+                    "id": "a2",
+                    "text": "serverless memory archive",
+                    "vector": [0.95, 0.05, 0.0, 0.0],
+                    "attributes": {"tenant": "other", "tier": "std"},
+                },
+            ],
+        )
+        writer.compact("s16_a", force_full=True)
+
+        writer.upsert(
+            "s16_b",
+            [
+                {
+                    "id": "b1",
+                    "text": "serverless memory hybrid search",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"tenant": "beta"},
+                }
+            ],
+        )
+        writer.compact("s16_b", force_full=True)
+
+        writer.upsert(
+            "s16_c",
+            [
+                {
+                    "id": "c1",
+                    "text": "serverless memory hybrid search",
+                    "vector": [0.9, 0.1, 0.0, 0.0],
+                    "attributes": {"tenant": "gamma"},
+                }
+            ],
+        )
+        writer.compact("s16_c", force_full=True)
+
+    # Fresh cold client testing warm, pin, and multi_query
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_cold"),
+        vector_engine="ivf-rabitq-v1",
+        max_hot_namespaces=2,
+        max_pinned_namespaces=2,
+        guardrails={"max_multi_query_fanout": 4},
+    ) as db:
+        w = db.warm_namespace("s16_a", mode="vector_coarse")
+        assert w["namespace"] == "s16_a"
+        assert w["mode"] == "vector_coarse"
+        assert w["cache_status"] == "cold"
+        assert w["live_docs"] == 2
+
+        assert db.pin_namespace("s16_a") is True
+        assert db.pin_namespace("s16_a") is False  # idempotent
+        assert db.pin_namespace("s16_b") is True
+        assert db.pinned_namespaces() == ["s16_a", "s16_b"]
+
+        with pytest.raises(kallima.QuotaExceededError):
+            db.pin_namespace("s16_c")
+
+        # Weighted multi_query: s16_b weight 3.0 outranks s16_a weight 1.0, per-target filter isolates a1
+        mq = db.multi_query(
+            [
+                {"namespace": "s16_a", "weight": 1.0, "filter": {"tenant": "acme"}},
+                {"namespace": "s16_b", "weight": 3.0},
+                "s16_c",
+                "s16_missing",
+            ],
+            text="serverless memory hybrid search",
+            vector=[1.0, 0.0, 0.0, 0.0],
+            top_k=5,
+            skip_missing=True,
+        )
+        assert mq["results"][0]["namespace"] == "s16_b"
+        assert mq["results"][0]["doc"]["id"] == "b1"
+        assert len(mq["per_namespace"]) == 4
+        assert mq["per_namespace"][0]["hits_returned"] == 1
+        assert mq["per_namespace"][3]["skipped"] is True
+
+        # Circuit breaker trips on fan-out > override limit
+        with pytest.raises(kallima.CircuitBreakerTrippedError):
+            db.multi_query(
+                ["s16_a", "s16_b", "s16_c"],
+                text="serverless",
+                guardrails={"max_multi_query_fanout": 2},
+            )
+
+        assert db.unpin_namespace("s16_b") is True
+        assert db.pinned_namespaces() == ["s16_a"]
+
+        # Async wrappers
+        async def _run_async():
+            wr = await db.awarm_namespace("s16_c", mode="full")
+            p = await db.apin_namespace("s16_c")
+            res = await db.amulti_query(["s16_a", "s16_c"], text="serverless", top_k=3)
+            up = await db.aunpin_namespace("s16_c")
+            return wr, p, res, up
+
+        wr, p, res, up = asyncio.run(_run_async())
+        assert wr["mode"] == "full"
+        assert p is True and up is True
+        assert len(res["results"]) >= 2
+
+

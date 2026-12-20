@@ -1339,6 +1339,131 @@ class KallimaClient:
 
     # --- Asyncio Helpers (run over GIL-releasing Rust methods via asyncio.to_thread) ---
 
+    def warm_namespace(
+        self,
+        namespace: str,
+        *,
+        mode: Literal["metadata_only", "vector_coarse", "full"] = "vector_coarse",
+    ) -> dict[str, Any]:
+        """Prewarms `namespace` using P2 `IoPriority::Prewarm` + Single-Flight deduplication."""
+        return self._native.warm_namespace(namespace, mode)
+
+    def pin_namespace(self, namespace: str) -> bool:
+        """Pins `namespace` in Hot RAM (exempt from Hot LRU, idle unload, memory eviction, and Disk LRU)."""
+        return self._native.pin_namespace(namespace)
+
+    def unpin_namespace(self, namespace: str) -> bool:
+        """Unpins `namespace`, returning True if it was previously pinned."""
+        return self._native.unpin_namespace(namespace)
+
+    def pinned_namespaces(self) -> list[str]:
+        """Returns the sorted list of currently pinned namespace IDs."""
+        return self._native.pinned_namespaces()
+
+    def multi_query(
+        self,
+        targets: Sequence[str | Mapping[str, Any]],
+        *,
+        text: str | None = None,
+        vector: Sequence[float] | None = None,
+        top_k: int = 10,
+        filter: Mapping[str, Any] | None = None,
+        per_namespace_top_k: int | None = None,
+        rrf_k: float = 60.0,
+        max_concurrency: int = 8,
+        bm25_weight: float = 1.0,
+        vector_weight: float = 1.0,
+        time_decay_half_life_secs: float | None = None,
+        time_decay_weight: float = 0.35,
+        consistency: Literal["strong", "eventual"] = "strong",
+        include_attributes: bool = True,
+        include_vectors: bool = False,
+        rerank_exact: bool = True,
+        fulltext_mode: Literal["standard", "phrase", "prefix", "fuzzy"] = "standard",
+        phrase_slop: int = 0,
+        fuzzy_distance: int = 1,
+        field_boosts: Mapping[str, float] | None = None,
+        include_snippets: bool = False,
+        snippet_max_chars: int = 160,
+        skip_missing: bool = False,
+        timeout_ms: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bounded parallel multi-namespace fan-out search with weighted cross-namespace RRF fusion."""
+        norm_targets: list[dict[str, Any]] = []
+        for t in targets:
+            if isinstance(t, str):
+                norm_targets.append({"namespace": t, "weight": 1.0})
+            elif isinstance(t, Mapping):
+                entry: dict[str, Any] = {
+                    "namespace": str(t["namespace"]),
+                    "weight": float(t.get("weight", 1.0)),
+                }
+                if t.get("filter") is not None:
+                    entry["filter"] = parse_filter(t["filter"])
+                norm_targets.append(entry)
+            else:
+                raise TypeError(f"multi_query target must be str or mapping, got {type(t).__name__}")
+
+        q_vec: list[float] | None = None
+        if vector is not None:
+            q_vec = [float(x) for x in vector]
+        elif text is not None and self.embedder is not None:
+            embs = self.embedder([text])
+            if embs:
+                q_vec = [float(x) for x in embs[0]]
+
+        compiled_filter = parse_filter(filter) if filter is not None else None
+        filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+        boosts = {str(k): float(v) for k, v in field_boosts.items()} if field_boosts else None
+
+        return self._native.multi_query(
+            json.dumps(norm_targets),
+            text=text,
+            vector=q_vec,
+            top_k=top_k,
+            filter_json=filter_json,
+            per_namespace_top_k=per_namespace_top_k,
+            rrf_k=rrf_k,
+            max_concurrency=max_concurrency,
+            bm25_weight=bm25_weight,
+            vector_weight=vector_weight,
+            time_decay_half_life_secs=time_decay_half_life_secs,
+            time_decay_weight=time_decay_weight,
+            consistency=consistency,
+            include_attributes=include_attributes,
+            include_vectors=include_vectors,
+            rerank_exact=rerank_exact,
+            fulltext_mode=fulltext_mode,
+            phrase_slop=phrase_slop,
+            fuzzy_distance=fuzzy_distance,
+            field_boosts=boosts,
+            include_snippets=include_snippets,
+            snippet_max_chars=snippet_max_chars,
+            skip_missing=skip_missing,
+            timeout_ms=timeout_ms,
+            guardrails=guardrails,
+        )
+
+    async def awarm_namespace(
+        self,
+        namespace: str,
+        *,
+        mode: Literal["metadata_only", "vector_coarse", "full"] = "vector_coarse",
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.warm_namespace, namespace, mode=mode)
+
+    async def apin_namespace(self, namespace: str) -> bool:
+        return await asyncio.to_thread(self.pin_namespace, namespace)
+
+    async def aunpin_namespace(self, namespace: str) -> bool:
+        return await asyncio.to_thread(self.unpin_namespace, namespace)
+
+    async def amulti_query(
+        self, targets: Sequence[str | Mapping[str, Any]], **kwargs: Any
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.multi_query, list(targets), **kwargs)
+
     async def aupsert(
         self, namespace: str, docs: Iterable[Mapping[str, Any]], **kwargs: Any
     ) -> WriteResult:
@@ -1429,6 +1554,7 @@ def open(
     idle_unload_secs: int = 45,
     eventual_window_ms: int = 5000,
     max_snapshot_handles: int = 16,
+    max_pinned_namespaces: int = 8,
     compaction_concurrency: int = 1,
     writer_memory_bytes: int = 15 * 1024 * 1024,
     wal_count_threshold: int = 16,
@@ -1553,6 +1679,7 @@ def open(
             "idle_unload_secs": int(idle_unload_secs),
             "eventual_window_ms": int(eventual_window_ms),
             "max_snapshot_handles": int(max_snapshot_handles),
+            "max_pinned_namespaces": int(max_pinned_namespaces),
         },
         "compaction": {
             "concurrency": int(compaction_concurrency),

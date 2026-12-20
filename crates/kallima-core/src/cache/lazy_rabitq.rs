@@ -29,23 +29,27 @@ use crate::cache::doc_store::MmapDocStore;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::DocIdPredicate;
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
-use crate::index::vector::ivf_rabitq::{KrbqCoarseIndex, KrbqHeader, RabitqBits, RabitqCandidate};
+use crate::index::vector::ivf_rabitq::{
+    adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqPartitionSummary, RabitqBits,
+    RabitqCandidate,
+};
 use crate::runtime::context::{
     check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
 };
+use crate::schema::{ColumnCatalog, NamespaceSchema};
 use crate::storage::kseg::{
     docs_vec_row_byte_range, EntryEncoding, KsegEntrySpec, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
 };
 use crate::storage::{current_io_priority, StorageClient};
-use crate::types::{DistanceMetric, VectorHit};
+use crate::types::{DistanceMetric, Filter, VectorHit};
 
 pub const VEC_HEADER_CACHE_FILE: &str = "vec_header.bin";
 pub const DOCS_VEC_SLOTS_CACHE_FILE: &str = "docs_vec_slots.bin";
 pub const PARTITIONS_CACHE_DIR: &str = "partitions";
 
-/// Initial speculative Range read for `KRBQ` coarse prefix (covers Header + Centroids + Dir in 1 RTT
-/// for typical segments up to `nlist <= 250, dim = 512` or `nlist <= 125, dim = 1024`).
-const INITIAL_HEADER_PROBE_BYTES: u64 = 256 * 1024;
+/// Initial speculative Range read for `KRBQ` coarse prefix (covers Header + Centroids + Dir +
+/// `80B`/partition summaries in 1 RTT for typical segments up to `nlist <= 250, dim = 768`).
+const INITIAL_HEADER_PROBE_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone)]
 struct VecSlotsMapping {
@@ -117,6 +121,7 @@ pub async fn ensure_krbq_coarse_header(
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LazyRabitqQueryStats {
     pub partitions_probed: usize,
+    pub partitions_pruned_bloom: usize,
     pub stage1_candidates: usize,
     pub exact_reranked: usize,
 }
@@ -259,8 +264,9 @@ impl LazyRabitqHandle {
         Ok(Some(map))
     }
 
-    /// Executes partition-level HTTP `Range` vector search + optional error-bound-pruned exact `f32`
-    /// random-row `docs_vec.bin` Range rerank.
+    /// Executes partition-level HTTP `Range` vector search + optional `KRBQ` Flag `1 << 3`
+    /// zero-false-negative Bloom partition pruning + selectivity-aware filtered wave probing +
+    /// error-bound-pruned exact `f32` random-row `docs_vec.bin` Range rerank.
     ///
     /// Returns `(hits, wrote_local_cache)`.
     #[allow(clippy::too_many_arguments)]
@@ -274,6 +280,9 @@ impl LazyRabitqHandle {
         rerank_exact: bool,
         docs: &MmapDocStore,
         pred: &dyn DocIdPredicate,
+        filter: Option<&Filter>,
+        catalog: Option<&ColumnCatalog>,
+        schema: Option<&NamespaceSchema>,
     ) -> Result<(Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
@@ -371,19 +380,28 @@ impl LazyRabitqHandle {
         }
 
         // =====================================================================
-        // Step 2: Rank coarse centroids (in RAM via f16 SIMD) & fetch ONLY missing partitions!
+        // Step 2: Rank coarse centroids (f16 SIMD), apply zero-FN KRBQ Flag 1<<3
+        //         Bloom pruning BEFORE Wave 1, and fetch ONLY missing partitions!
         // =====================================================================
         let t_coarse = Instant::now();
         let pq = self.coarse.prepare_query(q_vec)?;
-        let ranked = self.coarse.rank_partitions(&pq);
+        let (ranked, bloom_pruned) = if let Some(f) = filter {
+            self.coarse
+                .rank_partitions_filtered(&pq, |sum| sum.may_match_filter(f, catalog, schema))
+        } else {
+            (self.coarse.rank_partitions(&pq), 0)
+        };
         if let Some(ref p) = profile {
             p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
         }
         if ranked.is_empty() {
+            if let Some(ref p) = profile {
+                p.add_partitions_pruned(bloom_pruned as u64);
+            }
             return Ok((Vec::new(), wrote_cache));
         }
 
-        let is_filtered = pred.exact_allow_set().is_some();
+        let is_filtered = filter.is_some() || pred.exact_allow_set().is_some();
         let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(6)).max(48)
         } else {
@@ -392,7 +410,10 @@ impl LazyRabitqHandle {
 
         let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
         let mut probed = 0usize;
-        let mut wave_size = self.nprobe.min(ranked.len());
+        let first_wave = self.nprobe.min(ranked.len());
+        let mut target_probes = first_wave;
+        let mut wave_size = first_wave;
+        let mut scanned_docs = 0usize;
 
         while probed < ranked.len() {
             check_current_interrupt_now()?;
@@ -408,6 +429,7 @@ impl LazyRabitqHandle {
             for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
                 check_current_interrupt_now()?;
                 let count = self.coarse.directory[pid].count as usize;
+                scanned_docs = scanned_docs.saturating_add(count);
                 self.coarse.score_partition_bytes(
                     bytes,
                     count,
@@ -429,18 +451,34 @@ impl LazyRabitqHandle {
             }
 
             probed = end;
-            if !is_filtered || candidates.len() >= min_filtered_hits {
+            if !is_filtered {
                 break;
             }
-            wave_size = (wave_size * 2).min(ranked.len().saturating_sub(probed));
-            if wave_size == 0 {
+            if probed == first_wave {
+                target_probes = adaptive_filtered_target_probes(
+                    self.nprobe,
+                    ranked.len(),
+                    candidates.len(),
+                    scanned_docs,
+                );
+            }
+            if probed >= target_probes && candidates.len() >= min_filtered_hits {
                 break;
             }
+            let remaining = ranked.len().saturating_sub(probed);
+            if remaining == 0 {
+                break;
+            }
+            wave_size = if probed < target_probes {
+                (target_probes - probed).min(remaining)
+            } else {
+                (wave_size * 2).min(remaining)
+            };
         }
 
         if let Some(ref p) = profile {
             p.add_partitions_probed(probed as u64);
-            p.add_partitions_pruned(ranked.len().saturating_sub(probed) as u64);
+            p.add_partitions_pruned((bloom_pruned + ranked.len().saturating_sub(probed)) as u64);
             p.add_candidates_stage1(candidates.len() as u64);
         }
 
@@ -514,8 +552,13 @@ impl LazyRabitqHandle {
             let kth_lower = lower_bounds[eval_k - 1];
 
             let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
+            let rerank_cap = if is_filtered {
+                96.max(top_k.saturating_mul(6))
+            } else {
+                64.max(top_k.saturating_mul(4))
+            };
             let max_rerank = (candidate_k.max(top_k.saturating_mul(6)))
-                .min(64.max(top_k.saturating_mul(4)))
+                .min(rerank_cap)
                 .min(candidates.len());
 
             let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
@@ -566,6 +609,33 @@ impl LazyRabitqHandle {
         is_filtered: bool,
         slot_filter: impl Fn(u32) -> bool,
     ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
+        self.search_dense_slots_with_summary_async(
+            q_vec,
+            q_prepared,
+            metric,
+            top_k,
+            rerank_exact,
+            is_filtered,
+            None,
+            slot_filter,
+        )
+        .await
+    }
+
+    /// Variant of [`LazyRabitqHandle::search_dense_slots_async`] supporting optional `KRBQ` Flag
+    /// `1 << 3` partition summary pruning before Wave 1 HTTP `Range` fetches.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_dense_slots_with_summary_async(
+        &self,
+        q_vec: &[f32],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        top_k: usize,
+        rerank_exact: bool,
+        is_filtered: bool,
+        summary_pred: Option<&dyn Fn(&KrbqPartitionSummary) -> bool>,
+        slot_filter: impl Fn(u32) -> bool,
+    ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
         check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
@@ -578,9 +648,21 @@ impl LazyRabitqHandle {
         }
 
         let pq = self.coarse.prepare_query(q_vec)?;
-        let ranked = self.coarse.rank_partitions(&pq);
+        let (ranked, bloom_pruned) = if let Some(pred) = summary_pred {
+            self.coarse.rank_partitions_filtered(&pq, pred)
+        } else {
+            (self.coarse.rank_partitions(&pq), 0)
+        };
         if ranked.is_empty() {
-            return Ok((Vec::new(), LazyRabitqQueryStats::default()));
+            return Ok((
+                Vec::new(),
+                LazyRabitqQueryStats {
+                    partitions_probed: 0,
+                    partitions_pruned_bloom: bloom_pruned,
+                    stage1_candidates: 0,
+                    exact_reranked: 0,
+                },
+            ));
         }
 
         let mut wrote_cache = false;
@@ -591,7 +673,10 @@ impl LazyRabitqHandle {
         };
         let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
         let mut probed = 0usize;
-        let mut wave_size = self.nprobe.min(ranked.len());
+        let first_wave = self.nprobe.min(ranked.len());
+        let mut target_probes = first_wave;
+        let mut wave_size = first_wave;
+        let mut scanned_docs = 0usize;
 
         while probed < ranked.len() {
             check_current_interrupt_now()?;
@@ -600,6 +685,7 @@ impl LazyRabitqHandle {
             let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
             for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
                 let count = self.coarse.directory[pid].count as usize;
+                scanned_docs = scanned_docs.saturating_add(count);
                 self.coarse.score_partition_bytes(
                     bytes,
                     count,
@@ -611,13 +697,29 @@ impl LazyRabitqHandle {
                 )?;
             }
             probed = end;
-            if !is_filtered || candidates.len() >= min_filtered_hits {
+            if !is_filtered {
                 break;
             }
-            wave_size = (wave_size * 2).min(ranked.len().saturating_sub(probed));
-            if wave_size == 0 {
+            if probed == first_wave {
+                target_probes = adaptive_filtered_target_probes(
+                    self.nprobe,
+                    ranked.len(),
+                    candidates.len(),
+                    scanned_docs,
+                );
+            }
+            if probed >= target_probes && candidates.len() >= min_filtered_hits {
                 break;
             }
+            let remaining = ranked.len().saturating_sub(probed);
+            if remaining == 0 {
+                break;
+            }
+            wave_size = if probed < target_probes {
+                (target_probes - probed).min(remaining)
+            } else {
+                (wave_size * 2).min(remaining)
+            };
         }
 
         let stage1_candidates = candidates.len();
@@ -626,6 +728,7 @@ impl LazyRabitqHandle {
                 Vec::new(),
                 LazyRabitqQueryStats {
                     partitions_probed: probed,
+                    partitions_pruned_bloom: bloom_pruned,
                     stage1_candidates: 0,
                     exact_reranked: 0,
                 },
@@ -648,6 +751,7 @@ impl LazyRabitqHandle {
                 out,
                 LazyRabitqQueryStats {
                     partitions_probed: probed,
+                    partitions_pruned_bloom: bloom_pruned,
                     stage1_candidates,
                     exact_reranked: 0,
                 },
@@ -660,8 +764,13 @@ impl LazyRabitqHandle {
         let kth_lower = lower_bounds[eval_k - 1];
 
         let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
-        let max_rerank = (top_k.saturating_mul(6))
-            .min(64.max(top_k.saturating_mul(4)))
+        let rerank_cap = if is_filtered {
+            96.max(top_k.saturating_mul(6))
+        } else {
+            64.max(top_k.saturating_mul(4))
+        };
+        let max_rerank = (top_k.saturating_mul(if is_filtered { 8 } else { 6 }))
+            .min(rerank_cap)
             .min(candidates.len());
 
         let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
@@ -690,6 +799,7 @@ impl LazyRabitqHandle {
             out,
             LazyRabitqQueryStats {
                 partitions_probed: probed,
+                partitions_pruned_bloom: bloom_pruned,
                 stage1_candidates,
                 exact_reranked,
             },
