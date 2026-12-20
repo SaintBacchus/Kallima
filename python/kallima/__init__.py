@@ -1228,6 +1228,38 @@ class KallimaClient:
         """Reads the durable per-namespace attribute schema from the latest Manifest."""
         return self._native.get_namespace_schema(namespace)
 
+    def add_column(
+        self,
+        namespace: str,
+        name: str,
+        field_type: str,
+        *,
+        nullable: bool = True,
+        default_value: Any = None,
+    ) -> int:
+        """Online DDL: adds a brand-new typed column with a fresh immutable ColumnId (zero rewrite)."""
+        return int(
+            self._native.add_column(
+                namespace,
+                name,
+                field_type,
+                nullable=bool(nullable),
+                default_value=default_value,
+            )
+        )
+
+    def rename_column(self, namespace: str, old_name: str, new_name: str) -> int:
+        """Online DDL: renames an active column preserving its immutable ColumnId (zero rewrite)."""
+        return int(self._native.rename_column(namespace, old_name, new_name))
+
+    def drop_column(self, namespace: str, name: str) -> int:
+        """Online DDL: drops a column and permanently retires its ColumnId (zero rewrite)."""
+        return int(self._native.drop_column(namespace, name))
+
+    def column_catalog(self, namespace: str) -> dict[str, Any]:
+        """Returns the durable immutable ColumnId catalog from the latest Manifest."""
+        return self._native.column_catalog(namespace)
+
     async def asys_table(self, table: str, **kwargs: Any) -> TableBatch:
         return await asyncio.to_thread(self.sys_table, table, **kwargs)
 
@@ -1254,6 +1286,33 @@ class KallimaClient:
 
     async def aset_schema(self, namespace: str, schema: Mapping[str, Any] | None) -> int:
         return await asyncio.to_thread(self.set_schema, namespace, schema)
+
+    async def aadd_column(
+        self,
+        namespace: str,
+        name: str,
+        field_type: str,
+        *,
+        nullable: bool = True,
+        default_value: Any = None,
+    ) -> int:
+        return await asyncio.to_thread(
+            self.add_column,
+            namespace,
+            name,
+            field_type,
+            nullable=nullable,
+            default_value=default_value,
+        )
+
+    async def arename_column(self, namespace: str, old_name: str, new_name: str) -> int:
+        return await asyncio.to_thread(self.rename_column, namespace, old_name, new_name)
+
+    async def adrop_column(self, namespace: str, name: str) -> int:
+        return await asyncio.to_thread(self.drop_column, namespace, name)
+
+    async def acolumn_catalog(self, namespace: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.column_catalog, namespace)
 
     def close(self) -> None:
         """Gracefully shuts down background tasks and drains queued writes. Idempotent."""

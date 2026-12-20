@@ -86,6 +86,17 @@ impl DeltaOverlay {
         crc32: u32,
         segments: &[ActiveSegment],
     ) {
+        self.apply_wal_batch_with_catalog(batch, encoded_bytes, crc32, segments, None);
+    }
+
+    pub fn apply_wal_batch_with_catalog(
+        &mut self,
+        batch: &WalBatch,
+        encoded_bytes: usize,
+        crc32: u32,
+        segments: &[ActiveSegment],
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) {
         if batch.seq <= self.latest_wal_seq {
             return;
         }
@@ -126,8 +137,10 @@ impl DeltaOverlay {
                                 if seg.is_idx_deleted(meta.doc_idx) {
                                     continue;
                                 }
-                                if let Ok(Some(mut doc)) =
-                                    seg.reader.docs.load_doc_with_vector(&patch.id, true)
+                                if let Ok(Some(mut doc)) = seg
+                                    .reader
+                                    .docs
+                                    .load_doc_with_vector_and_catalog(&patch.id, true, catalog)
                                 {
                                     if doc.is_alive(batch.written_at_ms) {
                                         patch.apply_to(&mut doc, batch.written_at_ms);

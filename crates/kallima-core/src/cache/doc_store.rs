@@ -112,7 +112,7 @@ struct DocHeaderOnly {
 
 enum DocStoreBackend {
     Empty,
-    Kcol(KcolReader),
+    Kcol(Box<KcolReader>),
     Jsonl {
         mmap: Mmap,
         index: HashMap<String, DocMetaSlot>,
@@ -137,7 +137,7 @@ impl MmapDocStore {
         if kcol_path.exists() {
             let reader = KcolReader::open(&kcol_path)?;
             return Ok(Self {
-                backend: DocStoreBackend::Kcol(reader),
+                backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
             });
         }
@@ -302,7 +302,18 @@ impl MmapDocStore {
         doc_id: &str,
         include_vector: bool,
     ) -> Result<Option<Document>> {
-        self.load_doc_projected(doc_id, true, include_vector, true, None)
+        self.load_doc_projected_with_catalog(doc_id, true, include_vector, true, None, None)
+    }
+
+    /// Loads a full document (with optional vector) resolving attributes through `catalog`
+    /// (applying online `RENAME` mappings and masking retired/dropped `ColumnId`s).
+    pub fn load_doc_with_vector_and_catalog(
+        &self,
+        doc_id: &str,
+        include_vector: bool,
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) -> Result<Option<Document>> {
+        self.load_doc_projected_with_catalog(doc_id, true, include_vector, true, None, catalog)
     }
 
     /// Column-pruned document hydration: on `docs.kcol` segments, skips decompressing `text` chunks
@@ -315,17 +326,38 @@ impl MmapDocStore {
         include_attributes: bool,
         attr_projection: Option<&HashSet<&str>>,
     ) -> Result<Option<Document>> {
+        self.load_doc_projected_with_catalog(
+            doc_id,
+            include_text,
+            include_vector,
+            include_attributes,
+            attr_projection,
+            None,
+        )
+    }
+
+    /// Column-pruned document hydration resolving physical `ColumnId`s and `_overflow` through `catalog`.
+    pub fn load_doc_projected_with_catalog(
+        &self,
+        doc_id: &str,
+        include_text: bool,
+        include_vector: bool,
+        include_attributes: bool,
+        attr_projection: Option<&HashSet<&str>>,
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) -> Result<Option<Document>> {
         match &self.backend {
             DocStoreBackend::Empty => Ok(None),
             DocStoreBackend::Kcol(r) => {
                 let Some(doc_idx) = r.get_idx(doc_id) else {
                     return Ok(None);
                 };
-                let Some(mut doc) = r.load_doc_projected(
+                let Some(mut doc) = r.load_doc_projected_with_catalog(
                     doc_idx,
                     include_text,
                     include_attributes,
                     attr_projection,
+                    catalog,
                 )?
                 else {
                     return Ok(None);
@@ -360,8 +392,20 @@ impl MmapDocStore {
                 }
                 if !include_attributes {
                     doc.attributes.clear();
-                } else if let Some(proj) = attr_projection {
-                    doc.attributes.retain(|k, _| proj.contains(k.as_str()));
+                } else {
+                    if let Some(cat) = catalog.filter(|c| !c.is_empty()) {
+                        let raw_attrs = std::mem::take(&mut doc.attributes);
+                        for (k, v) in raw_attrs {
+                            if let Some(active_name) = cat.active_name_for_legacy(&k) {
+                                doc.attributes.insert(active_name.to_string(), v);
+                            } else if !cat.is_legacy_name_retired(&k) {
+                                doc.attributes.insert(k, v);
+                            }
+                        }
+                    }
+                    if let Some(proj) = attr_projection {
+                        doc.attributes.retain(|k, _| proj.contains(k.as_str()));
+                    }
                 }
                 Ok(Some(doc))
             }

@@ -63,8 +63,9 @@ pub use runtime::{
     RuntimeExecutor,
 };
 pub use schema::{
-    FieldSpec, FieldType, NamespaceSchema, PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef,
-    WriteCondition,
+    ColumnCatalog, ColumnEntry, DroppedColumnInfo, FieldSpec, FieldType, NamespaceSchema,
+    PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef, WriteCondition,
+    DEFAULT_MAX_PROMOTED_COLUMNS, OVERFLOW_COLUMN_ID, OVERFLOW_COLUMN_NAME,
 };
 pub use storage::layout::{ColumnStats, ColumnStatsBuilder, HyperLogLog10, McvEntry, TableStats};
 pub use types::{

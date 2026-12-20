@@ -329,6 +329,32 @@ impl Filter {
         }
     }
 
+    /// Collects all attribute field names referenced by this [`Filter`] tree.
+    pub fn referenced_fields<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Filter::Eq { field, .. }
+            | Filter::Ne { field, .. }
+            | Filter::Gt { field, .. }
+            | Filter::Gte { field, .. }
+            | Filter::Lt { field, .. }
+            | Filter::Lte { field, .. }
+            | Filter::In { field, .. }
+            | Filter::Exists { field }
+            | Filter::IsNull { field }
+            | Filter::Prefix { field, .. }
+            | Filter::Regex { field, .. }
+            | Filter::Contains { field, .. }
+            | Filter::ContainsAny { field, .. }
+            | Filter::ContainsAll { field, .. } => out.push(field.as_str()),
+            Filter::And(clauses) | Filter::Or(clauses) => {
+                for c in clauses {
+                    c.referenced_fields(out);
+                }
+            }
+            Filter::Not(inner) => inner.referenced_fields(out),
+        }
+    }
+
     /// Reference evaluator against an in-memory attribute map (single source of truth).
     pub fn matches_attrs(&self, attrs: &BTreeMap<String, AttrValue>) -> bool {
         match self {

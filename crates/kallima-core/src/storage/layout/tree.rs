@@ -335,6 +335,55 @@ impl KcolV2Footer {
         }
     }
 
+    /// Looks up a physical field strictly by its immutable `column_id` (`>= 1`).
+    pub fn field_by_id(&self, column_id: u32) -> Option<&StructFieldLayout> {
+        if column_id == 0 {
+            return None;
+        }
+        match &self.root {
+            LayoutNode::Struct { fields } => fields.iter().find(|f| f.column_id == column_id),
+            _ => None,
+        }
+    }
+
+    /// Resolves a logical column name against an optional [`crate::schema::ColumnCatalog`]:
+    /// - When `catalog` is non-empty and maps `logical_name` to an active `ColumnId >= 1`:
+    ///   binds strictly by `column_id` (falling back to untagged `column_id == 0` legacy name ONLY
+    ///   when explicitly adopted via `legacy_name`), preventing dropped/replaced columns from bleeding through!
+    /// - When `catalog` is empty/`None`: resolves directly by field name (pre-Slice-15 compatibility).
+    pub fn resolve_field(
+        &self,
+        logical_name: &str,
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) -> Option<&StructFieldLayout> {
+        let Some(cat) = catalog.filter(|c| !c.is_empty()) else {
+            return self.field(logical_name);
+        };
+        if let Some(entry) = cat.active_entry(logical_name) {
+            if let Some(f) = self.field_by_id(entry.id) {
+                return Some(f);
+            }
+            if let Some(ref legacy) = entry.legacy_name {
+                if let Some(f) = self.field(legacy) {
+                    if f.column_id == 0 && f.name != crate::schema::OVERFLOW_COLUMN_NAME {
+                        return Some(f);
+                    }
+                }
+            }
+            return None;
+        }
+        // Not an active promoted column: only match pre-Slice-15 untagged (`column_id == 0`) fields
+        // whose name was NOT retired/dropped/renamed away.
+        if !cat.is_legacy_name_retired(logical_name) {
+            if let Some(f) = self.field(logical_name) {
+                if f.column_id == 0 && f.name != crate::schema::OVERFLOW_COLUMN_NAME {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
     pub fn field_names(&self) -> Vec<&str> {
         match &self.root {
             LayoutNode::Struct { fields } => fields.iter().map(|f| f.name.as_str()).collect(),
@@ -346,11 +395,38 @@ impl KcolV2Footer {
     pub fn column_stats(
         &self,
     ) -> std::collections::BTreeMap<String, crate::storage::layout::stats::ColumnStats> {
+        self.column_stats_with_catalog(None)
+    }
+
+    /// Returns per-column [`crate::storage::layout::stats::ColumnStats`] remapped through `catalog`
+    /// (renaming `ColumnId`s to their active logical names and omitting dropped `ColumnId`s).
+    pub fn column_stats_with_catalog(
+        &self,
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) -> std::collections::BTreeMap<String, crate::storage::layout::stats::ColumnStats> {
         let mut out = std::collections::BTreeMap::new();
+        let cat_opt = catalog.filter(|c| !c.is_empty());
         if let LayoutNode::Struct { fields } = &self.root {
             for f in fields {
-                if let Some(ref st) = f.stats {
-                    out.insert(f.name.clone(), st.clone());
+                let Some(ref st) = f.stats else {
+                    continue;
+                };
+                if f.name == crate::schema::OVERFLOW_COLUMN_NAME {
+                    continue;
+                }
+                let logical_name = match cat_opt {
+                    None => Some(f.name.as_str()),
+                    Some(cat) if f.column_id > 0 => cat.active_name_for_id(f.column_id),
+                    Some(cat) => cat.active_name_for_legacy(&f.name).or_else(|| {
+                        if cat.is_legacy_name_retired(&f.name) {
+                            None
+                        } else {
+                            Some(f.name.as_str())
+                        }
+                    }),
+                };
+                if let Some(name) = logical_name {
+                    out.insert(name.to_string(), st.clone());
                 }
             }
         }

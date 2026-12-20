@@ -2638,6 +2638,69 @@ impl NativeEngine {
         }
     }
 
+    #[pyo3(signature = (namespace, name, field_type, nullable = true, default_value = None))]
+    fn add_column(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        name: &str,
+        field_type: &str,
+        nullable: bool,
+        default_value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<u64> {
+        let ft = parse_field_type_str(field_type)?;
+        let def = match default_value {
+            Some(v) if !v.is_none() => Some(extract_attr_value(v)?),
+            _ => None,
+        };
+        let spec = FieldSpec {
+            field_type: ft,
+            nullable,
+            default_value: def,
+        };
+        let ns = namespace.to_string();
+        let col = name.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.add_column(&ns, &col, spec)))
+            .map_err(to_py_err)
+    }
+
+    fn rename_column(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> PyResult<u64> {
+        let ns = namespace.to_string();
+        let old_c = old_name.to_string();
+        let new_c = new_name.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.rename_column(&ns, &old_c, &new_c)))
+            .map_err(to_py_err)
+    }
+
+    fn drop_column(&self, py: Python<'_>, namespace: &str, name: &str) -> PyResult<u64> {
+        let ns = namespace.to_string();
+        let col = name.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.drop_column(&ns, &col)))
+            .map_err(to_py_err)
+    }
+
+    fn column_catalog(&self, py: Python<'_>, namespace: &str) -> PyResult<PyObject> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let cat = py
+            .allow_threads(move || rt.block_on(eng.get_column_catalog(&ns)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &cat)
+    }
+
     fn sys_tables(&self) -> Vec<String> {
         KallimaEngine::sys_table_names()
             .iter()

@@ -733,7 +733,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A Slices 11–14）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A Slices 11–15）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -772,10 +772,14 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 1 新增 `storage::layout::stats`：纯 Rust 10-bit `HyperLogLog10`（`m = 1024` 寄存器、Flajolet + LinearCounting、稀疏/紧凑 Base64 双格式序列化、O(1024) 跨段按位取大归并）、有界 Space-Saving `Top-16 MCV` + `null_fraction` + `min/max` 构建器 `ColumnStatsBuilder` 与全表归并容器 `TableStats`，同时内嵌至 `KCOL v1`（`docs.kcol`）与 `KCOL v2` Footer（零额外 RTT 随 Footer 拉取）；`KcolReader` 暴露精确 Bitmap 等值/包含计数与 ZoneMap 存活行上限 Oracle；
     - Layer 0/2/3/4 新增统一解析代价模型与三段式查询管线（`plan::binder`、`plan::optimizer`、`plan::planner`）：Stage 1 `Binder` 负责严格 Schema / `__sys_*` 列名解析与 `"Did you mean?"` 纠错、安全拓宽 `Cast` 插入与默认值投影；Stage 2 `LogicalOptimizer` 执行常量折叠（严守 Kleene 三值 `NULL`）、`IN` 列表排序去重/单元素收敛、谓词下推、投影裁剪与死分支消除（`LogicalPlan::Empty`）；Stage 3 `PhysicalPlanner` 结合 `ZoneMap` + 精确 Bitmap Oracle + HLL/MCV 在低/中/高选择率间代价切换 `ScalarIndexDirectRowRange` / `PartitionBloomPrunedVectorScan` / `VectorFastScanLateMaterializedPostFilter`，对多谓词 `AND` 按选择率×代价重排，并以 Layer 0 共享解析函数 `cost_guided_direct_row_cutoff` 彻底取代 `lazy_rabitq.rs` 与 `ivf_rabitq.rs` 中的 `<= 256` / `<= 512` 硬编码魔数；
     - Layer 4 门面与 Python SDK 新增 `table_stats`、`explain(ns, req, analyze)`、`explain_scan`（支持 `__sys_*`）以及 Python `db.explain(..., analyze=...)` / `db.aexplain(...)` / `db.table_stats(...)` / `db.atable_stats(...)`：`analyze = false` 零远端段数据 IO，`analyze = true` 挂载 `QueryProfile` 并列输出 `est_rows` vs `act_rows`、分阶段 µs 耗时与 `Execution Summary`。
+  - **Slice 15（不可变 `ColumnId: u32`、`_overflow` 动态键防爆与在线安全 Schema 演进，已交付，Phase 3A 全面收官，零外部新增 crate 依赖）**：
+    - Layer 0/1 新增持久化在 `Manifest.column_catalog` 的无冲突 `ColumnCatalog`（`next_column_id: u32`、`max_promoted_columns = 256`、`columns`、`dropped_columns`、`dropped_overflow_names`）：**铁律——WAL 永不分配 `ColumnId`**（继续按可读列名无锁并发写入，100% 保持多写者免协调）；`ColumnId` 仅在在线 DDL Manifest CAS 或 Compaction 期间单调分配，且被 `DROP` 的 `ColumnId` 永久退役绝不复用；超过 `256` 的长尾动态键自动打包至保留列 `_overflow`（`ColumnId = 0`）并完整支持全部 13 类 `Filter` 算子、投影与聚合；
+    - Layer 1/3 `KCOL v1`（`docs.kcol`）、`KCOL v2`（`storage::layout`）、`.kseg v2` 与 `MmapDocStore` 物理列元数据全面绑定不可变 `ColumnId` 并向后兼容 Slice 15 之前的未标记旧段（`column_id == None`）；只读 `OpenedSegment` 句柄保持无状态不可变，由各读路径按当前或 `as_of` 历史 `Manifest.column_catalog` 零缓存失效动态投影；
+    - Layer 4 `KallimaEngine` 与 Python SDK 新增在线零段重写 DDL（`add_column` / `rename_column` / `drop_column` / `get_column_catalog` 及 Python 同步/异步封装）：`rename_column` 与 `drop_column` 自动执行 WAL Seal Barrier 后单次 Manifest CAS 提交，全链路 6 条读路径（`query` 含 BM25/Vector 安全过滤回退、`get`、`count`、`aggregate`、`scan`、`table_stats`/`explain`）与 `as_of` Time Travel / `restore_namespace` / `branch_namespace` 严格按 epoch `ColumnId` 隔离，彻底杜绝 `RENAME` 或 `DROP+ADD` 同名异类型脏读串台。
 
-### 11.2 后续演进（Phase 3 其余切片与 Phase 4 生态）
+### 11.2 后续演进（Phase 3B–3C 与 Phase 4 生态）
 
-- **Phase 3A–3C 后续切片（Slices 15–21）**：`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3B–3C 后续切片（Slices 16–21）**：全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

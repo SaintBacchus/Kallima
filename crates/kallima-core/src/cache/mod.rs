@@ -758,7 +758,13 @@ impl NamespaceCacheManager {
 
         let mut delta = DeltaOverlay::new(manifest.compacted_wal_seq);
         for (batch, len, crc) in pending_wals {
-            delta.apply_wal_batch(&batch, len, crc, &segments);
+            delta.apply_wal_batch_with_catalog(
+                &batch,
+                len,
+                crc,
+                &segments,
+                Some(&manifest.column_catalog),
+            );
         }
         if let Some(prof) = current_profile() {
             prof.add_wal_replay_us(t_wal.elapsed().as_micros() as u64);
@@ -1015,7 +1021,13 @@ impl NamespaceCacheManager {
 
                     let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
                     for (batch, len, crc) in pending_wals {
-                        new_delta.apply_wal_batch(&batch, len, crc, &new_segments);
+                        new_delta.apply_wal_batch_with_catalog(
+                            &batch,
+                            len,
+                            crc,
+                            &new_segments,
+                            Some(&new_manifest.column_catalog),
+                        );
                     }
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     st.manifest = new_manifest;
@@ -1051,8 +1063,15 @@ impl NamespaceCacheManager {
         {
             let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
             let segs_clone = st.segments.clone();
+            let cat_clone = st.manifest.column_catalog.clone();
             for (batch, len, crc) in new_batches {
-                st.delta.apply_wal_batch(&batch, len, crc, &segs_clone);
+                st.delta.apply_wal_batch_with_catalog(
+                    &batch,
+                    len,
+                    crc,
+                    &segs_clone,
+                    Some(&cat_clone),
+                );
             }
             st.last_sync_ms = now;
         }

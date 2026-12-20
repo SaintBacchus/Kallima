@@ -509,3 +509,27 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **10-bit HLL NDV + Top-16 MCV 多段归并精度** | `50,000` 行跨越 5 段 O(1024) 寄存器取大归并 NDV 相对误差 **`<= 6%`**，单列 JSON 序列化 `< 2 KiB`；`KCOL v1` (`docs.kcol`) 与 `KCOL v2` Footer 双写入并零额外 RTT 随 Footer 读取 | 支持多层 LSM 增量合并的紧凑列级统计，消除全表扫描统计开销 |
 | **三段式管线（Binder -> LogicalOptimizer -> PhysicalPlanner）** | 严格 Schema / `__sys_*` 拼写纠错（`KLM-1001` + `"Did you mean?"`）、安全拓宽 `Cast`、常量折叠/Kleene 三值 `NULL`/`IN` 去重收敛/谓词下推/投影裁剪/死分支消除；`0.1% / 5% / 80%` 三档选择率精确切换 `ScalarIndexDirectRowRange` / `PartitionBloomPrunedVectorScan` / `VectorFastScanLateMaterializedPostFilter`，多谓词 `AND` 自动将低选择率低代价 Bitmap 等值排在 `Regex` 之前 | 以统一解析代价模型彻底替代 `<= 256` / `<= 512` 硬编码阈值 |
 | **`EXPLAIN` / `EXPLAIN ANALYZE` 与 Python SDK** | Hot `table_stats` / `explain(..., analyze=false)` **0 次存储 GET / 0 Range GET / 0 B 下载**，Warm/Cold **0 段数据下载**；`analyze=true` 挂载 `QueryProfile` 输出 `est_rows` vs `act_rows`、`time_us` 与 `Execution Summary`；Rust **106/106** + Python **19/19** 全绿 | 生产级零数据 IO 计划诊断与端到端执行剖析能力 |
+
+---
+
+## 14. Phase 3A（Slice 15）验证基线：不可变 `ColumnId: u32`、`_overflow` 动态键防爆与在线安全 Schema 演进
+
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现，Phase 3A Slices 11–15 全面收官）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 峰值内存（`VmHWM`）** | **`338.2 MiB`**（严守 `< 512 MiB` 红线；并将 `DocStoreBackend::Kcol` 装箱、`compact_namespace` 异步状态机 `Box::pin` 瘦身） | 全链路 `ColumnCatalog` 与 `_overflow` 路由无常驻内存与栈帧膨胀 |
+| **热路径零回退（`50k × 768d`, `avx2+fma+f16c`）** | `ivf-rabitq-v1` All P99 **`1.25 ms`** / 10% Flt P99 **`1.54 ms`** / 1% Flt P99 **`1.67 ms`**（`R@10=0.98`）；`tantivy-split-v1` 50k EN/ZH P50 **`1.27 / 1.18 ms`**、1% Flt P99 **`1.38 ms`** | 不可变 `OpenedSegment` + 读时无锁 `ColumnId` 映射对热路径零可见回退 |
+| **在线 `RENAME` & `DROP+ADD` 同名异类型零串台** | 已密封段在线 `rename_column` **0 段重写**（`seg_id` 完全不变、`ColumnId` 恒定）；`DROP score(I64)` 后 `ADD score(Utf8, default="unrated")` 在多段 LSM、BM25/Vector 混合查询、聚合、`table_stats`、冷重启下 **0 脏读串台**，`as_of` Time Travel 与 `restore_namespace` 精确还原旧 `ColumnId` 视图 | 彻底根除未来列重命名与同名复用导致的历史段错映射暗坑 |
+| **WAL 零 ID 分配 + 256 动态键上限 + `_overflow` (`id = 0`)** | 多实例并发 WAL 写入同名新列零冲突、零 Manifest 写入，并发 Compaction CAS 收敛出唯一规范 `ColumnId`；320 动态键 + 2 Schema 声明列自动提升 Top-256 频繁动态列并将长尾打包入 `_overflow`（`ColumnId = 0`），全 13 类过滤算子/查询/投影/聚合/单键 `drop_column` 与冷重启 100% 精确 | 兼顾 Serverless Schemaless 无锁并发写与长尾元数据防列爆炸 |
+| **KCOL v2 物理绑定 + 跨语言门禁** | `KcolV2Writer`/`KcolV2Reader` 支持 `ColumnId` 绑定、在线 `RENAME`/`DROP+ADD` 与 Slice 15 前未标记旧段（`column_id == 0`）无损回退；Rust **112/112** + Python **20/20**（含同步与 `aadd_column`/`arename_column`/`adrop_column`/`acolumn_catalog`）全绿 | Phase 3A 内核底座全部验收闭环，零历史格式破坏 |
+

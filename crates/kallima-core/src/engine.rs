@@ -25,7 +25,7 @@ use crate::governance::{
     NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
 };
 use crate::index::default_registry;
-use crate::index::spi::{DocFilterSet, EngineRegistry};
+use crate::index::spi::{DocFilterSet, DocIdPredicate, EngineRegistry};
 use crate::observability::{
     HeatmapSnapshot, ObservabilityHub, QueryProfile, QueryProfileCollector,
 };
@@ -48,8 +48,8 @@ use crate::runtime::{
     QueryGuardrailTracker, RuntimeExecutor,
 };
 use crate::schema::{
-    validate_snapshot_name, NamespaceSchema, PinnedSnapshot, SnapshotInfo, SnapshotRef,
-    WriteCondition,
+    validate_column_name, validate_snapshot_name, ColumnCatalog, FieldSpec, NamespaceSchema,
+    PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef, WriteCondition,
 };
 use crate::storage::kcol::KcolReader;
 use crate::storage::kseg::{DOCS_KCOL_FILE, DOCS_VEC_FILE};
@@ -1175,6 +1175,9 @@ impl KallimaEngine {
                     }
                     let mut m = Manifest::new_empty(ns, now_ms);
                     m.schema = normalized.clone();
+                    if let Some(ref s) = normalized {
+                        m.column_catalog.sync_schema(s, m.epoch)?;
+                    }
                     match create_initial_manifest(&self.inner.storage, ns, &m).await {
                         Ok(saved) => saved,
                         Err(
@@ -1198,6 +1201,18 @@ impl KallimaEngine {
                     let mut next = base.clone();
                     next.schema_version = MANIFEST_SCHEMA_VERSION;
                     next.epoch = base.epoch.saturating_add(1);
+                    if next.column_catalog.is_empty() && !base.segments.is_empty() {
+                        self.adopt_legacy_segment_columns(
+                            ns,
+                            &base,
+                            &mut next.column_catalog,
+                            next.epoch,
+                        )
+                        .await?;
+                    }
+                    if let Some(ref s) = normalized {
+                        next.column_catalog.sync_schema(s, next.epoch)?;
+                    }
                     next.schema = normalized.clone();
                     next.updated_at_ms = now_ms;
                     let del_after =
@@ -1225,6 +1240,7 @@ impl KallimaEngine {
                 if committed.epoch >= st.manifest.epoch {
                     st.manifest.epoch = committed.epoch;
                     st.manifest.schema = committed.schema.clone();
+                    st.manifest.column_catalog = committed.column_catalog.clone();
                     st.manifest.pending_gc = committed.pending_gc.clone();
                     st.manifest.updated_at_ms = committed.updated_at_ms;
                 }
@@ -1243,6 +1259,461 @@ impl KallimaEngine {
         Ok(load_latest_manifest(&self.inner.storage, ns)
             .await?
             .and_then(|m| m.schema))
+    }
+
+    /// Reads the durable per-namespace immutable `ColumnId` catalog from the latest remote Manifest.
+    pub async fn get_column_catalog(&self, ns: &str) -> Result<ColumnCatalog> {
+        validate_namespace_id(ns)?;
+        Ok(load_latest_manifest(&self.inner.storage, ns)
+            .await?
+            .map(|m| m.column_catalog)
+            .unwrap_or_default())
+    }
+
+    /// Online DDL: adds a brand-new typed column with a freshly allocated immutable `ColumnId >= 1`
+    /// via Manifest CAS (zero segment rewrites; never reuses any previously retired `ColumnId`).
+    pub async fn add_column(&self, ns: &str, name: &str, spec: FieldSpec) -> Result<u64> {
+        reject_sys_table_mutation(ns, "add_column")?;
+        validate_namespace_id(ns)?;
+        validate_column_name(name)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+
+        // Validate & normalize `spec` (including coercing `default_value`) before touching storage.
+        let mut probe_schema = NamespaceSchema::new(SchemaMode::Flexible).with_field(name, spec);
+        probe_schema.validate_and_normalize()?;
+        let normalized_spec = probe_schema
+            .fields
+            .remove(name)
+            .ok_or_else(|| KallimaError::InvalidArgument("normalized FieldSpec vanished".into()))?;
+
+        for attempt in 0..MAX_OCC_RETRIES {
+            let now_ms = self.inner.clock.now_ms();
+            let listing = self.inner.storage.inspect_namespace(ns).await?;
+            if listing.has_tombstone {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let base_opt = match listing.latest_manifest_epoch {
+                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+                None => None,
+            };
+
+            let committed = match base_opt {
+                None => {
+                    let has_existing_docs = !listing.wal_seqs.is_empty();
+                    let next_schema = NamespaceSchema::new(SchemaMode::Flexible)
+                        .with_field(name, normalized_spec.clone());
+                    next_schema.validate_evolution_from(None, has_existing_docs)?;
+                    let mut m = Manifest::new_empty(ns, now_ms);
+                    m.column_catalog.add_column(
+                        name,
+                        normalized_spec.field_type.to_dtype(),
+                        normalized_spec.default_value.clone(),
+                        m.epoch,
+                    )?;
+                    m.schema = Some(next_schema);
+                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                        Ok(saved) => saved,
+                        Err(
+                            KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
+                        ) => {
+                            occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(base) => {
+                    let has_existing_docs = base.total_live_docs() > 0
+                        || listing
+                            .wal_seqs
+                            .iter()
+                            .any(|&seq| seq > base.compacted_wal_seq);
+                    let mut next = base.clone();
+                    next.schema_version = MANIFEST_SCHEMA_VERSION;
+                    next.epoch = base.epoch.saturating_add(1);
+                    if next.column_catalog.is_empty() && !base.segments.is_empty() {
+                        self.adopt_legacy_segment_columns(
+                            ns,
+                            &base,
+                            &mut next.column_catalog,
+                            next.epoch,
+                        )
+                        .await?;
+                    }
+                    if let Some(ref existing_schema) = base.schema {
+                        if existing_schema.fields.contains_key(name) {
+                            return Err(KallimaError::AlreadyExists(format!(
+                                "column '{name}' already exists in schema of namespace '{ns}'"
+                            )));
+                        }
+                    }
+                    let mut next_schema = base
+                        .schema
+                        .clone()
+                        .unwrap_or_else(|| NamespaceSchema::new(SchemaMode::Flexible));
+                    next_schema
+                        .fields
+                        .insert(name.to_string(), normalized_spec.clone());
+                    next_schema.validate_evolution_from(base.schema.as_ref(), has_existing_docs)?;
+
+                    next.column_catalog.add_column(
+                        name,
+                        normalized_spec.field_type.to_dtype(),
+                        normalized_spec.default_value.clone(),
+                        next.epoch,
+                    )?;
+                    next.schema = Some(next_schema);
+                    next.updated_at_ms = now_ms;
+                    let del_after =
+                        now_ms.saturating_add(self.effective_grace_ms(next.retention_ms));
+                    push_pending_gc_dedup(
+                        &mut next.pending_gc,
+                        StorageClient::manifest_epoch_rel_key(ns, base.epoch),
+                        del_after,
+                    );
+                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                        Ok(saved) => saved,
+                        Err(
+                            KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
+                        ) => {
+                            occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+
+            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                if committed.epoch >= st.manifest.epoch {
+                    st.manifest.epoch = committed.epoch;
+                    st.manifest.schema = committed.schema.clone();
+                    st.manifest.column_catalog = committed.column_catalog.clone();
+                    st.manifest.pending_gc = committed.pending_gc.clone();
+                    st.manifest.updated_at_ms = committed.updated_at_ms;
+                }
+            }
+            return Ok(committed.epoch);
+        }
+
+        Err(KallimaError::ConflictExhausted(format!(
+            "add_column({ns}, {name}) exceeded {MAX_OCC_RETRIES} manifest CAS retries"
+        )))
+    }
+
+    /// Online DDL: renames an active column `old_name -> new_name` preserving its immutable `ColumnId`
+    /// with **zero segment rewrites**. Automatically seals any pending WALs first so pre-rename docs
+    /// are frozen with immutable `ColumnId`s while post-rename WAL writes use `new_name`.
+    pub async fn rename_column(&self, ns: &str, old_name: &str, new_name: &str) -> Result<u64> {
+        reject_sys_table_mutation(ns, "rename_column")?;
+        validate_namespace_id(ns)?;
+        validate_column_name(old_name)?;
+        validate_column_name(new_name)?;
+        if old_name == new_name {
+            return Err(KallimaError::InvalidArgument(format!(
+                "rename_column source and target are identical ('{old_name}')"
+            )));
+        }
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+
+        for attempt in 0..MAX_OCC_RETRIES {
+            let listing = self.inner.storage.inspect_namespace(ns).await?;
+            if listing.has_tombstone {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let base_opt = match listing.latest_manifest_epoch {
+                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+                None => None,
+            };
+            let has_uncompacted_wals = match &base_opt {
+                None => !listing.wal_seqs.is_empty(),
+                Some(b) => listing.wal_seqs.iter().any(|&s| s > b.compacted_wal_seq),
+            };
+            if has_uncompacted_wals {
+                let _ = self.compact(ns).await?;
+                continue;
+            }
+
+            let hot_handle = self.inner.cache.peek_hot(ns);
+            let _wguard = match &hot_handle {
+                Some(h) => Some(h.write_lock.lock().await),
+                None => None,
+            };
+
+            // Re-verify under local write lock that no new WAL landed after sealing.
+            let listing = self.inner.storage.inspect_namespace(ns).await?;
+            if listing.has_tombstone {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let Some(base) = (match listing.latest_manifest_epoch {
+                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+                None => None,
+            }) else {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "cannot rename unknown column '{old_name}' in empty namespace '{ns}'"
+                )));
+            };
+            if listing.wal_seqs.iter().any(|&s| s > base.compacted_wal_seq) {
+                drop(_wguard);
+                let _ = self.compact(ns).await?;
+                continue;
+            }
+
+            let now_ms = self.inner.clock.now_ms();
+            let mut next = base.clone();
+            next.schema_version = MANIFEST_SCHEMA_VERSION;
+            next.epoch = base.epoch.saturating_add(1);
+            if next.column_catalog.active_entry(old_name).is_none() {
+                if !base.segments.is_empty() {
+                    self.adopt_legacy_segment_columns(
+                        ns,
+                        &base,
+                        &mut next.column_catalog,
+                        next.epoch,
+                    )
+                    .await?;
+                }
+                if let Some(ref s) = base.schema {
+                    next.column_catalog.sync_schema(s, next.epoch)?;
+                }
+            }
+
+            next.column_catalog.rename_column(old_name, new_name)?;
+            if let Some(ref mut schema) = next.schema {
+                if let Some(spec) = schema.fields.remove(old_name) {
+                    schema.fields.insert(new_name.to_string(), spec);
+                }
+            }
+            next.updated_at_ms = now_ms;
+            let del_after = now_ms.saturating_add(self.effective_grace_ms(next.retention_ms));
+            push_pending_gc_dedup(
+                &mut next.pending_gc,
+                StorageClient::manifest_epoch_rel_key(ns, base.epoch),
+                del_after,
+            );
+
+            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                Ok(committed) => {
+                    if let Some(ref handle) = hot_handle {
+                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                        if committed.epoch >= st.manifest.epoch {
+                            st.manifest.epoch = committed.epoch;
+                            st.manifest.schema = committed.schema.clone();
+                            st.manifest.column_catalog = committed.column_catalog.clone();
+                            st.manifest.pending_gc = committed.pending_gc.clone();
+                            st.manifest.updated_at_ms = committed.updated_at_ms;
+                        }
+                    }
+                    return Ok(committed.epoch);
+                }
+                Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                    drop(_wguard);
+                    occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(KallimaError::ConflictExhausted(format!(
+            "rename_column({ns}, {old_name} -> {new_name}) exceeded {MAX_OCC_RETRIES} manifest CAS retries"
+        )))
+    }
+
+    /// Online DDL: drops an active column (permanently retiring its `ColumnId` into
+    /// `dropped_columns`) or masks an unpromoted `_overflow` key with **zero segment rewrites**.
+    /// Automatically seals any pending WALs first so pre-drop data is cleanly isolated by `ColumnId`.
+    pub async fn drop_column(&self, ns: &str, name: &str) -> Result<u64> {
+        reject_sys_table_mutation(ns, "drop_column")?;
+        validate_namespace_id(ns)?;
+        validate_column_name(name)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+
+        for attempt in 0..MAX_OCC_RETRIES {
+            let listing = self.inner.storage.inspect_namespace(ns).await?;
+            if listing.has_tombstone {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let base_opt = match listing.latest_manifest_epoch {
+                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+                None => None,
+            };
+            let has_uncompacted_wals = match &base_opt {
+                None => !listing.wal_seqs.is_empty(),
+                Some(b) => listing.wal_seqs.iter().any(|&s| s > b.compacted_wal_seq),
+            };
+            if has_uncompacted_wals {
+                let _ = self.compact(ns).await?;
+                continue;
+            }
+
+            let hot_handle = self.inner.cache.peek_hot(ns);
+            let _wguard = match &hot_handle {
+                Some(h) => Some(h.write_lock.lock().await),
+                None => None,
+            };
+
+            let listing = self.inner.storage.inspect_namespace(ns).await?;
+            if listing.has_tombstone {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let Some(base) = (match listing.latest_manifest_epoch {
+                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+                None => None,
+            }) else {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "cannot drop unknown column '{name}' in empty namespace '{ns}'"
+                )));
+            };
+            if listing.wal_seqs.iter().any(|&s| s > base.compacted_wal_seq) {
+                drop(_wguard);
+                let _ = self.compact(ns).await?;
+                continue;
+            }
+
+            let now_ms = self.inner.clock.now_ms();
+            let mut next = base.clone();
+            next.schema_version = MANIFEST_SCHEMA_VERSION;
+            next.epoch = base.epoch.saturating_add(1);
+            if next.column_catalog.active_entry(name).is_none() {
+                if !base.segments.is_empty() {
+                    self.adopt_legacy_segment_columns(
+                        ns,
+                        &base,
+                        &mut next.column_catalog,
+                        next.epoch,
+                    )
+                    .await?;
+                }
+                if let Some(ref s) = base.schema {
+                    next.column_catalog.sync_schema(s, next.epoch)?;
+                }
+            }
+
+            if next.column_catalog.active_entry(name).is_some() {
+                let _ = next.column_catalog.drop_column(name, next.epoch)?;
+            } else if self.segments_contain_overflow_key(ns, &base, name).await? {
+                next.column_catalog.drop_overflow_key(name)?;
+            } else {
+                // Emits crisp DuckDB-style `"Did you mean '...'?"` diagnostic.
+                let _ = next.column_catalog.drop_column(name, next.epoch)?;
+            }
+
+            if let Some(ref mut schema) = next.schema {
+                schema.fields.remove(name);
+            }
+            next.updated_at_ms = now_ms;
+            let del_after = now_ms.saturating_add(self.effective_grace_ms(next.retention_ms));
+            push_pending_gc_dedup(
+                &mut next.pending_gc,
+                StorageClient::manifest_epoch_rel_key(ns, base.epoch),
+                del_after,
+            );
+
+            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                Ok(committed) => {
+                    if let Some(ref handle) = hot_handle {
+                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                        if committed.epoch >= st.manifest.epoch {
+                            st.manifest.epoch = committed.epoch;
+                            st.manifest.schema = committed.schema.clone();
+                            st.manifest.column_catalog = committed.column_catalog.clone();
+                            st.manifest.pending_gc = committed.pending_gc.clone();
+                            st.manifest.updated_at_ms = committed.updated_at_ms;
+                        }
+                    }
+                    return Ok(committed.epoch);
+                }
+                Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                    drop(_wguard);
+                    occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(KallimaError::ConflictExhausted(format!(
+            "drop_column({ns}, {name}) exceeded {MAX_OCC_RETRIES} manifest CAS retries"
+        )))
+    }
+
+    /// Adopts any pre-Slice-15 untagged (`column_id == None`) physical columns from `base.segments`
+    /// into `catalog` so subsequent online DDL binds/masks legacy segments cleanly.
+    async fn adopt_legacy_segment_columns(
+        &self,
+        ns: &str,
+        base: &Manifest,
+        catalog: &mut ColumnCatalog,
+        epoch: u64,
+    ) -> Result<()> {
+        for seg_ref in &base.segments {
+            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
+            if !kcol_path.exists() {
+                self.inner
+                    .cache
+                    .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                    .await?;
+            }
+            if kcol_path.exists() {
+                let kcol = KcolReader::open(&kcol_path)?;
+                for (col_name, col_dt) in kcol.untagged_columns() {
+                    if !catalog.is_legacy_name_retired(&col_name)
+                        && !catalog.columns.contains_key(&col_name)
+                    {
+                        catalog.adopt_legacy_column(&col_name, col_dt, epoch)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any segment in `base.segments` contains an active `_overflow` key named `name`.
+    async fn segments_contain_overflow_key(
+        &self,
+        ns: &str,
+        base: &Manifest,
+        name: &str,
+    ) -> Result<bool> {
+        if base.column_catalog.is_overflow_name_dropped(name) {
+            return Ok(false);
+        }
+        let exists_filter = Filter::Exists {
+            field: name.to_string(),
+        };
+        for seg_ref in &base.segments {
+            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
+            if !kcol_path.exists() {
+                self.inner
+                    .cache
+                    .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                    .await?;
+            }
+            if kcol_path.exists() {
+                let kcol = KcolReader::open(&kcol_path)?;
+                if kcol.has_overflow_column() {
+                    let bs = kcol.evaluate_filter_bitset_with_catalog(
+                        Some(&exists_filter),
+                        i64::MIN,
+                        Some(&base.column_catalog),
+                    )?;
+                    if !bs.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Creates or updates a named immutable snapshot tag pointing to `ns`'s current state.
@@ -1563,6 +2034,7 @@ impl KallimaEngine {
                 retention_ms: latest.retention_ms,
                 pinned_snapshots: latest.pinned_snapshots.clone(),
                 schema: target_manifest.schema.clone(),
+                column_catalog: target_manifest.column_catalog.clone(),
                 created_at_ms: latest.created_at_ms,
                 updated_at_ms: now_ms,
             };
@@ -2196,6 +2668,7 @@ impl KallimaEngine {
                     snap_handle.manifest.vector_dim,
                     snap_handle.manifest.distance_metric,
                     snap_handle.manifest.schema.clone(),
+                    snap_handle.manifest.column_catalog.clone(),
                     segments,
                     empty_delta,
                     req.clone(),
@@ -2253,12 +2726,13 @@ impl KallimaEngine {
 
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
-        let (manifest_dim, metric, schema, segments, delta) = {
+        let (manifest_dim, metric, schema, catalog, segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (
                 st.manifest.vector_dim,
                 st.manifest.distance_metric,
                 st.manifest.schema.clone(),
+                st.manifest.column_catalog.clone(),
                 st.segments.clone(),
                 st.delta.clone(),
             )
@@ -2269,6 +2743,7 @@ impl KallimaEngine {
                 manifest_dim,
                 metric,
                 schema,
+                catalog,
                 segments,
                 delta,
                 req.clone(),
@@ -2307,6 +2782,7 @@ impl KallimaEngine {
         manifest_dim: Option<usize>,
         metric: DistanceMetric,
         schema: Option<NamespaceSchema>,
+        catalog: ColumnCatalog,
         segments: Vec<ActiveSegment>,
         delta: DeltaOverlay,
         req: QueryRequest,
@@ -2353,8 +2829,12 @@ impl KallimaEngine {
                             check_current_interrupt_now()?;
                             let newer_segs = &segments[idx + 1..];
                             let t_f = Instant::now();
-                            let base_allow =
-                                evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
+                            let base_allow = evaluate_segment_filter(
+                                seg,
+                                req.filter.as_ref(),
+                                now_ms,
+                                Some(&catalog),
+                            )?;
                             collector.add_filter_us(t_f.elapsed().as_micros() as u64);
                             let pred = SegmentPlusDeltaPredicate::new(
                                 &base_allow,
@@ -2405,13 +2885,36 @@ impl KallimaEngine {
                         check_current_interrupt_now()?;
                         if let Some(ref ft) = seg.reader.ft_reader {
                             let newer_segs = &segments[idx + 1..];
-                            let seg_fetch_k =
-                                candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
+                            let ft_safe = req
+                                .filter
+                                .as_ref()
+                                .is_none_or(|f| segment_ft_filter_safe(seg, f, &catalog));
+                            let (ft_filter, post_allow, seg_fetch_k) = if ft_safe {
+                                (
+                                    req.filter.as_ref(),
+                                    None,
+                                    candidate_k + delta_shadow_allowance + seg.del_bitmap.len(),
+                                )
+                            } else {
+                                let allow = evaluate_segment_filter(
+                                    seg,
+                                    req.filter.as_ref(),
+                                    now_ms,
+                                    Some(&catalog),
+                                )?;
+                                if matches!(&allow, DocFilterSet::Allow(ids) if ids.is_empty()) {
+                                    continue;
+                                }
+                                let k_all =
+                                    (candidate_k + delta_shadow_allowance + seg.del_bitmap.len())
+                                        .max(seg.reader.docs.len());
+                                (None, Some(allow), k_all)
+                            };
                             for (i, h) in ft
                                 .search_bm25_with_options(
                                     q_text,
                                     &req.fulltext_options,
-                                    req.filter.as_ref(),
+                                    ft_filter,
                                     now_ms,
                                     seg_fetch_k,
                                 )?
@@ -2419,6 +2922,11 @@ impl KallimaEngine {
                                 .enumerate()
                             {
                                 check_current_interrupt(i)?;
+                                if let Some(ref allow) = post_allow {
+                                    if !allow.allows(&h.doc_id) {
+                                        continue;
+                                    }
+                                }
                                 if delta.is_shadowed(&h.doc_id)
                                     || seg.is_doc_deleted(&h.doc_id)
                                     || newer_segs
@@ -2482,8 +2990,12 @@ impl KallimaEngine {
                         if let Some(ref vr) = seg.reader.vec_reader {
                             let newer_segs = &segments[idx + 1..];
                             let t_f = Instant::now();
-                            let base_allow =
-                                evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
+                            let base_allow = evaluate_segment_filter(
+                                seg,
+                                req.filter.as_ref(),
+                                now_ms,
+                                Some(&catalog),
+                            )?;
                             collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
                             let pred = SegmentPlusDeltaPredicate::new(
                                 &base_allow,
@@ -2578,6 +3090,7 @@ impl KallimaEngine {
                             &delta,
                             req.filter.as_ref(),
                             now_ms,
+                            Some(&catalog),
                         )?;
                         collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
                         res
@@ -2623,6 +3136,7 @@ impl KallimaEngine {
                         &delta,
                         req.include_vectors,
                         now_ms,
+                        Some(&catalog),
                     )?;
                     collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
                     if let Some(mut doc) = doc_opt {
@@ -2715,7 +3229,7 @@ impl KallimaEngine {
             SegmentNeeds::DOCS_ONLY
         };
 
-        let (cache_status, storage_bytes, eval_now_ms, schema, segments, delta) =
+        let (cache_status, storage_bytes, eval_now_ms, schema, catalog, segments, delta) =
             if let Some(ref target) = as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let (snap_handle, cs) = self
@@ -2736,6 +3250,7 @@ impl KallimaEngine {
                     sb,
                     eval_ts,
                     snap_handle.manifest.schema.clone(),
+                    snap_handle.manifest.column_catalog.clone(),
                     segs,
                     empty_delta,
                 )
@@ -2755,22 +3270,28 @@ impl KallimaEngine {
                 }
                 let now_ms = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
-                let (sc, segs, d) = {
+                let (sc, cat, segs, d) = {
                     let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                     (
                         st.manifest.schema.clone(),
+                        st.manifest.column_catalog.clone(),
                         st.segments.clone(),
                         st.delta.clone(),
                     )
                 };
-                (cs, sb, now_ms, sc, segs, d)
+                (cs, sb, now_ms, sc, cat, segs, d)
             };
 
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(mut doc) =
-                load_effective_live_doc(id, &segments, &delta, include_vectors, eval_now_ms)?
-            {
+            if let Some(mut doc) = load_effective_live_doc(
+                id,
+                &segments,
+                &delta,
+                include_vectors,
+                eval_now_ms,
+                Some(&catalog),
+            )? {
                 if let Some(ref s) = schema {
                     s.apply_read_defaults(&mut doc.attributes, None);
                 }
@@ -2808,48 +3329,65 @@ impl KallimaEngine {
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
 
-        let (cache_status, storage_bytes, eval_now_ms, segments, delta) = if let Some(ref target) =
-            as_of
-        {
-            let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
-            let (snap_handle, cs) = self
-                .inner
-                .cache
-                .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
-                .await?;
-            let quota_now_ms = self.inner.clock.now_ms();
-            let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
-            let segs = snap_handle
-                .segments
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
-            (cs, sb, eval_ts, segs, empty_delta)
-        } else {
-            let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
-                return Ok(0);
-            };
-            if cs == CacheStatus::Hot {
-                self.inner
+        let (cache_status, storage_bytes, eval_now_ms, catalog, segments, delta) =
+            if let Some(ref target) = as_of {
+                let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
+                let (snap_handle, cs) = self
+                    .inner
                     .cache
-                    .refresh_if_needed_with(
-                        &handle,
-                        consistency == ConsistencyLevel::Strong,
-                        SegmentNeeds::DOCS_ONLY,
-                    )
+                    .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
                     .await?;
-            }
-            let now_ms = self.inner.clock.now_ms();
-            let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
-            let (segs, d) = {
-                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                (st.segments.clone(), st.delta.clone())
+                let quota_now_ms = self.inner.clock.now_ms();
+                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let segs = snap_handle
+                    .segments
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
+                (
+                    cs,
+                    sb,
+                    eval_ts,
+                    snap_handle.manifest.column_catalog.clone(),
+                    segs,
+                    empty_delta,
+                )
+            } else {
+                let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
+                else {
+                    return Ok(0);
+                };
+                if cs == CacheStatus::Hot {
+                    self.inner
+                        .cache
+                        .refresh_if_needed_with(
+                            &handle,
+                            consistency == ConsistencyLevel::Strong,
+                            SegmentNeeds::DOCS_ONLY,
+                        )
+                        .await?;
+                }
+                let now_ms = self.inner.clock.now_ms();
+                let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
+                let (cat, segs, d) = {
+                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.manifest.column_catalog.clone(),
+                        st.segments.clone(),
+                        st.delta.clone(),
+                    )
+                };
+                (cs, sb, now_ms, cat, segs, d)
             };
-            (cs, sb, now_ms, segs, d)
-        };
 
-        let cnt = count_matching_live_docs(&segments, &delta, filter.as_ref(), eval_now_ms)?;
+        let cnt = count_matching_live_docs(
+            &segments,
+            &delta,
+            filter.as_ref(),
+            eval_now_ms,
+            Some(&catalog),
+        )?;
         self.inner
             .usage
             .record_read(ns, cnt as u64, cache_status, Some(storage_bytes));
@@ -2896,7 +3434,7 @@ impl KallimaEngine {
         })
     }
 
-    /// Resolves an immutable [`ReadSnapshot`] into `(cache_status, storage_bytes, eval_ts_ms, schema, segments, delta)`.
+    /// Resolves an immutable [`ReadSnapshot`] into `(cache_status, storage_bytes, eval_ts_ms, schema, catalog, segments, delta)`.
     /// Fast-paths O(1) against the Hot handle when `(epoch, wal_seq)` matches, and transparently
     /// reconstructs the exact historical `(epoch, wal_seq)` state if concurrent writes or compactions advanced HEAD!
     #[allow(clippy::type_complexity)]
@@ -2910,6 +3448,7 @@ impl KallimaEngine {
         u64,
         i64,
         Option<NamespaceSchema>,
+        ColumnCatalog,
         Vec<ActiveSegment>,
         DeltaOverlay,
     )> {
@@ -2925,6 +3464,7 @@ impl KallimaEngine {
                 0,
                 snapshot.eval_ts_ms,
                 None,
+                ColumnCatalog::default(),
                 Vec::new(),
                 DeltaOverlay::new(0),
             ));
@@ -2940,6 +3480,7 @@ impl KallimaEngine {
                 {
                     Some((
                         st.manifest.schema.clone(),
+                        st.manifest.column_catalog.clone(),
                         st.segments.clone(),
                         st.delta.clone(),
                     ))
@@ -2947,10 +3488,10 @@ impl KallimaEngine {
                     None
                 }
             };
-            if let Some((sc, segs, d)) = hot_hit {
+            if let Some((sc, cat, segs, d)) = hot_hit {
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
-                return Ok((CacheStatus::Hot, sb, snapshot.eval_ts_ms, sc, segs, d));
+                return Ok((CacheStatus::Hot, sb, snapshot.eval_ts_ms, sc, cat, segs, d));
             }
         }
 
@@ -2984,12 +3525,13 @@ impl KallimaEngine {
             needs
         };
 
-        let (cs, sb, segs, schema) = if snap_manifest.segments.is_empty() {
+        let (cs, sb, segs, schema, catalog) = if snap_manifest.segments.is_empty() {
             (
                 CacheStatus::Warm,
                 snap_manifest.total_segment_bytes(),
                 Vec::new(),
                 snap_manifest.schema.clone(),
+                snap_manifest.column_catalog.clone(),
             )
         } else {
             let (snap_handle, cs) = self
@@ -3004,14 +3546,20 @@ impl KallimaEngine {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            (cs, sb, segs, snap_handle.manifest.schema.clone())
+            (
+                cs,
+                sb,
+                segs,
+                snap_handle.manifest.schema.clone(),
+                snap_handle.manifest.column_catalog.clone(),
+            )
         };
 
         let mut delta = DeltaOverlay::new(snap_manifest.compacted_wal_seq);
         for (batch, len, crc) in pending_wals {
-            delta.apply_wal_batch(&batch, len, crc, &segs);
+            delta.apply_wal_batch_with_catalog(&batch, len, crc, &segs, Some(&catalog));
         }
-        Ok((cs, sb, snapshot.eval_ts_ms, schema, segs, delta))
+        Ok((cs, sb, snapshot.eval_ts_ms, schema, catalog, segs, delta))
     }
 
     /// Turbopuffer-style grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation over live filtered docs.
@@ -3167,7 +3715,7 @@ impl KallimaEngine {
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
 
-        let (cache_status, storage_bytes, now_ms, schema, segments, delta) =
+        let (cache_status, storage_bytes, now_ms, schema, catalog, segments, delta) =
             if let Some(ref target) = req.as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let (snap_handle, cs) = self
@@ -3188,6 +3736,7 @@ impl KallimaEngine {
                     sb,
                     eval_ts,
                     snap_handle.manifest.schema.clone(),
+                    snap_handle.manifest.column_catalog.clone(),
                     segs,
                     empty_delta,
                 )
@@ -3214,23 +3763,29 @@ impl KallimaEngine {
                 }
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
-                let (sc, segs, d) = {
+                let (sc, cat, segs, d) = {
                     let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                     (
                         st.manifest.schema.clone(),
+                        st.manifest.column_catalog.clone(),
                         st.segments.clone(),
                         st.delta.clone(),
                     )
                 };
-                (cs, sb, live_now, sc, segs, d)
+                (cs, sb, live_now, sc, cat, segs, d)
             };
 
         let needs_metrics = !req.metrics.is_empty();
         let has_expr = req.expr.is_some();
 
         if req.group_by.is_empty() && !needs_metrics && !has_expr {
-            let total_matched =
-                count_matching_live_docs(&segments, &delta, req.filter.as_ref(), now_ms)?;
+            let total_matched = count_matching_live_docs(
+                &segments,
+                &delta,
+                req.filter.as_ref(),
+                now_ms,
+                Some(&catalog),
+            )?;
             self.inner.usage.record_read(
                 ns,
                 total_matched as u64,
@@ -3253,6 +3808,10 @@ impl KallimaEngine {
                 HashMap::new();
             let mut total_matched = 0usize;
             let g_field = &req.group_by[0];
+            let g_default = schema
+                .as_ref()
+                .and_then(|s| s.fields.get(g_field))
+                .and_then(|spec| spec.default_value.as_ref());
             for (idx, seg) in segments.iter().enumerate().rev() {
                 if let Some(kcol) = seg.reader.docs.kcol() {
                     let newer_segs = &segments[idx + 1..];
@@ -3263,17 +3822,22 @@ impl KallimaEngine {
                         &delta,
                         req.filter.as_ref(),
                         now_ms,
+                        Some(&catalog),
                     )?;
                     total_matched += visible.count_ones();
                     record_current_rows_read(visible.count_ones() as u64)?;
                     if visible.is_empty() {
                         continue;
                     }
-                    for (val_opt, cnt) in
-                        kcol.aggregate_single_column(g_field, &visible, req.unwind_list)?
-                    {
+                    for (val_opt, cnt) in kcol.aggregate_single_column_with_catalog(
+                        g_field,
+                        &visible,
+                        req.unwind_list,
+                        Some(&catalog),
+                    )? {
+                        let effective_val = val_opt.or_else(|| g_default.cloned());
                         let mut kmap = BTreeMap::new();
-                        kmap.insert(g_field.clone(), val_opt);
+                        kmap.insert(g_field.clone(), effective_val);
                         let kstr = serde_json::to_string(&kmap).unwrap_or_default();
                         buckets.entry(kstr).or_insert((kmap, 0)).1 += cnt;
                     }
@@ -3308,8 +3872,13 @@ impl KallimaEngine {
                         continue;
                     }
                 }
+                let effective_val = doc
+                    .attributes
+                    .get(g_field)
+                    .cloned()
+                    .or_else(|| g_default.cloned());
                 let mut kmap = BTreeMap::new();
-                kmap.insert(g_field.clone(), doc.attributes.get(g_field).cloned());
+                kmap.insert(g_field.clone(), effective_val);
                 let kstr = serde_json::to_string(&kmap).unwrap_or_default();
                 buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
             }
@@ -3354,8 +3923,14 @@ impl KallimaEngine {
         }
 
         // General analytical path: Filter + Kleene 3-valued Expr + Count/Sum/Avg/Min/Max metrics.
-        let matched_ids =
-            collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
+        let matched_ids = collect_matching_live_ids(
+            &segments,
+            &delta,
+            req.filter.as_ref(),
+            None,
+            now_ms,
+            Some(&catalog),
+        )?;
         let mut needed_cols: HashSet<String> = req.group_by.iter().cloned().collect();
         for m in &req.metrics {
             if let Some(ref f) = m.field {
@@ -3392,7 +3967,15 @@ impl KallimaEngine {
             check_current_interrupt(i)?;
             record_current_rows_read(1)?;
             let Some(mut doc) = load_effective_live_doc_projected(
-                id, &segments, &delta, need_text, false, true, proj_opt, now_ms,
+                id,
+                &segments,
+                &delta,
+                need_text,
+                false,
+                true,
+                proj_opt,
+                now_ms,
+                Some(&catalog),
             )?
             else {
                 continue;
@@ -3700,11 +4283,11 @@ impl KallimaEngine {
             SegmentNeeds::DOCS_ONLY
         };
 
-        let (cache_status, storage_bytes, now_ms, schema, segments, delta, bound_snapshot) =
+        let (cache_status, storage_bytes, now_ms, schema, catalog, segments, delta, bound_snapshot) =
             if let Some(ref snap) = req.snapshot {
-                let (cs, sb, eval_ts, sc, segs, d) =
+                let (cs, sb, eval_ts, sc, cat, segs, d) =
                     self.resolve_read_snapshot_state(ns, snap, needs).await?;
-                (cs, sb, eval_ts, sc, segs, d, Some(snap.clone()))
+                (cs, sb, eval_ts, sc, cat, segs, d, Some(snap.clone()))
             } else if let Some(ref target) = req.as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let snap_meta = ReadSnapshot {
@@ -3731,6 +4314,7 @@ impl KallimaEngine {
                     sb,
                     eval_ts,
                     snap_handle.manifest.schema.clone(),
+                    snap_handle.manifest.column_catalog.clone(),
                     segs,
                     empty_delta,
                     Some(snap_meta),
@@ -3758,7 +4342,7 @@ impl KallimaEngine {
                 }
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
-                let (sc, segs, d, snap_meta) = {
+                let (sc, cat, segs, d, snap_meta) = {
                     let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                     let snap = ReadSnapshot {
                         namespace: ns.to_string(),
@@ -3768,12 +4352,13 @@ impl KallimaEngine {
                     };
                     (
                         st.manifest.schema.clone(),
+                        st.manifest.column_catalog.clone(),
                         st.segments.clone(),
                         st.delta.clone(),
                         snap,
                     )
                 };
-                (cs, sb, live_now, sc, segs, d, Some(snap_meta))
+                (cs, sb, live_now, sc, cat, segs, d, Some(snap_meta))
             };
 
         let needs_custom_sort = !req.order_by.is_empty();
@@ -3790,6 +4375,7 @@ impl KallimaEngine {
             req.filter.as_ref(),
             id_cursor_opt,
             now_ms,
+            Some(&catalog),
         )?;
         matched_ids.sort_unstable();
 
@@ -3829,6 +4415,7 @@ impl KallimaEngine {
                     req.include_attributes,
                     user_proj_set.as_ref(),
                     now_ms,
+                    Some(&catalog),
                 )? {
                     if req.include_attributes {
                         if let Some(ref s) = schema {
@@ -3867,6 +4454,7 @@ impl KallimaEngine {
                     load_attrs,
                     combined_proj_refs.as_ref(),
                     now_ms,
+                    Some(&catalog),
                 )? {
                     if load_attrs {
                         if let Some(ref s) = schema {
@@ -3996,7 +4584,8 @@ impl KallimaEngine {
                     stats.vector_nlist = stats.vector_nlist.max(lazy.nlist());
                 }
                 if let Some(kcol) = seg.reader.docs.kcol() {
-                    let seg_cols = kcol.column_stats();
+                    let seg_cols =
+                        kcol.column_stats_with_catalog(Some(&st.manifest.column_catalog));
                     if !seg_cols.is_empty() {
                         has_kcol_stats = true;
                         stats.merge_column_stats(&seg_cols);
@@ -4059,7 +4648,7 @@ impl KallimaEngine {
             };
             let schema = st.manifest.schema.clone();
             let oracle = if all_clean_kcol {
-                KcolSegmentOracle::Hot(hot_arcs)
+                KcolSegmentOracle::Hot(hot_arcs, st.manifest.column_catalog.clone())
             } else {
                 KcolSegmentOracle::None
             };
@@ -4111,7 +4700,7 @@ impl KallimaEngine {
             let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
             if kcol_path.exists() {
                 if let Ok(kcol) = KcolReader::open(&kcol_path) {
-                    let seg_cols = kcol.column_stats();
+                    let seg_cols = kcol.column_stats_with_catalog(Some(&manifest.column_catalog));
                     if !seg_cols.is_empty() {
                         stats.merge_column_stats(&seg_cols);
                     }
@@ -4137,7 +4726,7 @@ impl KallimaEngine {
             };
 
         let oracle = if all_clean && warm_kcols.len() == manifest.segments.len() {
-            KcolSegmentOracle::Warm(warm_kcols)
+            KcolSegmentOracle::Warm(warm_kcols, manifest.column_catalog)
         } else {
             KcolSegmentOracle::None
         };
@@ -4792,6 +5381,7 @@ impl KallimaEngine {
             retention_ms: src_manifest.retention_ms,
             pinned_snapshots: BTreeMap::new(),
             schema: src_manifest.schema.clone(),
+            column_catalog: src_manifest.column_catalog.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -5594,8 +6184,14 @@ async fn commit_coalesced_writes(
                         st.manifest.vector_dim = expected_dim;
                     }
                     let segs_clone = st.segments.clone();
-                    st.delta
-                        .apply_wal_batch(&batch, encoded_len, crc, &segs_clone);
+                    let cat_clone = st.manifest.column_catalog.clone();
+                    st.delta.apply_wal_batch_with_catalog(
+                        &batch,
+                        encoded_len,
+                        crc,
+                        &segs_clone,
+                        Some(&cat_clone),
+                    );
                     st.last_sync_ms = now_ms;
                     let total_storage = st
                         .manifest
@@ -5682,6 +6278,7 @@ fn load_effective_live_doc(
     delta: &DeltaOverlay,
     include_vectors: bool,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<Option<Document>> {
     load_effective_live_doc_projected(
         doc_id,
@@ -5692,6 +6289,7 @@ fn load_effective_live_doc(
         true,
         None,
         now_ms,
+        catalog,
     )
 }
 
@@ -5705,6 +6303,7 @@ fn load_effective_live_doc_projected(
     include_attributes: bool,
     attr_projection: Option<&HashSet<&str>>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<Option<Document>> {
     if delta.deleted_ids.contains(doc_id) {
         return Ok(None);
@@ -5735,12 +6334,13 @@ fn load_effective_live_doc_projected(
             if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
                 return Ok(None);
             }
-            if let Some(doc) = seg.reader.docs.load_doc_projected(
+            if let Some(doc) = seg.reader.docs.load_doc_projected_with_catalog(
                 doc_id,
                 include_text,
                 include_vectors,
                 include_attributes,
                 attr_projection,
+                catalog,
             )? {
                 if doc.is_alive(now_ms) {
                     return Ok(Some(doc));
@@ -5752,6 +6352,37 @@ fn load_effective_live_doc_projected(
     Ok(None)
 }
 
+/// Returns `true` when `seg`'s full-text index (`ft.idx`) can safely evaluate `filter` directly
+/// without diverging from [`ColumnCatalog`] (`RENAME`, `DROP+ADD`, or `_overflow` keys).
+fn segment_ft_filter_safe(seg: &ActiveSegment, filter: &Filter, catalog: &ColumnCatalog) -> bool {
+    if catalog.is_empty() {
+        return true;
+    }
+    let Some(kcol) = seg.reader.docs.kcol() else {
+        return false;
+    };
+    let mut fields = Vec::new();
+    filter.referenced_fields(&mut fields);
+    for field in fields {
+        match kcol.resolve_physical_col(field, Some(catalog)) {
+            crate::storage::kcol::ResolvedPhysicalCol::Dedicated(idx) => {
+                if kcol.physical_col_name(idx) != Some(field) {
+                    return false;
+                }
+            }
+            crate::storage::kcol::ResolvedPhysicalCol::Overflow(_) => {
+                return false;
+            }
+            crate::storage::kcol::ResolvedPhysicalCol::Absent => {
+                if kcol.has_physical_col_named(field) || kcol.has_overflow_column() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Evaluates `filter` + TTL gate on a segment, preferring `docs.kcol`'s built-in inverted
 /// Bitmap & ZoneMap scalar indexes (zero Tantivy / `ft.idx` dependency!) and falling back
 /// transparently for legacy `.kseg v1` segments.
@@ -5759,9 +6390,10 @@ fn evaluate_segment_filter(
     seg: &ActiveSegment,
     filter: Option<&Filter>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<DocFilterSet> {
     if let Some(kcol) = seg.reader.docs.kcol() {
-        let bs = kcol.evaluate_filter_bitset(filter, now_ms)?;
+        let bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
         if filter.is_none() && bs.count_ones() == kcol.len() {
             return Ok(DocFilterSet::All);
         }
@@ -5773,9 +6405,12 @@ fn evaluate_segment_filter(
         }
         return Ok(DocFilterSet::Allow(allow));
     }
+    if catalog.is_some_and(|c| !c.is_empty()) {
+        return evaluate_filter_fallback(seg, filter, now_ms, catalog);
+    }
     match seg.reader.ft_reader.as_ref() {
         Some(ft) => ft.evaluate_filter(filter, now_ms),
-        None => evaluate_filter_fallback(seg, filter, now_ms),
+        None => evaluate_filter_fallback(seg, filter, now_ms, catalog),
     }
 }
 
@@ -5788,8 +6423,9 @@ fn compute_visible_kcol_bitset(
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<crate::storage::kcol::RowBitset> {
-    let mut bs = kcol.evaluate_filter_bitset(filter, now_ms)?;
+    let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
     if bs.is_empty() {
         return Ok(bs);
     }
@@ -5825,6 +6461,7 @@ fn count_matching_live_docs(
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<usize> {
     let mut count = 0usize;
 
@@ -5832,7 +6469,8 @@ fn count_matching_live_docs(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            let bs =
+                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
             count += bs.count_ones();
             continue;
         }
@@ -5855,7 +6493,7 @@ fn count_matching_live_docs(
                 }
             }
             Some(_) => {
-                let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -5892,6 +6530,7 @@ fn collect_matching_live_ids(
     filter: Option<&Filter>,
     after_id: Option<&str>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<Vec<String>> {
     let mut ids_out = Vec::new();
     let pass_cursor = |id: &str| after_id.is_none_or(|cur| id > cur);
@@ -5900,7 +6539,8 @@ fn collect_matching_live_ids(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            let bs =
+                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
             for row_idx in bs.iter_ones() {
                 let id = kcol.doc_id(row_idx);
                 if pass_cursor(id) {
@@ -5929,7 +6569,7 @@ fn collect_matching_live_ids(
                 }
             }
             Some(_) => {
-                let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -5967,6 +6607,7 @@ fn evaluate_filter_fallback(
     seg: &ActiveSegment,
     filter: Option<&Filter>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<DocFilterSet> {
     let mut allow = HashSet::new();
     for (id, meta) in seg.reader.docs.iter_meta() {
@@ -5981,7 +6622,11 @@ fn evaluate_filter_fallback(
                 allow.insert(id.to_string());
             }
             Some(f) => {
-                if let Some(doc) = seg.reader.docs.load_doc(id)? {
+                if let Some(doc) = seg
+                    .reader
+                    .docs
+                    .load_doc_with_vector_and_catalog(id, false, catalog)?
+                {
                     if f.matches_doc(&doc, now_ms) {
                         allow.insert(doc.id);
                     }
@@ -5997,6 +6642,7 @@ fn collect_pure_filter_candidates(
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    catalog: Option<&ColumnCatalog>,
 ) -> Result<Vec<FusedHit>> {
     let mut rows: Vec<(i64, String)> = Vec::new();
 
@@ -6004,7 +6650,8 @@ fn collect_pure_filter_candidates(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs = compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms)?;
+            let bs =
+                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
             for row_idx in bs.iter_ones() {
                 let (_, updated_at_ms, _) = kcol.timestamps(row_idx);
                 rows.push((updated_at_ms, kcol.doc_id(row_idx).to_string()));
@@ -6021,7 +6668,7 @@ fn collect_pure_filter_candidates(
                 && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
         };
 
-        let seg_set = evaluate_segment_filter(seg, filter, now_ms)?;
+        let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
         match seg_set {
             DocFilterSet::All => {
                 for (id, meta) in seg.reader.docs.iter_meta() {
@@ -6143,35 +6790,35 @@ fn estimate_doc_mem_bytes(doc: &Document) -> u64 {
 /// segments so [`PhysicalPlanner`] combines exact Bitmap/ZoneMap counts with HLL/MCV footer stats.
 enum KcolSegmentOracle {
     None,
-    Hot(Vec<Arc<OpenedSegment>>),
-    Warm(Vec<KcolReader>),
+    Hot(Vec<Arc<OpenedSegment>>, ColumnCatalog),
+    Warm(Vec<KcolReader>, ColumnCatalog),
 }
 
 impl KcolSegmentOracle {
     fn sum_kcol<F>(&self, mut f: F) -> Option<u64>
     where
-        F: FnMut(&KcolReader) -> Option<u64>,
+        F: FnMut(&KcolReader, &ColumnCatalog) -> Option<u64>,
     {
         match self {
             Self::None => None,
-            Self::Hot(segs) => {
+            Self::Hot(segs, catalog) => {
                 if segs.is_empty() {
                     return None;
                 }
                 let mut total = 0u64;
                 for seg in segs {
                     let kcol = seg.docs.kcol()?;
-                    total = total.saturating_add(f(kcol)?);
+                    total = total.saturating_add(f(kcol, catalog)?);
                 }
                 Some(total)
             }
-            Self::Warm(kcols) => {
+            Self::Warm(kcols, catalog) => {
                 if kcols.is_empty() {
                     return None;
                 }
                 let mut total = 0u64;
                 for kcol in kcols {
-                    total = total.saturating_add(f(kcol)?);
+                    total = total.saturating_add(f(kcol, catalog)?);
                 }
                 Some(total)
             }
@@ -6184,11 +6831,11 @@ impl ExactStatsOracle for KcolSegmentOracle {
         let ScalarValue::Utf8(target) = value else {
             return None;
         };
-        self.sum_kcol(|k| k.exact_bitmap_eq_count(field, target))
+        self.sum_kcol(|k, cat| k.exact_bitmap_eq_count_with_catalog(field, target, Some(cat)))
     }
 
     fn exact_contains_count(&self, field: &str, value: &str) -> Option<u64> {
-        self.sum_kcol(|k| k.exact_bitmap_contains_count(field, value))
+        self.sum_kcol(|k, cat| k.exact_bitmap_contains_count_with_catalog(field, value, Some(cat)))
     }
 
     fn zonemap_range_rows(
@@ -6197,6 +6844,6 @@ impl ExactStatsOracle for KcolSegmentOracle {
         lo: Option<(f64, bool)>,
         hi: Option<(f64, bool)>,
     ) -> Option<u64> {
-        self.sum_kcol(|k| k.zonemap_surviving_rows(field, lo, hi))
+        self.sum_kcol(|k, cat| k.zonemap_surviving_rows_with_catalog(field, lo, hi, Some(cat)))
     }
 }

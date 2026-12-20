@@ -18,7 +18,9 @@ use crate::runtime::{
     with_exec_context, ExecutionContext, MemoryManager, MemoryPoolKind, RuntimeExecutor,
 };
 use crate::storage::del_bitmap::DeletionBitmap;
-use crate::storage::kseg::{pack_kseg, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION};
+use crate::storage::kseg::{
+    pack_kseg_with_catalog, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION,
+};
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
     SegmentRef, MANIFEST_SCHEMA_VERSION,
@@ -195,7 +197,7 @@ impl Compactor {
             ctx,
             with_io_priority(
                 IoPriority::Background,
-                self.compact_namespace_opts(ns, false),
+                Box::pin(self.compact_namespace_opts(ns, false)),
             ),
         )
         .instrument(span)
@@ -211,7 +213,7 @@ impl Compactor {
             ctx,
             with_io_priority(
                 IoPriority::Background,
-                self.compact_namespace_opts(ns, true),
+                Box::pin(self.compact_namespace_opts(ns, true)),
             ),
         )
         .instrument(span)
@@ -341,7 +343,11 @@ impl Compactor {
                                         wseg.docs = MmapDocStore::open(&seg_dir)?;
                                     }
                                     if let Some(mut doc) =
-                                        wseg.docs.load_doc_with_vector(&patch.id, true)?
+                                        wseg.docs.load_doc_with_vector_and_catalog(
+                                            &patch.id,
+                                            true,
+                                            Some(&base_manifest.column_catalog),
+                                        )?
                                     {
                                         if doc.is_alive(batch.written_at_ms) {
                                             patch.apply_to(&mut doc, batch.written_at_ms);
@@ -639,7 +645,11 @@ impl Compactor {
                     if !seen_suffix_ids.insert(id.to_string()) {
                         continue;
                     }
-                    if let Some(doc) = wseg.docs.load_doc_with_vector(id, true)? {
+                    if let Some(doc) = wseg.docs.load_doc_with_vector_and_catalog(
+                        id,
+                        true,
+                        Some(&base_manifest.column_catalog),
+                    )? {
                         if doc.is_alive(now_ms) {
                             if inferred_dim.is_none() {
                                 if let Some(ref v) = doc.vector {
@@ -654,6 +664,26 @@ impl Compactor {
         }
         suffix_live_docs.extend(wal_upserts.into_values());
         suffix_live_docs.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let new_epoch = base_manifest.epoch + 1;
+        let mut next_catalog = base_manifest.column_catalog.clone();
+        // Adopt any pre-Slice-15 untagged columns from untouched prefix segments before promoting
+        // new suffix columns so legacy prefix segments remain bound across subsequent DDL.
+        for w in &working_segs[0..split_idx] {
+            if let Some(kcol) = w.docs.kcol() {
+                for (col_name, col_dt) in kcol.untagged_columns() {
+                    if !next_catalog.is_legacy_name_retired(&col_name)
+                        && !next_catalog.columns.contains_key(&col_name)
+                    {
+                        next_catalog.adopt_legacy_column(&col_name, col_dt, new_epoch)?;
+                    }
+                }
+            }
+        }
+        if let Some(ref schema) = base_manifest.schema {
+            next_catalog.sync_schema(schema, new_epoch)?;
+        }
+        next_catalog.promote_from_docs(&suffix_live_docs, new_epoch)?;
 
         let new_seg_level: u8 = if split_idx == k {
             0
@@ -681,6 +711,7 @@ impl Compactor {
             let vec_id = self.vec_engine_id.clone();
             let tok_id = self.tokenizer_id.clone();
             let seg_id_clone = new_seg_id.clone();
+            let catalog_for_pack = next_catalog.clone();
             let scratch_path = self.cache.tmp_build_dir(&format!("compact_{}", new_seg_id));
             let spill_est = (self.cfg.writer_memory_bytes as u64)
                 .min(self.memory.budget_bytes() / 2)
@@ -755,12 +786,13 @@ impl Compactor {
                         built_at_ms: now_ms,
                     };
 
-                    let sz = pack_kseg(
+                    let sz = pack_kseg_with_catalog(
                         &meta,
                         &suffix_live_docs,
                         Some(&ft_out),
                         vec_path_opt,
                         &kseg_out,
+                        Some(&catalog_for_pack),
                     )?;
                     let raw = fs::read(&kseg_out)?;
                     Ok((Bytes::from(raw), sz, suffix_live_docs.len()))
@@ -888,7 +920,6 @@ impl Compactor {
         let live_keys = manifest_segment_rel_keys(ns, &next_segments);
         next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
 
-        let new_epoch = base_manifest.epoch + 1;
         let next_manifest = Manifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             namespace_id: ns.to_string(),
@@ -904,6 +935,7 @@ impl Compactor {
             retention_ms: base_manifest.retention_ms,
             pinned_snapshots: active_pins,
             schema: base_manifest.schema.clone(),
+            column_catalog: next_catalog,
             created_at_ms: base_manifest.created_at_ms,
             updated_at_ms: now_ms,
         };

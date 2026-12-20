@@ -1432,3 +1432,99 @@ def test_slice14_stats_planner_and_explain_python_sdk(tmp_path):
     a_stats, a_exp = asyncio.run(_run_async())
     assert a_stats["total_rows"] == 600
     assert a_exp["physical_plan_text"] == exp_low["physical_plan_text"]
+
+
+def test_slice15_column_id_and_schema_evolution_python_sdk(tmp_path):
+    """End-to-end Slice 15 Python SDK test: immutable ColumnId catalog, online RENAME COLUMN,
+    online DROP + ADD same column name with different type (zero bleed-through), Time Travel,
+    cold reopen, and async DDL wrappers."""
+    import asyncio
+
+    store = tmp_path / "store_s15"
+    with kallima.open(str(store), cache_dir=str(tmp_path / "cache_a"), gc_grace_period_secs=600) as db:
+        db.upsert(
+            "evo_py",
+            [
+                {
+                    "id": "d1",
+                    "text": "schema evolution immutable column id",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"score": 100, "owner": "alice"},
+                },
+                {
+                    "id": "d2",
+                    "text": "zero rewrite online ddl",
+                    "vector": [0.0, 1.0, 0.0, 0.0],
+                    "attributes": {"score": 200, "owner": "bob"},
+                },
+            ],
+        )
+        db.compact("evo_py", force_full=True)
+        db.pin_snapshot("evo_py", "v1_base")
+
+        cat1 = db.column_catalog("evo_py")
+        score_id = cat1["columns"]["score"]["id"]
+        owner_id = cat1["columns"]["owner"]["id"]
+        assert score_id >= 1 and owner_id >= 1 and score_id != owner_id
+
+        # 1. Online RENAME: owner -> author (zero rewrite, same ColumnId!)
+        ep_ren = db.rename_column("evo_py", "owner", "author")
+        assert ep_ren >= 2
+        cat2 = db.column_catalog("evo_py")
+        assert "owner" not in cat2["columns"]
+        assert cat2["columns"]["author"]["id"] == owner_id
+        assert db.count("evo_py", filter={"author": "alice"}) == 1
+        assert db.count("evo_py", filter={"owner": "alice"}) == 0
+
+        # 2. Online DROP score (I64) + ADD score (string, default="pending") -> zero bleed-through!
+        db.drop_column("evo_py", "score")
+        db.add_column("evo_py", "score", "string", default_value="pending")
+        cat3 = db.column_catalog("evo_py")
+        new_score_id = cat3["columns"]["score"]["id"]
+        assert new_score_id > score_id
+        assert str(score_id) in cat3["dropped_columns"]
+
+        db.upsert(
+            "evo_py",
+            [
+                {
+                    "id": "d3",
+                    "text": "post ddl string score",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                    "attributes": {"score": "A+", "author": "carol"},
+                }
+            ],
+        )
+        db.compact("evo_py")
+
+        docs = db.get("evo_py", ["d1", "d2", "d3"])
+        assert docs[0].attributes["score"] == "pending"
+        assert docs[0].attributes["author"] == "alice"
+        assert docs[2].attributes["score"] == "A+"
+        assert db.count("evo_py", filter={"score": 100}) == 0
+        assert db.count("evo_py", filter={"score": "A+"}) == 1
+
+        # Async wrappers
+        async def _run_async():
+            ep = await db.aadd_column("evo_py", "note", "string", default_value="none")
+            await db.arename_column("evo_py", "note", "memo")
+            cat = await db.acolumn_catalog("evo_py")
+            await db.adrop_column("evo_py", "memo")
+            return ep, cat
+
+        ep_a, cat_a = asyncio.run(_run_async())
+        assert ep_a > 0
+        assert "memo" in cat_a["columns"]
+
+    # 3. Cold reopen + Time Travel `as_of="v1_base"` still sees original `score=100` & `owner="alice"`!
+    with kallima.open(str(store), cache_dir=str(tmp_path / "cache_b"), gc_grace_period_secs=600) as db2:
+        d1_latest = db2.get("evo_py", ["d1"])[0]
+        assert d1_latest.attributes["score"] == "pending"
+        assert d1_latest.attributes["author"] == "alice"
+
+        d1_v1 = db2.get("evo_py", ["d1"], as_of="v1_base")[0]
+        assert d1_v1.attributes["score"] == 100
+        assert d1_v1.attributes["owner"] == "alice"
+        assert "author" not in d1_v1.attributes
+        assert db2.verify_namespace("evo_py")["healthy"] is True
+

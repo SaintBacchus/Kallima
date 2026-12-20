@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::error::{KallimaError, Result};
-use crate::storage::kcol::{write_kcol, KcolReader};
+use crate::storage::kcol::KcolReader;
 use crate::types::{DistanceMetric, Document};
 
 pub const KSEG_SCHEMA_VERSION: u32 = 2;
@@ -294,6 +294,19 @@ pub fn pack_kseg(
     vec_artifact: Option<&Path>,
     output_kseg: &Path,
 ) -> Result<u64> {
+    pack_kseg_with_catalog(meta, docs, ft_artifact, vec_artifact, output_kseg, None)
+}
+
+/// Packs a `.kseg v2` (`KSG2`) indexed container with physical `ColumnId` binding & `_overflow`
+/// (`id = 0`) dynamic key packing driven by `catalog`.
+pub fn pack_kseg_with_catalog(
+    meta: &SegmentMeta,
+    docs: &[Document],
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    output_kseg: &Path,
+    catalog: Option<&crate::schema::ColumnCatalog>,
+) -> Result<u64> {
     if let Some(parent) = output_kseg.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -305,9 +318,9 @@ pub fn pack_kseg(
         let mut v2_meta = meta.clone();
         v2_meta.schema_version = KSEG_SCHEMA_VERSION;
 
-        // 1. Build `docs.kcol` (retrieval-native mini-columnar store + Bitmap/ZoneMap indexes)
+        // 1. Build `docs.kcol` (retrieval-native mini-columnar store + Bitmap/ZoneMap + ColumnId/_overflow)
         let kcol_path = tmp_dir.join(DOCS_KCOL_FILE);
-        write_kcol(docs, &kcol_path)?;
+        crate::storage::kcol::write_kcol_with_catalog(docs, &kcol_path, catalog)?;
 
         // 2. Build lossless binary `docs_vec.bin` (KDVC)
         let vec_bin_path = tmp_dir.join(DOCS_VEC_FILE);

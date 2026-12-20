@@ -6,8 +6,9 @@ use std::path::Path;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
-use crate::dtype::ScalarValue;
+use crate::dtype::{DType, ScalarValue};
 use crate::error::{KallimaError, Result};
+use crate::schema::{ColumnCatalog, OVERFLOW_COLUMN_ID, OVERFLOW_COLUMN_NAME};
 use crate::storage::layout::stats::{
     build_column_stats_from_docs, ColumnStats, ColumnStatsBuilder,
 };
@@ -183,6 +184,19 @@ pub enum ColKind {
     String,
     StringList,
     Mixed,
+    /// Dynamic key-value map column (`ColumnId = 0`, `_overflow`) packing long-tail schemaless keys.
+    Overflow,
+}
+
+/// Resolution result for a logical column name against a `docs.kcol` segment and [`ColumnCatalog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedPhysicalCol {
+    /// Dedicated typed/indexed physical column at index `usize` inside `footer.columns`.
+    Dedicated(usize),
+    /// Dynamic long-tail attribute packed inside `_overflow` (`ColumnId = 0`) at index `usize`.
+    Overflow(usize),
+    /// Column is absent in this segment (never written, or its old `ColumnId` was dropped/replaced).
+    Absent,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -216,6 +230,10 @@ struct F64Zone {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AttrColumnMeta {
     name: String,
+    /// Immutable physical `ColumnId` (`>= 1` for promoted/declared columns, `0` for `_overflow`,
+    /// `None` for pre-Slice-15 legacy segments that resolve by name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_id: Option<u32>,
     kind: ColKind,
     span: ByteSpan,
     #[serde(default)]
@@ -309,6 +327,16 @@ fn read_f64_le(buf: &[u8], off: usize) -> f64 {
 /// Writes `docs` into a self-contained retrieval-native mini-columnar `docs.kcol` file
 /// with dictionary-encoded strings/tags, inverted Bitmap indexes, and per-256-row ZoneMaps.
 pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
+    write_kcol_with_catalog(docs, path, None)
+}
+
+/// Writes `docs` into `docs.kcol`, tagging promoted/schema columns with immutable `ColumnId >= 1`
+/// from `catalog` and packing any long-tail unpromoted dynamic keys into `_overflow` (`id = 0`).
+pub fn write_kcol_with_catalog(
+    docs: &[Document],
+    path: &Path,
+    catalog: Option<&ColumnCatalog>,
+) -> Result<u64> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -415,24 +443,42 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
         text_chunks.push(span);
     }
 
-    // 4. Discover all attribute columns and infer each column's dominant `ColKind`
-    let mut col_kinds: BTreeMap<String, ColKind> = BTreeMap::new();
+    // 4. Discover all attribute columns, partitioning promoted (`ColumnId >= 1`) vs `_overflow` (`id = 0`)
+    let active_cat = catalog.filter(|c| !c.is_empty());
+    let mut col_kinds: BTreeMap<String, (ColKind, Option<u32>)> = BTreeMap::new();
+    let mut has_overflow = false;
     for d in docs {
         for (k, v) in &d.attributes {
-            let vk = attr_kind(v);
-            col_kinds
-                .entry(k.clone())
-                .and_modify(|existing| {
-                    if *existing != vk {
-                        *existing = ColKind::Mixed;
-                    }
-                })
-                .or_insert(vk);
+            if let Some(cat) = active_cat {
+                if let Some(cid) = cat.active_id_for_name(k) {
+                    let vk = attr_kind(v);
+                    col_kinds
+                        .entry(k.clone())
+                        .and_modify(|(existing, _)| {
+                            if *existing != vk {
+                                *existing = ColKind::Mixed;
+                            }
+                        })
+                        .or_insert((vk, Some(cid)));
+                } else {
+                    has_overflow = true;
+                }
+            } else {
+                let vk = attr_kind(v);
+                col_kinds
+                    .entry(k.clone())
+                    .and_modify(|(existing, _)| {
+                        if *existing != vk {
+                            *existing = ColKind::Mixed;
+                        }
+                    })
+                    .or_insert((vk, None));
+            }
         }
     }
 
-    let mut columns_meta = Vec::with_capacity(col_kinds.len());
-    for (col_name, kind) in col_kinds {
+    let mut columns_meta = Vec::with_capacity(col_kinds.len() + usize::from(has_overflow));
+    for (col_name, (kind, column_id)) in col_kinds {
         let col_offset = cursor;
         match kind {
             ColKind::Bool => {
@@ -452,6 +498,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                 let col_stats = build_column_stats_from_docs(docs, &col_name, false, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -499,6 +546,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     build_column_stats_from_docs(docs, &col_name, false, !zones.is_empty());
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -564,6 +612,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     build_column_stats_from_docs(docs, &col_name, false, !zones.is_empty());
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -644,6 +693,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     build_column_stats_from_docs(docs, &col_name, has_bitmap_index, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -724,6 +774,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     build_column_stats_from_docs(docs, &col_name, has_bitmap_index, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -757,6 +808,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                 let col_stats = build_column_stats_from_docs(docs, &col_name, false, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
+                    column_id,
                     kind,
                     span: ByteSpan {
                         offset: col_offset,
@@ -771,6 +823,59 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     stats: Some(col_stats),
                 });
             }
+            ColKind::Overflow => {}
+        }
+    }
+
+    // 4b. Pack all long-tail unpromoted schemaless keys into a single reserved `_overflow` column (`ColumnId = 0`).
+    if has_overflow {
+        if let Some(cat) = active_cat {
+            let col_offset = cursor;
+            let mut overflow_chunks = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+            for chunk in docs.chunks(KCOL_BLOCK_SIZE) {
+                let rows: Vec<Option<BTreeMap<&str, &AttrValue>>> = chunk
+                    .iter()
+                    .map(|d| {
+                        let mut ov = BTreeMap::new();
+                        for (k, v) in &d.attributes {
+                            if cat.active_id_for_name(k).is_none() {
+                                ov.insert(k.as_str(), v);
+                            }
+                        }
+                        if ov.is_empty() {
+                            None
+                        } else {
+                            Some(ov)
+                        }
+                    })
+                    .collect();
+                let raw = serde_json::to_vec(&rows)
+                    .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+                let (payload, compressed) = maybe_compress_chunk(&raw)?;
+                overflow_chunks.push(ChunkSpan {
+                    offset: cursor,
+                    len: payload.len() as u32,
+                    compressed,
+                });
+                file.write_all(&payload)?;
+                cursor += payload.len() as u64;
+            }
+            columns_meta.push(AttrColumnMeta {
+                name: OVERFLOW_COLUMN_NAME.to_string(),
+                column_id: Some(OVERFLOW_COLUMN_ID),
+                kind: ColKind::Overflow,
+                span: ByteSpan {
+                    offset: col_offset,
+                    len: cursor - col_offset,
+                },
+                dict_cardinality: 0,
+                code_width: 0,
+                has_bitmap_index: false,
+                zone_i64: Vec::new(),
+                zone_f64: Vec::new(),
+                mixed_chunks: overflow_chunks,
+                stats: None,
+            });
         }
     }
 
@@ -904,6 +1009,8 @@ pub struct KcolReader {
     footer: KcolFooter,
     num_docs: usize,
     col_by_name: HashMap<String, usize>,
+    col_by_id: HashMap<u32, usize>,
+    overflow_col_idx: Option<usize>,
     id_to_idx: HashMap<String, u32>,
 }
 
@@ -981,12 +1088,21 @@ impl KcolReader {
             }
         }
 
-        let col_by_name: HashMap<String, usize> = footer
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.name.clone(), i))
-            .collect();
+        let mut col_by_name = HashMap::with_capacity(footer.columns.len());
+        let mut col_by_id = HashMap::with_capacity(footer.columns.len());
+        let mut overflow_col_idx = None;
+        for (i, c) in footer.columns.iter().enumerate() {
+            if c.kind == ColKind::Overflow || c.column_id == Some(OVERFLOW_COLUMN_ID) {
+                overflow_col_idx = Some(i);
+                continue;
+            }
+            col_by_name.insert(c.name.clone(), i);
+            if let Some(cid) = c.column_id {
+                if cid != OVERFLOW_COLUMN_ID {
+                    col_by_id.insert(cid, i);
+                }
+            }
+        }
 
         // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!).
         let mut id_to_idx = HashMap::with_capacity(num_docs);
@@ -1010,6 +1126,8 @@ impl KcolReader {
             footer,
             num_docs,
             col_by_name,
+            col_by_id,
+            overflow_col_idx,
             id_to_idx,
         })
     }
@@ -1027,6 +1145,128 @@ impl KcolReader {
     #[inline]
     pub fn get_idx(&self, doc_id: &str) -> Option<u32> {
         self.id_to_idx.get(doc_id).copied()
+    }
+
+    #[inline]
+    pub fn has_overflow_column(&self) -> bool {
+        self.overflow_col_idx.is_some()
+    }
+
+    #[inline]
+    pub fn physical_col_name(&self, col_idx: usize) -> Option<&str> {
+        self.footer.columns.get(col_idx).map(|c| c.name.as_str())
+    }
+
+    #[inline]
+    pub fn has_physical_col_named(&self, name: &str) -> bool {
+        self.col_by_name.contains_key(name)
+    }
+
+    /// Returns physical column names mapped to their stored `Option<u32>` `ColumnId` (`Some(0)` = `_overflow`).
+    pub fn column_ids(&self) -> BTreeMap<String, Option<u32>> {
+        self.footer
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.column_id))
+            .collect()
+    }
+
+    /// Returns pre-Slice-15 untagged dedicated columns (`column_id == None`) with their inferred [`DType`].
+    pub fn untagged_columns(&self) -> Vec<(String, DType)> {
+        self.footer
+            .columns
+            .iter()
+            .filter(|c| c.kind != ColKind::Overflow && c.column_id.is_none())
+            .map(|c| {
+                let dt = match c.kind {
+                    ColKind::Bool => DType::Bool,
+                    ColKind::I64 => DType::I64,
+                    ColKind::F64 => DType::F64,
+                    ColKind::String | ColKind::Mixed | ColKind::Overflow => DType::Utf8,
+                    ColKind::StringList => DType::List {
+                        elem: Box::new(DType::Utf8),
+                    },
+                };
+                (c.name.clone(), dt)
+            })
+            .collect()
+    }
+
+    /// Resolves a logical column name against this segment's physical columns and optional [`ColumnCatalog`]:
+    /// - Active catalog entries bind strictly by immutable `ColumnId` (`>= 1`), with legacy untagged
+    ///   (`column_id == None`) fallback ONLY when explicitly adopted via `legacy_name`.
+    /// - Retired / dropped `ColumnId`s are completely masked (`ResolvedPhysicalCol::Absent`).
+    /// - Unpromoted dynamic keys resolve to `_overflow` (`ColumnId = 0`) if present and not dropped.
+    pub fn resolve_physical_col(
+        &self,
+        logical_name: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> ResolvedPhysicalCol {
+        let Some(cat) = catalog.filter(|c| !c.is_empty()) else {
+            if let Some(&idx) = self.col_by_name.get(logical_name) {
+                return ResolvedPhysicalCol::Dedicated(idx);
+            }
+            if let Some(ov) = self.overflow_col_idx {
+                return ResolvedPhysicalCol::Overflow(ov);
+            }
+            return ResolvedPhysicalCol::Absent;
+        };
+
+        if let Some(entry) = cat.active_entry(logical_name) {
+            if let Some(&idx) = self.col_by_id.get(&entry.id) {
+                return ResolvedPhysicalCol::Dedicated(idx);
+            }
+            if let Some(ref legacy) = entry.legacy_name {
+                if let Some(&idx) = self.col_by_name.get(legacy.as_str()) {
+                    if self.footer.columns[idx].column_id.is_none() {
+                        return ResolvedPhysicalCol::Dedicated(idx);
+                    }
+                }
+            }
+            return ResolvedPhysicalCol::Absent;
+        }
+
+        // Not an active promoted column:
+        // 1. Check pre-Slice-15 untagged column ONLY if name was never retired/dropped/replaced.
+        if !cat.is_legacy_name_retired(logical_name) {
+            if let Some(&idx) = self.col_by_name.get(logical_name) {
+                if self.footer.columns[idx].column_id.is_none() {
+                    return ResolvedPhysicalCol::Dedicated(idx);
+                }
+            }
+        }
+        // 2. Check dynamic `_overflow` (`ColumnId = 0`) unless explicitly dropped.
+        if !cat.is_overflow_name_dropped(logical_name) {
+            if let Some(ov) = self.overflow_col_idx {
+                return ResolvedPhysicalCol::Overflow(ov);
+            }
+        }
+        ResolvedPhysicalCol::Absent
+    }
+
+    /// Resolves a physical dedicated column back to its active logical name under `catalog`,
+    /// returning `None` if its `ColumnId` was dropped/retired in `catalog`.
+    fn logical_name_for_col<'a>(
+        &'a self,
+        meta: &'a AttrColumnMeta,
+        catalog: Option<&'a ColumnCatalog>,
+    ) -> Option<&'a str> {
+        if meta.kind == ColKind::Overflow || meta.column_id == Some(OVERFLOW_COLUMN_ID) {
+            return None;
+        }
+        let Some(cat) = catalog.filter(|c| !c.is_empty()) else {
+            return Some(meta.name.as_str());
+        };
+        if let Some(cid) = meta.column_id {
+            return cat.active_name_for_id(cid);
+        }
+        if let Some(active) = cat.active_name_for_legacy(&meta.name) {
+            return Some(active);
+        }
+        if cat.is_legacy_name_retired(&meta.name) {
+            return None;
+        }
+        Some(meta.name.as_str())
     }
 
     #[inline]
@@ -1070,10 +1310,22 @@ impl KcolReader {
 
     /// Returns all per-column [`ColumnStats`] embedded in the `docs.kcol` footer (0 data IO!).
     pub fn column_stats(&self) -> BTreeMap<String, ColumnStats> {
+        self.column_stats_with_catalog(None)
+    }
+
+    /// Returns per-column [`ColumnStats`] remapped through `catalog` (active renamed names,
+    /// omitting dropped `ColumnId`s; 0 data IO!).
+    pub fn column_stats_with_catalog(
+        &self,
+        catalog: Option<&ColumnCatalog>,
+    ) -> BTreeMap<String, ColumnStats> {
         let mut out = BTreeMap::new();
         for col in &self.footer.columns {
-            if let Some(ref st) = col.stats {
-                out.insert(col.name.clone(), st.clone());
+            let Some(ref st) = col.stats else {
+                continue;
+            };
+            if let Some(logical) = self.logical_name_for_col(col, catalog) {
+                out.insert(logical.to_string(), st.clone());
             }
         }
         if let Some(ref st) = self.footer.created_at_stats {
@@ -1090,13 +1342,27 @@ impl KcolReader {
         self.footer
             .columns
             .iter()
+            .filter(|c| c.kind != ColKind::Overflow)
             .map(|c| (c.name.clone(), c.kind))
             .collect()
     }
 
     /// O(1) exact posting-bitmap cardinality lookup for indexed `String` equality (`col = target`).
     pub fn exact_bitmap_eq_count(&self, field: &str, target: &str) -> Option<u64> {
-        let &col_idx = self.col_by_name.get(field)?;
+        self.exact_bitmap_eq_count_with_catalog(field, target, None)
+    }
+
+    /// Catalog-aware O(1) exact posting-bitmap cardinality lookup (`col = target`).
+    pub fn exact_bitmap_eq_count_with_catalog(
+        &self,
+        field: &str,
+        target: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Option<u64> {
+        let ResolvedPhysicalCol::Dedicated(col_idx) = self.resolve_physical_col(field, catalog)
+        else {
+            return None;
+        };
         let meta = &self.footer.columns[col_idx];
         if meta.kind != ColKind::String || !meta.has_bitmap_index {
             return None;
@@ -1112,7 +1378,20 @@ impl KcolReader {
 
     /// O(1) exact posting-bitmap cardinality lookup for indexed `StringList` membership (`col CONTAINS tag`).
     pub fn exact_bitmap_contains_count(&self, field: &str, tag: &str) -> Option<u64> {
-        let &col_idx = self.col_by_name.get(field)?;
+        self.exact_bitmap_contains_count_with_catalog(field, tag, None)
+    }
+
+    /// Catalog-aware O(1) exact posting-bitmap cardinality lookup (`col CONTAINS tag`).
+    pub fn exact_bitmap_contains_count_with_catalog(
+        &self,
+        field: &str,
+        tag: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Option<u64> {
+        let ResolvedPhysicalCol::Dedicated(col_idx) = self.resolve_physical_col(field, catalog)
+        else {
+            return None;
+        };
         let meta = &self.footer.columns[col_idx];
         if meta.kind != ColKind::StringList || !meta.has_bitmap_index {
             return None;
@@ -1133,7 +1412,21 @@ impl KcolReader {
         lo: Option<(f64, bool)>,
         hi: Option<(f64, bool)>,
     ) -> Option<u64> {
-        let &col_idx = self.col_by_name.get(field)?;
+        self.zonemap_surviving_rows_with_catalog(field, lo, hi, None)
+    }
+
+    /// Catalog-aware zero-data-IO upper bound on rows inside numeric ZoneMap blocks overlapping `[lo, hi]`.
+    pub fn zonemap_surviving_rows_with_catalog(
+        &self,
+        field: &str,
+        lo: Option<(f64, bool)>,
+        hi: Option<(f64, bool)>,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Option<u64> {
+        let ResolvedPhysicalCol::Dedicated(col_idx) = self.resolve_physical_col(field, catalog)
+        else {
+            return None;
+        };
         let meta = &self.footer.columns[col_idx];
         let block_sz = (self.footer.block_size as usize).max(1);
         let n = self.num_docs;
@@ -1225,24 +1518,39 @@ impl KcolReader {
         filter: Option<&Filter>,
         now_ms: i64,
     ) -> Result<RowBitset> {
+        self.evaluate_filter_bitset_with_catalog(filter, now_ms, None)
+    }
+
+    /// Evaluates any `Filter` + mandatory TTL gate resolving physical `ColumnId`s and `_overflow`
+    /// (`ColumnId = 0`) through `catalog`.
+    pub fn evaluate_filter_bitset_with_catalog(
+        &self,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         if let Some(f) = filter {
             f.validate()?;
         }
         let mut alive = self.alive_bitset(now_ms);
         if let Some(f) = filter {
-            let matched = self.eval_filter_raw(f)?;
+            let matched = self.eval_filter_raw(f, catalog)?;
             alive.and_with(&matched);
         }
         Ok(alive)
     }
 
-    fn eval_filter_raw(&self, filter: &Filter) -> Result<RowBitset> {
+    fn eval_filter_raw(
+        &self,
+        filter: &Filter,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
         match filter {
             Filter::And(clauses) => {
                 let mut acc = RowBitset::all(n);
                 for c in clauses {
-                    let sub = self.eval_filter_raw(c)?;
+                    let sub = self.eval_filter_raw(c, catalog)?;
                     acc.and_with(&sub);
                     if acc.is_empty() {
                         break;
@@ -1253,43 +1561,64 @@ impl KcolReader {
             Filter::Or(clauses) => {
                 let mut acc = RowBitset::empty(n);
                 for c in clauses {
-                    let sub = self.eval_filter_raw(c)?;
+                    let sub = self.eval_filter_raw(c, catalog)?;
                     acc.or_with(&sub);
                 }
                 Ok(acc)
             }
             Filter::Not(inner) => {
-                let mut sub = self.eval_filter_raw(inner)?;
+                let mut sub = self.eval_filter_raw(inner, catalog)?;
                 sub.invert();
                 Ok(sub)
             }
-            Filter::Eq { field, value } => self.eval_eq(field, value, false),
-            Filter::Ne { field, value } => self.eval_eq(field, value, true),
-            Filter::Gt { field, value } => self.eval_cmp(field, value, CmpOp::Gt),
-            Filter::Gte { field, value } => self.eval_cmp(field, value, CmpOp::Gte),
-            Filter::Lt { field, value } => self.eval_cmp(field, value, CmpOp::Lt),
-            Filter::Lte { field, value } => self.eval_cmp(field, value, CmpOp::Lte),
-            Filter::In { field, values } => self.eval_in(field, values),
-            Filter::Exists { field } => self.eval_exists(field),
+            Filter::Eq { field, value } => self.eval_eq(field, value, false, catalog),
+            Filter::Ne { field, value } => self.eval_eq(field, value, true, catalog),
+            Filter::Gt { field, value } => self.eval_cmp(field, value, CmpOp::Gt, catalog),
+            Filter::Gte { field, value } => self.eval_cmp(field, value, CmpOp::Gte, catalog),
+            Filter::Lt { field, value } => self.eval_cmp(field, value, CmpOp::Lt, catalog),
+            Filter::Lte { field, value } => self.eval_cmp(field, value, CmpOp::Lte, catalog),
+            Filter::In { field, values } => self.eval_in(field, values, catalog),
+            Filter::Exists { field } => self.eval_exists(field, catalog),
             Filter::IsNull { field } => {
-                let mut present = self.eval_exists(field)?;
+                let mut present = self.eval_exists(field, catalog)?;
                 present.invert();
                 Ok(present)
             }
-            Filter::Prefix { field, prefix } => self.eval_prefix(field, prefix),
-            Filter::Regex { field, pattern } => self.eval_regex(field, pattern),
+            Filter::Prefix { field, prefix } => self.eval_prefix(field, prefix, catalog),
+            Filter::Regex { field, pattern } => self.eval_regex(field, pattern, catalog),
             Filter::Contains { field, value } => {
-                self.eval_contains_any(field, std::slice::from_ref(value))
+                self.eval_contains_any(field, std::slice::from_ref(value), catalog)
             }
-            Filter::ContainsAny { field, values } => self.eval_contains_any(field, values),
-            Filter::ContainsAll { field, values } => self.eval_contains_all(field, values),
+            Filter::ContainsAny { field, values } => self.eval_contains_any(field, values, catalog),
+            Filter::ContainsAll { field, values } => self.eval_contains_all(field, values, catalog),
         }
     }
 
-    fn eval_eq(&self, field: &str, value: &AttrValue, negate: bool) -> Result<RowBitset> {
+    fn eval_eq(
+        &self,
+        field: &str,
+        value: &AttrValue,
+        negate: bool,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = if negate {
+                    Filter::Ne {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    }
+                } else {
+                    Filter::Eq {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    }
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -1476,18 +1805,32 @@ impl KcolReader {
                         value: value.clone(),
                     }
                 };
-                self.eval_mixed_column(meta, &f)
+                self.eval_mixed_column(meta, field, &f)
             }
+            ColKind::Overflow => Ok(RowBitset::empty(n)),
         }
     }
 
-    fn eval_in(&self, field: &str, values: &[AttrValue]) -> Result<RowBitset> {
+    fn eval_in(
+        &self,
+        field: &str,
+        values: &[AttrValue],
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
         if values.is_empty() {
             return Ok(RowBitset::empty(n));
         }
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::In {
+                    field: field.to_string(),
+                    values: values.to_vec(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         // Fast path for dictionary-encoded String column using inverted bitmaps!
@@ -1506,16 +1849,44 @@ impl KcolReader {
         }
         let mut out = RowBitset::empty(n);
         for v in values {
-            let sub = self.eval_eq(field, v, false)?;
+            let sub = self.eval_eq(field, v, false, catalog)?;
             out.or_with(&sub);
         }
         Ok(out)
     }
 
-    fn eval_cmp(&self, field: &str, value: &AttrValue, op: CmpOp) -> Result<RowBitset> {
+    fn eval_cmp(
+        &self,
+        field: &str,
+        value: &AttrValue,
+        op: CmpOp,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = match op {
+                    CmpOp::Gt => Filter::Gt {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Gte => Filter::Gte {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Lt => Filter::Lt {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                    CmpOp::Lte => Filter::Lte {
+                        field: field.to_string(),
+                        value: value.clone(),
+                    },
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -1659,19 +2030,32 @@ impl KcolReader {
                         value: value.clone(),
                     },
                 };
-                self.eval_mixed_column(meta, &f)
+                self.eval_mixed_column(meta, field, &f)
             }
-            ColKind::Bool | ColKind::StringList => Ok(RowBitset::empty(n)),
+            ColKind::Bool | ColKind::StringList | ColKind::Overflow => Ok(RowBitset::empty(n)),
         }
     }
 
-    fn eval_contains_any(&self, field: &str, values: &[String]) -> Result<RowBitset> {
+    fn eval_contains_any(
+        &self,
+        field: &str,
+        values: &[String],
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
         if values.is_empty() {
             return Ok(RowBitset::empty(n));
         }
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::ContainsAny {
+                    field: field.to_string(),
+                    values: values.to_vec(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         match meta.kind {
@@ -1688,6 +2072,7 @@ impl KcolReader {
             }
             ColKind::Mixed => self.eval_mixed_column(
                 meta,
+                field,
                 &Filter::ContainsAny {
                     field: field.to_string(),
                     values: values.to_vec(),
@@ -1697,13 +2082,26 @@ impl KcolReader {
         }
     }
 
-    fn eval_contains_all(&self, field: &str, values: &[String]) -> Result<RowBitset> {
+    fn eval_contains_all(
+        &self,
+        field: &str,
+        values: &[String],
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
         if values.is_empty() {
             return Ok(RowBitset::empty(n));
         }
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::ContainsAll {
+                    field: field.to_string(),
+                    values: values.to_vec(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         match meta.kind {
@@ -1726,6 +2124,7 @@ impl KcolReader {
             }
             ColKind::Mixed => self.eval_mixed_column(
                 meta,
+                field,
                 &Filter::ContainsAll {
                     field: field.to_string(),
                     values: values.to_vec(),
@@ -1735,19 +2134,30 @@ impl KcolReader {
         }
     }
 
-    fn eval_exists(&self, field: &str) -> Result<RowBitset> {
+    fn eval_exists(&self, field: &str, catalog: Option<&ColumnCatalog>) -> Result<RowBitset> {
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::Exists {
+                    field: field.to_string(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         if meta.kind == ColKind::Mixed {
             return self.eval_mixed_column(
                 meta,
+                field,
                 &Filter::Exists {
                     field: field.to_string(),
                 },
             );
+        }
+        if meta.kind == ColKind::Overflow {
+            return Ok(RowBitset::empty(n));
         }
         let col = self.col_slice(meta);
         let p_len = bit_bytes(n);
@@ -1759,10 +2169,23 @@ impl KcolReader {
         Ok(RowBitset::from_raw_bytes(&col[..p_len], n))
     }
 
-    fn eval_prefix(&self, field: &str, prefix: &str) -> Result<RowBitset> {
+    fn eval_prefix(
+        &self,
+        field: &str,
+        prefix: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::Prefix {
+                    field: field.to_string(),
+                    prefix: prefix.to_string(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -1821,20 +2244,36 @@ impl KcolReader {
             }
             ColKind::Mixed => self.eval_mixed_column(
                 meta,
+                field,
                 &Filter::Prefix {
                     field: field.to_string(),
                     prefix: prefix.to_string(),
                 },
             ),
-            ColKind::Bool | ColKind::I64 | ColKind::F64 => Ok(RowBitset::empty(n)),
+            ColKind::Bool | ColKind::I64 | ColKind::F64 | ColKind::Overflow => {
+                Ok(RowBitset::empty(n))
+            }
         }
     }
 
-    fn eval_regex(&self, field: &str, pattern: &str) -> Result<RowBitset> {
+    fn eval_regex(
+        &self,
+        field: &str,
+        pattern: &str,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<RowBitset> {
         let re = crate::types::compile_cached_regex(pattern)?;
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(RowBitset::empty(n));
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let leaf = Filter::Regex {
+                    field: field.to_string(),
+                    pattern: pattern.to_string(),
+                };
+                return self.eval_overflow_leaf(ov_idx, &leaf);
+            }
+            ResolvedPhysicalCol::Absent => return Ok(RowBitset::empty(n)),
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -1903,16 +2342,24 @@ impl KcolReader {
             }
             ColKind::Mixed => self.eval_mixed_column(
                 meta,
+                field,
                 &Filter::Regex {
                     field: field.to_string(),
                     pattern: pattern.to_string(),
                 },
             ),
-            ColKind::Bool | ColKind::I64 | ColKind::F64 => Ok(RowBitset::empty(n)),
+            ColKind::Bool | ColKind::I64 | ColKind::F64 | ColKind::Overflow => {
+                Ok(RowBitset::empty(n))
+            }
         }
     }
 
-    fn eval_mixed_column(&self, meta: &AttrColumnMeta, filter: &Filter) -> Result<RowBitset> {
+    fn eval_mixed_column(
+        &self,
+        meta: &AttrColumnMeta,
+        logical_field: &str,
+        filter: &Filter,
+    ) -> Result<RowBitset> {
         let n = self.num_docs;
         let block_sz = self.footer.block_size as usize;
         let mut out = RowBitset::empty(n);
@@ -1923,7 +2370,7 @@ impl KcolReader {
             for (j, opt_v) in vals.into_iter().enumerate() {
                 tmp_map.clear();
                 if let Some(v) = opt_v {
-                    tmp_map.insert(meta.name.clone(), v);
+                    tmp_map.insert(logical_field.to_string(), v);
                 }
                 if filter.matches_attrs(&tmp_map) {
                     out.set(base + j);
@@ -1931,6 +2378,62 @@ impl KcolReader {
             }
         }
         Ok(out)
+    }
+
+    fn eval_overflow_leaf(&self, ov_idx: usize, leaf_filter: &Filter) -> Result<RowBitset> {
+        let n = self.num_docs;
+        let meta = &self.footer.columns[ov_idx];
+        let block_sz = (self.footer.block_size as usize).max(1);
+        let mut out = RowBitset::empty(n);
+        let empty = BTreeMap::new();
+        for (b, span) in meta.mixed_chunks.iter().enumerate() {
+            let rows = self.decode_overflow_chunk(*span)?;
+            let base = b * block_sz;
+            for (j, map_opt) in rows.iter().enumerate() {
+                let row_i = base + j;
+                if row_i >= n {
+                    break;
+                }
+                let attrs = map_opt.as_ref().unwrap_or(&empty);
+                if leaf_filter.matches_attrs(attrs) {
+                    out.set(row_i);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_overflow_chunk(
+        &self,
+        span: ChunkSpan,
+    ) -> Result<Vec<Option<BTreeMap<String, AttrValue>>>> {
+        let bytes = self.decode_chunk_bytes(span)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt overflow chunk json: {e}")))
+    }
+
+    fn load_overflow_row(
+        &self,
+        ov_idx: usize,
+        doc_idx: u32,
+    ) -> Result<Option<BTreeMap<String, AttrValue>>> {
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return Ok(None);
+        }
+        let meta = &self.footer.columns[ov_idx];
+        let block_sz = (self.footer.block_size as usize).max(1);
+        let b = i / block_sz;
+        let local = i % block_sz;
+        let Some(&span) = meta.mixed_chunks.get(b) else {
+            return Ok(None);
+        };
+        let mut rows = self.decode_overflow_chunk(span)?;
+        if local < rows.len() {
+            Ok(rows.swap_remove(local))
+        } else {
+            Ok(None)
+        }
     }
 
     fn col_slice(&self, meta: &AttrColumnMeta) -> &[u8] {
@@ -2061,14 +2564,28 @@ impl KcolReader {
                     Ok(None)
                 }
             }
+            ColKind::Overflow => Ok(None),
         }
     }
 
     pub fn load_attr(&self, field: &str, doc_idx: u32) -> Result<Option<AttrValue>> {
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            return Ok(None);
-        };
-        self.load_attr_by_idx(col_idx, doc_idx)
+        self.load_attr_with_catalog(field, doc_idx, None)
+    }
+
+    /// Loads one logical attribute value at `doc_idx` resolving physical `ColumnId` / `_overflow` via `catalog`.
+    pub fn load_attr_with_catalog(
+        &self,
+        field: &str,
+        doc_idx: u32,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<Option<AttrValue>> {
+        match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(col_idx) => self.load_attr_by_idx(col_idx, doc_idx),
+            ResolvedPhysicalCol::Overflow(ov_idx) => Ok(self
+                .load_overflow_row(ov_idx, doc_idx)?
+                .and_then(|mut map| map.remove(field))),
+            ResolvedPhysicalCol::Absent => Ok(None),
+        }
     }
 
     /// Column-pruned single-document hydration (never decompresses `text` or unprojected columns!).
@@ -2078,6 +2595,25 @@ impl KcolReader {
         include_text: bool,
         include_attributes: bool,
         attr_projection: Option<&HashSet<&str>>,
+    ) -> Result<Option<Document>> {
+        self.load_doc_projected_with_catalog(
+            doc_idx,
+            include_text,
+            include_attributes,
+            attr_projection,
+            None,
+        )
+    }
+
+    /// Column-pruned single-document hydration resolving physical `ColumnId`s (handling `RENAME`,
+    /// masking retired/dropped `ColumnId`s) and `_overflow` (`ColumnId = 0`) through `catalog`.
+    pub fn load_doc_projected_with_catalog(
+        &self,
+        doc_idx: u32,
+        include_text: bool,
+        include_attributes: bool,
+        attr_projection: Option<&HashSet<&str>>,
+        catalog: Option<&ColumnCatalog>,
     ) -> Result<Option<Document>> {
         if (doc_idx as usize) >= self.num_docs {
             return Ok(None);
@@ -2090,21 +2626,60 @@ impl KcolReader {
             None
         };
         let mut attributes = BTreeMap::new();
+        let cat_opt = catalog.filter(|c| !c.is_empty());
         if include_attributes {
             match attr_projection {
                 Some(proj) => {
+                    let mut overflow_needed: Vec<&str> = Vec::new();
+                    let mut ov_col_idx: Option<usize> = None;
                     for &col_name in proj {
-                        if let Some(&col_idx) = self.col_by_name.get(col_name) {
-                            if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
-                                attributes.insert(col_name.to_string(), val);
+                        match self.resolve_physical_col(col_name, catalog) {
+                            ResolvedPhysicalCol::Dedicated(col_idx) => {
+                                if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
+                                    attributes.insert(col_name.to_string(), val);
+                                }
+                            }
+                            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                                ov_col_idx = Some(ov_idx);
+                                overflow_needed.push(col_name);
+                            }
+                            ResolvedPhysicalCol::Absent => {}
+                        }
+                    }
+                    if !overflow_needed.is_empty() {
+                        if let Some(ov_idx) = ov_col_idx {
+                            if let Some(mut ov_map) = self.load_overflow_row(ov_idx, doc_idx)? {
+                                for col_name in overflow_needed {
+                                    if let Some(val) = ov_map.remove(col_name) {
+                                        attributes.insert(col_name.to_string(), val);
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 None => {
                     for (col_idx, meta) in self.footer.columns.iter().enumerate() {
-                        if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
-                            attributes.insert(meta.name.clone(), val);
+                        if meta.kind == ColKind::Overflow
+                            || meta.column_id == Some(OVERFLOW_COLUMN_ID)
+                        {
+                            if let Some(ov_map) = self.load_overflow_row(col_idx, doc_idx)? {
+                                for (k, v) in ov_map {
+                                    let masked = cat_opt.is_some_and(|cat| {
+                                        cat.is_overflow_name_dropped(&k)
+                                            || cat.active_entry(&k).is_some()
+                                    });
+                                    if !masked {
+                                        attributes.entry(k).or_insert(v);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(logical_name) = self.logical_name_for_col(meta, catalog) {
+                            if let Some(val) = self.load_attr_by_idx(col_idx, doc_idx)? {
+                                attributes.insert(logical_name.to_string(), val);
+                            }
                         }
                     }
                 }
@@ -2123,22 +2698,61 @@ impl KcolReader {
 
     /// Fast dictionary-accelerated single-column grouped count over `visible_bits`
     /// (zero JSON parsing, zero per-row string allocation!).
-    /// Returns `Some(counts)` for `String` / `StringList` / `Bool` / `I64` columns; `None` if caller
-    /// should fall back to generic row-level grouping (e.g., `Mixed` or missing column).
     pub fn aggregate_single_column(
         &self,
         field: &str,
         visible_bits: &RowBitset,
         unwind_list: bool,
     ) -> Result<Vec<(Option<AttrValue>, usize)>> {
+        self.aggregate_single_column_with_catalog(field, visible_bits, unwind_list, None)
+    }
+
+    /// Catalog-aware single-column grouped count resolving immutable `ColumnId`s and `_overflow`.
+    pub fn aggregate_single_column_with_catalog(
+        &self,
+        field: &str,
+        visible_bits: &RowBitset,
+        unwind_list: bool,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<Vec<(Option<AttrValue>, usize)>> {
         let n = self.num_docs;
-        let Some(&col_idx) = self.col_by_name.get(field) else {
-            let total = visible_bits.count_ones();
-            return Ok(if total > 0 {
-                vec![(None, total)]
-            } else {
-                Vec::new()
-            });
+        let col_idx = match self.resolve_physical_col(field, catalog) {
+            ResolvedPhysicalCol::Dedicated(idx) => idx,
+            ResolvedPhysicalCol::Overflow(ov_idx) => {
+                let mut map: HashMap<String, (Option<AttrValue>, usize)> = HashMap::new();
+                for idx in visible_bits.iter_ones() {
+                    let v = self
+                        .load_overflow_row(ov_idx, idx)?
+                        .and_then(|mut m| m.remove(field));
+                    if unwind_list {
+                        if let Some(AttrValue::StringList(items)) = v {
+                            if items.is_empty() {
+                                let k = serde_json::to_string(&Option::<AttrValue>::None)
+                                    .unwrap_or_default();
+                                map.entry(k).or_insert((None, 0)).1 += 1;
+                            } else {
+                                for item in items {
+                                    let sv = Some(AttrValue::String(item));
+                                    let k = serde_json::to_string(&sv).unwrap_or_default();
+                                    map.entry(k).or_insert((sv, 0)).1 += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let k = serde_json::to_string(&v).unwrap_or_default();
+                    map.entry(k).or_insert((v, 0)).1 += 1;
+                }
+                return Ok(map.into_values().collect());
+            }
+            ResolvedPhysicalCol::Absent => {
+                let total = visible_bits.count_ones();
+                return Ok(if total > 0 {
+                    vec![(None, total)]
+                } else {
+                    Vec::new()
+                });
+            }
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -2255,7 +2869,7 @@ impl KcolReader {
                     .map(|(k, cnt)| (k.map(AttrValue::I64), cnt))
                     .collect())
             }
-            ColKind::F64 | ColKind::StringList | ColKind::Mixed => {
+            ColKind::F64 | ColKind::StringList | ColKind::Mixed | ColKind::Overflow => {
                 // Generic single-column fallback still avoids touching `text` or any other column!
                 let mut map: HashMap<String, (Option<AttrValue>, usize)> = HashMap::new();
                 for idx in visible_bits.iter_ones() {
@@ -2308,7 +2922,21 @@ impl KcolReader {
 
         // Batch-decode each attribute column
         for (col_idx, meta) in self.footer.columns.iter().enumerate() {
-            if meta.kind == ColKind::Mixed {
+            if meta.kind == ColKind::Overflow {
+                for (b, &span) in meta.mixed_chunks.iter().enumerate() {
+                    let base = b * block_sz;
+                    let rows = self.decode_overflow_chunk(span)?;
+                    for (local, map_opt) in rows.into_iter().enumerate() {
+                        if let Some(ov_map) = map_opt {
+                            if base + local < n {
+                                for (k, v) in ov_map {
+                                    docs[base + local].attributes.entry(k).or_insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if meta.kind == ColKind::Mixed {
                 for (b, &span) in meta.mixed_chunks.iter().enumerate() {
                     let base = b * block_sz;
                     let vals = self.decode_mixed_chunk(span)?;

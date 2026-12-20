@@ -55,6 +55,12 @@ impl KcolV2Column {
             values,
         }
     }
+
+    /// Tags this column with its immutable `ColumnId` from [`crate::schema::ColumnCatalog`].
+    pub fn with_column_id(mut self, column_id: u32) -> Self {
+        self.column_id = column_id;
+        self
+    }
 }
 
 /// Options governing `KCOL v2` segment writing.
@@ -549,6 +555,29 @@ impl KcolV2Reader {
             out.extend(vals);
         }
         Ok(out)
+    }
+
+    /// Reads a logical column by resolving its immutable `ColumnId` through `catalog`
+    /// (with pre-Slice-15 legacy name fallback when `column_id == 0`).
+    /// Returns `Ok(None)` when the column does not exist or its previous `ColumnId` was dropped/replaced.
+    pub fn read_column_with_catalog(
+        &self,
+        logical_name: &str,
+        catalog: Option<&crate::schema::ColumnCatalog>,
+    ) -> Result<Option<Vec<ScalarValue>>> {
+        let Some(field) = self.footer.resolve_field(logical_name, catalog) else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(self.num_rows());
+        let chunks = field.layout.chunks().ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!("column '{}' missing chunked layout", field.name))
+        })?;
+        let dict = self.maybe_load_dict(&field.layout)?;
+        for c in chunks {
+            let vals = self.decode_chunk(&field.dtype, c, dict.as_deref())?;
+            out.extend(vals);
+        }
+        Ok(Some(out))
     }
 
     /// Late Materialization: decodes ONLY the chunks intersecting `row_ids` (each chunk verified via CRC32).

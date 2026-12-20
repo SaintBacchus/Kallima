@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{KallimaError, Result};
 use crate::governance::NamespaceQuota;
-pub use crate::schema::{NamespaceSchema, PinnedSnapshot};
+pub use crate::schema::{ColumnCatalog, NamespaceSchema, PinnedSnapshot};
 use crate::storage::wal::Setsum;
 use crate::storage::StorageClient;
 use crate::types::DistanceMetric;
@@ -87,6 +87,10 @@ pub struct Manifest {
     /// Optional per-namespace attribute schema (`Flexible` / `Strict` + zero-rewrite defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<NamespaceSchema>,
+    /// Immutable `ColumnId: u32` registry & dynamic `_overflow` cap (Slice 15).
+    /// Serialized safely via Manifest epoch CAS; WAL writes never allocate `ColumnId`s.
+    #[serde(default, skip_serializing_if = "ColumnCatalog::is_empty")]
+    pub column_catalog: ColumnCatalog,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -108,6 +112,7 @@ impl Manifest {
             retention_ms: None,
             pinned_snapshots: BTreeMap::new(),
             schema: None,
+            column_catalog: ColumnCatalog::default(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
