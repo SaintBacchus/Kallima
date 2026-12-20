@@ -144,6 +144,7 @@ async fn test_memory_manager_eviction_ladder_raii_zero_leak_and_oom_injection() 
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -256,6 +257,7 @@ async fn test_scan_resistant_block_cache_and_block_level_disk_lru_metadata_tier(
             attributes: BTreeMap::new(),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect();
     builder.upsert("disk_ns", docs).await.unwrap();
@@ -610,6 +612,7 @@ async fn test_query_profile_query_fetch_split_slow_ring_prometheus_and_heatmaps(
                 attributes: attrs,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }
         })
         .collect();

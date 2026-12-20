@@ -7,7 +7,7 @@ use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{
     tokenize_with, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, TextHit,
-    VectorHit, DEFAULT_TOKENIZER_ID,
+    ValidityScope, VectorHit, DEFAULT_TOKENIZER_ID,
 };
 
 /// Estimates heap RAM consumed by an attribute value (beyond inline enum storage).
@@ -32,6 +32,9 @@ pub fn estimate_document_heap_bytes(doc: &Document) -> usize {
     if let Some(ref v) = doc.vector {
         bytes += v.len() * std::mem::size_of::<f32>();
     }
+    if let Some(ref sup) = doc.superseded_by {
+        bytes += sup.len();
+    }
     for (k, v) in &doc.attributes {
         bytes += k.len() + 48 + estimate_attr_heap_bytes(v);
     }
@@ -49,6 +52,11 @@ fn estimate_tombstone_heap_bytes(id: &str) -> usize {
 pub struct DeltaOverlay {
     pub upserts: HashMap<String, Document>,
     pub deleted_ids: HashSet<String>,
+    /// Lightweight uncompacted ACT-R access reinforcement deltas (`doc_id -> (delta, last_accessed_at_ms)`).
+    /// Avoids copying base segment documents/vectors into `upserts` on `WalOp::RecordAccess`.
+    pub access_overlays: HashMap<String, (u64, i64)>,
+    /// Uncompacted `supersede` idempotency keys (`idempotency_key -> new_doc_id`).
+    pub idempotency_keys: HashMap<String, String>,
     pub latest_wal_seq: u64,
     pub uncompacted_wal_count: usize,
     pub uncompacted_wal_bytes: usize,
@@ -103,6 +111,7 @@ impl DeltaOverlay {
         for op in &batch.ops {
             match op {
                 WalOp::Upsert { document } => {
+                    self.access_overlays.remove(&document.id);
                     if self.deleted_ids.remove(&document.id) {
                         self.estimated_heap_bytes = self
                             .estimated_heap_bytes
@@ -143,6 +152,16 @@ impl DeltaOverlay {
                                     .load_doc_with_vector_and_catalog(&patch.id, true, catalog)
                                 {
                                     if doc.is_alive(batch.written_at_ms) {
+                                        if let Some((delta_cnt, last_acc)) =
+                                            self.access_overlays.remove(&doc.id)
+                                        {
+                                            doc.access_count =
+                                                doc.access_count.saturating_add(delta_cnt);
+                                            doc.last_accessed_at_ms = Some(
+                                                doc.last_accessed_at_ms
+                                                    .map_or(last_acc, |p| p.max(last_acc)),
+                                            );
+                                        }
                                         patch.apply_to(&mut doc, batch.written_at_ms);
                                         let new_sz = estimate_document_heap_bytes(&doc);
                                         self.upserts.insert(doc.id.clone(), doc);
@@ -156,6 +175,7 @@ impl DeltaOverlay {
                     }
                 }
                 WalOp::Delete { id } => {
+                    self.access_overlays.remove(id);
                     if let Some(old) = self.upserts.remove(id) {
                         self.estimated_heap_bytes = self
                             .estimated_heap_bytes
@@ -165,6 +185,107 @@ impl DeltaOverlay {
                         self.estimated_heap_bytes = self
                             .estimated_heap_bytes
                             .saturating_add(estimate_tombstone_heap_bytes(id));
+                    }
+                }
+                WalOp::Supersede {
+                    old_id,
+                    new_document,
+                    effective_at_ms,
+                    idempotency_key,
+                } => {
+                    if let Some(ref key) = idempotency_key {
+                        if self.idempotency_keys.contains_key(key) {
+                            continue;
+                        }
+                    }
+                    // 1. Invalidate `old_id` while preserving its lossless vector for `AtMs` historical recall.
+                    if !self.deleted_ids.contains(old_id) {
+                        if let Some(old_doc) = self.upserts.get_mut(old_id) {
+                            let old_sz = estimate_document_heap_bytes(old_doc);
+                            old_doc.valid_until_ms = Some(*effective_at_ms);
+                            old_doc.superseded_by = Some(new_document.id.clone());
+                            old_doc.updated_at_ms = batch.written_at_ms;
+                            let new_sz = estimate_document_heap_bytes(old_doc);
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_sub(old_sz)
+                                .saturating_add(new_sz);
+                        } else {
+                            for seg in segments.iter().rev() {
+                                if let Some(meta) = seg.reader.docs.get_meta(old_id) {
+                                    if seg.is_idx_deleted(meta.doc_idx) {
+                                        continue;
+                                    }
+                                    if let Ok(Some(mut old_doc)) = seg
+                                        .reader
+                                        .docs
+                                        .load_doc_with_vector_and_catalog(old_id, true, catalog)
+                                    {
+                                        if let Some((delta_cnt, last_acc)) =
+                                            self.access_overlays.remove(&old_doc.id)
+                                        {
+                                            old_doc.access_count =
+                                                old_doc.access_count.saturating_add(delta_cnt);
+                                            old_doc.last_accessed_at_ms = Some(
+                                                old_doc
+                                                    .last_accessed_at_ms
+                                                    .map_or(last_acc, |p| p.max(last_acc)),
+                                            );
+                                        }
+                                        old_doc.valid_until_ms = Some(*effective_at_ms);
+                                        old_doc.superseded_by = Some(new_document.id.clone());
+                                        old_doc.updated_at_ms = batch.written_at_ms;
+                                        let new_sz = estimate_document_heap_bytes(&old_doc);
+                                        self.upserts.insert(old_doc.id.clone(), old_doc);
+                                        self.estimated_heap_bytes =
+                                            self.estimated_heap_bytes.saturating_add(new_sz);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // 2. Insert `new_document`.
+                    self.access_overlays.remove(&new_document.id);
+                    if self.deleted_ids.remove(&new_document.id) {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_sub(estimate_tombstone_heap_bytes(&new_document.id));
+                    }
+                    let new_sz = estimate_document_heap_bytes(new_document);
+                    if let Some(prev) = self
+                        .upserts
+                        .insert(new_document.id.clone(), new_document.clone())
+                    {
+                        self.estimated_heap_bytes = self
+                            .estimated_heap_bytes
+                            .saturating_sub(estimate_document_heap_bytes(&prev));
+                    }
+                    self.estimated_heap_bytes = self.estimated_heap_bytes.saturating_add(new_sz);
+                    if let Some(ref key) = idempotency_key {
+                        self.idempotency_keys
+                            .insert(key.clone(), new_document.id.clone());
+                    }
+                }
+                WalOp::RecordAccess { entries } => {
+                    for (doc_id, delta_cnt, last_acc_ms) in entries {
+                        if *delta_cnt == 0 || self.deleted_ids.contains(doc_id) {
+                            continue;
+                        }
+                        if let Some(doc) = self.upserts.get_mut(doc_id) {
+                            doc.access_count = doc.access_count.saturating_add(*delta_cnt);
+                            doc.last_accessed_at_ms = Some(
+                                doc.last_accessed_at_ms
+                                    .map_or(*last_acc_ms, |prev| prev.max(*last_acc_ms)),
+                            );
+                        } else {
+                            let entry = self
+                                .access_overlays
+                                .entry(doc_id.clone())
+                                .or_insert((0, *last_acc_ms));
+                            entry.0 = entry.0.saturating_add(*delta_cnt);
+                            entry.1 = entry.1.max(*last_acc_ms);
+                        }
                     }
                 }
             }
@@ -184,7 +305,7 @@ impl DeltaOverlay {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.upserts.is_empty() && self.deleted_ids.is_empty()
+        self.upserts.is_empty() && self.deleted_ids.is_empty() && self.access_overlays.is_empty()
     }
 
     /// Evaluates standard BM25 (k1 = 1.2, b = 0.75) over alive, filter-matching delta documents.
@@ -217,6 +338,29 @@ impl DeltaOverlay {
         now_ms: i64,
         top_k: usize,
     ) -> Result<Vec<TextHit>> {
+        self.search_bm25_with_options_and_validity(
+            query,
+            options,
+            tokenizer_id,
+            filter,
+            now_ms,
+            ValidityScope::Current,
+            top_k,
+        )
+    }
+
+    /// Bi-temporal-aware variant of [`DeltaOverlay::search_bm25_with_options`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_bm25_with_options_and_validity(
+        &self,
+        query: &str,
+        options: &FullTextOptions,
+        tokenizer_id: &str,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        validity: ValidityScope,
+        top_k: usize,
+    ) -> Result<Vec<TextHit>> {
         if let Some(f) = filter {
             f.validate()?;
         }
@@ -239,7 +383,8 @@ impl DeltaOverlay {
             .upserts
             .values()
             .filter(|doc| {
-                doc.is_alive(now_ms) && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
+                doc.is_alive_and_valid(validity, now_ms)
+                    && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
             })
             .map(|doc| FieldTokenizedDoc::from_document(doc, tokenizer_id, &extra_fields))
             .filter(|d| !d.body_segments.is_empty() || !d.attr_segments.is_empty())
@@ -248,13 +393,33 @@ impl DeltaOverlay {
         score_docs_bm25_with_options_checked(&q_tokens, options, &eligible, top_k)
     }
 
-    /// Evaluates exact vector similarity over alive, filter-matching delta documents.
+    /// Evaluates exact vector similarity over alive, currently-valid, filter-matching delta documents.
     pub fn search_vector(
         &self,
         query: &[f32],
         metric: DistanceMetric,
         filter: Option<&Filter>,
         now_ms: i64,
+        top_k: usize,
+    ) -> Vec<VectorHit> {
+        self.search_vector_with_validity(
+            query,
+            metric,
+            filter,
+            now_ms,
+            ValidityScope::Current,
+            top_k,
+        )
+    }
+
+    /// Bi-temporal-aware variant of [`DeltaOverlay::search_vector`].
+    pub fn search_vector_with_validity(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        validity: ValidityScope,
         top_k: usize,
     ) -> Vec<VectorHit> {
         if top_k == 0 || self.upserts.is_empty() {
@@ -279,7 +444,7 @@ impl DeltaOverlay {
 
         let mut hits = Vec::new();
         for doc in self.upserts.values() {
-            if !doc.is_alive(now_ms) {
+            if !doc.is_alive_and_valid(validity, now_ms) {
                 continue;
             }
             if let Some(f) = filter {
@@ -412,6 +577,7 @@ mod tests {
                         created_at_ms: 1000,
                         updated_at_ms: 1000,
                         expires_at_ms: None,
+                        ..Document::default()
                     },
                 },
                 WalOp::Upsert {
@@ -423,6 +589,7 @@ mod tests {
                         created_at_ms: 1000,
                         updated_at_ms: 1000,
                         expires_at_ms: None,
+                        ..Document::default()
                     },
                 },
             ],
@@ -446,6 +613,7 @@ mod tests {
                         )]),
                         unset_attributes: Vec::new(),
                         ttl: PatchTtl::Keep,
+                        ..PatchDoc::default()
                     },
                 },
                 WalOp::Delete { id: "d1".into() },
@@ -467,6 +635,7 @@ mod tests {
                     created_at_ms: 3000,
                     updated_at_ms: 3000,
                     expires_at_ms: None,
+                    ..Document::default()
                 },
             }],
         };

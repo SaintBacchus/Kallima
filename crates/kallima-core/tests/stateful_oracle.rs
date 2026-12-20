@@ -80,6 +80,7 @@ impl ReferenceOracle {
                     created_at_ms: prev_created,
                     updated_at_ms: now_ms,
                     expires_at_ms,
+                    ..Default::default()
                 },
             );
         }
@@ -500,6 +501,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                     attributes: random_attrs(&mut rng),
                     ttl_secs: if i % 9 == 0 { Some(25) } else { None },
                     created_at_ms: None,
+                    ..Default::default()
                 });
             }
             oracle.upsert(&seed_batch, seed_now);
@@ -531,6 +533,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                         attributes: random_attrs(&mut rng),
                         ttl_secs,
                         created_at_ms: None,
+                        ..Default::default()
                     });
                 }
                 // Deduplicate IDs within a single batch so order within batch is unambiguous.
@@ -579,6 +582,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                             set_attributes,
                             unset_attributes,
                             ttl,
+                            ..Default::default()
                         },
                     );
                 }

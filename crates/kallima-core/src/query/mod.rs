@@ -24,13 +24,32 @@ impl Default for RrfConfig {
     }
 }
 
-/// Configuration for exponential half-life time-decay rescoring.
+/// Configuration for exponential half-life & ACT-R access/importance-reinforced time-decay rescoring.
+///
+/// Effective half-life:
+/// `H_eff = H * (1 + beta * ln(1 + access_count)) * (1 + gamma * max(0, importance))`
+/// Setting `access_boost_beta = 0.0` and `importance_boost_gamma = 0.0` (defaults) reduces
+/// identically to classic exponential decay `H_eff = H`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TimeDecayConfig {
-    /// Half-life in seconds (H).
+    /// Base half-life in seconds (`H`).
     pub half_life_secs: f64,
-    /// Decay influence alpha in [0.0, 1.0]. 0.0 disables decay.
+    /// Decay influence `alpha` in `[0.0, 1.0]`. `0.0` disables decay.
     pub weight: f64,
+    /// ACT-R access-frequency reinforcement coefficient `beta` (`>= 0.0`, default `0.0`).
+    #[serde(default)]
+    pub access_boost_beta: f64,
+    /// ACT-R importance reinforcement coefficient `gamma` (`>= 0.0`, default `0.0`).
+    #[serde(default)]
+    pub importance_boost_gamma: f64,
+}
+
+impl TimeDecayConfig {
+    /// Returns true if either ACT-R reinforcement coefficient is enabled (`> 0.0`).
+    #[inline]
+    pub fn is_actr_enabled(&self) -> bool {
+        self.access_boost_beta > 0.0 || self.importance_boost_gamma > 0.0
+    }
 }
 
 impl Default for TimeDecayConfig {
@@ -38,6 +57,8 @@ impl Default for TimeDecayConfig {
         Self {
             half_life_secs: 604_800.0, // 7 days
             weight: 0.0,
+            access_boost_beta: 0.0,
+            importance_boost_gamma: 0.0,
         }
     }
 }
@@ -128,16 +149,56 @@ pub fn rrf_fuse(
     out
 }
 
+/// Computes the ACT-R reinforced effective half-life in seconds:
+/// `H_eff = H * (1 + beta * ln(1 + access_count)) * (1 + gamma * max(0, importance))`.
+#[inline]
+pub fn effective_half_life_secs(cfg: TimeDecayConfig, access_count: u64, importance: f32) -> f64 {
+    if cfg.half_life_secs <= 0.0 {
+        return 0.0;
+    }
+    let beta = if cfg.access_boost_beta.is_finite() {
+        cfg.access_boost_beta.max(0.0)
+    } else {
+        0.0
+    };
+    let gamma = if cfg.importance_boost_gamma.is_finite() {
+        cfg.importance_boost_gamma.max(0.0)
+    } else {
+        0.0
+    };
+    let imp = if importance.is_finite() {
+        (importance as f64).max(0.0)
+    } else {
+        0.0
+    };
+    cfg.half_life_secs * (1.0 + beta * (1.0 + access_count as f64).ln()) * (1.0 + gamma * imp)
+}
+
 /// Applies smooth exponential half-life time decay:
 /// `final = base * ((1 - alpha) + alpha * 2^(-dt / H))`
 #[inline]
 pub fn apply_time_decay(base_score: f32, ref_ts_ms: i64, now_ms: i64, cfg: TimeDecayConfig) -> f32 {
+    apply_actr_time_decay(base_score, ref_ts_ms, now_ms, cfg, 0, 0.0)
+}
+
+/// Applies ACT-R access- and importance-reinforced half-life decay:
+/// `final = base * ((1 - alpha) + alpha * 2^(-dt / H_eff))`
+#[inline]
+pub fn apply_actr_time_decay(
+    base_score: f32,
+    ref_ts_ms: i64,
+    now_ms: i64,
+    cfg: TimeDecayConfig,
+    access_count: u64,
+    importance: f32,
+) -> f32 {
     let alpha = cfg.weight.clamp(0.0, 1.0);
-    if alpha == 0.0 || cfg.half_life_secs <= 0.0 {
+    let h_eff = effective_half_life_secs(cfg, access_count, importance);
+    if alpha == 0.0 || h_eff <= 0.0 {
         return base_score;
     }
     let dt_secs = ((now_ms - ref_ts_ms).max(0) as f64) / 1000.0;
-    let decay = 2.0_f64.powf(-dt_secs / cfg.half_life_secs);
+    let decay = 2.0_f64.powf(-dt_secs / h_eff);
     let factor = (1.0 - alpha) + alpha * decay;
     (base_score as f64 * factor) as f32
 }
@@ -151,6 +212,7 @@ mod tests {
         let cfg = TimeDecayConfig {
             half_life_secs: 100.0,
             weight: 0.5,
+            ..TimeDecayConfig::default()
         };
         let now = 1_000_000;
         let s_now = apply_time_decay(1.0, now, now, cfg);
@@ -162,6 +224,32 @@ mod tests {
         assert!((s_half - 0.75).abs() < 1e-5);
         // Very old approaches floor (1 - alpha) = 0.5
         assert!(s_old >= 0.4999 && s_old < s_half);
+    }
+
+    #[test]
+    fn test_actr_access_and_importance_effective_half_life() {
+        let cfg = TimeDecayConfig {
+            half_life_secs: 100.0,
+            weight: 0.8,
+            access_boost_beta: 1.0,
+            importance_boost_gamma: 2.0,
+        };
+        let h0 = effective_half_life_secs(cfg, 0, 0.0);
+        let h_acc = effective_half_life_secs(cfg, 10, 0.0);
+        let h_imp = effective_half_life_secs(cfg, 0, 1.0);
+        let h_both = effective_half_life_secs(cfg, 10, 1.0);
+
+        assert!((h0 - 100.0).abs() < 1e-9);
+        assert!((h_acc - 100.0 * (1.0 + 11.0_f64.ln())).abs() < 1e-6);
+        assert!((h_imp - 300.0).abs() < 1e-6);
+        assert!((h_both - 300.0 * (1.0 + 11.0_f64.ln())).abs() < 1e-6);
+
+        let now = 1_000_000;
+        let ref_ts = now - 200_000; // 2 base half-lives ago
+        let s0 = apply_actr_time_decay(1.0, ref_ts, now, cfg, 0, 0.0);
+        let s_acc = apply_actr_time_decay(1.0, ref_ts, now, cfg, 10, 0.0);
+        let s_both = apply_actr_time_decay(1.0, ref_ts, now, cfg, 10, 1.0);
+        assert!(s0 < s_acc && s_acc < s_both);
     }
 
     #[test]

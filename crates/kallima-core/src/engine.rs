@@ -39,7 +39,9 @@ use crate::plan::{
     SysTableKind, SYS_TABLE_NAMES,
 };
 use crate::query::snippet::generate_snippet;
-use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
+use crate::query::{
+    apply_actr_time_decay, apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig,
+};
 use crate::runtime::{
     check_current_interrupt, check_current_interrupt_now, check_current_result_rows,
     estimate_query_working_set_bytes, record_current_rows_read, reserve_current_query_memory,
@@ -64,8 +66,8 @@ use crate::storage::{
     validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
 };
 use crate::types::{
-    validate_tokenizer_id, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc,
-    PatchTtl, TextHit, VectorHit,
+    is_valid_at, validate_tokenizer_id, validate_validity_window, AttrValue, DistanceMetric,
+    Document, Filter, FullTextOptions, PatchDoc, PatchTtl, TextHit, ValidityScope, VectorHit,
 };
 
 const MAX_OCC_RETRIES: usize = 32;
@@ -85,7 +87,7 @@ async fn occ_conflict_backoff(attempt: usize, instance_salt: usize) {
 }
 
 /// Input document payload for `KallimaEngine::upsert`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpsertDoc {
     pub id: String,
     pub text: Option<String>,
@@ -96,6 +98,15 @@ pub struct UpsertDoc {
     pub ttl_secs: Option<u64>,
     /// Optional explicit creation timestamp in milliseconds (allows backdating historical memories).
     pub created_at_ms: Option<i64>,
+    /// Optional inclusive valid-time start in milliseconds (`None` = `-inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// Optional exclusive valid-time end in milliseconds (`None` = `+inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    /// Optional ACT-R intrinsic importance score boosting effective decay half-life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
 }
 
 /// Read consistency mode for read/query/scan/aggregate operations.
@@ -136,6 +147,13 @@ pub struct QueryRequest {
     /// Optional point-in-time snapshot target for read-only time-travel queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// Bi-temporal valid-time visibility window (`Current` by default; composes with `as_of`).
+    #[serde(default)]
+    pub validity: ValidityScope,
+    /// When `true`, increments ACT-R `access_count` & `last_accessed_at_ms` for returned Top-K hits
+    /// in the bounded in-memory `AccessBuffer` (**0 OSS PUTs** on the read hot path!).
+    #[serde(default)]
+    pub record_access: bool,
     /// When `true`, attaches ES-style Query Phase vs Fetch Phase [`QueryProfile`] to [`QueryResponse`].
     #[serde(default)]
     pub profile: bool,
@@ -159,6 +177,10 @@ fn default_agg_limit() -> usize {
     100
 }
 
+fn default_bulk_dml_limit() -> usize {
+    10_000
+}
+
 impl Default for QueryRequest {
     fn default() -> Self {
         Self {
@@ -174,6 +196,8 @@ impl Default for QueryRequest {
             rerank_exact: true,
             fulltext_options: FullTextOptions::default(),
             as_of: None,
+            validity: ValidityScope::Current,
+            record_access: false,
             profile: false,
             timeout_ms: None,
             guardrails: None,
@@ -193,6 +217,18 @@ pub struct ScoredDoc {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub access_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
 }
@@ -236,6 +272,13 @@ pub struct WarmReport {
 
 /// Hard upper bound on concurrent per-namespace tasks spawned by [`KallimaEngine::multi_query`].
 pub const MAX_MULTI_QUERY_CONCURRENCY: usize = 16;
+
+/// Hard upper bound on documents mutated by a single [`KallimaEngine::delete_where`] or
+/// [`KallimaEngine::patch_where`] call (protects 2C2G hosts from unbounded DML explosions).
+pub const MAX_BULK_DML_LIMIT: usize = 50_000;
+
+/// Maximum mutations committed per Conditional Put WAL batch during conditioned bulk DML.
+pub const BULK_DML_WAL_CHUNK_SIZE: usize = 1_000;
 
 fn default_multi_query_weight() -> f32 {
     1.0
@@ -321,6 +364,10 @@ pub struct MultiQueryRequest {
     pub rerank_exact: bool,
     #[serde(default)]
     pub fulltext_options: FullTextOptions,
+    #[serde(default)]
+    pub validity: ValidityScope,
+    #[serde(default)]
+    pub record_access: bool,
     /// When `true`, missing or deleted namespaces are marked `skipped = true` in telemetry instead of failing.
     #[serde(default)]
     pub skip_missing: bool,
@@ -348,6 +395,8 @@ impl Default for MultiQueryRequest {
             include_vectors: false,
             rerank_exact: true,
             fulltext_options: FullTextOptions::default(),
+            validity: ValidityScope::Current,
+            record_access: false,
             skip_missing: false,
             timeout_ms: None,
             guardrails: None,
@@ -393,6 +442,136 @@ pub struct WriteResult {
     pub affected_count: usize,
 }
 
+/// Atomic bi-temporal fact revision request for [`KallimaEngine::supersede`] / `supersede_if`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupersedeRequest {
+    pub old_id: String,
+    pub new_doc: UpsertDoc,
+    /// Optional explicit valid-time cutover in milliseconds (defaults to current engine clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_at_ms: Option<i64>,
+    /// Optional durable idempotency key preventing duplicate revisions on agent retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// Outcome returned by [`KallimaEngine::supersede`] / `supersede_if`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersedeResult {
+    pub namespace: String,
+    pub wal_seq: u64,
+    pub old_id: String,
+    pub new_id: String,
+    pub effective_at_ms: i64,
+    /// `true` when `idempotency_key` matched a previously committed supersede (0 WAL writes).
+    pub deduplicated: bool,
+}
+
+/// Single version in an ordered memory lineage chain returned by [`KallimaEngine::lineage`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageEntry {
+    pub doc: Document,
+    pub is_head: bool,
+    pub depth_from_root: usize,
+}
+
+/// Ordered revision chain from root ancestor (`depth_from_root = 0`) to latest head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageChain {
+    pub namespace: String,
+    pub requested_id: String,
+    pub entries: Vec<LineageEntry>,
+}
+
+/// Conditioned snapshot-consistent bulk delete request for [`KallimaEngine::delete_where`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteWhereRequest {
+    pub predicate: Expr,
+    #[serde(default)]
+    pub validity: ValidityScope,
+    #[serde(default = "default_bulk_dml_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub condition: WriteCondition,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl DeleteWhereRequest {
+    pub fn new(predicate: Expr) -> Self {
+        Self {
+            predicate,
+            validity: ValidityScope::Current,
+            limit: default_bulk_dml_limit(),
+            condition: WriteCondition::None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Conditioned snapshot-consistent bulk patch request for [`KallimaEngine::patch_where`].
+/// Preserves every patched document's existing lossless vector without re-sending embeddings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchWhereRequest {
+    pub predicate: Expr,
+    #[serde(default)]
+    pub validity: ValidityScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub set_attributes: BTreeMap<String, AttrValue>,
+    #[serde(default)]
+    pub unset_attributes: Vec<String>,
+    #[serde(default)]
+    pub ttl: PatchTtl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
+    #[serde(default = "default_bulk_dml_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub condition: WriteCondition,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl PatchWhereRequest {
+    pub fn new(predicate: Expr) -> Self {
+        Self {
+            predicate,
+            validity: ValidityScope::Current,
+            text: None,
+            set_attributes: BTreeMap::new(),
+            unset_attributes: Vec::new(),
+            ttl: PatchTtl::Keep,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            importance: None,
+            limit: default_bulk_dml_limit(),
+            condition: WriteCondition::None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Telemetry & audit report returned by [`KallimaEngine::delete_where`] and [`KallimaEngine::patch_where`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkDmlReport {
+    pub namespace: String,
+    pub matched: usize,
+    pub mutated: usize,
+    pub truncated: bool,
+    pub wal_batches: usize,
+    pub last_wal_seq: Option<u64>,
+    pub snapshot_epoch: u64,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_run_ids: Vec<String>,
+}
+
 /// Turbopuffer-style grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation request (`KallimaEngine::aggregate`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AggregateRequest {
@@ -415,6 +594,9 @@ pub struct AggregateRequest {
     /// Optional point-in-time snapshot target for read-only time-travel aggregation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// Bi-temporal valid-time visibility window (`Current` by default).
+    #[serde(default)]
+    pub validity: ValidityScope,
     /// Optional per-request overrides for ES-style circuit breakers and resource guardrails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<QueryGuardrailsOverride>,
@@ -431,6 +613,7 @@ impl Default for AggregateRequest {
             limit: 100,
             consistency: ConsistencyLevel::Strong,
             as_of: None,
+            validity: ValidityScope::Current,
             guardrails: None,
         }
     }
@@ -482,6 +665,9 @@ pub struct ScanRequest {
     /// Optional point-in-time snapshot target for read-only time-travel scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// Bi-temporal valid-time visibility window (`Current` by default).
+    #[serde(default)]
+    pub validity: ValidityScope,
     /// Optional first-class immutable [`ReadSnapshot`] for consistent multi-page pagination under concurrent writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<ReadSnapshot>,
@@ -504,6 +690,7 @@ impl Default for ScanRequest {
             order_by: Vec::new(),
             consistency: ConsistencyLevel::Strong,
             as_of: None,
+            validity: ValidityScope::Current,
             snapshot: None,
             guardrails: None,
         }
@@ -577,6 +764,7 @@ enum WriteReqKind {
     Upsert(Vec<UpsertDoc>),
     Patch(Vec<PatchDoc>),
     Delete(Vec<String>),
+    Supersede(Box<SupersedeRequest>),
 }
 
 impl WriteReqKind {
@@ -585,6 +773,7 @@ impl WriteReqKind {
             WriteReqKind::Upsert(v) => v.len(),
             WriteReqKind::Patch(v) => v.len(),
             WriteReqKind::Delete(v) => v.len(),
+            WriteReqKind::Supersede(_) => 2,
         }
     }
 
@@ -623,8 +812,31 @@ impl WriteReqKind {
                 .iter()
                 .map(|id| std::mem::size_of::<String>() + 32 + id.len())
                 .sum(),
+            WriteReqKind::Supersede(req) => {
+                let d = &req.new_doc;
+                let mut b =
+                    std::mem::size_of::<Document>() * 2 + 128 + req.old_id.len() + d.id.len();
+                if let Some(ref t) = d.text {
+                    b += t.len();
+                }
+                if let Some(ref v) = d.vector {
+                    b += v.len() * std::mem::size_of::<f32>();
+                }
+                for (k, v) in &d.attributes {
+                    b += k.len() + 48 + estimate_attr_heap_bytes(v);
+                }
+                b
+            }
         }
     }
+}
+
+struct WriteCommitOutcome {
+    wal_seq: u64,
+    affected_count: usize,
+    effective_at_ms: i64,
+    deduplicated: bool,
+    new_id: Option<String>,
 }
 
 struct QueuedWrite {
@@ -633,7 +845,7 @@ struct QueuedWrite {
     op_count: usize,
     est_bytes: usize,
     handle: Arc<HotNamespace>,
-    resp_tx: oneshot::Sender<Result<WriteResult>>,
+    resp_tx: oneshot::Sender<Result<WriteCommitOutcome>>,
 }
 
 struct WriteQueueState {
@@ -674,12 +886,15 @@ impl Drop for FlusherGuard {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum BatchDocState {
     Alive {
         created_at_ms: i64,
         updated_at_ms: i64,
         expires_at_ms: Option<i64>,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+        superseded_by: Option<String>,
     },
     Dead,
 }
@@ -1290,6 +1505,8 @@ impl KallimaEngine {
                         rerank_exact: shared.rerank_exact,
                         fulltext_options: shared.fulltext_options.clone(),
                         as_of: None,
+                        validity: shared.validity,
+                        record_access: shared.record_access,
                         profile: false,
                         timeout_ms: shared.timeout_ms,
                         guardrails: shared.guardrails.clone(),
@@ -2494,6 +2711,7 @@ impl KallimaEngine {
                 pinned_snapshots: latest.pinned_snapshots.clone(),
                 schema: target_manifest.schema.clone(),
                 column_catalog: target_manifest.column_catalog.clone(),
+                recent_idempotency_keys: target_manifest.recent_idempotency_keys.clone(),
                 created_at_ms: latest.created_at_ms,
                 updated_at_ms: now_ms,
             };
@@ -2769,6 +2987,15 @@ impl KallimaEngine {
                     ));
                 }
             }
+            validate_validity_window(d.valid_from_ms, d.valid_until_ms)?;
+            if let Some(imp) = d.importance {
+                if !imp.is_finite() {
+                    return Err(KallimaError::InvalidArgument(format!(
+                        "document '{}' importance must be finite, got {imp}",
+                        d.id
+                    )));
+                }
+            }
         }
 
         let (handle, _) = self
@@ -2776,8 +3003,14 @@ impl KallimaEngine {
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
-        self.submit_write(ns, handle, WriteReqKind::Upsert(docs), condition)
-            .await
+        let out = self
+            .submit_write(ns, handle, WriteReqKind::Upsert(docs), condition)
+            .await?;
+        Ok(WriteResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            affected_count: out.affected_count,
+        })
     }
 
     /// Partially updates attributes, optional text, and optional TTL of existing live documents
@@ -2807,6 +3040,15 @@ impl KallimaEngine {
                     "patch document id cannot be empty".into(),
                 ));
             }
+            validate_validity_window(p.valid_from_ms, p.valid_until_ms)?;
+            if let Some(imp) = p.importance {
+                if !imp.is_finite() {
+                    return Err(KallimaError::InvalidArgument(format!(
+                        "patch document '{}' importance must be finite, got {imp}",
+                        p.id
+                    )));
+                }
+            }
         }
 
         let Some((handle, _)) = self
@@ -2816,8 +3058,14 @@ impl KallimaEngine {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
-        self.submit_write(ns, handle, WriteReqKind::Patch(patches), condition)
-            .await
+        let out = self
+            .submit_write(ns, handle, WriteReqKind::Patch(patches), condition)
+            .await?;
+        Ok(WriteResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            affected_count: out.affected_count,
+        })
     }
 
     /// Deletes documents by ID via Conditional Put WAL tombstones.
@@ -2844,8 +3092,525 @@ impl KallimaEngine {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
-        self.submit_write(ns, handle, WriteReqKind::Delete(ids), condition)
-            .await
+        let out = self
+            .submit_write(ns, handle, WriteReqKind::Delete(ids), condition)
+            .await?;
+        Ok(WriteResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            affected_count: out.affected_count,
+        })
+    }
+
+    /// Atomically supersedes an existing fact (`old_id`) with a revised document (`new_doc`) in a
+    /// single Conditional Put WAL entry: invalidates `old_id` (`valid_until_ms = effective_at_ms`,
+    /// `superseded_by = new_doc.id`) while preserving `old_id`'s lossless vector for historical
+    /// `ValidityScope::AtMs` recall, and inserts `new_doc`.
+    pub async fn supersede(&self, ns: &str, req: SupersedeRequest) -> Result<SupersedeResult> {
+        self.supersede_if(ns, req, WriteCondition::None).await
+    }
+
+    /// Conditional OCC variant of [`KallimaEngine::supersede`] with optional durable
+    /// `idempotency_key` deduplication (survives compaction and cold restarts).
+    pub async fn supersede_if(
+        &self,
+        ns: &str,
+        req: SupersedeRequest,
+        condition: WriteCondition,
+    ) -> Result<SupersedeResult> {
+        validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "supersede")?;
+        if req.old_id.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "supersede old_id cannot be empty".into(),
+            ));
+        }
+        if req.new_doc.id.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "supersede new_doc.id cannot be empty".into(),
+            ));
+        }
+        if req.old_id == req.new_doc.id {
+            return Err(KallimaError::InvalidArgument(format!(
+                "supersede old_id and new_doc.id must be distinct (both '{}')",
+                req.old_id
+            )));
+        }
+        if let Some(ref v) = req.new_doc.vector {
+            if v.is_empty() {
+                return Err(KallimaError::InvalidArgument(
+                    "supersede new_doc vector cannot be empty".into(),
+                ));
+            }
+        }
+        validate_validity_window(req.new_doc.valid_from_ms, req.new_doc.valid_until_ms)?;
+        if let Some(imp) = req.new_doc.importance {
+            if !imp.is_finite() {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "supersede new_doc '{}' importance must be finite, got {imp}",
+                    req.new_doc.id
+                )));
+            }
+        }
+        if let Some(ref key) = req.idempotency_key {
+            if key.is_empty() {
+                return Err(KallimaError::InvalidArgument(
+                    "supersede idempotency_key cannot be empty".into(),
+                ));
+            }
+        }
+
+        let Some((handle, _)) = self
+            .hydrate(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+            .await?
+        else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+
+        let old_id = req.old_id.clone();
+        let fallback_new_id = req.new_doc.id.clone();
+        let out = self
+            .submit_write(
+                ns,
+                handle,
+                WriteReqKind::Supersede(Box::new(req)),
+                condition,
+            )
+            .await?;
+        Ok(SupersedeResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            old_id,
+            new_id: out.new_id.unwrap_or(fallback_new_id),
+            effective_at_ms: out.effective_at_ms,
+            deduplicated: out.deduplicated,
+        })
+    }
+
+    /// Returns the ordered bi-temporal revision lineage chain containing `doc_id`,
+    /// ordered from root ancestor (`depth_from_root = 0`) to the latest head version.
+    pub async fn lineage(
+        &self,
+        ns: &str,
+        doc_id: &str,
+        consistency: ConsistencyLevel,
+    ) -> Result<LineageChain> {
+        validate_namespace_id(ns)?;
+        if doc_id.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "lineage doc_id cannot be empty".into(),
+            ));
+        }
+        self.enforce_pre_hydrate_read_quota(ns)?;
+        let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+        if cs == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed_with(
+                    &handle,
+                    consistency == ConsistencyLevel::Strong,
+                    SegmentNeeds::DOCS_ONLY,
+                )
+                .await?;
+        }
+        let now_ms = self.inner.clock.now_ms();
+        let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
+        let (schema, catalog, segments, delta) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                st.manifest.schema.clone(),
+                st.manifest.column_catalog.clone(),
+                st.segments.clone(),
+                st.delta.clone(),
+            )
+        };
+
+        // Ensure requested `doc_id` exists and is not TTL-expired.
+        if load_effective_live_doc(doc_id, &segments, &delta, false, now_ms, Some(&catalog))?
+            .is_none()
+        {
+            return Err(KallimaError::InvalidArgument(format!(
+                "document '{doc_id}' not found or expired in namespace '{ns}'"
+            )));
+        }
+
+        // Build reverse adjacency map `successor_id -> predecessor_id` across live segments + delta.
+        let mut predecessor_of: HashMap<String, String> = HashMap::new();
+        for (idx, seg) in segments.iter().enumerate().rev() {
+            let newer_segs = &segments[idx + 1..];
+            for (old_id, next_id) in seg.reader.docs.collect_superseded_links() {
+                if delta.is_shadowed(&old_id)
+                    || seg.is_doc_deleted(&old_id)
+                    || newer_segs
+                        .iter()
+                        .any(|ns_seg| ns_seg.has_live_id_unexpired_unchecked(&old_id))
+                {
+                    continue;
+                }
+                if seg.get_live_meta(&old_id, now_ms).is_some() {
+                    predecessor_of.entry(next_id).or_insert(old_id);
+                }
+            }
+        }
+        for (old_id, doc) in &delta.upserts {
+            if doc.is_alive(now_ms) {
+                if let Some(ref next_id) = doc.superseded_by {
+                    predecessor_of.insert(next_id.clone(), old_id.clone());
+                }
+            }
+        }
+
+        // Walk backwards to root ancestor with cycle guard.
+        let mut root_id = doc_id.to_string();
+        let mut back_visited = HashSet::new();
+        back_visited.insert(root_id.clone());
+        while let Some(pred) = predecessor_of.get(&root_id) {
+            if !back_visited.insert(pred.clone()) {
+                break;
+            }
+            if load_effective_live_doc(pred, &segments, &delta, false, now_ms, Some(&catalog))?
+                .is_none()
+            {
+                break;
+            }
+            root_id = pred.clone();
+        }
+
+        // Walk forwards from `root_id` following `superseded_by` to head with cycle guard.
+        let mut docs_chain: Vec<Document> = Vec::new();
+        let mut fwd_visited = HashSet::new();
+        let mut cur_id = Some(root_id);
+        while let Some(id) = cur_id {
+            if !fwd_visited.insert(id.clone()) {
+                break;
+            }
+            let Some(mut doc) =
+                load_effective_live_doc(&id, &segments, &delta, false, now_ms, Some(&catalog))?
+            else {
+                break;
+            };
+            overlay_access_on_doc(&mut doc, &delta, Some(&handle));
+            if let Some(ref s) = schema {
+                s.apply_read_defaults(&mut doc.attributes, None);
+            }
+            let next = doc.superseded_by.clone();
+            docs_chain.push(doc);
+            cur_id = next;
+        }
+
+        let total = docs_chain.len();
+        let entries: Vec<LineageEntry> = docs_chain
+            .into_iter()
+            .enumerate()
+            .map(|(depth, doc)| {
+                let is_head = depth + 1 == total && doc.superseded_by.is_none();
+                LineageEntry {
+                    doc,
+                    is_head,
+                    depth_from_root: depth,
+                }
+            })
+            .collect();
+        self.inner
+            .usage
+            .record_read(ns, entries.len() as u64, cs, Some(storage_bytes));
+        Ok(LineageChain {
+            namespace: ns.to_string(),
+            requested_id: doc_id.to_string(),
+            entries,
+        })
+    }
+
+    /// Evaluates a Slice 12 Kleene 3-valued [`Expr`] over a consistent [`ReadSnapshot`], returning
+    /// `(matched_ids, truncated, snapshot_epoch)` while enforcing `MAX_BULK_DML_LIMIT` and `condition`.
+    async fn evaluate_bulk_dml_targets(
+        &self,
+        ns: &str,
+        op_name: &str,
+        predicate: &Expr,
+        validity: ValidityScope,
+        limit: usize,
+        condition: &WriteCondition,
+    ) -> Result<(Vec<String>, bool, u64)> {
+        validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, op_name)?;
+        if limit > MAX_BULK_DML_LIMIT {
+            return Err(KallimaError::InvalidArgument(format!(
+                "{op_name} limit {limit} exceeds MAX_BULK_DML_LIMIT ({MAX_BULK_DML_LIMIT})"
+            )));
+        }
+        let limits = &self.inner.cfg.guardrails;
+        self.inner
+            .circuit_breakers
+            .check_expr_regex(limits, predicate)?;
+        predicate.validate()?;
+
+        // Confirm namespace exists before opening snapshot.
+        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+        let snapshot = self
+            .open_read_snapshot(ns, ConsistencyLevel::Strong)
+            .await?;
+        let (_, _, eval_now_ms, schema, catalog, segments, delta) = self
+            .resolve_read_snapshot_state(ns, &snapshot, SegmentNeeds::DOCS_ONLY)
+            .await?;
+
+        // Validate precondition against snapshot state even for `dry_run` or 0-match cases.
+        match condition {
+            WriteCondition::None => {}
+            WriteCondition::IfManifestEpochEq { epoch } => {
+                if snapshot.epoch != *epoch {
+                    return Err(KallimaError::PreconditionFailed(format!(
+                        "manifest epoch mismatch for namespace '{ns}': expected {epoch}, actual {}",
+                        snapshot.epoch
+                    )));
+                }
+            }
+            WriteCondition::IfDocUpdatedAtEq {
+                id,
+                expected_updated_at_ms,
+            } => {
+                let actual = load_effective_live_doc(
+                    id,
+                    &segments,
+                    &delta,
+                    false,
+                    eval_now_ms,
+                    Some(&catalog),
+                )?
+                .map(|d| d.updated_at_ms);
+                if actual != *expected_updated_at_ms {
+                    return Err(KallimaError::PreconditionFailed(format!(
+                        "document '{id}' updated_at_ms mismatch in namespace '{ns}': expected {expected_updated_at_ms:?}, actual {actual:?}"
+                    )));
+                }
+            }
+        }
+
+        if limit == 0 {
+            return Ok((Vec::new(), false, snapshot.epoch));
+        }
+
+        let mut all_ids = collect_matching_live_ids(
+            &segments,
+            &delta,
+            None,
+            None,
+            eval_now_ms,
+            validity,
+            Some(&catalog),
+        )?;
+        all_ids.sort_unstable();
+
+        let mut expr_cols = std::collections::BTreeSet::new();
+        predicate.referenced_columns(&mut expr_cols);
+        let load_text = expr_cols.contains("_text") || expr_cols.contains("text");
+        let proj_refs: HashSet<&str> = expr_cols.iter().map(String::as_str).collect();
+        let proj_opt = if proj_refs.is_empty() {
+            None
+        } else {
+            Some(&proj_refs)
+        };
+
+        let mut matched = Vec::with_capacity(limit.min(1024));
+        let mut truncated = false;
+        for id in all_ids {
+            if let Some(mut doc) = load_effective_live_doc_projected(
+                &id,
+                &segments,
+                &delta,
+                load_text,
+                false,
+                true,
+                proj_opt,
+                eval_now_ms,
+                Some(&catalog),
+            )? {
+                overlay_access_on_doc(&mut doc, &delta, Some(&handle));
+                if let Some(ref s) = schema {
+                    s.apply_read_defaults(&mut doc.attributes, proj_opt);
+                }
+                // Strict Kleene 3-valued NULL safety: ONLY `KleeneBool::True` matches!
+                if eval_doc_predicate_kleene(predicate, &doc)?.is_true() {
+                    if matched.len() == limit {
+                        truncated = true;
+                        break;
+                    }
+                    matched.push(id);
+                }
+            }
+        }
+
+        Ok((matched, truncated, snapshot.epoch))
+    }
+
+    /// Deletes documents matching a Slice 12 Kleene 3-valued [`Expr`] evaluated over a consistent
+    /// [`ReadSnapshot`] (bounded by `limit <= MAX_BULK_DML_LIMIT`, committed in `1,000`-op WAL chunks).
+    pub async fn delete_where(&self, ns: &str, req: DeleteWhereRequest) -> Result<BulkDmlReport> {
+        let (matched_ids, truncated, snapshot_epoch) = self
+            .evaluate_bulk_dml_targets(
+                ns,
+                "delete_where",
+                &req.predicate,
+                req.validity,
+                req.limit,
+                &req.condition,
+            )
+            .await?;
+
+        let matched = matched_ids.len();
+        if req.dry_run {
+            return Ok(BulkDmlReport {
+                namespace: ns.to_string(),
+                matched,
+                mutated: 0,
+                truncated,
+                wal_batches: 0,
+                last_wal_seq: None,
+                snapshot_epoch,
+                dry_run: true,
+                dry_run_ids: matched_ids,
+            });
+        }
+        if matched_ids.is_empty() {
+            return Ok(BulkDmlReport {
+                namespace: ns.to_string(),
+                matched: 0,
+                mutated: 0,
+                truncated: false,
+                wal_batches: 0,
+                last_wal_seq: None,
+                snapshot_epoch,
+                dry_run: false,
+                dry_run_ids: Vec::new(),
+            });
+        }
+
+        let mut mutated = 0usize;
+        let mut wal_batches = 0usize;
+        let mut last_wal_seq = None;
+        for (chunk_idx, chunk) in matched_ids.chunks(BULK_DML_WAL_CHUNK_SIZE).enumerate() {
+            let chunk_cond = match &req.condition {
+                WriteCondition::IfManifestEpochEq { epoch } => {
+                    WriteCondition::IfManifestEpochEq { epoch: *epoch }
+                }
+                other if chunk_idx == 0 => other.clone(),
+                _ => WriteCondition::None,
+            };
+            let wr = self.delete_if(ns, chunk.to_vec(), chunk_cond).await?;
+            mutated = mutated.saturating_add(wr.affected_count);
+            wal_batches += 1;
+            last_wal_seq = Some(wr.wal_seq);
+        }
+
+        Ok(BulkDmlReport {
+            namespace: ns.to_string(),
+            matched,
+            mutated,
+            truncated,
+            wal_batches,
+            last_wal_seq,
+            snapshot_epoch,
+            dry_run: false,
+            dry_run_ids: Vec::new(),
+        })
+    }
+
+    /// Patches documents matching a Slice 12 Kleene 3-valued [`Expr`] evaluated over a consistent
+    /// [`ReadSnapshot`], preserving all existing lossless vectors and committing in `1,000`-op WAL chunks.
+    pub async fn patch_where(&self, ns: &str, req: PatchWhereRequest) -> Result<BulkDmlReport> {
+        validate_validity_window(req.valid_from_ms, req.valid_until_ms)?;
+        if let Some(imp) = req.importance {
+            if !imp.is_finite() {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "patch_where importance must be finite, got {imp}"
+                )));
+            }
+        }
+
+        let (matched_ids, truncated, snapshot_epoch) = self
+            .evaluate_bulk_dml_targets(
+                ns,
+                "patch_where",
+                &req.predicate,
+                req.validity,
+                req.limit,
+                &req.condition,
+            )
+            .await?;
+
+        let matched = matched_ids.len();
+        if req.dry_run {
+            return Ok(BulkDmlReport {
+                namespace: ns.to_string(),
+                matched,
+                mutated: 0,
+                truncated,
+                wal_batches: 0,
+                last_wal_seq: None,
+                snapshot_epoch,
+                dry_run: true,
+                dry_run_ids: matched_ids,
+            });
+        }
+        if matched_ids.is_empty() {
+            return Ok(BulkDmlReport {
+                namespace: ns.to_string(),
+                matched: 0,
+                mutated: 0,
+                truncated: false,
+                wal_batches: 0,
+                last_wal_seq: None,
+                snapshot_epoch,
+                dry_run: false,
+                dry_run_ids: Vec::new(),
+            });
+        }
+
+        let mut mutated = 0usize;
+        let mut wal_batches = 0usize;
+        let mut last_wal_seq = None;
+        for (chunk_idx, chunk) in matched_ids.chunks(BULK_DML_WAL_CHUNK_SIZE).enumerate() {
+            let chunk_cond = match &req.condition {
+                WriteCondition::IfManifestEpochEq { epoch } => {
+                    WriteCondition::IfManifestEpochEq { epoch: *epoch }
+                }
+                other if chunk_idx == 0 => other.clone(),
+                _ => WriteCondition::None,
+            };
+            let patches: Vec<PatchDoc> = chunk
+                .iter()
+                .map(|id| PatchDoc {
+                    id: id.clone(),
+                    text: req.text.clone(),
+                    set_attributes: req.set_attributes.clone(),
+                    unset_attributes: req.unset_attributes.clone(),
+                    ttl: req.ttl,
+                    valid_from_ms: req.valid_from_ms,
+                    valid_until_ms: req.valid_until_ms,
+                    importance: req.importance,
+                })
+                .collect();
+            let wr = self.patch_if(ns, patches, chunk_cond).await?;
+            mutated = mutated.saturating_add(wr.affected_count);
+            wal_batches += 1;
+            last_wal_seq = Some(wr.wal_seq);
+        }
+
+        Ok(BulkDmlReport {
+            namespace: ns.to_string(),
+            matched,
+            mutated,
+            truncated,
+            wal_batches,
+            last_wal_seq,
+            snapshot_epoch,
+            dry_run: false,
+            dry_run_ids: Vec::new(),
+        })
     }
 
     async fn submit_write(
@@ -2854,7 +3619,7 @@ impl KallimaEngine {
         handle: Arc<HotNamespace>,
         req: WriteReqKind,
         condition: WriteCondition,
-    ) -> Result<WriteResult> {
+    ) -> Result<WriteCommitOutcome> {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
@@ -2863,9 +3628,9 @@ impl KallimaEngine {
         }
 
         let window_ms = self.inner.cfg.write.group_commit_ms;
-        // Conditional OCC writes bypass group-commit batching so their precondition and timestamp
-        // monotonicity evaluate immediately inside `write_lock` with zero batching delay.
-        if window_ms == 0 || !condition.is_none() {
+        // Conditional OCC writes and atomic `Supersede` bypass group-commit batching so their
+        // preconditions, idempotency dedup, and timestamp monotonicity evaluate immediately.
+        if window_ms == 0 || !condition.is_none() || matches!(req, WriteReqKind::Supersede(_)) {
             let est_bytes = req.estimated_bytes();
             let (tx, rx) = oneshot::channel();
             let item = QueuedWrite {
@@ -3154,6 +3919,7 @@ impl KallimaEngine {
                     snap_handle.manifest.column_catalog.clone(),
                     segments,
                     empty_delta,
+                    None,
                     req.clone(),
                     eval_now_ms,
                     collector.clone(),
@@ -3232,6 +3998,7 @@ impl KallimaEngine {
                 catalog,
                 segments,
                 delta,
+                Some(handle),
                 req.clone(),
                 now_ms,
                 collector.clone(),
@@ -3271,6 +4038,7 @@ impl KallimaEngine {
         catalog: ColumnCatalog,
         segments: Vec<ActiveSegment>,
         delta: DeltaOverlay,
+        hot_handle: Option<Arc<HotNamespace>>,
         req: QueryRequest,
         now_ms: i64,
         collector: Arc<QueryProfileCollector>,
@@ -3319,6 +4087,7 @@ impl KallimaEngine {
                                 seg,
                                 req.filter.as_ref(),
                                 now_ms,
+                                req.validity,
                                 Some(&catalog),
                             )?;
                             collector.add_filter_us(t_f.elapsed().as_micros() as u64);
@@ -3355,7 +4124,7 @@ impl KallimaEngine {
         let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
 
         // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, exact rerank, RRF,
-        // Time-Decay, Top-K document hydration, and snippet generation onto the isolated Query CPU Pool!
+        // ACT-R Time-Decay, Top-K document hydration, and snippet generation onto the Query CPU Pool!
         let default_tokenizer = self.inner.cfg.default_tokenizer.clone();
         let collector_cpu = collector.clone();
         let (out, cpu_query_phase_us, cpu_fetch_phase_us) = self
@@ -3374,10 +4143,13 @@ impl KallimaEngine {
                         check_current_interrupt_now()?;
                         if let Some(ref ft) = seg.reader.ft_reader {
                             let newer_segs = &segments[idx + 1..];
-                            let ft_safe = req
-                                .filter
-                                .as_ref()
-                                .is_none_or(|f| segment_ft_filter_safe(seg, f, &catalog));
+                            let seg_has_bitemp = req.validity != ValidityScope::All
+                                && seg.reader.docs.has_bitemporal();
+                            let ft_safe = !seg_has_bitemp
+                                && req
+                                    .filter
+                                    .as_ref()
+                                    .is_none_or(|f| segment_ft_filter_safe(seg, f, &catalog));
                             let (ft_filter, post_allow, seg_fetch_k) = if ft_safe {
                                 (
                                     req.filter.as_ref(),
@@ -3389,6 +4161,7 @@ impl KallimaEngine {
                                     seg,
                                     req.filter.as_ref(),
                                     now_ms,
+                                    req.validity,
                                     Some(&catalog),
                                 )?;
                                 if matches!(&allow, DocFilterSet::Allow(ids) if ids.is_empty()) {
@@ -3428,12 +4201,13 @@ impl KallimaEngine {
                             }
                         }
                     }
-                    for h in delta.search_bm25_with_options(
+                    for h in delta.search_bm25_with_options_and_validity(
                         q_text,
                         &req.fulltext_options,
                         &default_tokenizer,
                         req.filter.as_ref(),
                         now_ms,
+                        req.validity,
                         candidate_k,
                     )? {
                         merged.insert(h.doc_id, h.score);
@@ -3483,6 +4257,7 @@ impl KallimaEngine {
                                 seg,
                                 req.filter.as_ref(),
                                 now_ms,
+                                req.validity,
                                 Some(&catalog),
                             )?;
                             collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
@@ -3529,9 +4304,14 @@ impl KallimaEngine {
                         }
                     }
                     let t_dvec = Instant::now();
-                    for h in
-                        delta.search_vector(q_vec, metric, req.filter.as_ref(), now_ms, candidate_k)
-                    {
+                    for h in delta.search_vector_with_validity(
+                        q_vec,
+                        metric,
+                        req.filter.as_ref(),
+                        now_ms,
+                        req.validity,
+                        candidate_k,
+                    ) {
                         merged.insert(h.doc_id, h.score);
                     }
                     collector_cpu.add_vec_fastscan_us(t_dvec.elapsed().as_micros() as u64);
@@ -3579,6 +4359,7 @@ impl KallimaEngine {
                             &delta,
                             req.filter.as_ref(),
                             now_ms,
+                            req.validity,
                             Some(&catalog),
                         )?;
                         collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
@@ -3586,14 +4367,31 @@ impl KallimaEngine {
                     }
                 };
 
-                // 4. Mandatory TTL double-check + optional Time-Decay rescoring
+                // 4. Mandatory TTL + bi-temporal validity double-check & optional ACT-R Time-Decay rescoring
                 record_current_rows_read(candidates.len() as u64)?;
-                candidates.retain(|c| is_candidate_alive(&c.doc_id, &segments, &delta, now_ms));
+                candidates.retain(|c| {
+                    is_candidate_alive_and_valid(&c.doc_id, &segments, &delta, now_ms, req.validity)
+                });
 
                 if let Some(td) = req.time_decay {
                     for c in &mut candidates {
-                        if let Some(updated_ms) = lookup_updated_at(&c.doc_id, &segments, &delta) {
-                            c.score = apply_time_decay(c.score, updated_ms, now_ms, td);
+                        if let Some((updated_ms, access_count, last_accessed, importance)) =
+                            lookup_decay_meta(&c.doc_id, &segments, &delta, hot_handle.as_deref())
+                        {
+                            if td.is_actr_enabled() {
+                                let ref_ts =
+                                    last_accessed.map_or(updated_ms, |la| la.max(updated_ms));
+                                c.score = apply_actr_time_decay(
+                                    c.score,
+                                    ref_ts,
+                                    now_ms,
+                                    td,
+                                    access_count,
+                                    importance.unwrap_or(0.0),
+                                );
+                            } else {
+                                c.score = apply_time_decay(c.score, updated_ms, now_ms, td);
+                            }
                         }
                     }
                     candidates.sort_by(|a, b| {
@@ -3605,6 +4403,17 @@ impl KallimaEngine {
 
                 candidates.truncate(req.top_k);
                 check_current_result_rows(candidates.len())?;
+
+                // Zero-PUT ACT-R access reinforcement: record final Top-K winners into the bounded
+                // in-memory `AccessBuffer` (live queries only; historical `as_of` snapshots pass `None`).
+                if req.record_access {
+                    if let Some(ref h) = hot_handle {
+                        let winner_ids: Vec<String> =
+                            candidates.iter().map(|c| c.doc_id.clone()).collect();
+                        h.record_accesses(&winner_ids, now_ms);
+                    }
+                }
+
                 collector_cpu.add_rrf_decay_us(t_rrf.elapsed().as_micros() as u64);
                 let query_phase_us = t_qphase
                     .elapsed()
@@ -3629,6 +4438,7 @@ impl KallimaEngine {
                     )?;
                     collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
                     if let Some(mut doc) = doc_opt {
+                        overlay_access_on_doc(&mut doc, &delta, hot_handle.as_deref());
                         if req.include_attributes {
                             if let Some(ref s) = schema {
                                 s.apply_read_defaults(&mut doc.attributes, None);
@@ -3668,6 +4478,12 @@ impl KallimaEngine {
                             created_at_ms: doc.created_at_ms,
                             updated_at_ms: doc.updated_at_ms,
                             expires_at_ms: doc.expires_at_ms,
+                            valid_from_ms: doc.valid_from_ms,
+                            valid_until_ms: doc.valid_until_ms,
+                            superseded_by: doc.superseded_by,
+                            access_count: doc.access_count,
+                            last_accessed_at_ms: doc.last_accessed_at_ms,
+                            importance: doc.importance,
                             snippet,
                         });
                     }
@@ -3718,7 +4534,7 @@ impl KallimaEngine {
             SegmentNeeds::DOCS_ONLY
         };
 
-        let (cache_status, storage_bytes, eval_now_ms, schema, catalog, segments, delta) =
+        let (cache_status, storage_bytes, eval_now_ms, schema, catalog, segments, delta, hot_opt) =
             if let Some(ref target) = as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let (snap_handle, cs) = self
@@ -3742,6 +4558,7 @@ impl KallimaEngine {
                     snap_handle.manifest.column_catalog.clone(),
                     segs,
                     empty_delta,
+                    None,
                 )
             } else {
                 let Some((handle, cs)) = self.hydrate(ns, false, needs).await? else {
@@ -3768,7 +4585,7 @@ impl KallimaEngine {
                         st.delta.clone(),
                     )
                 };
-                (cs, sb, now_ms, sc, cat, segs, d)
+                (cs, sb, now_ms, sc, cat, segs, d, Some(handle))
             };
 
         let mut out = Vec::with_capacity(ids.len());
@@ -3781,6 +4598,7 @@ impl KallimaEngine {
                 eval_now_ms,
                 Some(&catalog),
             )? {
+                overlay_access_on_doc(&mut doc, &delta, hot_opt.as_deref());
                 if let Some(ref s) = schema {
                     s.apply_read_defaults(&mut doc.attributes, None);
                 }
@@ -3875,6 +4693,7 @@ impl KallimaEngine {
             &delta,
             filter.as_ref(),
             eval_now_ms,
+            ValidityScope::Current,
             Some(&catalog),
         )?;
         self.inner
@@ -4002,7 +4821,11 @@ impl KallimaEngine {
         let mut has_patch = false;
         for seq in (snap_manifest.compacted_wal_seq + 1)..=snapshot.wal_seq {
             if let Some((batch, len, crc)) = read_wal_batch(&self.inner.storage, ns, seq).await? {
-                if batch.ops.iter().any(|op| matches!(op, WalOp::Patch { .. })) {
+                if batch
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, WalOp::Patch { .. } | WalOp::Supersede { .. }))
+                {
                     has_patch = true;
                 }
                 pending_wals.push((batch, len, crc));
@@ -4273,6 +5096,7 @@ impl KallimaEngine {
                 &delta,
                 req.filter.as_ref(),
                 now_ms,
+                req.validity,
                 Some(&catalog),
             )?;
             self.inner.usage.record_read(
@@ -4311,6 +5135,7 @@ impl KallimaEngine {
                         &delta,
                         req.filter.as_ref(),
                         now_ms,
+                        req.validity,
                         Some(&catalog),
                     )?;
                     total_matched += visible.count_ones();
@@ -4334,7 +5159,7 @@ impl KallimaEngine {
             }
             for doc in delta.upserts.values() {
                 record_current_rows_read(1)?;
-                if !doc.is_alive(now_ms)
+                if !doc.is_alive_and_valid(req.validity, now_ms)
                     || !req
                         .filter
                         .as_ref()
@@ -4418,6 +5243,7 @@ impl KallimaEngine {
             req.filter.as_ref(),
             None,
             now_ms,
+            req.validity,
             Some(&catalog),
         )?;
         let mut needed_cols: HashSet<String> = req.group_by.iter().cloned().collect();
@@ -4858,12 +5684,18 @@ impl KallimaEngine {
             req.after_id.as_deref()
         };
 
+        let hot_for_overlay = if req.as_of.is_none() && req.snapshot.is_none() {
+            self.inner.cache.peek_hot(ns)
+        } else {
+            None
+        };
         let mut matched_ids = collect_matching_live_ids(
             &segments,
             &delta,
             req.filter.as_ref(),
             id_cursor_opt,
             now_ms,
+            req.validity,
             Some(&catalog),
         )?;
         matched_ids.sort_unstable();
@@ -4906,6 +5738,7 @@ impl KallimaEngine {
                     now_ms,
                     Some(&catalog),
                 )? {
+                    overlay_access_on_doc(&mut doc, &delta, hot_for_overlay.as_deref());
                     if req.include_attributes {
                         if let Some(ref s) = schema {
                             s.apply_read_defaults(&mut doc.attributes, user_proj_set.as_ref());
@@ -4945,6 +5778,7 @@ impl KallimaEngine {
                     now_ms,
                     Some(&catalog),
                 )? {
+                    overlay_access_on_doc(&mut doc, &delta, hot_for_overlay.as_deref());
                     if load_attrs {
                         if let Some(ref s) = schema {
                             s.apply_read_defaults(&mut doc.attributes, combined_proj_refs.as_ref());
@@ -5628,6 +6462,7 @@ impl KallimaEngine {
                                 order_by: Vec::new(),
                                 consistency: ConsistencyLevel::Strong,
                                 as_of: None,
+                                validity: ValidityScope::Current,
                                 snapshot,
                                 guardrails: None,
                             },
@@ -5683,6 +6518,7 @@ impl KallimaEngine {
                                     limit: 100_000,
                                     consistency: ConsistencyLevel::Strong,
                                     as_of: None,
+                                    validity: ValidityScope::Current,
                                     guardrails: None,
                                 },
                             )
@@ -5871,6 +6707,7 @@ impl KallimaEngine {
             pinned_snapshots: BTreeMap::new(),
             schema: src_manifest.schema.clone(),
             column_catalog: src_manifest.column_catalog.clone(),
+            recent_idempotency_keys: src_manifest.recent_idempotency_keys.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -6221,8 +7058,9 @@ async fn enforce_delta_backpressure(
     Ok(())
 }
 
-/// Linearizably commits 1 or more queued write requests (`Upsert` / `Patch` / `Delete`)
-/// into a SINGLE Conditional Put WAL object with per-caller validation error isolation.
+/// Linearizably commits 1 or more queued write requests (`Upsert` / `Patch` / `Delete` / `Supersede`)
+/// into a SINGLE Conditional Put WAL object with per-caller validation error isolation and
+/// piggybacked ACT-R `AccessBuffer` flushing.
 async fn commit_coalesced_writes(
     inner: &Arc<EngineInner>,
     ns: &str,
@@ -6230,6 +7068,13 @@ async fn commit_coalesced_writes(
     mut requests: Vec<QueuedWrite>,
     from_group_commit: bool,
 ) {
+    struct PerReqCommit {
+        affected_count: usize,
+        effective_at_ms: i64,
+        deduplicated: bool,
+        new_id: Option<String>,
+    }
+
     if requests.is_empty() {
         return;
     }
@@ -6263,10 +7108,12 @@ async fn commit_coalesced_writes(
         return;
     }
 
-    // For conditional writes (`IfManifestEpochEq` / `IfDocUpdatedAtEq`), sync the latest remote
-    // Manifest & WALs inside the serialized write critical section before evaluating preconditions.
-    let has_condition = requests.iter().any(|r| !r.condition.is_none());
-    if has_condition {
+    // For conditional writes (`IfManifestEpochEq` / `IfDocUpdatedAtEq`) or atomic `Supersede`,
+    // sync the latest remote Manifest & WALs inside the serialized write critical section first.
+    let needs_remote_sync = requests
+        .iter()
+        .any(|r| !r.condition.is_none() || matches!(r.req, WriteReqKind::Supersede(_)));
+    if needs_remote_sync {
         if let Err(e) = inner.cache.refresh_while_write_locked(&handle).await {
             let msg = e.to_string();
             let is_deleted = matches!(e, KallimaError::NamespaceDeleted(_));
@@ -6284,27 +7131,46 @@ async fn commit_coalesced_writes(
 
     for attempt in 0..MAX_OCC_RETRIES {
         let now_ms = inner.clock.now_ms();
-        let (next_seq, expected_dim, batch_written_at_ms, wal_ops, per_req_outcomes) = {
+        let (next_seq, expected_dim, batch_written_at_ms, mut wal_ops, per_req_outcomes) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             let mut dim = st.manifest.vector_dim;
             let mut batch_overlay: HashMap<String, BatchDocState> = HashMap::new();
+            let mut batch_idem_keys: HashMap<String, String> = HashMap::new();
             let mut ops: Vec<WalOp> = Vec::new();
-            let mut outcomes: Vec<Result<usize>> = Vec::with_capacity(requests.len());
+            let mut outcomes: Vec<Result<PerReqCommit>> = Vec::with_capacity(requests.len());
             let mut batch_ts = now_ms;
 
+            #[allow(clippy::type_complexity)]
             let lookup_alive = |id: &str,
                                 overlay: &HashMap<String, BatchDocState>|
-             -> Option<(i64, i64, Option<i64>)> {
-                if let Some(&bstate) = overlay.get(id) {
+             -> Option<(
+                i64,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+            )> {
+                if let Some(bstate) = overlay.get(id) {
                     return match bstate {
                         BatchDocState::Dead => None,
                         BatchDocState::Alive {
                             created_at_ms,
                             updated_at_ms,
                             expires_at_ms,
+                            valid_from_ms,
+                            valid_until_ms,
+                            superseded_by,
                         } => {
                             if expires_at_ms.is_none_or(|exp| exp > now_ms) {
-                                Some((created_at_ms, updated_at_ms, expires_at_ms))
+                                Some((
+                                    *created_at_ms,
+                                    *updated_at_ms,
+                                    *expires_at_ms,
+                                    *valid_from_ms,
+                                    *valid_until_ms,
+                                    superseded_by.clone(),
+                                ))
                             } else {
                                 None
                             }
@@ -6316,7 +7182,14 @@ async fn commit_coalesced_writes(
                 }
                 if let Some(d) = st.delta.upserts.get(id) {
                     return if d.is_alive(now_ms) {
-                        Some((d.created_at_ms, d.updated_at_ms, d.expires_at_ms))
+                        Some((
+                            d.created_at_ms,
+                            d.updated_at_ms,
+                            d.expires_at_ms,
+                            d.valid_from_ms,
+                            d.valid_until_ms,
+                            d.superseded_by.clone(),
+                        ))
                     } else {
                         None
                     };
@@ -6326,11 +7199,19 @@ async fn commit_coalesced_writes(
                         if seg.is_idx_deleted(m.doc_idx) {
                             continue;
                         }
-                        return if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
-                            Some((m.created_at_ms, m.updated_at_ms, m.expires_at_ms))
+                        if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                            let (vf, vu, sb) = seg.reader.docs.get_bitemporal(id);
+                            return Some((
+                                m.created_at_ms,
+                                m.updated_at_ms,
+                                m.expires_at_ms,
+                                vf,
+                                vu,
+                                sb,
+                            ));
                         } else {
-                            None
-                        };
+                            return None;
+                        }
                     }
                 }
                 None
@@ -6373,6 +7254,31 @@ async fn commit_coalesced_writes(
             };
 
             for item in &requests {
+                // Check `Supersede` idempotency key FIRST (before OCC `WriteCondition`) so an
+                // agent retry after a timed-out winning supersede returns `deduplicated = true`!
+                if let WriteReqKind::Supersede(ref sreq) = item.req {
+                    if let Some(ref key) = sreq.idempotency_key {
+                        let existing_new_id = batch_idem_keys
+                            .get(key)
+                            .map(String::as_str)
+                            .or_else(|| st.delta.idempotency_keys.get(key).map(String::as_str))
+                            .or_else(|| st.manifest.find_idempotency_key(key));
+                        if let Some(existing_id) = existing_new_id {
+                            let eff_ts = lookup_alive(&sreq.old_id, &batch_overlay)
+                                .and_then(|t| t.4)
+                                .or(sreq.effective_at_ms)
+                                .unwrap_or(batch_ts);
+                            outcomes.push(Ok(PerReqCommit {
+                                affected_count: 0,
+                                effective_at_ms: eff_ts,
+                                deduplicated: true,
+                                new_id: Some(existing_id.to_string()),
+                            }));
+                            continue;
+                        }
+                    }
+                }
+
                 // Evaluate fine-grained OCC precondition atomically before validating/mutating.
                 match &item.condition {
                     WriteCondition::None => {}
@@ -6389,7 +7295,7 @@ async fn commit_coalesced_writes(
                         id,
                         expected_updated_at_ms,
                     } => {
-                        let actual = lookup_alive(id, &batch_overlay).map(|(_, upd, _)| upd);
+                        let actual = lookup_alive(id, &batch_overlay).map(|t| t.1);
                         if actual != *expected_updated_at_ms {
                             outcomes.push(Err(KallimaError::PreconditionFailed(format!(
                                 "document '{id}' updated_at_ms mismatch in namespace '{ns}': expected {expected_updated_at_ms:?}, actual {actual:?}"
@@ -6510,10 +7416,16 @@ async fn commit_coalesced_writes(
                             pending_wal_projected.saturating_add(item.est_bytes as u64);
                         dim = req_dim;
                         for (ud, attrs) in docs.iter().zip(normalized_attrs) {
-                            let prev_created = ud.created_at_ms.unwrap_or_else(|| {
-                                lookup_alive(&ud.id, &batch_overlay)
-                                    .map_or(batch_ts, |(created, _, _)| created)
-                            });
+                            let existing = lookup_alive(&ud.id, &batch_overlay);
+                            let prev_created = ud
+                                .created_at_ms
+                                .unwrap_or_else(|| existing.as_ref().map_or(batch_ts, |t| t.0));
+                            let doc_updated = match (existing.as_ref(), ud.created_at_ms) {
+                                // Initial ingest of a backdated historical memory: honor the explicit
+                                // timestamp so time-decay & ACT-R decay reflect true memory age.
+                                (None, Some(explicit_ts)) => explicit_ts,
+                                _ => batch_ts,
+                            };
                             let expires_at_ms = ud.ttl_secs.map(|secs| {
                                 batch_ts.saturating_add((secs as i64).saturating_mul(1000))
                             });
@@ -6524,20 +7436,34 @@ async fn commit_coalesced_writes(
                                     vector: ud.vector.clone(),
                                     attributes: attrs,
                                     created_at_ms: prev_created,
-                                    updated_at_ms: batch_ts,
+                                    updated_at_ms: doc_updated,
                                     expires_at_ms,
+                                    valid_from_ms: ud.valid_from_ms,
+                                    valid_until_ms: ud.valid_until_ms,
+                                    superseded_by: None,
+                                    access_count: 0,
+                                    last_accessed_at_ms: None,
+                                    importance: ud.importance,
                                 },
                             });
                             batch_overlay.insert(
                                 ud.id.clone(),
                                 BatchDocState::Alive {
                                     created_at_ms: prev_created,
-                                    updated_at_ms: batch_ts,
+                                    updated_at_ms: doc_updated,
                                     expires_at_ms,
+                                    valid_from_ms: ud.valid_from_ms,
+                                    valid_until_ms: ud.valid_until_ms,
+                                    superseded_by: None,
                                 },
                             );
                         }
-                        outcomes.push(Ok(docs.len()));
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: docs.len(),
+                            effective_at_ms: batch_ts,
+                            deduplicated: false,
+                            new_id: None,
+                        }));
                     }
                     WriteReqKind::Patch(patches) => {
                         let mut normalized_patches: Vec<PatchDoc> =
@@ -6547,6 +7473,16 @@ async fn commit_coalesced_writes(
                             let mut cloned = p.clone();
                             if let Some(schema) = active_schema {
                                 if let Err(e) = schema.apply_to_patch(&mut cloned) {
+                                    schema_err = Some(e);
+                                    break;
+                                }
+                            }
+                            if let Some((_, _, _, cur_vf, cur_vu, _)) =
+                                lookup_alive(&cloned.id, &batch_overlay)
+                            {
+                                let next_vf = cloned.valid_from_ms.or(cur_vf);
+                                let next_vu = cloned.valid_until_ms.or(cur_vu);
+                                if let Err(e) = validate_validity_window(next_vf, next_vu) {
                                     schema_err = Some(e);
                                     break;
                                 }
@@ -6593,7 +7529,7 @@ async fn commit_coalesced_writes(
                             pending_wal_projected.saturating_add(item.est_bytes as u64);
                         let mut alive_targets = HashSet::new();
                         for p in normalized_patches {
-                            if let Some((created_at_ms, _, mut exp)) =
+                            if let Some((created_at_ms, _, mut exp, cur_vf, cur_vu, cur_sb)) =
                                 lookup_alive(&p.id, &batch_overlay)
                             {
                                 alive_targets.insert(p.id.clone());
@@ -6607,18 +7543,28 @@ async fn commit_coalesced_writes(
                                         );
                                     }
                                 }
+                                let next_vf = p.valid_from_ms.or(cur_vf);
+                                let next_vu = p.valid_until_ms.or(cur_vu);
                                 batch_overlay.insert(
                                     p.id.clone(),
                                     BatchDocState::Alive {
                                         created_at_ms,
                                         updated_at_ms: batch_ts,
                                         expires_at_ms: exp,
+                                        valid_from_ms: next_vf,
+                                        valid_until_ms: next_vu,
+                                        superseded_by: cur_sb,
                                     },
                                 );
                             }
                             ops.push(WalOp::Patch { patch: p });
                         }
-                        outcomes.push(Ok(alive_targets.len()));
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: alive_targets.len(),
+                            effective_at_ms: batch_ts,
+                            deduplicated: false,
+                            new_id: None,
+                        }));
                     }
                     WriteReqKind::Delete(ids) => {
                         for id in ids {
@@ -6628,7 +7574,179 @@ async fn commit_coalesced_writes(
                             batch_overlay.insert(id.clone(), BatchDocState::Dead);
                             ops.push(WalOp::Delete { id: id.clone() });
                         }
-                        outcomes.push(Ok(ids.len()));
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: ids.len(),
+                            effective_at_ms: batch_ts,
+                            deduplicated: false,
+                            new_id: None,
+                        }));
+                    }
+                    WriteReqKind::Supersede(sreq) => {
+                        let Some((old_created, _, old_exp, old_vf, _, old_sb)) =
+                            lookup_alive(&sreq.old_id, &batch_overlay)
+                        else {
+                            outcomes.push(Err(KallimaError::InvalidArgument(format!(
+                                "supersede target '{}' not found or expired in namespace '{ns}'",
+                                sreq.old_id
+                            ))));
+                            continue;
+                        };
+                        if let Some(prev_succ) = old_sb {
+                            outcomes.push(Err(KallimaError::PreconditionFailed(format!(
+                                "document '{}' in namespace '{ns}' was already superseded by '{prev_succ}'",
+                                sreq.old_id
+                            ))));
+                            continue;
+                        }
+
+                        let effective_at = sreq.effective_at_ms.unwrap_or(batch_ts);
+                        if let Err(e) = validate_validity_window(old_vf, Some(effective_at)) {
+                            outcomes.push(Err(e));
+                            continue;
+                        }
+                        let new_valid_from =
+                            Some(sreq.new_doc.valid_from_ms.unwrap_or(effective_at));
+                        if let Err(e) =
+                            validate_validity_window(new_valid_from, sreq.new_doc.valid_until_ms)
+                        {
+                            outcomes.push(Err(e));
+                            continue;
+                        }
+
+                        let mut req_dim = dim;
+                        if let Some(ref v) = sreq.new_doc.vector {
+                            match req_dim {
+                                Some(exp) if exp != v.len() => {
+                                    outcomes.push(Err(KallimaError::DimensionMismatch {
+                                        expected: exp,
+                                        actual: v.len(),
+                                    }));
+                                    continue;
+                                }
+                                None => req_dim = Some(v.len()),
+                                _ => {}
+                            }
+                        }
+
+                        let mut attrs = sreq.new_doc.attributes.clone();
+                        if let Some(schema) = active_schema {
+                            if let Err(e) = schema.apply_to_upsert_attrs(&mut attrs) {
+                                outcomes.push(Err(e));
+                                continue;
+                            }
+                        }
+
+                        let mut net_new_docs = 0u64;
+                        if let Some(q) = effective_quota {
+                            if let Some(max_docs) = q.max_docs {
+                                if lookup_alive(&sreq.new_doc.id, &batch_overlay).is_none() {
+                                    net_new_docs = 1;
+                                }
+                                let projected = live_docs_projected.saturating_add(net_new_docs);
+                                if projected > max_docs {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_docs",
+                                        current: projected,
+                                        limit: max_docs,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            let req_bytes = item.est_bytes as u64;
+                            if let Some(max_wal) = q.max_wal_pending_bytes {
+                                let projected_wal = pending_wal_projected.saturating_add(req_bytes);
+                                if projected_wal > max_wal {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_wal_pending_bytes",
+                                        current: projected_wal,
+                                        limit: max_wal,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            if let Some(max_storage) = q.max_storage_bytes {
+                                let projected_storage = base_seg_bytes
+                                    .saturating_add(pending_wal_projected)
+                                    .saturating_add(req_bytes);
+                                if projected_storage > max_storage {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_storage_bytes",
+                                        current: projected_storage,
+                                        limit: max_storage,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+
+                        live_docs_projected = live_docs_projected.saturating_add(net_new_docs);
+                        pending_wal_projected =
+                            pending_wal_projected.saturating_add(item.est_bytes as u64);
+                        dim = req_dim;
+
+                        let new_id = sreq.new_doc.id.clone();
+                        let new_created = sreq.new_doc.created_at_ms.unwrap_or(batch_ts);
+                        let new_expires = sreq.new_doc.ttl_secs.map(|secs| {
+                            batch_ts.saturating_add((secs as i64).saturating_mul(1000))
+                        });
+                        let new_doc = Document {
+                            id: new_id.clone(),
+                            text: sreq.new_doc.text.clone(),
+                            vector: sreq.new_doc.vector.clone(),
+                            attributes: attrs,
+                            created_at_ms: new_created,
+                            updated_at_ms: batch_ts,
+                            expires_at_ms: new_expires,
+                            valid_from_ms: new_valid_from,
+                            valid_until_ms: sreq.new_doc.valid_until_ms,
+                            superseded_by: None,
+                            access_count: 0,
+                            last_accessed_at_ms: None,
+                            importance: sreq.new_doc.importance,
+                        };
+                        ops.push(WalOp::Supersede {
+                            old_id: sreq.old_id.clone(),
+                            new_document: new_doc,
+                            effective_at_ms: effective_at,
+                            idempotency_key: sreq.idempotency_key.clone(),
+                        });
+                        batch_overlay.insert(
+                            sreq.old_id.clone(),
+                            BatchDocState::Alive {
+                                created_at_ms: old_created,
+                                updated_at_ms: batch_ts,
+                                expires_at_ms: old_exp,
+                                valid_from_ms: old_vf,
+                                valid_until_ms: Some(effective_at),
+                                superseded_by: Some(new_id.clone()),
+                            },
+                        );
+                        batch_overlay.insert(
+                            new_id.clone(),
+                            BatchDocState::Alive {
+                                created_at_ms: new_created,
+                                updated_at_ms: batch_ts,
+                                expires_at_ms: new_expires,
+                                valid_from_ms: new_valid_from,
+                                valid_until_ms: sreq.new_doc.valid_until_ms,
+                                superseded_by: None,
+                            },
+                        );
+                        if let Some(ref key) = sreq.idempotency_key {
+                            batch_idem_keys.insert(key.clone(), new_id.clone());
+                        }
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: 2,
+                            effective_at_ms: effective_at,
+                            deduplicated: false,
+                            new_id: Some(new_id),
+                        }));
                     }
                 }
             }
@@ -6636,24 +7754,35 @@ async fn commit_coalesced_writes(
             (st.delta.latest_wal_seq + 1, dim, batch_ts, ops, outcomes)
         };
 
-        // If every queued request failed validation (e.g., DimensionMismatch, QuotaExceeded,
-        // PreconditionFailed, or strict schema error), skip remote PUT completely!
+        // If every queued request failed validation or was an idempotent duplicate, skip remote PUT!
         if wal_ops.is_empty() {
             for (item, outcome) in requests.into_iter().zip(per_req_outcomes) {
-                let res = match outcome {
-                    Ok(affected_count) => Ok(WriteResult {
-                        namespace: ns.to_string(),
-                        wal_seq: next_seq.saturating_sub(1),
-                        affected_count,
-                    }),
-                    Err(e) => Err(e),
-                };
+                let res = outcome.map(|o| WriteCommitOutcome {
+                    wal_seq: next_seq.saturating_sub(1),
+                    affected_count: o.affected_count,
+                    effective_at_ms: o.effective_at_ms,
+                    deduplicated: o.deduplicated,
+                    new_id: o.new_id,
+                });
                 let _ = item.resp_tx.send(res);
             }
             return;
         }
 
+        // Opportunistically piggyback buffered ACT-R accesses onto this WAL batch (0 extra PUTs!).
+        // Placed at index 0 so prior read accesses apply BEFORE any overwrite/delete in this batch.
+        // RAII `access_guard` rolls back automatically if `append_wal_conditional` conflicts or fails.
         let committed_op_count = wal_ops.len() as u64;
+        let access_guard = handle.begin_access_flush();
+        if !access_guard.is_empty() {
+            wal_ops.insert(
+                0,
+                WalOp::RecordAccess {
+                    entries: access_guard.entries().to_vec(),
+                },
+            );
+        }
+
         let batch = WalBatch {
             seq: next_seq,
             written_at_ms: batch_written_at_ms,
@@ -6692,6 +7821,9 @@ async fn commit_coalesced_writes(
                         total_storage,
                     )
                 };
+                // DeltaOverlay now holds the flushed accesses; commit guard so `in_flight` clears
+                // with zero transient drop and zero double-counting.
+                access_guard.commit();
                 drop(_wguard);
                 let (delta_total, _) = inner.cache.delta_memory_snapshot();
                 inner
@@ -6717,16 +7849,19 @@ async fn commit_coalesced_writes(
                 }
 
                 for (item, outcome) in requests.into_iter().zip(per_req_outcomes) {
-                    let res = outcome.map(|affected_count| WriteResult {
-                        namespace: ns.to_string(),
+                    let res = outcome.map(|o| WriteCommitOutcome {
                         wal_seq: next_seq,
-                        affected_count,
+                        affected_count: o.affected_count,
+                        effective_at_ms: o.effective_at_ms,
+                        deduplicated: o.deduplicated,
+                        new_id: o.new_id,
                     });
                     let _ = item.resp_tx.send(res);
                 }
                 return;
             }
             Err(KallimaError::AlreadyExists(_)) => {
+                drop(access_guard);
                 occ_conflict_backoff(attempt, Arc::as_ptr(inner) as usize).await;
                 if let Err(e) = inner.cache.refresh_while_write_locked(&handle).await {
                     let msg = e.to_string();
@@ -6743,6 +7878,7 @@ async fn commit_coalesced_writes(
                 }
             }
             Err(e) => {
+                drop(access_guard);
                 let msg = e.to_string();
                 for item in requests.drain(..) {
                     let _ = item.resp_tx.send(Err(KallimaError::Storage(msg.clone())));
@@ -6758,6 +7894,24 @@ async fn commit_coalesced_writes(
         let _ = item
             .resp_tx
             .send(Err(KallimaError::ConflictExhausted(err_msg.clone())));
+    }
+}
+
+/// Applies uncompacted `DeltaOverlay::access_overlays` (for segment-resident docs) and
+/// live in-memory `HotNamespace::AccessBuffer` counts onto a hydrated `Document`.
+#[inline]
+fn overlay_access_on_doc(doc: &mut Document, delta: &DeltaOverlay, hot: Option<&HotNamespace>) {
+    if !delta.upserts.contains_key(&doc.id) {
+        if let Some(&(dc, lts)) = delta.access_overlays.get(&doc.id) {
+            doc.access_count = doc.access_count.saturating_add(dc);
+            doc.last_accessed_at_ms = Some(doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)));
+        }
+    }
+    if let Some(h) = hot {
+        if let Some((dc, lts)) = h.peek_access(&doc.id) {
+            doc.access_count = doc.access_count.saturating_add(dc);
+            doc.last_accessed_at_ms = Some(doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)));
+        }
     }
 }
 
@@ -6872,17 +8026,21 @@ fn segment_ft_filter_safe(seg: &ActiveSegment, filter: &Filter, catalog: &Column
     true
 }
 
-/// Evaluates `filter` + TTL gate on a segment, preferring `docs.kcol`'s built-in inverted
-/// Bitmap & ZoneMap scalar indexes (zero Tantivy / `ft.idx` dependency!) and falling back
-/// transparently for legacy `.kseg v1` segments.
+/// Evaluates `filter` + TTL gate + bi-temporal `validity` scope on a segment, preferring
+/// `docs.kcol`'s built-in inverted Bitmap & ZoneMap scalar/bi-temporal indexes and falling
+/// back transparently for legacy `.kseg v1` segments.
 fn evaluate_segment_filter(
     seg: &ActiveSegment,
     filter: Option<&Filter>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<DocFilterSet> {
     if let Some(kcol) = seg.reader.docs.kcol() {
-        let bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
+        let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
+        if let Some(valid_bs) = kcol.eval_validity_bitset(validity, now_ms) {
+            bs.and_with(&valid_bs);
+        }
         if filter.is_none() && bs.count_ones() == kcol.len() {
             return Ok(DocFilterSet::All);
         }
@@ -6894,17 +8052,18 @@ fn evaluate_segment_filter(
         }
         return Ok(DocFilterSet::Allow(allow));
     }
-    if catalog.is_some_and(|c| !c.is_empty()) {
-        return evaluate_filter_fallback(seg, filter, now_ms, catalog);
+    if catalog.is_some_and(|c| !c.is_empty()) || validity != ValidityScope::All {
+        return evaluate_filter_fallback(seg, filter, now_ms, validity, catalog);
     }
     match seg.reader.ft_reader.as_ref() {
         Some(ft) => ft.evaluate_filter(filter, now_ms),
-        None => evaluate_filter_fallback(seg, filter, now_ms, catalog),
+        None => evaluate_filter_fallback(seg, filter, now_ms, validity, catalog),
     }
 }
 
-/// Computes the exact bitset of visible (filter-matching, alive, non-deleted, non-shadowed)
-/// row indices inside a `docs.kcol` segment — zero `HashSet<String>` allocation!
+/// Computes the exact bitset of visible (filter-matching, alive, bi-temporally valid, non-deleted,
+/// non-shadowed) row indices inside a `docs.kcol` segment — zero `HashSet<String>` allocation!
+#[allow(clippy::too_many_arguments)]
 fn compute_visible_kcol_bitset(
     seg: &ActiveSegment,
     kcol: &crate::storage::kcol::KcolReader,
@@ -6912,9 +8071,13 @@ fn compute_visible_kcol_bitset(
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<crate::storage::kcol::RowBitset> {
     let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
+    if let Some(valid_bs) = kcol.eval_validity_bitset(validity, now_ms) {
+        bs.and_with(&valid_bs);
+    }
     if bs.is_empty() {
         return Ok(bs);
     }
@@ -6945,11 +8108,24 @@ fn compute_visible_kcol_bitset(
     Ok(bs)
 }
 
+#[inline]
+fn meta_matches_validity(
+    meta: crate::cache::doc_store::DocMetaSlot,
+    validity: ValidityScope,
+    now_ms: i64,
+) -> bool {
+    match validity.eval_at_ms(now_ms) {
+        None => true,
+        Some(t) => is_valid_at(meta.valid_from_ms, meta.valid_until_ms, t),
+    }
+}
+
 fn count_matching_live_docs(
     segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<usize> {
     let mut count = 0usize;
@@ -6958,8 +8134,9 @@ fn count_matching_live_docs(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs =
-                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
+            let bs = compute_visible_kcol_bitset(
+                seg, kcol, newer_segs, delta, filter, now_ms, validity, catalog,
+            )?;
             count += bs.count_ones();
             continue;
         }
@@ -6971,6 +8148,7 @@ fn count_matching_live_docs(
                     .iter()
                     .any(|ns| ns.has_live_id_unexpired_unchecked(id))
                 && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && meta_matches_validity(meta, validity, now_ms)
         };
 
         match filter {
@@ -6982,7 +8160,7 @@ fn count_matching_live_docs(
                 }
             }
             Some(_) => {
-                let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms, validity, catalog)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -7006,7 +8184,9 @@ fn count_matching_live_docs(
     }
 
     for doc in delta.upserts.values() {
-        if doc.is_alive(now_ms) && filter.is_none_or(|f| f.matches_attrs(&doc.attributes)) {
+        if doc.is_alive_and_valid(validity, now_ms)
+            && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
+        {
             count += 1;
         }
     }
@@ -7019,6 +8199,7 @@ fn collect_matching_live_ids(
     filter: Option<&Filter>,
     after_id: Option<&str>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<Vec<String>> {
     let mut ids_out = Vec::new();
@@ -7028,8 +8209,9 @@ fn collect_matching_live_ids(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs =
-                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
+            let bs = compute_visible_kcol_bitset(
+                seg, kcol, newer_segs, delta, filter, now_ms, validity, catalog,
+            )?;
             for row_idx in bs.iter_ones() {
                 let id = kcol.doc_id(row_idx);
                 if pass_cursor(id) {
@@ -7047,6 +8229,7 @@ fn collect_matching_live_ids(
                     .iter()
                     .any(|ns| ns.has_live_id_unexpired_unchecked(id))
                 && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && meta_matches_validity(meta, validity, now_ms)
         };
 
         match filter {
@@ -7058,7 +8241,7 @@ fn collect_matching_live_ids(
                 }
             }
             Some(_) => {
-                let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
+                let seg_set = evaluate_segment_filter(seg, filter, now_ms, validity, catalog)?;
                 match seg_set {
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
@@ -7083,7 +8266,7 @@ fn collect_matching_live_ids(
 
     for doc in delta.upserts.values() {
         if pass_cursor(&doc.id)
-            && doc.is_alive(now_ms)
+            && doc.is_alive_and_valid(validity, now_ms)
             && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
         {
             ids_out.push(doc.id.clone());
@@ -7096,6 +8279,7 @@ fn evaluate_filter_fallback(
     seg: &ActiveSegment,
     filter: Option<&Filter>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<DocFilterSet> {
     let mut allow = HashSet::new();
@@ -7104,6 +8288,9 @@ fn evaluate_filter_fallback(
             continue;
         }
         if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        if !meta_matches_validity(meta, validity, now_ms) {
             continue;
         }
         match filter {
@@ -7131,6 +8318,7 @@ fn collect_pure_filter_candidates(
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
     now_ms: i64,
+    validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<Vec<FusedHit>> {
     let mut rows: Vec<(i64, String)> = Vec::new();
@@ -7139,8 +8327,9 @@ fn collect_pure_filter_candidates(
         let newer_segs = &segments[idx + 1..];
 
         if let Some(kcol) = seg.reader.docs.kcol() {
-            let bs =
-                compute_visible_kcol_bitset(seg, kcol, newer_segs, delta, filter, now_ms, catalog)?;
+            let bs = compute_visible_kcol_bitset(
+                seg, kcol, newer_segs, delta, filter, now_ms, validity, catalog,
+            )?;
             for row_idx in bs.iter_ones() {
                 let (_, updated_at_ms, _) = kcol.timestamps(row_idx);
                 rows.push((updated_at_ms, kcol.doc_id(row_idx).to_string()));
@@ -7155,9 +8344,10 @@ fn collect_pure_filter_candidates(
                     .iter()
                     .any(|ns| ns.has_live_id_unexpired_unchecked(id))
                 && meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && meta_matches_validity(meta, validity, now_ms)
         };
 
-        let seg_set = evaluate_segment_filter(seg, filter, now_ms, catalog)?;
+        let seg_set = evaluate_segment_filter(seg, filter, now_ms, validity, catalog)?;
         match seg_set {
             DocFilterSet::All => {
                 for (id, meta) in seg.reader.docs.iter_meta() {
@@ -7179,7 +8369,7 @@ fn collect_pure_filter_candidates(
     }
 
     for doc in delta.upserts.values() {
-        if !doc.is_alive(now_ms) {
+        if !doc.is_alive_and_valid(validity, now_ms) {
             continue;
         }
         if filter.is_none_or(|f| f.matches_attrs(&doc.attributes)) {
@@ -7201,50 +8391,77 @@ fn collect_pure_filter_candidates(
 }
 
 #[inline]
-fn is_candidate_alive(
+fn is_candidate_alive_and_valid(
     doc_id: &str,
     segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     now_ms: i64,
+    validity: ValidityScope,
 ) -> bool {
     if delta.deleted_ids.contains(doc_id) {
         return false;
     }
     if let Some(d) = delta.upserts.get(doc_id) {
-        return d.is_alive(now_ms);
+        return d.is_alive_and_valid(validity, now_ms);
     }
     for seg in segments.iter().rev() {
         if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
             if seg.is_idx_deleted(meta.doc_idx) {
                 continue;
             }
-            return meta.expires_at_ms.is_none_or(|exp| exp > now_ms);
+            return meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && meta_matches_validity(meta, validity, now_ms);
         }
     }
     false
 }
 
+/// Looks up `(updated_at_ms, access_count, last_accessed_at_ms, importance)` for time-decay
+/// scoring, merging persisted segment / `DeltaOverlay` state with live `AccessBuffer` counts.
 #[inline]
-fn lookup_updated_at(
+fn lookup_decay_meta(
     doc_id: &str,
     segments: &[ActiveSegment],
     delta: &DeltaOverlay,
-) -> Option<i64> {
+    hot: Option<&HotNamespace>,
+) -> Option<(i64, u64, Option<i64>, Option<f32>)> {
     if delta.deleted_ids.contains(doc_id) {
         return None;
     }
-    if let Some(d) = delta.upserts.get(doc_id) {
-        return Some(d.updated_at_ms);
-    }
-    for seg in segments.iter().rev() {
-        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
-            if seg.is_idx_deleted(meta.doc_idx) {
-                continue;
+    let (updated_at_ms, mut access_count, mut last_accessed, importance) =
+        if let Some(d) = delta.upserts.get(doc_id) {
+            (
+                d.updated_at_ms,
+                d.access_count,
+                d.last_accessed_at_ms,
+                d.importance,
+            )
+        } else {
+            let mut found = None;
+            for seg in segments.iter().rev() {
+                if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+                    if seg.is_idx_deleted(meta.doc_idx) {
+                        continue;
+                    }
+                    let (ac, la, imp) = seg.reader.docs.get_actr(doc_id);
+                    found = Some((meta.updated_at_ms, ac, la, imp));
+                    break;
+                }
             }
-            return Some(meta.updated_at_ms);
+            let (u, mut ac, mut la, imp) = found?;
+            if let Some(&(dc, lts)) = delta.access_overlays.get(doc_id) {
+                ac = ac.saturating_add(dc);
+                la = Some(la.map_or(lts, |p| p.max(lts)));
+            }
+            (u, ac, la, imp)
+        };
+    if let Some(h) = hot {
+        if let Some((dc, lts)) = h.peek_access(doc_id) {
+            access_count = access_count.saturating_add(dc);
+            last_accessed = Some(last_accessed.map_or(lts, |p| p.max(lts)));
         }
     }
-    None
+    Some((updated_at_ms, access_count, last_accessed, importance))
 }
 
 fn push_pending_gc_dedup(

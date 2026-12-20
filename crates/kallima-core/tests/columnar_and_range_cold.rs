@@ -102,6 +102,7 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
             attributes: attrs,
             created_at_ms: None,
             ttl_secs: if i < 20 { Some(5) } else { None },
+            ..Default::default()
         });
     }
 
@@ -419,6 +420,7 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
                 )]),
                 created_at_ms: None,
                 ttl_secs: None,
+                ..Default::default()
             }],
         )
         .await
@@ -455,6 +457,7 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
                 set_attributes: BTreeMap::from([("patched".into(), AttrValue::Bool(true))]),
                 unset_attributes: Vec::new(),
                 ttl: PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await
@@ -525,6 +528,7 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
             expires_at_ms: None,
+            ..Default::default()
         });
     }
 
@@ -652,6 +656,7 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
             attributes: BTreeMap::from([("group".into(), AttrValue::String("g0".into()))]),
             created_at_ms: None,
             ttl_secs: None,
+            ..Default::default()
         }],
     )
     .await
@@ -779,7 +784,7 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
                 ]),
                 created_at_ms: None,
                 ttl_secs: None,
-            });
+             ..Default::default() });
         }
 
         // 1. Seed 400 x 1024d docs (~1.7+ MiB `.kseg v2`) on REAL Aliyun OSS!
@@ -966,7 +971,7 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
                     set_attributes: BTreeMap::from([("vip_patched".into(), AttrValue::Bool(true))]),
                     unset_attributes: Vec::new(),
                     ttl: PatchTtl::Keep,
-                }],
+                 ..Default::default() }],
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -1053,7 +1058,7 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
                         attributes: BTreeMap::new(),
                         created_at_ms: None,
                         ttl_secs: None,
-                    }],
+                     ..Default::default() }],
                 )
                 .await
             }));

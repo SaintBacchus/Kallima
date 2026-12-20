@@ -721,6 +721,7 @@ class KallimaClient:
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> AggregateResponse:
         """Grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation over live filtered documents."""
@@ -741,6 +742,7 @@ class KallimaClient:
             limit=limit,
             consistency=consistency,
             as_of=as_of,
+            validity=validity,
             guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
@@ -759,6 +761,7 @@ class KallimaClient:
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
         snapshot: Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> ScanResponse:
         """Keyset-paginated (`after_id`), sortable (`order_by`), snapshot-consistent (`snapshot`),
@@ -779,6 +782,7 @@ class KallimaClient:
             consistency=consistency,
             as_of=as_of,
             snapshot=dict(snapshot) if snapshot is not None else None,
+            validity=validity,
             guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
@@ -844,6 +848,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -855,11 +861,13 @@ class KallimaClient:
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
         as_of: int | str | Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+        record_access: bool = False,
         profile: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> QueryResponse:
-        """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
+        """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + ACT-R Time-Decay + Bi-Temporal Validity + TTL).
 
         - `mode="auto"` (default): if `text` is passed without `vector` and an `embedder` is configured,
           automatically embeds `text` and runs full BM25 + Vector RRF hybrid search!
@@ -869,6 +877,9 @@ class KallimaClient:
         - `field_boosts`: optional per-attribute BM25 weights, e.g. `{"title": 3.0}`.
         - `include_snippets=True`: returns UTF-8 safe `<em>...</em>` snippets in `ScoredDoc.snippet`.
         - `as_of`: optional point-in-time snapshot (`epoch: int`, `tag: str`, or `{"epoch"|"timestamp_ms"|"tag": ...}`).
+        - `validity`: optional event-time validity scope (`"current"` default, `"all"`, `at_ms: int`, or `{"mode": "at_ms", "at_ms": ...}`).
+        - `record_access=True`: reinforces returned top-K memory access counts in RAM (0 OSS PUTs on read).
+        - `time_decay_access_boost_beta` / `time_decay_importance_boost_gamma`: ACT-R effective half-life reinforcement weights.
         - `profile=True`: attaches ES-style Query Phase vs Fetch Phase timing & IO bill in `response.profile`.
         - `timeout_ms`: optional cooperative execution deadline in ms (raises `DeadlineExceededError`).
         - `guardrails`: optional per-query guardrail override dict (`max_top_k`, `max_expanded_terms`,
@@ -910,6 +921,8 @@ class KallimaClient:
             vector_weight=vector_weight,
             time_decay_half_life_secs=time_decay_half_life_secs,
             time_decay_weight=time_decay_weight,
+            time_decay_access_boost_beta=float(time_decay_access_boost_beta),
+            time_decay_importance_boost_gamma=float(time_decay_importance_boost_gamma),
             consistency=consistency,
             include_attributes=include_attributes,
             include_vectors=include_vectors,
@@ -921,6 +934,8 @@ class KallimaClient:
             include_snippets=bool(include_snippets),
             snippet_max_chars=int(snippet_max_chars),
             as_of=as_of,
+            validity=validity,
+            record_access=bool(record_access),
             profile=bool(profile),
             timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
             guardrails=dict(guardrails) if guardrails is not None else None,
@@ -940,6 +955,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -951,6 +968,8 @@ class KallimaClient:
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
         as_of: int | str | Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+        record_access: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
         analyze: bool = False,
@@ -994,6 +1013,8 @@ class KallimaClient:
             vector_weight=vector_weight,
             time_decay_half_life_secs=time_decay_half_life_secs,
             time_decay_weight=time_decay_weight,
+            time_decay_access_boost_beta=float(time_decay_access_boost_beta),
+            time_decay_importance_boost_gamma=float(time_decay_importance_boost_gamma),
             consistency=consistency,
             include_attributes=include_attributes,
             include_vectors=include_vectors,
@@ -1005,6 +1026,8 @@ class KallimaClient:
             include_snippets=bool(include_snippets),
             snippet_max_chars=int(snippet_max_chars),
             as_of=as_of,
+            validity=validity,
+            record_access=bool(record_access),
             timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
             guardrails=dict(guardrails) if guardrails is not None else None,
             analyze=bool(analyze),
@@ -1375,6 +1398,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -1385,6 +1410,8 @@ class KallimaClient:
         field_boosts: Mapping[str, float] | None = None,
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+        record_access: bool = False,
         skip_missing: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
@@ -1430,6 +1457,8 @@ class KallimaClient:
             vector_weight=vector_weight,
             time_decay_half_life_secs=time_decay_half_life_secs,
             time_decay_weight=time_decay_weight,
+            time_decay_access_boost_beta=float(time_decay_access_boost_beta),
+            time_decay_importance_boost_gamma=float(time_decay_importance_boost_gamma),
             consistency=consistency,
             include_attributes=include_attributes,
             include_vectors=include_vectors,
@@ -1440,9 +1469,135 @@ class KallimaClient:
             field_boosts=boosts,
             include_snippets=include_snippets,
             snippet_max_chars=snippet_max_chars,
+            validity=validity,
+            record_access=bool(record_access),
             skip_missing=skip_missing,
             timeout_ms=timeout_ms,
-            guardrails=guardrails,
+            guardrails=dict(guardrails) if guardrails is not None else None,
+        )
+
+    def supersede(
+        self,
+        namespace: str,
+        old_id: str,
+        new_doc: Mapping[str, Any],
+        *,
+        effective_at_ms: int | None = None,
+        idempotency_key: str | None = None,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically invalidates `old_id` (setting `valid_until_ms` & `superseded_by`) and inserts `new_doc`
+        in a single Conditional Put WAL record, preserving `old_id`'s lossless vector for historical `AtMs` search.
+
+        Supports optional durable `idempotency_key` deduplication (survives compaction & restart)
+        and OCC preconditions (`if_manifest_epoch`, `if_updated_at_ms`, `if_doc_id`, `if_absent`).
+        """
+        doc_dict = dict(new_doc)
+        if self.embedder is not None and doc_dict.get("vector") is None and doc_dict.get("text"):
+            vectors = self.embedder([str(doc_dict["text"])])
+            if vectors:
+                doc_dict["vector"] = list(vectors[0])
+        return self._native.supersede(
+            namespace,
+            old_id,
+            doc_dict,
+            effective_at_ms=int(effective_at_ms) if effective_at_ms is not None else None,
+            idempotency_key=idempotency_key,
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
+
+    def lineage(
+        self,
+        namespace: str,
+        doc_id: str,
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> dict[str, Any]:
+        """Returns the ordered root-to-head supersession lineage chain containing `doc_id`."""
+        return self._native.lineage(namespace, doc_id, consistency=consistency)
+
+    def delete_where(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        expr: Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+        limit: int = 10_000,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Conditioned bulk delete over a consistent `ReadSnapshot` (strict Kleene NULL safety, max 50,000 docs)."""
+        compiled_filter = parse_filter(filter) if filter is not None else None
+        filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+        expr_json = json.dumps(dict(expr)) if expr is not None else None
+        return self._native.delete_where(
+            namespace,
+            filter_json=filter_json,
+            expr_json=expr_json,
+            validity=validity,
+            limit=int(limit),
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+            dry_run=bool(dry_run),
+        )
+
+    def patch_where(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        expr: Mapping[str, Any] | None = None,
+        text: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+        unset: Sequence[str] | None = None,
+        ttl_secs: int | str | None = None,
+        clear_ttl: bool = False,
+        valid_from_ms: int | None = None,
+        valid_until_ms: int | None = None,
+        importance: float | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+        limit: int = 10_000,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Conditioned bulk partial update over a consistent `ReadSnapshot`, preserving existing vectors."""
+        compiled_filter = parse_filter(filter) if filter is not None else None
+        filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+        expr_json = json.dumps(dict(expr)) if expr is not None else None
+        return self._native.patch_where(
+            namespace,
+            filter_json=filter_json,
+            expr_json=expr_json,
+            text=text,
+            attributes=dict(attributes) if attributes is not None else None,
+            unset=[str(u) for u in unset] if unset is not None else None,
+            ttl_secs=ttl_secs,
+            clear_ttl=bool(clear_ttl),
+            valid_from_ms=int(valid_from_ms) if valid_from_ms is not None else None,
+            valid_until_ms=int(valid_until_ms) if valid_until_ms is not None else None,
+            importance=float(importance) if importance is not None else None,
+            validity=validity,
+            limit=int(limit),
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+            dry_run=bool(dry_run),
         )
 
     async def awarm_namespace(
@@ -1463,6 +1618,20 @@ class KallimaClient:
         self, targets: Sequence[str | Mapping[str, Any]], **kwargs: Any
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self.multi_query, list(targets), **kwargs)
+
+    async def asupersede(
+        self, namespace: str, old_id: str, new_doc: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.supersede, namespace, old_id, dict(new_doc), **kwargs)
+
+    async def alineage(self, namespace: str, doc_id: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.lineage, namespace, doc_id, **kwargs)
+
+    async def adelete_where(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.delete_where, namespace, **kwargs)
+
+    async def apatch_where(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.patch_where, namespace, **kwargs)
 
     async def aupsert(
         self, namespace: str, docs: Iterable[Mapping[str, Any]], **kwargs: Any

@@ -9,12 +9,12 @@ use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport, ColumnBatch,
-    ConsistencyLevel, Document, EngineConfig, Expr, FieldSpec, FieldType, Filter, FullTextOptions,
-    KallimaEngine, KallimaError, MultiQueryRequest, MultiQueryTarget, NamespaceQuota,
-    NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryGuardrailsOverride,
-    QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest, ScanResponse, SchemaMode,
-    ScoredDoc, SnapshotRef, SortKey, TextMatchMode, UpsertDoc, VerifyOptions, WarmMode,
-    WriteCondition, WriteResult,
+    ConsistencyLevel, DeleteWhereRequest, Document, EngineConfig, Expr, FieldSpec, FieldType,
+    Filter, FullTextOptions, KallimaEngine, KallimaError, MultiQueryRequest, MultiQueryTarget,
+    NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl, PatchWhereRequest,
+    QueryGuardrailsOverride, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest,
+    ScanResponse, SchemaMode, ScoredDoc, SnapshotRef, SortKey, SupersedeRequest, TextMatchMode,
+    UpsertDoc, ValidityScope, VerifyOptions, WarmMode, WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -487,6 +487,92 @@ fn parse_filter_json(filter_json: Option<&str>) -> PyResult<Option<Filter>> {
     }
 }
 
+fn parse_validity_scope(validity: Option<&Bound<'_, PyAny>>) -> PyResult<ValidityScope> {
+    let Some(v) = validity else {
+        return Ok(ValidityScope::Current);
+    };
+    if v.is_none() {
+        return Ok(ValidityScope::Current);
+    }
+    if v.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "validity must be None, 'current', 'all', an integer timestamp (ms), or a dict",
+        ));
+    }
+    if let Ok(ts) = v.extract::<i64>() {
+        return Ok(ValidityScope::AtMs(ts));
+    }
+    if let Ok(s) = v.extract::<String>() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "current" => Ok(ValidityScope::Current),
+            "all" => Ok(ValidityScope::All),
+            other => Err(PyValueError::new_err(format!(
+                "validity string must be 'current' or 'all', got '{other}'"
+            ))),
+        };
+    }
+    if let Ok(d) = v.downcast::<PyDict>() {
+        if let Some(mode_any) = d.get_item("mode")? {
+            if !mode_any.is_none() {
+                let mode: String = mode_any.extract()?;
+                return match mode.trim().to_ascii_lowercase().as_str() {
+                    "current" => Ok(ValidityScope::Current),
+                    "all" => Ok(ValidityScope::All),
+                    "at_ms" => {
+                        let ts_any = d.get_item("at_ms")?.ok_or_else(|| {
+                            PyValueError::new_err(
+                                "validity dict with mode='at_ms' requires integer 'at_ms'",
+                            )
+                        })?;
+                        if ts_any.is_instance_of::<PyBool>() {
+                            return Err(PyTypeError::new_err("validity 'at_ms' must be an int"));
+                        }
+                        let ts: i64 = ts_any.extract()?;
+                        Ok(ValidityScope::AtMs(ts))
+                    }
+                    other => Err(PyValueError::new_err(format!(
+                        "validity dict 'mode' must be 'current', 'all', or 'at_ms', got '{other}'"
+                    ))),
+                };
+            }
+        }
+        if let Some(ts_any) = d.get_item("at_ms")? {
+            if !ts_any.is_none() {
+                if ts_any.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err("validity 'at_ms' must be an int"));
+                }
+                let ts: i64 = ts_any.extract()?;
+                return Ok(ValidityScope::AtMs(ts));
+            }
+        }
+        return Err(PyValueError::new_err(
+            "validity dict must specify 'mode' ('current'|'all'|'at_ms') or 'at_ms'",
+        ));
+    }
+    Err(PyTypeError::new_err(
+        "validity must be None, 'current', 'all', an int timestamp (ms), or a dict",
+    ))
+}
+
+fn parse_predicate_expr(filter_json: Option<&str>, expr_json: Option<&str>) -> PyResult<Expr> {
+    let filter_expr = parse_filter_json(filter_json)?.map(|f| Expr::from_filter(&f));
+    let raw_expr = match expr_json {
+        Some(s) if !s.trim().is_empty() => Some(
+            serde_json::from_str::<Expr>(s)
+                .map_err(|e| PyValueError::new_err(format!("invalid expr JSON: {e}")))?,
+        ),
+        _ => None,
+    };
+    match (filter_expr, raw_expr) {
+        (Some(f), Some(e)) => Ok(Expr::and(f, e)),
+        (Some(f), None) => Ok(f),
+        (None, Some(e)) => Ok(e),
+        (None, None) => Err(PyValueError::new_err(
+            "bulk DML requires at least one of 'filter' or 'expr'",
+        )),
+    }
+}
+
 fn cache_status_str(st: CacheStatus) -> &'static str {
     match st {
         CacheStatus::Hot => "hot",
@@ -588,6 +674,21 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         _ => None,
     };
 
+    let valid_from_ms: Option<i64> = match d.get_item("valid_from_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
+    let valid_until_ms: Option<i64> = match d.get_item("valid_until_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
+    let importance: Option<f32> = match d.get_item("importance")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
     Ok(UpsertDoc {
         id,
         text,
@@ -595,6 +696,9 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         attributes,
         ttl_secs,
         created_at_ms,
+        valid_from_ms,
+        valid_until_ms,
+        importance,
     })
 }
 
@@ -667,12 +771,30 @@ fn extract_patch_doc(item: &Bound<'_, PyAny>) -> PyResult<PatchDoc> {
         PatchTtl::Keep
     };
 
+    let valid_from_ms: Option<i64> = match d.get_item("valid_from_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
+    let valid_until_ms: Option<i64> = match d.get_item("valid_until_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
+    let importance: Option<f32> = match d.get_item("importance")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+
     Ok(PatchDoc {
         id,
         text,
         set_attributes,
         unset_attributes,
         ttl,
+        valid_from_ms,
+        valid_until_ms,
+        importance,
     })
 }
 
@@ -719,6 +841,36 @@ impl PyDocument {
         self.inner.expires_at_ms
     }
 
+    #[getter]
+    fn valid_from_ms(&self) -> Option<i64> {
+        self.inner.valid_from_ms
+    }
+
+    #[getter]
+    fn valid_until_ms(&self) -> Option<i64> {
+        self.inner.valid_until_ms
+    }
+
+    #[getter]
+    fn superseded_by(&self) -> Option<&str> {
+        self.inner.superseded_by.as_deref()
+    }
+
+    #[getter]
+    fn access_count(&self) -> u64 {
+        self.inner.access_count
+    }
+
+    #[getter]
+    fn last_accessed_at_ms(&self) -> Option<i64> {
+        self.inner.last_accessed_at_ms
+    }
+
+    #[getter]
+    fn importance(&self) -> Option<f32> {
+        self.inner.importance
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("id", &self.inner.id)?;
@@ -732,6 +884,12 @@ impl PyDocument {
         d.set_item("created_at_ms", self.inner.created_at_ms)?;
         d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
         d.set_item("expires_at_ms", self.inner.expires_at_ms)?;
+        d.set_item("valid_from_ms", self.inner.valid_from_ms)?;
+        d.set_item("valid_until_ms", self.inner.valid_until_ms)?;
+        d.set_item("superseded_by", &self.inner.superseded_by)?;
+        d.set_item("access_count", self.inner.access_count)?;
+        d.set_item("last_accessed_at_ms", self.inner.last_accessed_at_ms)?;
+        d.set_item("importance", self.inner.importance)?;
         Ok(d)
     }
 
@@ -804,6 +962,36 @@ impl PyScoredDoc {
     }
 
     #[getter]
+    fn valid_from_ms(&self) -> Option<i64> {
+        self.inner.valid_from_ms
+    }
+
+    #[getter]
+    fn valid_until_ms(&self) -> Option<i64> {
+        self.inner.valid_until_ms
+    }
+
+    #[getter]
+    fn superseded_by(&self) -> Option<&str> {
+        self.inner.superseded_by.as_deref()
+    }
+
+    #[getter]
+    fn access_count(&self) -> u64 {
+        self.inner.access_count
+    }
+
+    #[getter]
+    fn last_accessed_at_ms(&self) -> Option<i64> {
+        self.inner.last_accessed_at_ms
+    }
+
+    #[getter]
+    fn importance(&self) -> Option<f32> {
+        self.inner.importance
+    }
+
+    #[getter]
     fn snippet(&self) -> Option<&str> {
         self.inner.snippet.as_deref()
     }
@@ -824,6 +1012,12 @@ impl PyScoredDoc {
         d.set_item("created_at_ms", self.inner.created_at_ms)?;
         d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
         d.set_item("expires_at_ms", self.inner.expires_at_ms)?;
+        d.set_item("valid_from_ms", self.inner.valid_from_ms)?;
+        d.set_item("valid_until_ms", self.inner.valid_until_ms)?;
+        d.set_item("superseded_by", &self.inner.superseded_by)?;
+        d.set_item("access_count", self.inner.access_count)?;
+        d.set_item("last_accessed_at_ms", self.inner.last_accessed_at_ms)?;
+        d.set_item("importance", self.inner.importance)?;
         d.set_item("snippet", &self.inner.snippet)?;
         Ok(d)
     }
@@ -1684,6 +1878,7 @@ impl NativeEngine {
                 attributes: attrs,
                 ttl_secs: ttls_iter.as_mut().and_then(|it| it.next().flatten()),
                 created_at_ms: created_iter.as_mut().and_then(|it| it.next().flatten()),
+                ..Default::default()
             });
         }
 
@@ -1892,6 +2087,7 @@ impl NativeEngine {
         limit = 100,
         consistency = "strong",
         as_of = None,
+        validity = None,
         guardrails = None,
     ))]
     fn aggregate(
@@ -1905,23 +2101,26 @@ impl NativeEngine {
         limit: usize,
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
+        validity: Option<&Bound<'_, PyAny>>,
         guardrails: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyAggregateResponse> {
         let filter = parse_filter_json(filter_json)?;
         let parsed_metrics = parse_agg_metrics(metrics)?;
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
         let req = AggregateRequest {
             filter,
+            expr: None,
             group_by,
             metrics: parsed_metrics,
             unwind_list,
             limit,
             consistency: cons,
             as_of: snap,
+            validity: validity_scope,
             guardrails: gr,
-            ..AggregateRequest::default()
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -1946,6 +2145,7 @@ impl NativeEngine {
         consistency = "strong",
         as_of = None,
         snapshot = None,
+        validity = None,
         guardrails = None,
     ))]
     fn scan(
@@ -1963,6 +2163,7 @@ impl NativeEngine {
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
         snapshot: Option<&Bound<'_, PyAny>>,
+        validity: Option<&Bound<'_, PyAny>>,
         guardrails: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyScanResponse> {
         let filter = parse_filter_json(filter_json)?;
@@ -1970,9 +2171,11 @@ impl NativeEngine {
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
         let read_snap = parse_read_snapshot(snapshot)?;
+        let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
         let req = ScanRequest {
             filter,
+            expr: None,
             after_id,
             limit,
             include_text,
@@ -1983,8 +2186,8 @@ impl NativeEngine {
             consistency: cons,
             as_of: snap,
             snapshot: read_snap,
+            validity: validity_scope,
             guardrails: gr,
-            ..ScanRequest::default()
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -2071,6 +2274,8 @@ impl NativeEngine {
         vector_weight = 1.0,
         time_decay_half_life_secs = None,
         time_decay_weight = 0.35,
+        time_decay_access_boost_beta = 0.0,
+        time_decay_importance_boost_gamma = 0.0,
         consistency = "strong",
         include_attributes = true,
         include_vectors = false,
@@ -2082,6 +2287,8 @@ impl NativeEngine {
         include_snippets = false,
         snippet_max_chars = 160,
         as_of = None,
+        validity = None,
+        record_access = false,
         profile = false,
         timeout_ms = None,
         guardrails = None,
@@ -2099,6 +2306,8 @@ impl NativeEngine {
         vector_weight: f32,
         time_decay_half_life_secs: Option<f64>,
         time_decay_weight: f64,
+        time_decay_access_boost_beta: f64,
+        time_decay_importance_boost_gamma: f64,
         consistency: &str,
         include_attributes: bool,
         include_vectors: bool,
@@ -2110,6 +2319,8 @@ impl NativeEngine {
         include_snippets: bool,
         snippet_max_chars: usize,
         as_of: Option<&Bound<'_, PyAny>>,
+        validity: Option<&Bound<'_, PyAny>>,
+        record_access: bool,
         profile: bool,
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
@@ -2117,6 +2328,7 @@ impl NativeEngine {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
@@ -2136,6 +2348,8 @@ impl NativeEngine {
         let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
             half_life_secs: hl,
             weight: time_decay_weight,
+            access_boost_beta: time_decay_access_boost_beta,
+            importance_boost_gamma: time_decay_importance_boost_gamma,
         });
 
         let req = QueryRequest {
@@ -2160,6 +2374,8 @@ impl NativeEngine {
                 snippet_max_chars,
             },
             as_of: snap,
+            validity: validity_scope,
+            record_access,
             profile,
             timeout_ms,
             guardrails: gr,
@@ -2778,6 +2994,8 @@ impl NativeEngine {
         vector_weight = 1.0,
         time_decay_half_life_secs = None,
         time_decay_weight = 0.35,
+        time_decay_access_boost_beta = 0.0,
+        time_decay_importance_boost_gamma = 0.0,
         consistency = "strong",
         include_attributes = true,
         include_vectors = false,
@@ -2789,6 +3007,8 @@ impl NativeEngine {
         include_snippets = false,
         snippet_max_chars = 160,
         as_of = None,
+        validity = None,
+        record_access = false,
         timeout_ms = None,
         guardrails = None,
         analyze = false,
@@ -2806,6 +3026,8 @@ impl NativeEngine {
         vector_weight: f32,
         time_decay_half_life_secs: Option<f64>,
         time_decay_weight: f64,
+        time_decay_access_boost_beta: f64,
+        time_decay_importance_boost_gamma: f64,
         consistency: &str,
         include_attributes: bool,
         include_vectors: bool,
@@ -2817,6 +3039,8 @@ impl NativeEngine {
         include_snippets: bool,
         snippet_max_chars: usize,
         as_of: Option<&Bound<'_, PyAny>>,
+        validity: Option<&Bound<'_, PyAny>>,
+        record_access: bool,
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
         analyze: bool,
@@ -2824,6 +3048,7 @@ impl NativeEngine {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
@@ -2843,6 +3068,8 @@ impl NativeEngine {
         let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
             half_life_secs: hl,
             weight: time_decay_weight,
+            access_boost_beta: time_decay_access_boost_beta,
+            importance_boost_gamma: time_decay_importance_boost_gamma,
         });
 
         let req = QueryRequest {
@@ -2867,6 +3094,8 @@ impl NativeEngine {
                 snippet_max_chars,
             },
             as_of: snap,
+            validity: validity_scope,
+            record_access,
             profile: analyze,
             timeout_ms,
             guardrails: gr,
@@ -2932,6 +3161,8 @@ impl NativeEngine {
         vector_weight = 1.0,
         time_decay_half_life_secs = None,
         time_decay_weight = 0.35,
+        time_decay_access_boost_beta = 0.0,
+        time_decay_importance_boost_gamma = 0.0,
         consistency = "strong",
         include_attributes = true,
         include_vectors = false,
@@ -2942,6 +3173,8 @@ impl NativeEngine {
         field_boosts = None,
         include_snippets = false,
         snippet_max_chars = 160,
+        validity = None,
+        record_access = false,
         skip_missing = false,
         timeout_ms = None,
         guardrails = None,
@@ -2961,6 +3194,8 @@ impl NativeEngine {
         vector_weight: f32,
         time_decay_half_life_secs: Option<f64>,
         time_decay_weight: f64,
+        time_decay_access_boost_beta: f64,
+        time_decay_importance_boost_gamma: f64,
         consistency: &str,
         include_attributes: bool,
         include_vectors: bool,
@@ -2971,6 +3206,8 @@ impl NativeEngine {
         field_boosts: Option<BTreeMap<String, f32>>,
         include_snippets: bool,
         snippet_max_chars: usize,
+        validity: Option<&Bound<'_, PyAny>>,
+        record_access: bool,
         skip_missing: bool,
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
@@ -2979,6 +3216,7 @@ impl NativeEngine {
             .map_err(|e| PyValueError::new_err(format!("invalid multi_query targets JSON: {e}")))?;
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
+        let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
@@ -2998,6 +3236,8 @@ impl NativeEngine {
         let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
             half_life_secs: hl,
             weight: time_decay_weight,
+            access_boost_beta: time_decay_access_boost_beta,
+            importance_boost_gamma: time_decay_importance_boost_gamma,
         });
 
         let req = MultiQueryRequest {
@@ -3025,6 +3265,8 @@ impl NativeEngine {
                 include_snippets,
                 snippet_max_chars,
             },
+            validity: validity_scope,
+            record_access,
             skip_missing,
             timeout_ms,
             guardrails: gr,
@@ -3036,6 +3278,245 @@ impl NativeEngine {
             .allow_threads(move || rt.block_on(eng.multi_query(req)))
             .map_err(to_py_err)?;
         serde_to_py_obj(py, &resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        old_id,
+        new_doc,
+        effective_at_ms = None,
+        idempotency_key = None,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
+    fn supersede(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        old_id: &str,
+        new_doc: &Bound<'_, PyAny>,
+        effective_at_ms: Option<i64>,
+        idempotency_key: Option<String>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+    ) -> PyResult<PyObject> {
+        let parsed_new = extract_upsert_doc(new_doc)?;
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            Some(old_id),
+        )?;
+        let req = SupersedeRequest {
+            old_id: old_id.to_string(),
+            new_doc: parsed_new,
+            effective_at_ms,
+            idempotency_key,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.supersede_if(&ns, req, cond)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &res)
+    }
+
+    #[pyo3(signature = (namespace, doc_id, consistency = "strong"))]
+    fn lineage<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        doc_id: &str,
+        consistency: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cons = parse_consistency(consistency)?;
+        let ns = namespace.to_string();
+        let did = doc_id.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let chain = py
+            .allow_threads(move || rt.block_on(eng.lineage(&ns, &did, cons)))
+            .map_err(to_py_err)?;
+        let root = PyDict::new(py);
+        root.set_item("namespace", &chain.namespace)?;
+        root.set_item("requested_id", &chain.requested_id)?;
+        let entries = PyList::empty(py);
+        for entry in chain.entries {
+            let ed = PyDict::new(py);
+            ed.set_item("doc", (PyDocument { inner: entry.doc }).to_dict(py)?)?;
+            ed.set_item("is_head", entry.is_head)?;
+            ed.set_item("depth_from_root", entry.depth_from_root)?;
+            entries.append(ed)?;
+        }
+        root.set_item("entries", entries)?;
+        Ok(root)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        filter_json = None,
+        expr_json = None,
+        validity = None,
+        limit = 10_000,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+        dry_run = false,
+    ))]
+    fn delete_where(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        filter_json: Option<&str>,
+        expr_json: Option<&str>,
+        validity: Option<&Bound<'_, PyAny>>,
+        limit: usize,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+        dry_run: bool,
+    ) -> PyResult<PyObject> {
+        let predicate = parse_predicate_expr(filter_json, expr_json)?;
+        let validity_scope = parse_validity_scope(validity)?;
+        let condition = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            None,
+        )?;
+        let req = DeleteWhereRequest {
+            predicate,
+            validity: validity_scope,
+            limit,
+            condition,
+            dry_run,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.delete_where(&ns, req)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        filter_json = None,
+        expr_json = None,
+        text = None,
+        attributes = None,
+        unset = None,
+        ttl_secs = None,
+        clear_ttl = false,
+        valid_from_ms = None,
+        valid_until_ms = None,
+        importance = None,
+        validity = None,
+        limit = 10_000,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+        dry_run = false,
+    ))]
+    fn patch_where(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        filter_json: Option<&str>,
+        expr_json: Option<&str>,
+        text: Option<String>,
+        attributes: Option<&Bound<'_, PyAny>>,
+        unset: Option<Vec<String>>,
+        ttl_secs: Option<&Bound<'_, PyAny>>,
+        clear_ttl: bool,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+        importance: Option<f32>,
+        validity: Option<&Bound<'_, PyAny>>,
+        limit: usize,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+        dry_run: bool,
+    ) -> PyResult<PyObject> {
+        let predicate = parse_predicate_expr(filter_json, expr_json)?;
+        let validity_scope = parse_validity_scope(validity)?;
+        let condition = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            None,
+        )?;
+        let set_attributes = match attributes {
+            Some(v) if !v.is_none() => {
+                let ad = v
+                    .downcast::<PyDict>()
+                    .map_err(|_| PyTypeError::new_err("patch_where 'attributes' must be a dict"))?;
+                extract_attr_dict(ad)?
+            }
+            _ => BTreeMap::new(),
+        };
+        let ttl = if clear_ttl {
+            PatchTtl::Clear
+        } else if let Some(v) = ttl_secs {
+            if v.is_none() {
+                PatchTtl::Keep
+            } else if let Ok(s) = v.extract::<String>() {
+                if s.eq_ignore_ascii_case("clear") {
+                    PatchTtl::Clear
+                } else {
+                    return Err(PyValueError::new_err(
+                        "patch_where ttl_secs string must be 'clear' or an integer",
+                    ));
+                }
+            } else {
+                let secs: u64 = v.extract()?;
+                if secs == 0 {
+                    PatchTtl::Clear
+                } else {
+                    PatchTtl::SetSecs(secs)
+                }
+            }
+        } else {
+            PatchTtl::Keep
+        };
+        let req = PatchWhereRequest {
+            predicate,
+            validity: validity_scope,
+            text,
+            set_attributes,
+            unset_attributes: unset.unwrap_or_default(),
+            ttl,
+            valid_from_ms,
+            valid_until_ms,
+            importance,
+            limit,
+            condition,
+            dry_run,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.patch_where(&ns, req)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &rep)
     }
 }
 

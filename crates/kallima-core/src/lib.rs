@@ -35,10 +35,12 @@ pub use dtype::{
     DType, FloatWidth, IntWidth, KleeneBool, ScalarValue, StructField, TableId, TimeUnit, UIntWidth,
 };
 pub use engine::{
-    AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
-    EngineMetrics, KallimaEngine, MultiQueryHit, MultiQueryNamespaceTelemetry, MultiQueryRequest,
-    MultiQueryResponse, MultiQueryTarget, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
-    ScoredDoc, UpsertDoc, WarmMode, WarmReport, WriteResult, MAX_MULTI_QUERY_CONCURRENCY,
+    AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, BulkDmlReport,
+    ConsistencyLevel, DeleteWhereRequest, EngineMetrics, KallimaEngine, LineageChain, LineageEntry,
+    MultiQueryHit, MultiQueryNamespaceTelemetry, MultiQueryRequest, MultiQueryResponse,
+    MultiQueryTarget, PatchWhereRequest, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
+    ScoredDoc, SupersedeRequest, SupersedeResult, UpsertDoc, WarmMode, WarmReport, WriteResult,
+    BULK_DML_WAL_CHUNK_SIZE, MAX_BULK_DML_LIMIT, MAX_MULTI_QUERY_CONCURRENCY,
 };
 pub use error::{
     format_did_you_mean, suggest_did_you_mean, ErrorCode, ErrorEnvelope, KallimaError, Result,
@@ -71,6 +73,6 @@ pub use schema::{
 pub use storage::layout::{ColumnStats, ColumnStatsBuilder, HyperLogLog10, McvEntry, TableStats};
 pub use types::{
     AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,
-    TextMatchMode, DEFAULT_TOKENIZER_ID, TOKENIZER_BILINGUAL_BIGRAM, TOKENIZER_EN_STEM,
-    TOKENIZER_JIEBA,
+    TextMatchMode, ValidityScope, DEFAULT_TOKENIZER_ID, TOKENIZER_BILINGUAL_BIGRAM,
+    TOKENIZER_EN_STEM, TOKENIZER_JIEBA,
 };

@@ -67,6 +67,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
             attributes: BTreeMap::from([("stage".into(), AttrValue::String("seed".into()))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect();
     engine.upsert(ns, seed).await.unwrap();
@@ -95,6 +96,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                         )]),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await;
@@ -120,6 +122,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                         )]),
                         unset_attributes: Vec::new(),
                         ttl: PatchTtl::Keep,
+                        ..Default::default()
                     }],
                 )
                 .await;
@@ -154,6 +157,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                         attributes: BTreeMap::new(),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await;
@@ -240,6 +244,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                         attributes: BTreeMap::new(),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await;
@@ -257,6 +262,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -300,6 +306,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -330,6 +337,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -358,6 +366,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -440,6 +449,7 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                         )]),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }
                 })
                 .collect();
@@ -534,6 +544,7 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 })
                 .collect();
             engine.upsert(&ns, batch).await.unwrap();

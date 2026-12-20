@@ -764,6 +764,7 @@ impl KcolV2Reader {
                 created_at_ms,
                 updated_at_ms,
                 expires_at_ms,
+                ..Document::default()
             });
         }
         Ok(docs)

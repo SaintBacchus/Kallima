@@ -50,6 +50,7 @@ fn make_doc(id: &str, text: &str, vec: Option<Vec<f32>>, cat: &str, score: i64) 
         attributes,
         ttl_secs: None,
         created_at_ms: None,
+        ..Default::default()
     }
 }
 

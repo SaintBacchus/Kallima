@@ -378,6 +378,7 @@ async fn test_ivf_rabitq_recall_and_error_bound_rerank_against_exact_oracle() {
                 attributes: BTreeMap::new(),
                 created_at_ms: None,
                 ttl_secs: None,
+                ..Default::default()
             })
             .collect();
         writer.upsert("bailian_rabitq", docs).await.unwrap();
@@ -485,6 +486,7 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
                     attributes: attrs,
                     created_at_ms: None,
                     ttl_secs: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -681,6 +683,7 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
                 set_attributes: BTreeMap::from([("patched".into(), AttrValue::Bool(true))]),
                 unset_attributes: Vec::new(),
                 ttl: kallima_core::types::PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await
@@ -716,6 +719,7 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
             attributes: BTreeMap::new(),
             created_at_ms: None,
             ttl_secs: None,
+            ..Default::default()
         });
     }
     writer_sparse
@@ -860,7 +864,7 @@ async fn test_live_aliyun_oss_ivf_rabitq_partition_range_if_env_present() {
                     attributes: BTreeMap::new(),
                     created_at_ms: None,
                     ttl_secs: None,
-                })
+                 ..Default::default() })
                 .collect();
             writer.upsert(&ns, docs).await?;
         }

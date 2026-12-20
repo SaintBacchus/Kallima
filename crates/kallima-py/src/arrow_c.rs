@@ -1923,6 +1923,7 @@ pub fn import_arrow_c_stream(
                     attributes,
                     ttl_secs,
                     created_at_ms,
+                    ..Default::default()
                 });
             }
         }

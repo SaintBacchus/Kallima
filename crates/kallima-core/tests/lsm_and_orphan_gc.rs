@@ -343,6 +343,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
                 attributes: attrs,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             });
         }
         lsm_eng.upsert("lsm_ns", batch.clone()).await.unwrap();
@@ -381,6 +382,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         });
     }
     for i in 2000..2004usize {
@@ -394,6 +396,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         });
     }
     lsm_eng.upsert("lsm_ns", r1_docs.clone()).await.unwrap();
@@ -444,6 +447,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             } else {
                 PatchTtl::Keep
             },
+            ..Default::default()
         });
     }
     for i in 2000..2002usize {
@@ -456,6 +460,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             )]),
             unset_attributes: Vec::new(),
             ttl: PatchTtl::Keep,
+            ..Default::default()
         });
     }
     lsm_eng.patch("lsm_ns", patches.clone()).await.unwrap();
@@ -550,6 +555,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             )]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         });
     }
     lsm_eng.upsert("lsm_ns", r5_docs.clone()).await.unwrap();
@@ -680,6 +686,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             });
         }
         eng.upsert("legacy_ns", docs).await.unwrap();
@@ -745,6 +752,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
             attributes: BTreeMap::new(),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         });
     }
     eng.upsert("orphan_ns", base_docs).await.unwrap();
@@ -760,6 +768,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
             attributes: BTreeMap::new(),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     )
     .await
@@ -778,6 +787,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
             attributes: BTreeMap::new(),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     )
     .await

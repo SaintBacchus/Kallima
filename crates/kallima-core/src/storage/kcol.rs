@@ -12,7 +12,7 @@ use crate::schema::{ColumnCatalog, OVERFLOW_COLUMN_ID, OVERFLOW_COLUMN_NAME};
 use crate::storage::layout::stats::{
     build_column_stats_from_docs, ColumnStats, ColumnStatsBuilder,
 };
-use crate::types::{AttrValue, Document, Filter};
+use crate::types::{is_valid_at, AttrValue, Document, Filter, ValidityScope};
 
 pub const KCOL_MAGIC: &[u8; 4] = b"KCOL";
 pub const KCOL_VERSION: u32 = 1;
@@ -253,6 +253,29 @@ struct AttrColumnMeta {
     stats: Option<ColumnStats>,
 }
 
+/// Per-256-row bi-temporal validity ZoneMap enabling zero-FN block pruning for `ValidityScope`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct BitemporalZone {
+    min_from: i64,
+    max_from: i64,
+    any_unbounded_from: bool,
+    min_until: i64,
+    max_until: i64,
+    any_unbounded_until: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BitemporalMeta {
+    span: ByteSpan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zones: Vec<BitemporalZone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActrMeta {
+    span: ByteSpan,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KcolFooter {
     num_docs: u32,
@@ -268,6 +291,12 @@ struct KcolFooter {
     created_at_stats: Option<Box<ColumnStats>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at_stats: Option<Box<ColumnStats>>,
+    /// Optional bi-temporal validity + supersession section (0 bytes when unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bitemporal: Option<BitemporalMeta>,
+    /// Optional ACT-R access reinforcement + importance section (0 bytes when unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actr: Option<ActrMeta>,
 }
 
 #[inline]
@@ -308,6 +337,25 @@ fn read_i64_le(buf: &[u8], off: usize) -> i64 {
         buf[off + 6],
         buf[off + 7],
     ])
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn read_f32_le(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
@@ -879,6 +927,135 @@ pub fn write_kcol_with_catalog(
         }
     }
 
+    // 4b. Optional Bi-Temporal validity + supersession section (0 bytes written when unused!)
+    let bitemporal_meta = if docs.iter().any(Document::has_bitemporal_fields) {
+        let bt_offset = cursor;
+        let b_len = bit_bytes(n);
+        let mut has_from = vec![0u8; b_len];
+        let mut has_until = vec![0u8; b_len];
+        for (i, d) in docs.iter().enumerate() {
+            if d.valid_from_ms.is_some() {
+                set_bit(&mut has_from, i);
+            }
+            if d.valid_until_ms.is_some() {
+                set_bit(&mut has_until, i);
+            }
+        }
+        file.write_all(&has_from)?;
+        for d in docs {
+            file.write_all(&d.valid_from_ms.unwrap_or(0).to_le_bytes())?;
+        }
+        file.write_all(&has_until)?;
+        for d in docs {
+            file.write_all(&d.valid_until_ms.unwrap_or(0).to_le_bytes())?;
+        }
+        let mut sup_off = 0u32;
+        file.write_all(&sup_off.to_le_bytes())?;
+        for d in docs {
+            if let Some(ref s) = d.superseded_by {
+                sup_off = sup_off.checked_add(s.len() as u32).ok_or_else(|| {
+                    KallimaError::Serialization("docs.kcol superseded_by exceeded u32 limit".into())
+                })?;
+            }
+            file.write_all(&sup_off.to_le_bytes())?;
+        }
+        for d in docs {
+            if let Some(ref s) = d.superseded_by {
+                file.write_all(s.as_bytes())?;
+            }
+        }
+        let bt_bytes = (b_len * 2 + n * 16 + (n + 1) * 4 + sup_off as usize) as u64;
+        cursor += bt_bytes;
+
+        let mut zones = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
+        for chunk in docs.chunks(KCOL_BLOCK_SIZE) {
+            let mut min_from = i64::MAX;
+            let mut max_from = i64::MIN;
+            let mut any_unbounded_from = false;
+            let mut min_until = i64::MAX;
+            let mut max_until = i64::MIN;
+            let mut any_unbounded_until = false;
+            for d in chunk {
+                match d.valid_from_ms {
+                    Some(vf) => {
+                        min_from = min_from.min(vf);
+                        max_from = max_from.max(vf);
+                    }
+                    None => any_unbounded_from = true,
+                }
+                match d.valid_until_ms {
+                    Some(vu) => {
+                        min_until = min_until.min(vu);
+                        max_until = max_until.max(vu);
+                    }
+                    None => any_unbounded_until = true,
+                }
+            }
+            if min_from == i64::MAX {
+                min_from = 0;
+                max_from = 0;
+            }
+            if min_until == i64::MAX {
+                min_until = 0;
+                max_until = 0;
+            }
+            zones.push(BitemporalZone {
+                min_from,
+                max_from,
+                any_unbounded_from,
+                min_until,
+                max_until,
+                any_unbounded_until,
+            });
+        }
+        Some(BitemporalMeta {
+            span: ByteSpan {
+                offset: bt_offset,
+                len: bt_bytes,
+            },
+            zones,
+        })
+    } else {
+        None
+    };
+
+    // 4c. Optional ACT-R access reinforcement + importance section (0 bytes written when unused!)
+    let actr_meta = if docs.iter().any(Document::has_actr_fields) {
+        let actr_offset = cursor;
+        let b_len = bit_bytes(n);
+        let mut has_last_acc = vec![0u8; b_len];
+        let mut has_imp = vec![0u8; b_len];
+        for (i, d) in docs.iter().enumerate() {
+            if d.last_accessed_at_ms.is_some() {
+                set_bit(&mut has_last_acc, i);
+            }
+            if d.importance.is_some() {
+                set_bit(&mut has_imp, i);
+            }
+        }
+        for d in docs {
+            file.write_all(&d.access_count.to_le_bytes())?;
+        }
+        file.write_all(&has_last_acc)?;
+        for d in docs {
+            file.write_all(&d.last_accessed_at_ms.unwrap_or(0).to_le_bytes())?;
+        }
+        file.write_all(&has_imp)?;
+        for d in docs {
+            file.write_all(&d.importance.unwrap_or(0.0).to_le_bytes())?;
+        }
+        let actr_bytes = (n * 8 + b_len + n * 8 + b_len + n * 4) as u64;
+        cursor += actr_bytes;
+        Some(ActrMeta {
+            span: ByteSpan {
+                offset: actr_offset,
+                len: actr_bytes,
+            },
+        })
+    } else {
+        None
+    };
+
     // 5. Write checksummed JSON footer (including built-in timestamp ColumnStats)
     let mut b_created = ColumnStatsBuilder::new();
     let mut b_updated = ColumnStatsBuilder::new();
@@ -898,6 +1075,8 @@ pub fn write_kcol_with_catalog(
         columns: columns_meta,
         created_at_stats: Some(Box::new(b_created.finish())),
         updated_at_stats: Some(Box::new(b_updated.finish())),
+        bitemporal: bitemporal_meta,
+        actr: actr_meta,
     };
     let footer_bytes =
         serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
@@ -1095,6 +1274,26 @@ impl KcolReader {
                     "docs.kcol column '{}' out of bounds",
                     col.name
                 )));
+            }
+        }
+        if let Some(ref bt) = footer.bitemporal {
+            let b_len = bit_bytes(num_docs);
+            let min_len = b_len * 2 + num_docs * 16 + (num_docs + 1) * 4;
+            let bt_end = (bt.span.offset + bt.span.len) as usize;
+            if bt_end > mmap.len() || (bt.span.len as usize) < min_len {
+                return Err(KallimaError::CorruptArtifact(
+                    "docs.kcol bitemporal section out of bounds or truncated".into(),
+                ));
+            }
+        }
+        if let Some(ref ac) = footer.actr {
+            let b_len = bit_bytes(num_docs);
+            let min_len = num_docs * 8 + b_len + num_docs * 8 + b_len + num_docs * 4;
+            let ac_end = (ac.span.offset + ac.span.len) as usize;
+            if ac_end > mmap.len() || (ac.span.len as usize) < min_len {
+                return Err(KallimaError::CorruptArtifact(
+                    "docs.kcol actr section out of bounds or truncated".into(),
+                ));
             }
         }
 
@@ -1320,6 +1519,169 @@ impl KcolReader {
             None
         };
         (created, updated, exp)
+    }
+
+    #[inline]
+    pub fn has_bitemporal(&self) -> bool {
+        self.footer.bitemporal.is_some()
+    }
+
+    #[inline]
+    pub fn has_actr(&self) -> bool {
+        self.footer.actr.is_some()
+    }
+
+    /// Zero-copy O(1) lookup of `(valid_from_ms, valid_until_ms, superseded_by)` for `doc_idx`.
+    /// Returns `(None, None, None)` in O(1) when the segment has no bi-temporal columns.
+    #[inline]
+    pub fn bitemporal(&self, doc_idx: u32) -> (Option<i64>, Option<i64>, Option<&str>) {
+        let Some(ref bt) = self.footer.bitemporal else {
+            return (None, None, None);
+        };
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return (None, None, None);
+        }
+        let n = self.num_docs;
+        let b_len = bit_bytes(n);
+        let base = bt.span.offset as usize;
+        let buf = &self.mmap[base..base + bt.span.len as usize];
+        let has_from = &buf[0..b_len];
+        let from_off = b_len;
+        let has_until_off = from_off + n * 8;
+        let has_until = &buf[has_until_off..has_until_off + b_len];
+        let until_off = has_until_off + b_len;
+        let sup_off_base = until_off + n * 8;
+        let sup_str_base = sup_off_base + (n + 1) * 4;
+
+        let vf = if get_bit(has_from, i) {
+            Some(read_i64_le(buf, from_off + i * 8))
+        } else {
+            None
+        };
+        let vu = if get_bit(has_until, i) {
+            Some(read_i64_le(buf, until_off + i * 8))
+        } else {
+            None
+        };
+        let s = read_u32_le(buf, sup_off_base + i * 4) as usize;
+        let e = read_u32_le(buf, sup_off_base + (i + 1) * 4) as usize;
+        let sup = if e > s && sup_str_base + e <= buf.len() {
+            std::str::from_utf8(&buf[sup_str_base + s..sup_str_base + e]).ok()
+        } else {
+            None
+        };
+        (vf, vu, sup)
+    }
+
+    /// Zero-copy O(1) lookup of `(access_count, last_accessed_at_ms, importance)` for `doc_idx`.
+    /// Returns `(0, None, None)` in O(1) when the segment has no ACT-R columns.
+    #[inline]
+    pub fn actr(&self, doc_idx: u32) -> (u64, Option<i64>, Option<f32>) {
+        let Some(ref ac) = self.footer.actr else {
+            return (0, None, None);
+        };
+        let i = doc_idx as usize;
+        if i >= self.num_docs {
+            return (0, None, None);
+        }
+        let n = self.num_docs;
+        let b_len = bit_bytes(n);
+        let base = ac.span.offset as usize;
+        let buf = &self.mmap[base..base + ac.span.len as usize];
+        let access_count = read_u64_le(buf, i * 8);
+        let has_last_off = n * 8;
+        let last_off = has_last_off + b_len;
+        let has_imp_off = last_off + n * 8;
+        let imp_off = has_imp_off + b_len;
+        let last_acc = if get_bit(&buf[has_last_off..has_last_off + b_len], i) {
+            Some(read_i64_le(buf, last_off + i * 8))
+        } else {
+            None
+        };
+        let imp = if get_bit(&buf[has_imp_off..has_imp_off + b_len], i) {
+            Some(read_f32_le(buf, imp_off + i * 4))
+        } else {
+            None
+        };
+        (access_count, last_acc, imp)
+    }
+
+    /// Evaluates event-time validity for `doc_idx` under `scope` at `now_ms`.
+    #[inline]
+    pub fn is_valid_at(&self, doc_idx: u32, scope: ValidityScope, now_ms: i64) -> bool {
+        let Some(at_ms) = scope.eval_at_ms(now_ms) else {
+            return true;
+        };
+        if self.footer.bitemporal.is_none() {
+            return true;
+        }
+        let (vf, vu, _) = self.bitemporal(doc_idx);
+        is_valid_at(vf, vu, at_ms)
+    }
+
+    /// Evaluates bi-temporal validity across all rows using 256-row ZoneMap block pruning.
+    /// Returns `None` (all rows valid) in O(1) when `scope == All` or the segment has no bi-temporal columns.
+    pub fn eval_validity_bitset(&self, scope: ValidityScope, now_ms: i64) -> Option<RowBitset> {
+        let at_ms = scope.eval_at_ms(now_ms)?;
+        let bt = self.footer.bitemporal.as_ref()?;
+        let n = self.num_docs;
+        let mut out = RowBitset::empty(n);
+        let block_size = (self.footer.block_size as usize).max(1);
+        for (blk_idx, zone) in bt.zones.iter().enumerate() {
+            let start = blk_idx * block_size;
+            let end = (start + block_size).min(n);
+            if start >= end {
+                break;
+            }
+            // Fast skip: entire block starts strictly after `at_ms` or ended at/before `at_ms`.
+            if !zone.any_unbounded_from && zone.min_from > at_ms {
+                continue;
+            }
+            if !zone.any_unbounded_until && zone.max_until <= at_ms {
+                continue;
+            }
+            // Fast accept: every row in the block is guaranteed valid at `at_ms`.
+            if !zone.any_unbounded_from
+                && !zone.any_unbounded_until
+                && zone.max_from <= at_ms
+                && zone.min_until > at_ms
+            {
+                for row in start..end {
+                    out.set(row);
+                }
+                continue;
+            }
+            for row in start..end {
+                if self.is_valid_at(row as u32, scope, now_ms) {
+                    out.set(row);
+                }
+            }
+        }
+        // Handle any trailing rows if zones was empty (defensive)
+        if bt.zones.is_empty() {
+            for row in 0..n {
+                if self.is_valid_at(row as u32, scope, now_ms) {
+                    out.set(row);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Collects all `(doc_id, superseded_by)` pairs in this segment (O(1) empty when non-bitemporal).
+    pub fn collect_superseded_links(&self) -> Vec<(String, String)> {
+        if self.footer.bitemporal.is_none() {
+            return Vec::new();
+        }
+        let mut links = Vec::new();
+        for i in 0..self.num_docs {
+            let (_, _, sup) = self.bitemporal(i as u32);
+            if let Some(next_id) = sup {
+                links.push((self.doc_id(i as u32).to_string(), next_id.to_string()));
+            }
+        }
+        links
     }
 
     pub fn iter_ids(&self) -> impl Iterator<Item = (&str, u32)> {
@@ -2703,6 +3065,8 @@ impl KcolReader {
                 }
             }
         }
+        let (valid_from_ms, valid_until_ms, superseded_by) = self.bitemporal(doc_idx);
+        let (access_count, last_accessed_at_ms, importance) = self.actr(doc_idx);
         Ok(Some(Document {
             id,
             text,
@@ -2711,6 +3075,12 @@ impl KcolReader {
             created_at_ms,
             updated_at_ms,
             expires_at_ms,
+            valid_from_ms,
+            valid_until_ms,
+            superseded_by: superseded_by.map(str::to_string),
+            access_count,
+            last_accessed_at_ms,
+            importance,
         }))
     }
 
@@ -2907,6 +3277,8 @@ impl KcolReader {
         let mut docs = Vec::with_capacity(n);
         for i in 0..n {
             let (created_at_ms, updated_at_ms, expires_at_ms) = self.timestamps(i as u32);
+            let (valid_from_ms, valid_until_ms, superseded_by) = self.bitemporal(i as u32);
+            let (access_count, last_accessed_at_ms, importance) = self.actr(i as u32);
             docs.push(Document {
                 id: self.doc_id(i as u32).to_string(),
                 text: None,
@@ -2915,6 +3287,12 @@ impl KcolReader {
                 created_at_ms,
                 updated_at_ms,
                 expires_at_ms,
+                valid_from_ms,
+                valid_until_ms,
+                superseded_by: superseded_by.map(str::to_string),
+                access_count,
+                last_accessed_at_ms,
+                importance,
             });
         }
 
@@ -3463,6 +3841,7 @@ mod tests {
                 } else {
                     None
                 },
+                ..Document::default()
             });
         }
         docs

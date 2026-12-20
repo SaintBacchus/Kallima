@@ -8,6 +8,7 @@ __version__: str
 AttrVal = bool | int | float | str | list[str]
 EmbedFn = Callable[[Sequence[str]], Sequence[Sequence[float]]]
 SnapshotRefLike = int | str | Mapping[str, Any]
+ValidityScopeLike = Literal["current", "all"] | int | Mapping[str, Any]
 
 class QuotaExceededError(RuntimeError): ...
 class PreconditionFailedError(RuntimeError): ...
@@ -30,6 +31,18 @@ class Document:
     def updated_at_ms(self) -> int: ...
     @property
     def expires_at_ms(self) -> int | None: ...
+    @property
+    def valid_from_ms(self) -> int | None: ...
+    @property
+    def valid_until_ms(self) -> int | None: ...
+    @property
+    def superseded_by(self) -> str | None: ...
+    @property
+    def access_count(self) -> int: ...
+    @property
+    def last_accessed_at_ms(self) -> int | None: ...
+    @property
+    def importance(self) -> float | None: ...
     def to_dict(self) -> dict[str, Any]: ...
 
 class ScoredDoc:
@@ -53,6 +66,18 @@ class ScoredDoc:
     def updated_at_ms(self) -> int: ...
     @property
     def expires_at_ms(self) -> int | None: ...
+    @property
+    def valid_from_ms(self) -> int | None: ...
+    @property
+    def valid_until_ms(self) -> int | None: ...
+    @property
+    def superseded_by(self) -> str | None: ...
+    @property
+    def access_count(self) -> int: ...
+    @property
+    def last_accessed_at_ms(self) -> int | None: ...
+    @property
+    def importance(self) -> float | None: ...
     @property
     def snippet(self) -> str | None: ...
     def to_dict(self) -> dict[str, Any]: ...
@@ -314,6 +339,7 @@ class KallimaClient:
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: SnapshotRefLike | None = None,
+        validity: ValidityScopeLike | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> AggregateResponse: ...
     def scan(
@@ -331,6 +357,7 @@ class KallimaClient:
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: SnapshotRefLike | None = None,
         snapshot: Mapping[str, Any] | None = None,
+        validity: ValidityScopeLike | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> ScanResponse: ...
     def scan_arrow(
@@ -362,6 +389,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -373,6 +402,8 @@ class KallimaClient:
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
         as_of: SnapshotRefLike | None = None,
+        validity: ValidityScopeLike | None = None,
+        record_access: bool = False,
         profile: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
@@ -391,6 +422,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -402,6 +435,8 @@ class KallimaClient:
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
         as_of: SnapshotRefLike | None = None,
+        validity: ValidityScopeLike | None = None,
+        record_access: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
         analyze: bool = False,
@@ -536,6 +571,8 @@ class KallimaClient:
         vector_weight: float = 1.0,
         time_decay_half_life_secs: float | None = None,
         time_decay_weight: float = 0.35,
+        time_decay_access_boost_beta: float = 0.0,
+        time_decay_importance_boost_gamma: float = 0.0,
         consistency: Literal["strong", "eventual"] = "strong",
         include_attributes: bool = True,
         include_vectors: bool = False,
@@ -546,9 +583,67 @@ class KallimaClient:
         field_boosts: Mapping[str, float] | None = None,
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
+        validity: ValidityScopeLike | None = None,
+        record_access: bool = False,
         skip_missing: bool = False,
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def supersede(
+        self,
+        namespace: str,
+        old_id: str,
+        new_doc: Mapping[str, Any],
+        *,
+        effective_at_ms: int | None = None,
+        idempotency_key: str | None = None,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> dict[str, Any]: ...
+    def lineage(
+        self,
+        namespace: str,
+        doc_id: str,
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> dict[str, Any]: ...
+    def delete_where(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        expr: Mapping[str, Any] | None = None,
+        validity: ValidityScopeLike | None = None,
+        limit: int = 10_000,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]: ...
+    def patch_where(
+        self,
+        namespace: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        expr: Mapping[str, Any] | None = None,
+        text: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+        unset: Sequence[str] | None = None,
+        ttl_secs: int | str | None = None,
+        clear_ttl: bool = False,
+        valid_from_ms: int | None = None,
+        valid_until_ms: int | None = None,
+        importance: float | None = None,
+        validity: ValidityScopeLike | None = None,
+        limit: int = 10_000,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]: ...
     async def awarm_namespace(
         self,
@@ -561,6 +656,12 @@ class KallimaClient:
     async def amulti_query(
         self, targets: Sequence[str | Mapping[str, Any]], **kwargs: Any
     ) -> dict[str, Any]: ...
+    async def asupersede(
+        self, namespace: str, old_id: str, new_doc: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, Any]: ...
+    async def alineage(self, namespace: str, doc_id: str, **kwargs: Any) -> dict[str, Any]: ...
+    async def adelete_where(self, namespace: str, **kwargs: Any) -> dict[str, Any]: ...
+    async def apatch_where(self, namespace: str, **kwargs: Any) -> dict[str, Any]: ...
     def close(self) -> None: ...
     @property
     def closed(self) -> bool: ...

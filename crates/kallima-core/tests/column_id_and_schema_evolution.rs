@@ -71,6 +71,7 @@ async fn test_online_rename_column_multi_segment_cold_restart_and_time_travel() 
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
             UpsertDoc {
                 id: "d2".into(),
@@ -82,6 +83,7 @@ async fn test_online_rename_column_multi_segment_cold_restart_and_time_travel() 
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
         ],
     )
@@ -126,6 +128,7 @@ async fn test_online_rename_column_multi_segment_cold_restart_and_time_travel() 
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     )
     .await
@@ -326,6 +329,7 @@ async fn test_online_rename_column_multi_segment_cold_restart_and_time_travel() 
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     )
     .await
@@ -338,6 +342,7 @@ async fn test_online_rename_column_multi_segment_cold_restart_and_time_travel() 
             set_attributes: BTreeMap::from([("rating".into(), AttrValue::I64(55))]),
             unset_attributes: Vec::new(),
             ttl: PatchTtl::Keep,
+            ..Default::default()
         }],
     )
     .await
@@ -461,6 +466,7 @@ async fn test_online_drop_and_readd_same_name_zero_bleed_through_and_restore() {
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
             UpsertDoc {
                 id: "d2".into(),
@@ -472,6 +478,7 @@ async fn test_online_drop_and_readd_same_name_zero_bleed_through_and_restore() {
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
         ],
     )
@@ -562,6 +569,7 @@ async fn test_online_drop_and_readd_same_name_zero_bleed_through_and_restore() {
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     )
     .await
@@ -771,6 +779,7 @@ async fn test_wal_zero_id_allocation_concurrent_writers_and_compaction_cas() {
             attributes: BTreeMap::from([("tenant_score".into(), AttrValue::I64(11))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     );
     let w2 = eng2.upsert(
@@ -782,6 +791,7 @@ async fn test_wal_zero_id_allocation_concurrent_writers_and_compaction_cas() {
             attributes: BTreeMap::from([("tenant_score".into(), AttrValue::I64(22))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }],
     );
     let (r1, r2) = tokio::join!(w1, w2);
@@ -898,6 +908,7 @@ async fn test_dynamic_key_explosion_guard_256_and_overflow_column_id_0() {
                 attributes: attrs_freq1,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
             UpsertDoc {
                 id: "d_freq2".into(),
@@ -906,6 +917,7 @@ async fn test_dynamic_key_explosion_guard_256_and_overflow_column_id_0() {
                 attributes: attrs_freq2,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
             UpsertDoc {
                 id: "d_tail".into(),
@@ -914,6 +926,7 @@ async fn test_dynamic_key_explosion_guard_256_and_overflow_column_id_0() {
                 attributes: attrs_tail,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             },
         ],
     )

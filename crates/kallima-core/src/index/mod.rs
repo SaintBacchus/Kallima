@@ -74,6 +74,7 @@ mod tests {
                     created_at_ms: now,
                     updated_at_ms: now,
                     expires_at_ms: exp,
+                    ..Document::default()
                 }
             };
         let mut d4 = mk("d4", "Scalar tag field test", "misc", 3, None, None);

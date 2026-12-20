@@ -557,4 +557,28 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **2C2G `--profile lite` 基线与热路径零回退** | `VmHWM = 322.1 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`0.98 ms`** / 1% Flt P99 **`1.30 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P99 **`1.51 / 1.78 ms`** | 零热路径回退，保持 2C2G 默认档轻量化特性 |
 | **`warm_namespace` / `pin_namespace` / `multi_query` 与跨语言门禁** | `WarmMode::{MetadataOnly, VectorCoarse, Full}` 走 P2 `IoPriority::Prewarm` + Single-Flight（8 路并发冷预热折叠为 1 次冷加载）；`pin_namespace` 受 `max_pinned_namespaces = 8` 熔断上限保护并豁免 Hot LRU / 空闲卸载 / 内存驱逐 / Disk LRU 且映射至 `__sys_namespaces.pinned`；`multi_query` 有界并发扇出（`1..=16`）+ Slice 13 `multi_query_fanout` 熔断器 + 确定性加权 RRF + 逐租户缓存档遥测；Rust **117/117** + Python **21/21**（含同步与 `awarm_namespace`/`apin_namespace`/`aunpin_namespace`/`amulti_query`）全绿 | 补齐 Serverless 多租户可控冷预热、VIP 驻留保障与跨租户有界并发联合检索闭环 |
 
+---
+
+## 16. Phase 3B（Slice 17）验证基线：Agent 双时间轴记忆、原子 `supersede`、条件批量 DML 与 ACT-R 访问强化衰减
+
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 基线与热路径零回退** | `VmHWM = 353.2 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.00 ms`** / 1% Flt P99 **`1.24 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P99 **`1.73 / 1.43 ms`**、1% Flt P99 **`1.11 ms`** | 双时间轴与 ACT-R 能力接入对非双时间轴热路径零可见性能回退 |
+| **真 2D 双时间轴与 `docs.kcol` 零字节开销** | 半开区间 `[valid_from_ms, valid_until_ms)` 边界精确（`t == valid_from_ms` 命中、`t == valid_until_ms` 排除），与 Slice 9 `as_of` 正交组合支持 2D 历史审计；未设置双时间轴/ACT-R 字段时 `docs.kcol` 与 `KCOL v2` 写入 **`0 B`** 可选区块（`has_bitemporal == false`、`has_actr == false`）且 100% 兼容旧段 | 零成本按需启用的双时间轴列存扩展，避免拖累纯 RAG 场景体积与延迟 |
+| **原子 `supersede`、无损历史向量、持久幂等与 `lineage`** | 单条 Conditional Put `WalOp::Supersede` 原子完成旧事实失效与新事实写入，跨 WAL / Compaction / 冷重启完整保留旧事实 `f32` 向量（历史 `AtMs` 精确向量检索余弦 `1.0000`）；阻断重复取代与过期 OCC 竞争（`PreconditionFailed`）；`idempotency_key` 持久化于 `Manifest.recent_idempotency_keys`，跨 Compaction + 冷重启重复重试 **`0` WAL 写**；多跳 `lineage()` 从链上任意节点返回有序根到头全链路且通过 `fsck` | 解决 Agent 长期记忆事实演进、网络超时重试幂等与历史审计刚需 |
+| **条件批量 DML（`delete_where` / `patch_where`）** | 基于一致性 `ReadSnapshot` 求值 Slice 12 `Expr`（严格 Kleene 三值 `NULL` 安全：缺失字段绝不误删/误改）；支持 `dry_run`、`validity`、epoch OCC 守卫、`limit <= 50,000` 防爆护栏、`1,000` 条分块 WAL 提交（`1,250` 文档实测 `wal_batches = 2`），且 `patch_where` 跨 Compaction 100% 保留原有向量 | 安全、可预览、防爆的批量记忆清理与属性订正原语 |
+| **ACT-R 衰减、读路径 `0` OSS PUT 与跨语言门禁** | `query(..., record_access=true)` 连续 5 次访问强化实测对象存储 **`PUT = 0`**；两阶段 `AccessBuffer`（有界 `4,096` 条 + RAII `AccessFlushGuard`）立即对后续查询/`get`/`scan` 可见，经下次写顺带 `WalOp::RecordAccess` 与 `compact_full` 持久化至冷重启且 **0 双计 / 0 丢失**；高访问高重要度旧记忆经有效半衰期 $H_{\text{eff}}$ 稳健反超更新的冷记忆；Rust **123/123** + Python **22/22**（含同步与 `asupersede`/`alineage`/`adelete_where`/`apatch_where`）全绿 | 真正零读放大、支持认知记忆强化排序的 Serverless Agent 长期记忆闭环 |
+
+
 

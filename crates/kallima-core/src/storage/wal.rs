@@ -44,9 +44,30 @@ fn splitmix64(mut x: u64) -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WalOp {
-    Upsert { document: Document },
-    Patch { patch: PatchDoc },
-    Delete { id: String },
+    Upsert {
+        document: Document,
+    },
+    Patch {
+        patch: PatchDoc,
+    },
+    Delete {
+        id: String,
+    },
+    /// Atomic bi-temporal supersession: invalidates `old_id` (`valid_until_ms = effective_at_ms`,
+    /// `superseded_by = new_document.id`, preserving its vector for `AtMs` recall) and inserts
+    /// `new_document` in a single Conditional Put WAL object.
+    Supersede {
+        old_id: String,
+        new_document: Document,
+        effective_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    /// Opportunistically flushed ACT-R access reinforcement deltas `(doc_id, delta_count, last_accessed_at_ms)`.
+    /// Piggybacked on subsequent writes or compactions; NEVER written on read hot paths.
+    RecordAccess {
+        entries: Vec<(String, u64, i64)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

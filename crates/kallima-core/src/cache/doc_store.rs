@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
-use crate::types::Document;
+use crate::types::{is_valid_at, Document, ValidityScope};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DocMetaSlot {
@@ -18,6 +18,8 @@ pub struct DocMetaSlot {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub expires_at_ms: Option<i64>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
 }
 
 struct MmapVecSidecar {
@@ -108,6 +110,10 @@ struct DocHeaderOnly {
     created_at_ms: i64,
     updated_at_ms: i64,
     expires_at_ms: Option<i64>,
+    #[serde(default)]
+    valid_from_ms: Option<i64>,
+    #[serde(default)]
+    valid_until_ms: Option<i64>,
 }
 
 enum DocStoreBackend {
@@ -184,6 +190,8 @@ impl MmapDocStore {
                         created_at_ms: hdr.created_at_ms,
                         updated_at_ms: hdr.updated_at_ms,
                         expires_at_ms: hdr.expires_at_ms,
+                        valid_from_ms: hdr.valid_from_ms,
+                        valid_until_ms: hdr.valid_until_ms,
                     },
                 );
                 doc_idx += 1;
@@ -254,6 +262,7 @@ impl MmapDocStore {
             DocStoreBackend::Kcol(r) => {
                 let doc_idx = r.get_idx(doc_id)?;
                 let (created_at_ms, updated_at_ms, expires_at_ms) = r.timestamps(doc_idx);
+                let (valid_from_ms, valid_until_ms, _) = r.bitemporal(doc_idx);
                 Some(DocMetaSlot {
                     doc_idx,
                     offset: 0,
@@ -261,9 +270,91 @@ impl MmapDocStore {
                     created_at_ms,
                     updated_at_ms,
                     expires_at_ms,
+                    valid_from_ms,
+                    valid_until_ms,
                 })
             }
             DocStoreBackend::Jsonl { index, .. } => index.get(doc_id).copied(),
+        }
+    }
+
+    #[inline]
+    pub fn has_bitemporal(&self) -> bool {
+        match &self.backend {
+            DocStoreBackend::Empty => false,
+            DocStoreBackend::Kcol(r) => r.has_bitemporal(),
+            DocStoreBackend::Jsonl { index, .. } => index
+                .values()
+                .any(|m| m.valid_from_ms.is_some() || m.valid_until_ms.is_some()),
+        }
+    }
+
+    #[inline]
+    pub fn is_valid_in(&self, doc_id: &str, scope: ValidityScope, now_ms: i64) -> bool {
+        let Some(at_ms) = scope.eval_at_ms(now_ms) else {
+            return true;
+        };
+        let Some(m) = self.get_meta(doc_id) else {
+            return false;
+        };
+        is_valid_at(m.valid_from_ms, m.valid_until_ms, at_ms)
+    }
+
+    /// O(1) lookup of `(valid_from_ms, valid_until_ms, superseded_by)` for `doc_id`.
+    pub fn get_bitemporal(&self, doc_id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
+        match &self.backend {
+            DocStoreBackend::Empty => (None, None, None),
+            DocStoreBackend::Kcol(r) => {
+                let Some(doc_idx) = r.get_idx(doc_id) else {
+                    return (None, None, None);
+                };
+                let (vf, vu, sup) = r.bitemporal(doc_idx);
+                (vf, vu, sup.map(str::to_string))
+            }
+            DocStoreBackend::Jsonl { .. } => self
+                .load_doc(doc_id)
+                .ok()
+                .flatten()
+                .map(|d| (d.valid_from_ms, d.valid_until_ms, d.superseded_by))
+                .unwrap_or((None, None, None)),
+        }
+    }
+
+    /// O(1) lookup of `(access_count, last_accessed_at_ms, importance)` for `doc_id`.
+    pub fn get_actr(&self, doc_id: &str) -> (u64, Option<i64>, Option<f32>) {
+        match &self.backend {
+            DocStoreBackend::Empty => (0, None, None),
+            DocStoreBackend::Kcol(r) => {
+                let Some(doc_idx) = r.get_idx(doc_id) else {
+                    return (0, None, None);
+                };
+                r.actr(doc_idx)
+            }
+            DocStoreBackend::Jsonl { .. } => self
+                .load_doc(doc_id)
+                .ok()
+                .flatten()
+                .map(|d| (d.access_count, d.last_accessed_at_ms, d.importance))
+                .unwrap_or((0, None, None)),
+        }
+    }
+
+    /// Collects `(doc_id, superseded_by)` pairs in this segment (O(1) empty when non-bitemporal).
+    pub fn collect_superseded_links(&self) -> Vec<(String, String)> {
+        match &self.backend {
+            DocStoreBackend::Empty => Vec::new(),
+            DocStoreBackend::Kcol(r) => r.collect_superseded_links(),
+            DocStoreBackend::Jsonl { index, .. } => {
+                let mut links = Vec::new();
+                for id in index.keys() {
+                    if let Ok(Some(d)) = self.load_doc(id) {
+                        if let Some(sup) = d.superseded_by {
+                            links.push((d.id, sup));
+                        }
+                    }
+                }
+                links
+            }
         }
     }
 
@@ -272,6 +363,7 @@ impl MmapDocStore {
             DocStoreBackend::Empty => Box::new(std::iter::empty()),
             DocStoreBackend::Kcol(r) => Box::new(r.iter_ids().map(|(id, doc_idx)| {
                 let (created_at_ms, updated_at_ms, expires_at_ms) = r.timestamps(doc_idx);
+                let (valid_from_ms, valid_until_ms, _) = r.bitemporal(doc_idx);
                 (
                     id,
                     DocMetaSlot {
@@ -281,6 +373,8 @@ impl MmapDocStore {
                         created_at_ms,
                         updated_at_ms,
                         expires_at_ms,
+                        valid_from_ms,
+                        valid_until_ms,
                     },
                 )
             })),

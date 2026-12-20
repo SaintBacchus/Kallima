@@ -19,6 +19,7 @@ fn make_doc(id: &str, text: &str, vec: Vec<f32>, attrs: Vec<(&str, AttrValue)>) 
         attributes: attrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         ttl_secs: None,
         created_at_ms: None,
+        ..Default::default()
     }
 }
 
@@ -592,6 +593,7 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
                 )]),
                 unset_attributes: vec![],
                 ttl: PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await
@@ -712,6 +714,7 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
                     )]),
                     unset_attributes: vec![],
                     ttl: PatchTtl::Keep,
+                    ..Default::default()
                 }],
                 WriteCondition::IfDocUpdatedAtEq {
                     id: "shared".into(),
@@ -956,6 +959,7 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
                 set_attributes: BTreeMap::from([("score".into(), AttrValue::Bool(false))]),
                 unset_attributes: vec![],
                 ttl: PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await;

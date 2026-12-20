@@ -1655,3 +1655,219 @@ def test_slice16_streaming_bloom_warm_pin_and_multi_query_python_sdk(tmp_path):
         assert len(res["results"]) >= 2
 
 
+def test_slice17_bitemporal_supersede_bulk_dml_and_actr_python_sdk(tmp_path):
+    """End-to-end Slice 17 Python SDK test: Bi-Temporal validity, atomic supersede + durable
+    idempotency + lineage, conditioned bulk delete_where/patch_where (Kleene NULL safety),
+    and ACT-R access-reinforced decay with 0 OSS PUTs on read (sync + async)."""
+    import asyncio
+    import time
+
+    store = tmp_path / "store_s17"
+    now_ms = int(time.time() * 1000)
+    t_past = now_ms - 3_600_000
+    t_cutover = now_ms - 1_800_000
+    t_future = now_ms + 3_600_000
+
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_w"),
+        gc_grace_period_secs=0,
+        wal_count_threshold=0,
+    ) as db:
+        # 1. Bi-temporal upsert + atomic supersede + durable idempotency + lineage
+        db.upsert(
+            "agent_mem",
+            [
+                {
+                    "id": "city_v1",
+                    "text": "Alice lives in Beijing",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"topic": "location"},
+                    "valid_from_ms": t_past,
+                    "importance": 1.0,
+                },
+                {
+                    "id": "future_plan",
+                    "text": "Alice plans to visit Mars",
+                    "vector": [0.0, 0.0, 0.0, 1.0],
+                    "attributes": {"topic": "location"},
+                    "valid_from_ms": t_future,
+                },
+            ],
+        )
+
+        sup1 = db.supersede(
+            "agent_mem",
+            "city_v1",
+            {
+                "id": "city_v2",
+                "text": "Alice moved to Shanghai",
+                "vector": [0.0, 1.0, 0.0, 0.0],
+                "attributes": {"topic": "location"},
+                "importance": 1.5,
+            },
+            effective_at_ms=t_cutover,
+            idempotency_key="py-idem-shanghai",
+        )
+        assert sup1["deduplicated"] is False
+        assert sup1["old_id"] == "city_v1"
+        assert sup1["new_id"] == "city_v2"
+
+        # Double-supersede rejected with PreconditionFailedError
+        with pytest.raises(kallima.PreconditionFailedError):
+            db.supersede(
+                "agent_mem",
+                "city_v1",
+                {"id": "city_conflict", "text": "conflict"},
+            )
+
+        # Idempotent retry deduplicates cleanly
+        sup_dup = db.supersede(
+            "agent_mem",
+            "city_v1",
+            {"id": "city_v2", "text": "Alice moved to Shanghai"},
+            effective_at_ms=t_cutover,
+            idempotency_key="py-idem-shanghai",
+        )
+        assert sup_dup["deduplicated"] is True
+        assert sup_dup["new_id"] == "city_v2"
+
+        # Current query returns ONLY city_v2 (city_v1 superseded, future_plan not yet valid)
+        q_cur = db.query("agent_mem", text="Alice", top_k=10)
+        assert [h.id for h in q_cur] == ["city_v2"]
+        assert q_cur[0].valid_from_ms == t_cutover
+        assert q_cur[0].importance == pytest.approx(1.5)
+
+        # Historical AtMs vector search recovers superseded city_v1 with lossless vector cosine ~1.0!
+        q_hist = db.query(
+            "agent_mem",
+            vector=[1.0, 0.0, 0.0, 0.0],
+            top_k=5,
+            rerank_exact=True,
+            validity=t_past + 1000,
+        )
+        assert [h.id for h in q_hist] == ["city_v1"]
+        assert q_hist[0].vector_score == pytest.approx(1.0, abs=1e-4)
+        assert q_hist[0].superseded_by == "city_v2"
+        assert q_hist[0].valid_until_ms == t_cutover
+
+        # ValidityScope "all" on scan & aggregate sees all 3 alive versions
+        assert len(db.scan("agent_mem", validity="all").documents) == 3
+        assert db.aggregate("agent_mem", validity="all").total_matched == 3
+
+        # Lineage chain returns ordered [city_v1 -> city_v2] with native Python attribute dicts
+        lin = db.lineage("agent_mem", "city_v1")
+        assert [e["doc"]["id"] for e in lin["entries"]] == ["city_v1", "city_v2"]
+        assert lin["entries"][0]["is_head"] is False
+        assert lin["entries"][1]["is_head"] is True
+        assert lin["entries"][0]["doc"]["attributes"] == {"topic": "location"}
+
+        # 2. Conditioned Bulk DML: patch_where (preserves vectors!) & delete_where (Kleene NULL safe!)
+        db.upsert(
+            "bulk_py",
+            [
+                {"id": "b1", "text": "low", "vector": [1.0, 0.0, 0.0, 0.0], "attributes": {"score": 10, "stage": "draft"}},
+                {"id": "b2", "text": "high", "vector": [0.0, 1.0, 0.0, 0.0], "attributes": {"score": 90, "stage": "draft"}},
+                {"id": "b_null", "text": "no score", "vector": [0.0, 0.0, 1.0, 0.0], "attributes": {"stage": "draft"}},
+            ],
+        )
+        db.compact("bulk_py", force_full=True)
+
+        p_rep = db.patch_where(
+            "bulk_py",
+            filter={"stage": "draft"},
+            attributes={"stage": "live"},
+            importance=2.0,
+        )
+        assert p_rep["matched"] == 3 and p_rep["mutated"] == 3
+        b2 = db.get("bulk_py", ["b2"], include_vectors=True)[0]
+        assert b2.attributes["stage"] == "live"
+        assert b2.importance == pytest.approx(2.0)
+        assert b2.vector == pytest.approx([0.0, 1.0, 0.0, 0.0])
+
+        # Dry run + Kleene NULL safe delete_where: score < 50 matches ONLY b1 (NOT b_null!)
+        d_dry = db.delete_where("bulk_py", filter={"score": {"$lt": 50}}, dry_run=True)
+        assert d_dry["matched"] == 1 and d_dry["mutated"] == 0 and d_dry["dry_run_ids"] == ["b1"]
+
+        d_rep = db.delete_where("bulk_py", filter={"score": {"$lt": 50}})
+        assert d_rep["matched"] == 1 and d_rep["mutated"] == 1
+        assert [d.id for d in db.scan("bulk_py").documents] == ["b2", "b_null"]
+
+        # 3. ACT-R Access-Reinforced Decay + strict 0 OSS PUTs on read
+        db.upsert(
+            "actr_py",
+            [
+                {
+                    "id": "old_hot",
+                    "text": "kubernetes ingress tls certificate renewal runbook",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"slot": "old"},
+                    "created_at_ms": now_ms - 7_200_000,
+                    "importance": 1.5,
+                },
+                {
+                    "id": "new_cold",
+                    "text": "kubernetes ingress tls certificate renewal runbook",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "attributes": {"slot": "new"},
+                    "created_at_ms": now_ms - 3_600_000,
+                    "importance": 0.0,
+                },
+            ],
+        )
+        db.compact("actr_py", force_full=True)
+
+        puts_before = db.metrics()["storage"]["puts"]
+        for _ in range(5):
+            db.query("actr_py", text="kubernetes ingress", filter={"slot": "old"}, record_access=True)
+        assert db.metrics()["storage"]["puts"] == puts_before
+
+        actr_hits = db.query(
+            "actr_py",
+            text="kubernetes ingress",
+            vector=[1.0, 0.0, 0.0, 0.0],
+            top_k=2,
+            time_decay_half_life_secs=3600.0,
+            time_decay_weight=0.9,
+            time_decay_access_boost_beta=1.5,
+            time_decay_importance_boost_gamma=1.0,
+        )
+        assert actr_hits[0].id == "old_hot"
+        assert actr_hits[0].access_count == 5
+
+        db.compact("agent_mem", force_full=True)
+        db.compact("actr_py", force_full=True)
+
+        # Async wrappers smoke test
+        async def _run_async():
+            sup3 = await db.asupersede(
+                "agent_mem",
+                "city_v2",
+                {"id": "city_v3", "text": "Alice moved to Tokyo", "vector": [0.0, 0.0, 1.0, 0.0]},
+            )
+            chain = await db.alineage("agent_mem", "city_v3")
+            pr = await db.apatch_where("bulk_py", filter={"stage": "live"}, attributes={"audited": True})
+            dr = await db.adelete_where("bulk_py", filter={"score": {"$gte": 80}}, dry_run=True)
+            return sup3, chain, pr, dr
+
+        sup3, chain, pr, dr = asyncio.run(_run_async())
+        assert sup3["new_id"] == "city_v3"
+        assert [e["doc"]["id"] for e in chain["entries"]] == ["city_v1", "city_v2", "city_v3"]
+        assert pr["mutated"] == 2
+        assert dr["matched"] == 1 and dr["dry_run"] is True
+
+    # Cold restart verifies durable idempotency_key + durable ACT-R access_count!
+    with kallima.open(str(store), cache_dir=str(tmp_path / "cache_cold")) as cold_db:
+        dedup = cold_db.supersede(
+            "agent_mem",
+            "city_v1",
+            {"id": "city_v2", "text": "Alice moved to Shanghai"},
+            idempotency_key="py-idem-shanghai",
+        )
+        assert dedup["deduplicated"] is True
+        old_hot = cold_db.get("actr_py", ["old_hot"])[0]
+        assert old_hot.access_count == 5
+        assert old_hot.importance == pytest.approx(1.5)
+
+
+

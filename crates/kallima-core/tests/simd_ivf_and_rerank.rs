@@ -312,6 +312,7 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
                 attributes: attrs,
                 created_at_ms: None,
                 ttl_secs,
+                ..Default::default()
             }
         };
 
@@ -362,6 +363,7 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
                 set_attributes: BTreeMap::from([("tier".into(), AttrValue::String("even".into()))]),
                 unset_attributes: Vec::new(),
                 ttl: PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await
@@ -553,6 +555,7 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
                 attributes: BTreeMap::new(),
                 created_at_ms: None,
                 ttl_secs: None,
+                ..Default::default()
             })
             .collect();
         eng.upsert("bailian_1024d", docs).await.unwrap();

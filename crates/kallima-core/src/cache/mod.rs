@@ -3,7 +3,7 @@ pub mod delta;
 pub mod doc_store;
 pub mod lazy_rabitq;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -267,12 +267,175 @@ struct HydratedSegment {
     del_warm: bool,
 }
 
+/// Hard per-Hot-Namespace entry cap for the in-memory ACT-R access reinforcement buffer
+/// (0 OSS PUTs on read hot path; opportunistically flushed on subsequent writes or compaction).
+pub const MAX_ACCESS_BUFFER_ENTRIES: usize = 4_096;
+
+/// Bounded FIFO in-memory buffer accumulating ACT-R `(delta_count, last_accessed_at_ms)` per doc ID.
+/// Uses a two-phase `pending` + `in_flight` split so concurrent writers and compaction NEVER
+/// double-count flushed accesses, failed CAS/IO rolls back cleanly, and readers never observe
+/// a transient drop in `access_count` while a flush is in progress.
+#[derive(Debug, Default)]
+pub struct AccessBuffer {
+    entries: HashMap<String, (u64, i64)>,
+    order: VecDeque<String>,
+    in_flight: HashMap<String, (u64, i64)>,
+}
+
+impl AccessBuffer {
+    pub fn record(&mut self, doc_id: &str, now_ms: i64) {
+        if let Some(slot) = self.entries.get_mut(doc_id) {
+            slot.0 = slot.0.saturating_add(1);
+            slot.1 = slot.1.max(now_ms);
+            return;
+        }
+        while self.entries.len() >= MAX_ACCESS_BUFFER_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        let owned = doc_id.to_string();
+        self.entries.insert(owned.clone(), (1, now_ms));
+        self.order.push_back(owned);
+    }
+
+    #[inline]
+    pub fn peek(&self, doc_id: &str) -> Option<(u64, i64)> {
+        match (self.entries.get(doc_id), self.in_flight.get(doc_id)) {
+            (Some(&(c1, t1)), Some(&(c2, t2))) => Some((c1.saturating_add(c2), t1.max(t2))),
+            (Some(&p), None) => Some(p),
+            (None, Some(&f)) => Some(f),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Atomically claims all currently pending access deltas and moves them into `in_flight`.
+    /// Call [`AccessBuffer::commit_flush`] after durable commit + local state refresh, or
+    /// [`AccessBuffer::rollback_flush`] on error/conflict.
+    pub fn begin_flush(&mut self) -> Vec<(String, u64, i64)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, u64, i64)> = self
+            .entries
+            .drain()
+            .filter(|(_, (cnt, _))| *cnt > 0)
+            .map(|(id, (cnt, ts))| (id, cnt, ts))
+            .collect();
+        self.order.clear();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, cnt, ts) in &out {
+            self.in_flight
+                .entry(id.clone())
+                .and_modify(|slot| {
+                    slot.0 = slot.0.saturating_add(*cnt);
+                    slot.1 = slot.1.max(*ts);
+                })
+                .or_insert((*cnt, *ts));
+        }
+        out
+    }
+
+    /// Completes a previously claimed flush once durably persisted and reflected in local state.
+    pub fn commit_flush(&mut self, flushed: &[(String, u64, i64)]) {
+        for (id, cnt, _) in flushed {
+            if let Some(slot) = self.in_flight.get_mut(id) {
+                slot.0 = slot.0.saturating_sub(*cnt);
+                if slot.0 == 0 {
+                    self.in_flight.remove(id);
+                }
+            }
+        }
+    }
+
+    /// Restores a previously claimed flush back into `entries` when WAL/Manifest commit fails.
+    pub fn rollback_flush(&mut self, flushed: &[(String, u64, i64)]) {
+        self.commit_flush(flushed);
+        for (id, cnt, ts) in flushed {
+            if *cnt == 0 {
+                continue;
+            }
+            if let Some(slot) = self.entries.get_mut(id) {
+                slot.0 = slot.0.saturating_add(*cnt);
+                slot.1 = slot.1.max(*ts);
+                continue;
+            }
+            while self.entries.len() >= MAX_ACCESS_BUFFER_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.entries.insert(id.clone(), (*cnt, *ts));
+            self.order.push_back(id.clone());
+        }
+    }
+}
+
+/// RAII guard for an in-flight [`AccessBuffer`] flush. Automatically rolls back into `pending`
+/// on drop unless [`AccessFlushGuard::commit`] is called after durable persistence.
+pub struct AccessFlushGuard {
+    handle: Arc<HotNamespace>,
+    entries: Vec<(String, u64, i64)>,
+    committed: bool,
+}
+
+impl AccessFlushGuard {
+    #[inline]
+    pub fn entries(&self) -> &[(String, u64, i64)] {
+        &self.entries
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn commit(mut self) {
+        if !self.committed && !self.entries.is_empty() {
+            self.handle
+                .access_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_flush(&self.entries);
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for AccessFlushGuard {
+    fn drop(&mut self) {
+        if !self.committed && !self.entries.is_empty() {
+            self.handle
+                .access_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rollback_flush(&self.entries);
+        }
+    }
+}
+
 /// Active Hot Namespace handle cached in RAM.
 pub struct HotNamespace {
     pub namespace_id: String,
     /// Per-namespace async write/compaction mutex so local concurrent writers serialize cleanly.
     pub write_lock: tokio::sync::Mutex<()>,
     pub state: RwLock<NamespaceState>,
+    /// Bounded zero-PUT in-memory ACT-R access reinforcement buffer (`<= 4,096` entries).
+    pub access_buffer: Mutex<AccessBuffer>,
     pub last_access_ms: AtomicI64,
     /// Set once `delete_namespace` acquires `write_lock` so in-flight writers abort immediately.
     pub deleted: AtomicBool,
@@ -288,6 +451,40 @@ impl HotNamespace {
     #[inline]
     pub fn reserved_mem_bytes(&self) -> u64 {
         self._mem_res.as_ref().map_or(0, MemoryReservation::bytes)
+    }
+
+    /// Records query recalls in RAM (0 OSS PUTs; bounded to `MAX_ACCESS_BUFFER_ENTRIES`).
+    pub fn record_accesses(&self, doc_ids: &[String], now_ms: i64) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        let mut buf = self.access_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        for id in doc_ids {
+            buf.record(id, now_ms);
+        }
+    }
+
+    /// Peeks pending + in-flight buffered `(delta_count, last_accessed_at_ms)` for `doc_id`.
+    #[inline]
+    pub fn peek_access(&self, doc_id: &str) -> Option<(u64, i64)> {
+        self.access_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(doc_id)
+    }
+
+    /// Atomically claims pending buffered accesses for durable WAL/compaction persistence.
+    pub fn begin_access_flush(self: &Arc<Self>) -> AccessFlushGuard {
+        let entries = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_flush();
+        AccessFlushGuard {
+            handle: Arc::clone(self),
+            entries,
+            committed: false,
+        }
     }
 }
 
@@ -756,6 +953,7 @@ impl NamespaceCacheManager {
                     delta: DeltaOverlay::new(0),
                     last_sync_ms: now,
                 }),
+                access_buffer: Mutex::new(AccessBuffer::default()),
                 last_access_ms: AtomicI64::new(now),
                 deleted: AtomicBool::new(false),
                 _mem_res: mem_res,
@@ -776,19 +974,21 @@ impl NamespaceCacheManager {
             prof.add_manifest_us(t_manifest.elapsed().as_micros() as u64);
         }
 
-        // 6. Fetch uncompacted WALs (`seq > manifest.compacted_wal_seq`); if any `WalOp::Patch` is present,
-        //    include `lossless_vec` so patched documents preserve their original vectors in `DeltaOverlay`.
+        // 6. Fetch uncompacted WALs (`seq > manifest.compacted_wal_seq`); if any `WalOp::Patch` or
+        //    `WalOp::Supersede` is present, include `lossless_vec` so mutated docs preserve vectors.
         let t_wal = Instant::now();
         let mut pending_wals = Vec::new();
         let mut has_patch = false;
         for &seq in &listing.wal_seqs {
             if seq > manifest.compacted_wal_seq {
                 if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                    if batch
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op, crate::storage::wal::WalOp::Patch { .. }))
-                    {
+                    if batch.ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::storage::wal::WalOp::Patch { .. }
+                                | crate::storage::wal::WalOp::Supersede { .. }
+                        )
+                    }) {
                         has_patch = true;
                     }
                     pending_wals.push((batch, len, crc));
@@ -856,6 +1056,7 @@ impl NamespaceCacheManager {
                 delta,
                 last_sync_ms: now,
             }),
+            access_buffer: Mutex::new(AccessBuffer::default()),
             last_access_ms: AtomicI64::new(now),
             deleted: AtomicBool::new(false),
             _mem_res: mem_res,
@@ -1051,7 +1252,11 @@ impl NamespaceCacheManager {
                                 read_wal_batch(&self.storage, ns, seq).await?
                             {
                                 if batch.ops.iter().any(|op| {
-                                    matches!(op, crate::storage::wal::WalOp::Patch { .. })
+                                    matches!(
+                                        op,
+                                        crate::storage::wal::WalOp::Patch { .. }
+                                            | crate::storage::wal::WalOp::Supersede { .. }
+                                    )
                                 }) {
                                     has_patch = true;
                                 }
@@ -1099,11 +1304,13 @@ impl NamespaceCacheManager {
         for &seq in &listing.wal_seqs {
             if seq > cur_wal_seq {
                 if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
-                    if batch
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op, crate::storage::wal::WalOp::Patch { .. }))
-                    {
+                    if batch.ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::storage::wal::WalOp::Patch { .. }
+                                | crate::storage::wal::WalOp::Supersede { .. }
+                        )
+                    }) {
                         has_patch = true;
                     }
                     new_batches.push((batch, len, crc));

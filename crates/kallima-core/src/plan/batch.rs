@@ -733,6 +733,7 @@ impl ColumnBatch {
                 created_at_ms: 0,
                 updated_at_ms: 0,
                 expires_at_ms: None,
+                ..Document::default()
             });
         }
         out
@@ -741,9 +742,24 @@ impl ColumnBatch {
 
 fn infer_column_dtype(name: &str, scalars: &[ScalarValue]) -> DType {
     match name {
-        "_id" | "id" | "_text" | "text" => return DType::Utf8,
-        "_created_at_ms" | "created_at_ms" | "_updated_at_ms" | "updated_at_ms"
-        | "_expires_at_ms" | "expires_at_ms" => return DType::I64,
+        "_id" | "id" | "_text" | "text" | "_superseded_by" | "superseded_by" => {
+            return DType::Utf8;
+        }
+        "_created_at_ms"
+        | "created_at_ms"
+        | "_updated_at_ms"
+        | "updated_at_ms"
+        | "_expires_at_ms"
+        | "expires_at_ms"
+        | "_valid_from_ms"
+        | "valid_from_ms"
+        | "_valid_until_ms"
+        | "valid_until_ms"
+        | "_access_count"
+        | "access_count"
+        | "_last_accessed_at_ms"
+        | "last_accessed_at_ms" => return DType::I64,
+        "_importance" | "importance" => return DType::F64,
         _ => {}
     }
     let mut cur: Option<DType> = None;

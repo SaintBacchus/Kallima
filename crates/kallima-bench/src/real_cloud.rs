@@ -943,6 +943,7 @@ async fn run_live_oss_scale_bench(
                 ]),
                 ttl_secs: d.ttl_secs,
                 created_at_ms: None,
+                ..Default::default()
             });
         }
         writer_10k.upsert(&ns_10k, batch).await?;
@@ -1052,6 +1053,7 @@ async fn run_live_oss_scale_bench(
                         attributes: BTreeMap::new(),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await?;
@@ -1133,6 +1135,7 @@ fn to_upsert_docs(docs: &[CorpusDocSpec], vectors: &[Vec<f32>]) -> Vec<UpsertDoc
             ]),
             ttl_secs: d.ttl_secs,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect()
 }

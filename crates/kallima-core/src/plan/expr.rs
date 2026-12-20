@@ -530,7 +530,10 @@ pub fn eval_doc_predicate_kleene(expr: &Expr, doc: &Document) -> Result<KleeneBo
 
 /// Resolves a logical column name against a [`Document`]:
 /// supports system fields (`_id`/`id`, `_text`/`text`, `_created_at_ms`/`created_at_ms`,
-/// `_updated_at_ms`/`updated_at_ms`, `_expires_at_ms`/`expires_at_ms`) and dynamic `attributes`.
+/// `_updated_at_ms`/`updated_at_ms`, `_expires_at_ms`/`expires_at_ms`,
+/// `_valid_from_ms`/`valid_from_ms`, `_valid_until_ms`/`valid_until_ms`,
+/// `_superseded_by`/`superseded_by`, `_access_count`/`access_count`,
+/// `_last_accessed_at_ms`/`last_accessed_at_ms`, `_importance`/`importance`) and dynamic `attributes`.
 pub fn lookup_doc_field(doc: &Document, field: &str) -> ScalarValue {
     if let Some(av) = doc.attributes.get(field) {
         return ScalarValue::from_attr(av);
@@ -545,6 +548,27 @@ pub fn lookup_doc_field(doc: &Document, field: &str) -> ScalarValue {
         "_updated_at_ms" | "updated_at_ms" => ScalarValue::I64(doc.updated_at_ms),
         "_expires_at_ms" | "expires_at_ms" => match doc.expires_at_ms {
             Some(ts) => ScalarValue::I64(ts),
+            None => ScalarValue::Null,
+        },
+        "_valid_from_ms" | "valid_from_ms" => match doc.valid_from_ms {
+            Some(ts) => ScalarValue::I64(ts),
+            None => ScalarValue::Null,
+        },
+        "_valid_until_ms" | "valid_until_ms" => match doc.valid_until_ms {
+            Some(ts) => ScalarValue::I64(ts),
+            None => ScalarValue::Null,
+        },
+        "_superseded_by" | "superseded_by" => match &doc.superseded_by {
+            Some(s) => ScalarValue::Utf8(s.clone()),
+            None => ScalarValue::Null,
+        },
+        "_access_count" | "access_count" => ScalarValue::I64(doc.access_count as i64),
+        "_last_accessed_at_ms" | "last_accessed_at_ms" => match doc.last_accessed_at_ms {
+            Some(ts) => ScalarValue::I64(ts),
+            None => ScalarValue::Null,
+        },
+        "_importance" | "importance" => match doc.importance {
+            Some(imp) => ScalarValue::F64(imp as f64),
             None => ScalarValue::Null,
         },
         _ => ScalarValue::Null,

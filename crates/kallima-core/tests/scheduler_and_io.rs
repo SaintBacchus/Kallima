@@ -34,6 +34,7 @@ fn small_doc(id: usize) -> UpsertDoc {
         attributes: BTreeMap::from([("batch".into(), AttrValue::I64(id as i64))]),
         ttl_secs: None,
         created_at_ms: None,
+        ..Default::default()
     }
 }
 
@@ -62,6 +63,7 @@ fn noisy_doc(id: usize) -> UpsertDoc {
         attributes: BTreeMap::from([("bucket".into(), AttrValue::I64((id % 7) as i64))]),
         ttl_secs: None,
         created_at_ms: None,
+        ..Default::default()
     }
 }
 
@@ -614,6 +616,7 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
                         created_at_ms: clock.now_ms(),
                         updated_at_ms: clock.now_ms(),
                         expires_at_ms: None,
+                        ..Default::default()
                     },
                 }],
             };

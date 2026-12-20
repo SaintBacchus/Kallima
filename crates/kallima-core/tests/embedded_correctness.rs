@@ -64,6 +64,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -88,6 +89,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                     ]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "mem_task".into(),
@@ -100,6 +102,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                     ]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -141,6 +144,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 time_decay: Some(TimeDecayConfig {
                     half_life_secs: 7.0 * 86_400.0,
                     weight: 0.5,
+                    ..Default::default()
                 }),
                 consistency: ConsistencyLevel::Strong,
                 include_attributes: true,
@@ -178,6 +182,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -253,6 +258,7 @@ async fn test_ttl_immediate_forgetting_physical_purge_and_deferred_gc() {
                     attributes: BTreeMap::new(),
                     ttl_secs: Some(10), // expires in 10s
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "permanent".into(),
@@ -261,6 +267,7 @@ async fn test_ttl_immediate_forgetting_physical_purge_and_deferred_gc() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -322,6 +329,7 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -339,6 +347,7 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -420,6 +429,7 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -456,6 +466,7 @@ async fn test_multi_instance_occ_zero_loss_and_single_flight_stampede() {
                         attributes: BTreeMap::new(),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await
@@ -547,6 +558,7 @@ async fn test_zero_downtime_engine_swap_and_delete_namespace_zero_leak() {
                 attributes: BTreeMap::from([("tag".into(), AttrValue::String("spi".into()))]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -649,6 +661,7 @@ async fn test_scale_to_zero_multi_tenant_lru_and_fd_bounds() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await

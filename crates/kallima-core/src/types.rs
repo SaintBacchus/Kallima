@@ -87,8 +87,60 @@ impl AttrValue {
     }
 }
 
+#[inline]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Event-time validity scope composing with Slice 9 Transaction-Time `as_of` for true 2D Bi-Temporal queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "at_ms")]
+pub enum ValidityScope {
+    /// Only facts currently valid at query evaluation time (`valid_from_ms <= now_ms` and `valid_until_ms > now_ms`).
+    #[default]
+    Current,
+    /// Only facts valid at an explicit event-time timestamp `at_ms` (`valid_from_ms <= at_ms` and `valid_until_ms > at_ms`).
+    AtMs(i64),
+    /// All alive (non-TTL-expired) facts regardless of validity interval (includes superseded & future facts).
+    All,
+}
+
+impl ValidityScope {
+    /// Resolves the event-time evaluation point (`None` for `ValidityScope::All`).
+    #[inline]
+    pub fn eval_at_ms(self, now_ms: i64) -> Option<i64> {
+        match self {
+            ValidityScope::Current => Some(now_ms),
+            ValidityScope::AtMs(t) => Some(t),
+            ValidityScope::All => None,
+        }
+    }
+}
+
+/// Evaluates half-open event-time validity `[valid_from_ms, valid_until_ms)` at `at_ms`.
+/// `None` bounds represent `-inf` / `+inf`, preserving 100% compatibility with non-bitemporal documents.
+#[inline]
+pub fn is_valid_at(valid_from_ms: Option<i64>, valid_until_ms: Option<i64>, at_ms: i64) -> bool {
+    valid_from_ms.is_none_or(|vf| vf <= at_ms) && valid_until_ms.is_none_or(|vu| vu > at_ms)
+}
+
+/// Validates that a bi-temporal validity window is non-inverted (`valid_until_ms >= valid_from_ms`).
+pub fn validate_validity_window(
+    valid_from_ms: Option<i64>,
+    valid_until_ms: Option<i64>,
+) -> Result<()> {
+    if let (Some(vf), Some(vu)) = (valid_from_ms, valid_until_ms) {
+        if vu < vf {
+            return Err(KallimaError::InvalidArgument(format!(
+                "invalid validity window: valid_until_ms ({vu}) < valid_from_ms ({vf})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Core memory / search document stored in Kallima.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
     pub text: Option<String>,
@@ -98,6 +150,24 @@ pub struct Document {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub expires_at_ms: Option<i64>,
+    /// Event-time start of validity (inclusive, `None` = `-inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// Event-time end of validity (exclusive, `None` = `+inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    /// Forward lineage link to the newer document ID that superseded this memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// Cumulative ACT-R recall count (reinforced opportunistically with 0 read-path OSS PUTs).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub access_count: u64,
+    /// Timestamp (ms) of the most recent recorded recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at_ms: Option<i64>,
+    /// Optional ACT-R importance scalar (`>= 0.0`, e.g. `0.0..=1.0`) boosting effective half-life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
 }
 
 impl Document {
@@ -105,6 +175,35 @@ impl Document {
     #[inline]
     pub fn is_alive(&self, now_ms: i64) -> bool {
         self.expires_at_ms.is_none_or(|exp| exp > now_ms)
+    }
+
+    /// Returns true if the document's event-time validity interval matches `scope` evaluated at `now_ms`.
+    #[inline]
+    pub fn is_valid_in(&self, scope: ValidityScope, now_ms: i64) -> bool {
+        match scope.eval_at_ms(now_ms) {
+            None => true,
+            Some(at_ms) => is_valid_at(self.valid_from_ms, self.valid_until_ms, at_ms),
+        }
+    }
+
+    /// Combined TTL liveness + bi-temporal validity check.
+    #[inline]
+    pub fn is_alive_and_valid(&self, scope: ValidityScope, now_ms: i64) -> bool {
+        self.is_alive(now_ms) && self.is_valid_in(scope, now_ms)
+    }
+
+    /// Returns true if this document carries any bi-temporal fields.
+    #[inline]
+    pub fn has_bitemporal_fields(&self) -> bool {
+        self.valid_from_ms.is_some()
+            || self.valid_until_ms.is_some()
+            || self.superseded_by.is_some()
+    }
+
+    /// Returns true if this document carries any ACT-R reinforcement fields.
+    #[inline]
+    pub fn has_actr_fields(&self) -> bool {
+        self.access_count > 0 || self.last_accessed_at_ms.is_some() || self.importance.is_some()
     }
 }
 
@@ -122,7 +221,8 @@ pub enum PatchTtl {
 }
 
 /// Vector-preserving partial update payload for `KallimaEngine::patch`.
-/// Updates selected attributes, optional text, and optional TTL without re-sending or losing the vector.
+/// Updates selected attributes, optional text, optional TTL, and optional bi-temporal / ACT-R fields
+/// without re-sending or losing the vector.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchDoc {
     pub id: String,
@@ -138,6 +238,15 @@ pub struct PatchDoc {
     /// TTL update policy (`Keep` by default).
     #[serde(default)]
     pub ttl: PatchTtl,
+    /// Optional replacement `valid_from_ms` (`None` keeps existing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// Optional replacement `valid_until_ms` (`None` keeps existing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    /// Optional replacement ACT-R `importance` (`None` keeps existing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
 }
 
 impl PatchDoc {
@@ -162,6 +271,15 @@ impl PatchDoc {
                 doc.expires_at_ms =
                     Some(written_at_ms.saturating_add((secs as i64).saturating_mul(1000)));
             }
+        }
+        if let Some(vf) = self.valid_from_ms {
+            doc.valid_from_ms = Some(vf);
+        }
+        if let Some(vu) = self.valid_until_ms {
+            doc.valid_until_ms = Some(vu);
+        }
+        if let Some(imp) = self.importance {
+            doc.importance = Some(imp);
         }
         doc.updated_at_ms = written_at_ms;
     }

@@ -22,6 +22,7 @@ fn mk_doc(id: &str, text: &str, vec: Vec<f32>) -> UpsertDoc {
         attributes,
         ttl_secs: None,
         created_at_ms: None,
+        ..Default::default()
     }
 }
 

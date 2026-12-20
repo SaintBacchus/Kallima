@@ -123,6 +123,7 @@ pub fn generate_documents(count: usize, seed: u64) -> Vec<Document> {
             created_at_ms,
             updated_at_ms: created_at_ms,
             expires_at_ms,
+            ..Default::default()
         });
     }
     docs

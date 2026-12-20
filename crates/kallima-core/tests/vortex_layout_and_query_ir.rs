@@ -229,6 +229,7 @@ fn test_extended_dtype_roundtrip_and_kcol_v1_to_v2_backward_compat() {
                 created_at_ms: 1_000 + i as i64,
                 updated_at_ms: 2_000 + i as i64,
                 expires_at_ms: if i % 5 == 0 { Some(9_999) } else { None },
+                ..Default::default()
             }
         })
         .collect();
@@ -382,6 +383,7 @@ async fn test_kleene_three_valued_null_truth_table_checked_arith_and_inline_batc
                     attributes: BTreeMap::from([("tag".into(), AttrValue::String("a".into()))]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "d_one".into(),
@@ -393,6 +395,7 @@ async fn test_kleene_three_valued_null_truth_table_checked_arith_and_inline_batc
                     ]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "d_two".into(),
@@ -404,6 +407,7 @@ async fn test_kleene_three_valued_null_truth_table_checked_arith_and_inline_batc
                     ]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -513,6 +517,7 @@ async fn test_read_snapshot_consistent_pagination_under_concurrent_writes_and_co
             attributes: BTreeMap::from([("v".into(), AttrValue::I64(i as i64))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect();
     engine.upsert("snap_ns", base_docs).await.unwrap();
@@ -526,6 +531,7 @@ async fn test_read_snapshot_consistent_pagination_under_concurrent_writes_and_co
             attributes: BTreeMap::from([("v".into(), AttrValue::I64(i as i64))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect();
     engine.upsert("snap_ns", wal_docs).await.unwrap();
@@ -556,6 +562,7 @@ async fn test_read_snapshot_consistent_pagination_under_concurrent_writes_and_co
             attributes: BTreeMap::from([("v".into(), AttrValue::I64(i as i64))]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         })
         .collect();
     engine.upsert("snap_ns", new_docs).await.unwrap();
@@ -610,6 +617,7 @@ async fn test_order_by_canonical_nan_nulls_last_and_sum_avg_min_max_oracle_parit
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         },
         UpsertDoc {
             id: "d2".into(),
@@ -622,6 +630,7 @@ async fn test_order_by_canonical_nan_nulls_last_and_sum_avg_min_max_oracle_parit
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         },
         UpsertDoc {
             id: "d3".into(),
@@ -633,6 +642,7 @@ async fn test_order_by_canonical_nan_nulls_last_and_sum_avg_min_max_oracle_parit
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         },
         UpsertDoc {
             id: "d4".into(),
@@ -645,6 +655,7 @@ async fn test_order_by_canonical_nan_nulls_last_and_sum_avg_min_max_oracle_parit
             ]),
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         },
     ];
     engine.upsert("agg_ns", batch1).await.unwrap();
@@ -665,6 +676,7 @@ async fn test_order_by_canonical_nan_nulls_last_and_sum_avg_min_max_oracle_parit
                 ]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -818,6 +830,7 @@ async fn test_open_in_memory_error_codes_retriability_and_did_you_mean() {
                 attributes: BTreeMap::from([("category".into(), AttrValue::String("note".into()))]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -877,6 +890,7 @@ async fn test_open_in_memory_error_codes_retriability_and_did_you_mean() {
                 attributes: BTreeMap::from([("catgeory".into(), AttrValue::String("x".into()))]),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await

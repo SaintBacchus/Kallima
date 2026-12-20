@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use ulid::Ulid;
 
 use crate::cache::doc_store::MmapDocStore;
-use crate::cache::{NamespaceCacheManager, SegmentNeeds};
+use crate::cache::{AccessFlushGuard, NamespaceCacheManager, SegmentNeeds};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{CompactionConfig, RuntimeConfig};
 use crate::error::{KallimaError, Result};
@@ -31,7 +31,7 @@ use crate::storage::kseg::{
 };
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
-    SegmentRef, MANIFEST_SCHEMA_VERSION,
+    SegmentRef, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_IDEMPOTENCY_KEYS,
 };
 use crate::storage::wal::{read_wal_batch, Setsum, WalOp};
 pub mod scheduler;
@@ -465,6 +465,13 @@ impl Compactor {
         let mut wal_upserts: BTreeMap<String, Document> = BTreeMap::new();
         let mut wal_vec_sources: HashMap<String, VectorSource> = HashMap::new();
         let mut wal_deletes: HashSet<String> = HashSet::new();
+        let mut wal_access_deltas: HashMap<String, (u64, i64)> = HashMap::new();
+        let mut next_idempotency_keys: Vec<(String, String)> =
+            base_manifest.recent_idempotency_keys.clone();
+        let mut seen_idem_keys: HashSet<String> = next_idempotency_keys
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
 
         for (idx, &seq) in uncompacted_seqs.iter().enumerate() {
             let expected_seq = base_manifest.compacted_wal_seq + (idx as u64) + 1;
@@ -509,6 +516,7 @@ impl Compactor {
                             wal_vec_sources.remove(&document.id);
                         }
                         wal_deletes.remove(&document.id);
+                        wal_access_deltas.remove(&document.id);
                         wal_upserts.insert(document.id.clone(), document);
                     }
                     WalOp::Patch { patch } => {
@@ -518,6 +526,11 @@ impl Compactor {
                         if let Some(doc) = wal_upserts.get_mut(&patch.id) {
                             if doc.is_alive(batch.written_at_ms) {
                                 patch.apply_to(doc, batch.written_at_ms);
+                                if let Some((dc, lts)) = wal_access_deltas.remove(&patch.id) {
+                                    doc.access_count = doc.access_count.saturating_add(dc);
+                                    doc.last_accessed_at_ms =
+                                        Some(doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)));
+                                }
                             }
                         } else {
                             // Lookup newest unmasked version in existing segments using `orig_del`
@@ -536,6 +549,16 @@ impl Compactor {
                                     {
                                         if doc.is_alive(batch.written_at_ms) {
                                             patch.apply_to(&mut doc, batch.written_at_ms);
+                                            if let Some((dc, lts)) =
+                                                wal_access_deltas.remove(&patch.id)
+                                            {
+                                                doc.access_count =
+                                                    doc.access_count.saturating_add(dc);
+                                                doc.last_accessed_at_ms = Some(
+                                                    doc.last_accessed_at_ms
+                                                        .map_or(lts, |p| p.max(lts)),
+                                                );
+                                            }
                                             wal_vec_sources.insert(
                                                 doc.id.clone(),
                                                 VectorSource::SegmentSlot {
@@ -554,7 +577,138 @@ impl Compactor {
                     WalOp::Delete { id } => {
                         wal_upserts.remove(&id);
                         wal_vec_sources.remove(&id);
+                        wal_access_deltas.remove(&id);
                         wal_deletes.insert(id);
+                    }
+                    WalOp::Supersede {
+                        old_id,
+                        mut new_document,
+                        effective_at_ms,
+                        idempotency_key,
+                    } => {
+                        if let Some(ref key) = idempotency_key {
+                            if seen_idem_keys.contains(key) {
+                                continue;
+                            }
+                        }
+                        let new_id = new_document.id.clone();
+
+                        // 1) Invalidate `old_id` while preserving its lossless vector off-heap!
+                        if !wal_deletes.contains(&old_id) {
+                            if let Some(old_doc) = wal_upserts.get_mut(&old_id) {
+                                if old_doc.is_alive(batch.written_at_ms) {
+                                    old_doc.valid_until_ms = Some(effective_at_ms);
+                                    old_doc.superseded_by = Some(new_id.clone());
+                                    old_doc.updated_at_ms = batch.written_at_ms;
+                                    if let Some((dc, lts)) = wal_access_deltas.remove(&old_id) {
+                                        old_doc.access_count =
+                                            old_doc.access_count.saturating_add(dc);
+                                        old_doc.last_accessed_at_ms = Some(
+                                            old_doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)),
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
+                                    if let Some(meta) = wseg.docs.get_meta(&old_id) {
+                                        if wseg.orig_del.contains(meta.doc_idx) {
+                                            continue;
+                                        }
+                                        if let Some(mut old_doc) =
+                                            wseg.docs.load_doc_with_vector_and_catalog(
+                                                &old_id,
+                                                false,
+                                                Some(&base_manifest.column_catalog),
+                                            )?
+                                        {
+                                            if old_doc.is_alive(batch.written_at_ms) {
+                                                old_doc.valid_until_ms = Some(effective_at_ms);
+                                                old_doc.superseded_by = Some(new_id.clone());
+                                                old_doc.updated_at_ms = batch.written_at_ms;
+                                                if let Some((dc, lts)) =
+                                                    wal_access_deltas.remove(&old_id)
+                                                {
+                                                    old_doc.access_count =
+                                                        old_doc.access_count.saturating_add(dc);
+                                                    old_doc.last_accessed_at_ms = Some(
+                                                        old_doc
+                                                            .last_accessed_at_ms
+                                                            .map_or(lts, |p| p.max(lts)),
+                                                    );
+                                                }
+                                                wal_vec_sources.insert(
+                                                    old_doc.id.clone(),
+                                                    VectorSource::SegmentSlot {
+                                                        seg_idx,
+                                                        doc_idx: meta.doc_idx,
+                                                    },
+                                                );
+                                                wal_upserts.insert(old_doc.id.clone(), old_doc);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2) Insert `new_document` (spilling vector off-heap into `wal_vecs.bin`).
+                        if let Some(v) = new_document.vector.take() {
+                            if inferred_dim.is_none() {
+                                inferred_dim = Some(v.len());
+                            }
+                            if wal_spill.is_none() {
+                                wal_spill = Some(WalVectorSpill::create(
+                                    scratch_dir.path.join("wal_vecs.bin"),
+                                )?);
+                            }
+                            if let Some(ref mut spill) = wal_spill {
+                                let src = spill.append(&v)?;
+                                wal_vec_sources.insert(new_id.clone(), src);
+                            }
+                        } else {
+                            wal_vec_sources.remove(&new_id);
+                        }
+                        wal_deletes.remove(&new_id);
+                        wal_access_deltas.remove(&new_id);
+                        wal_upserts.insert(new_id.clone(), new_document);
+
+                        if let Some(key) = idempotency_key {
+                            seen_idem_keys.insert(key.clone());
+                            if let Some(pos) =
+                                next_idempotency_keys.iter().position(|(k, _)| k == &key)
+                            {
+                                next_idempotency_keys[pos].1 = new_id;
+                            } else {
+                                next_idempotency_keys.push((key, new_id));
+                                if next_idempotency_keys.len() > MAX_MANIFEST_IDEMPOTENCY_KEYS {
+                                    let excess =
+                                        next_idempotency_keys.len() - MAX_MANIFEST_IDEMPOTENCY_KEYS;
+                                    next_idempotency_keys.drain(0..excess);
+                                }
+                            }
+                        }
+                    }
+                    WalOp::RecordAccess { entries } => {
+                        for (id, delta_cnt, last_ts) in entries {
+                            if delta_cnt == 0 || wal_deletes.contains(&id) {
+                                continue;
+                            }
+                            if let Some(doc) = wal_upserts.get_mut(&id) {
+                                doc.access_count = doc.access_count.saturating_add(delta_cnt);
+                                doc.last_accessed_at_ms = Some(
+                                    doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)),
+                                );
+                            } else {
+                                wal_access_deltas
+                                    .entry(id)
+                                    .and_modify(|slot| {
+                                        slot.0 = slot.0.saturating_add(delta_cnt);
+                                        slot.1 = slot.1.max(last_ts);
+                                    })
+                                    .or_insert((delta_cnt, last_ts));
+                            }
+                        }
                     }
                 }
             }
@@ -562,11 +716,14 @@ impl Compactor {
         }
 
         // Cross-verify commutative Setsum against Hot DeltaOverlay (when at the exact same epoch & wal_seq)
-        // so corrupted or mismatched WAL sets are caught BEFORE scheduling any WAL for GC!
-        if !uncompacted_seqs.is_empty() {
-            if let Some(hot_handle) = self.cache.peek_hot(ns) {
+        // AND atomically claim pending ACT-R `AccessBuffer` deltas via RAII `AccessFlushGuard` so they
+        // are persisted durably in this compaction without ever double-counting with concurrent writers.
+        let mut hot_access_guard: Option<AccessFlushGuard> = None;
+        if let Some(hot_handle) = self.cache.peek_hot(ns) {
+            let matches_head = {
                 let st = hot_handle.state.read().unwrap_or_else(|e| e.into_inner());
-                if st.manifest.epoch == base_manifest.epoch
+                if !uncompacted_seqs.is_empty()
+                    && st.manifest.epoch == base_manifest.epoch
                     && st.delta.latest_wal_seq == target_wal_seq
                     && st.delta.uncompacted_setsum != delta_setsum
                 {
@@ -574,6 +731,75 @@ impl Compactor {
                         "WAL Setsum mismatch for namespace '{ns}' at seq {target_wal_seq}: expected {:?}, got {:?}",
                         st.delta.uncompacted_setsum, delta_setsum
                     )));
+                }
+                st.manifest.epoch == base_manifest.epoch
+                    && st.delta.latest_wal_seq == target_wal_seq
+            };
+            if matches_head {
+                let guard = hot_handle.begin_access_flush();
+                if !guard.is_empty() {
+                    for (id, delta_cnt, last_ts) in guard.entries() {
+                        if *delta_cnt == 0 || wal_deletes.contains(id) {
+                            continue;
+                        }
+                        if let Some(doc) = wal_upserts.get_mut(id) {
+                            doc.access_count = doc.access_count.saturating_add(*delta_cnt);
+                            doc.last_accessed_at_ms = Some(
+                                doc.last_accessed_at_ms
+                                    .map_or(*last_ts, |p| p.max(*last_ts)),
+                            );
+                        } else {
+                            wal_access_deltas
+                                .entry(id.clone())
+                                .and_modify(|slot| {
+                                    slot.0 = slot.0.saturating_add(*delta_cnt);
+                                    slot.1 = slot.1.max(*last_ts);
+                                })
+                                .or_insert((*delta_cnt, *last_ts));
+                        }
+                    }
+                    hot_access_guard = Some(guard);
+                }
+            }
+        }
+
+        // Fold remaining `wal_access_deltas` targeting existing segments by promoting metadata-only
+        // docs + `VectorSource::SegmentSlot` into `wal_upserts` (zero vector heap copy!).
+        for (id, (delta_cnt, last_ts)) in wal_access_deltas.drain() {
+            if delta_cnt == 0 || wal_deletes.contains(&id) {
+                continue;
+            }
+            if let Some(doc) = wal_upserts.get_mut(&id) {
+                doc.access_count = doc.access_count.saturating_add(delta_cnt);
+                doc.last_accessed_at_ms =
+                    Some(doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)));
+                continue;
+            }
+            for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
+                if let Some(meta) = wseg.docs.get_meta(&id) {
+                    if wseg.orig_del.contains(meta.doc_idx) {
+                        continue;
+                    }
+                    if let Some(mut doc) = wseg.docs.load_doc_with_vector_and_catalog(
+                        &id,
+                        false,
+                        Some(&base_manifest.column_catalog),
+                    )? {
+                        if doc.is_alive(now_ms) {
+                            doc.access_count = doc.access_count.saturating_add(delta_cnt);
+                            doc.last_accessed_at_ms =
+                                Some(doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)));
+                            wal_vec_sources.insert(
+                                doc.id.clone(),
+                                VectorSource::SegmentSlot {
+                                    seg_idx,
+                                    doc_idx: meta.doc_idx,
+                                },
+                            );
+                            wal_upserts.insert(doc.id.clone(), doc);
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -644,11 +870,15 @@ impl Compactor {
             .any(|g| g.delete_after_ms <= now_ms && !pinned_protected.contains(&g.rel_key));
 
         let needs_data_work = !uncompacted_seqs.is_empty()
+            || !wal_upserts.is_empty()
             || any_del_changed
             || engine_changed_any
             || force_merge_needed;
 
         if !needs_data_work && !has_due_gc {
+            if let Some(guard) = hot_access_guard {
+                guard.commit();
+            }
             return Ok(CompactionReport {
                 performed: false,
                 new_epoch: base_manifest.epoch,
@@ -737,6 +967,9 @@ impl Compactor {
                     st.manifest = next_manifest.clone();
                     st.last_sync_ms = self.clock.now_ms();
                 }
+            }
+            if let Some(guard) = hot_access_guard {
+                guard.commit();
             }
             self.compactions_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(CompactionReport {
@@ -1336,6 +1569,7 @@ impl Compactor {
             pinned_snapshots: active_pins,
             schema: base_manifest.schema.clone(),
             column_catalog: next_catalog,
+            recent_idempotency_keys: next_idempotency_keys,
             created_at_ms: base_manifest.created_at_ms,
             updated_at_ms: now_ms,
         };
@@ -1375,23 +1609,33 @@ impl Compactor {
 
         // 11. Warm-cache new `.del` bitmaps and stream-unpack `.kseg` locally (constant 64 KiB buf)
         //     via `RuntimeExecutor::spawn_bg_cpu`, refresh Hot handle, and prune obsolete local dirs.
-        for (seg_id, del_gen, del_bytes) in &staged_del_caches {
-            self.cache
-                .cache_del_bitmap_bytes(ns, seg_id, *del_gen, del_bytes)?;
-        }
-        if let Some((ref sref, ref kseg_path)) = new_kseg_pair {
-            let seg_dir = self.cache.seg_cache_dir(ns, &sref.seg_id);
-            let kp = kseg_path.clone();
-            self.executor
-                .spawn_bg_cpu(move || unpack_kseg_file_atomic(&kp, &seg_dir))
-                .await?;
-        }
-        drop(scratch_dir);
+        let local_refresh_res: Result<()> = async {
+            for (seg_id, del_gen, del_bytes) in &staged_del_caches {
+                self.cache
+                    .cache_del_bitmap_bytes(ns, seg_id, *del_gen, del_bytes)?;
+            }
+            if let Some((ref sref, ref kseg_path)) = new_kseg_pair {
+                let seg_dir = self.cache.seg_cache_dir(ns, &sref.seg_id);
+                let kp = kseg_path.clone();
+                self.executor
+                    .spawn_bg_cpu(move || unpack_kseg_file_atomic(&kp, &seg_dir))
+                    .await?;
+            }
+            drop(scratch_dir);
 
-        if let Some(handle) = self.cache.peek_hot(ns) {
-            let _wguard = handle.write_lock.lock().await;
-            self.cache.refresh_while_write_locked(&handle).await?;
+            if let Some(handle) = self.cache.peek_hot(ns) {
+                let _wguard = handle.write_lock.lock().await;
+                self.cache.refresh_while_write_locked(&handle).await?;
+            }
+            Ok(())
         }
+        .await;
+        // Manifest is already durably committed on OSS, so commit `hot_access_guard` unconditionally
+        // after local refresh (whether refresh succeeded or errored) to prevent any double-count.
+        if let Some(guard) = hot_access_guard {
+            guard.commit();
+        }
+        local_refresh_res?;
         self.cache
             .prune_local_old_segments(ns, &next_manifest.segments);
         maybe_trim_heap();

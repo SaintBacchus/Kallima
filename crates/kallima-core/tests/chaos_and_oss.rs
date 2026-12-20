@@ -505,7 +505,7 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
                         ]),
                         ttl_secs: None,
                         created_at_ms: None,
-                    }],
+                     ..Default::default() }],
                 )
                 .await
                 .unwrap();
@@ -650,6 +650,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                     )]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await
@@ -687,6 +688,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                         )]),
                         ttl_secs: None,
                         created_at_ms: None,
+                        ..Default::default()
                     }],
                 )
                 .await
@@ -862,6 +864,7 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
                     attributes: BTreeMap::from([("tag".into(), AttrValue::String("live".into()))]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "m2".into(),
@@ -870,6 +873,7 @@ async fn test_live_aliyun_oss_smoke_if_env_present() {
                     attributes: BTreeMap::from([("tag".into(), AttrValue::String("live".into()))]),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -952,6 +956,7 @@ async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
                 created_at_ms: 100,
                 updated_at_ms: 100,
                 expires_at_ms: None,
+                ..Default::default()
             }],
             &ft_path,
             &budget,
@@ -1004,6 +1009,7 @@ async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }],
             )
             .await

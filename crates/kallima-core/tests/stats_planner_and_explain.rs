@@ -223,6 +223,7 @@ fn test_hll_ndv_merge_accuracy_50k_and_kcol_v2_v1_footer_stats() {
                 created_at_ms: 1_700_000_000_000 + i as i64 * 1000,
                 updated_at_ms: 1_700_000_000_000 + i as i64 * 1000,
                 expires_at_ms: None,
+                ..Default::default()
             }
         })
         .collect();
@@ -532,6 +533,7 @@ async fn test_engine_table_stats_explain_zero_io_and_explain_analyze() {
                 attributes: attrs,
                 ttl_secs: None,
                 created_at_ms: Some(1_700_000_000_000 + i as i64 * 100),
+                ..Default::default()
             }
         })
         .collect();
@@ -552,6 +554,7 @@ async fn test_engine_table_stats_explain_zero_io_and_explain_analyze() {
                 attributes: attrs,
                 ttl_secs: None,
                 created_at_ms: Some(1_700_000_000_000 + i as i64 * 100),
+                ..Default::default()
             }
         })
         .collect();

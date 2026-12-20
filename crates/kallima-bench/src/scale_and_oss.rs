@@ -119,7 +119,7 @@ fn make_agent_memory_docs(
             ]),
             ttl_secs: if d % 9 == 0 { Some(86_400) } else { None },
             created_at_ms: None,
-        });
+         ..Default::default() });
     }
     out
 }
@@ -372,6 +372,7 @@ pub async fn run_scale_suite(
                 )]),
                 ttl_secs: Some(3600),
                 created_at_ms: None,
+                ..Default::default()
             };
             let t0 = Instant::now();
             engine.upsert(&ns_name, vec![doc]).await?;
@@ -393,6 +394,7 @@ pub async fn run_scale_suite(
                         time_decay: Some(TimeDecayConfig {
                             half_life_secs: 7.0 * 86_400.0,
                             weight: 0.3,
+                            ..Default::default()
                         }),
                         consistency: ConsistencyLevel::Eventual,
                         ..QueryRequest::default()
@@ -648,7 +650,7 @@ pub async fn run_oss_smoke_suite(
                         ]),
                         ttl_secs: None,
                         created_at_ms: None,
-                    }],
+                     ..Default::default() }],
                 )
                 .await?;
             }

@@ -1204,6 +1204,7 @@ mod tests {
             created_at_ms: 100,
             updated_at_ms: 100,
             expires_at_ms: None,
+            ..Document::default()
         }];
         let meta = SegmentMeta {
             schema_version: 1,

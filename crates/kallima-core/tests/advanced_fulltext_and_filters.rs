@@ -40,6 +40,7 @@ fn build_corpus() -> Vec<UpsertDoc> {
             attributes,
             ttl_secs: None,
             created_at_ms: None,
+            ..Default::default()
         }
     };
 
@@ -518,6 +519,7 @@ async fn test_slice7_en_stem_and_zero_downtime_tokenizer_migration() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await

@@ -734,7 +734,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–16）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–17）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -781,10 +781,15 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 1/2/4 彻底打通端到端流式 Compaction 管线：WAL 回放向量实时溢写 `wal_vecs.bin`、旧段向量经文件句柄 `SegmentDocsVecFileReader` 按需流式拷贝至 `docs_vec.bin`（`0` `docs_vec.bin` mmap 缺页污染 `RssFile`）；写完 `docs.kcol` 后立即释放 `Vec<Document>`，依托零堆 `KcolReader::open_sequential` 串行流式构建 `ft.idx`（`FullTextBackend::build_streaming_with_tokenizer`）与 `vec.idx`（`VectorBackend::build_streaming_with_summaries`），经恒定 `64 KiB` 缓冲流式打包/解包 `.kseg v2` 与 `5 MiB` 限速 Multipart 上传（失败自动 `abort()`，零损坏残留）；实测 `100k × 768d`（`348.7 MiB` `.kseg`）`compact_full` 峰值 **`VmHWM = 244.3 MiB < 256 MiB`**、稳态 `VmRSS = 90.0 MiB`；
     - Layer 2/3 新增 `KRBQ` Flag `1 << 3` 80B/分区 `KrbqPartitionSummary`（512-bit 2-hash Split-Block Bloom + `[min, max] created_at_ms`），物理列按 Slice 15 `#<col_id>` 哈希确保在线 `RENAME COLUMN` 免重建零假阴性，并完全向后兼容旧版 `KRBQ`；结合选择率感知双波探测，`1M × 768d` `1%` 过滤冷查 Recall@10 由 `0.830` 跃升至 **`1.0000`** 且在发起分区 Range GET 前即裁剪 **`85.4%`** 无关分区；
     - Layer 3/4 与 Python SDK 新增 `warm_namespace(ns, WarmMode::{MetadataOnly, VectorCoarse, Full})`（P2 `IoPriority::Prewarm` + Single-Flight 去重）、`pin_namespace`/`unpin_namespace`/`pinned_namespaces`（受 `CacheConfig::max_pinned_namespaces = 8` 限制、全面豁免 Hot LRU/空闲卸载/内存驱逐/Disk LRU 并反映于 `__sys_namespaces.pinned`）与有界并发 `multi_query`（`1..=16`、受 Slice 13 `multi_query_fanout` 熔断保护、确定性加权 RRF 融合与逐租户缓存档遥测）及完整 Python 同步/异步绑定。
+  - **Slice 17（Agent 双时间轴记忆、原子 `supersede`、条件批量 DML 与 ACT-R 访问强化衰减，已交付，零外部新增 crate 依赖）**：
+    - Layer 0/1 新增半开有效时间区间 `[valid_from_ms, valid_until_ms)`、`superseded_by` 与 `ValidityScope::{Current, AtMs(i64), All}`，与 Slice 9 事务时间 `as_of` 正交组合构成真 2D 双时间轴查询；`docs.kcol` 与 `KCOL v2` 可选内嵌 256 行 ZoneMap 加速双时间轴/ACT-R 区块（未使用时严格 **0 字节开销**，100% 向后兼容旧段）；
+    - Layer 1/3/4 新增单条原子 `WalOp::Supersede`（单 WAL 原子失效旧事实并插入新事实、保留旧事实无损 `f32` 向量以支持历史 `AtMs` 向量召回）、防重复取代校验、`WriteCondition` 细粒度 OCC、跨 Compaction/冷重启持久化的 `Manifest.recent_idempotency_keys` 幂等去重，以及有序根到头血缘追踪 `lineage(ns, doc_id, consistency)`；
+    - Layer 4 新增基于一致性 `ReadSnapshot` 的条件批量操作 `delete_where` / `patch_where`（执行 Slice 12 `Expr` 严格 Kleene 三值 `NULL` 安全求值、支持 `dry_run` / `validity` / `condition` / `limit <= 50,000` 防爆护栏、按 `1,000` 条分块提交 Conditional Put WAL 且 `patch_where` 完整保留向量）；
+    - Layer 0/3/4 新增 ACT-R 访问与重要性强化衰减（$H_{\text{eff}} = H \cdot (1 + \beta \ln(1 + \text{access\_count})) \cdot (1 + \gamma \cdot \max(0, \text{importance}))$）：`QueryRequest::record_access` 走有界两阶段 `AccessBuffer`（单热租户上限 `4,096` 条、`pending` + `in_flight` + RAII `AccessFlushGuard` 防并发漏计/双计），**读热路径严格 `0` 次对象存储 PUT**，读后立即对后续查询/`get`/`scan` 可见，并随下次写入顺带 `WalOp::RecordAccess` 或 Compaction 持久化；全量同步/异步 Python SDK 完整暴露。
 
 ### 11.2 后续演进（Phase 3B–3C 与 Phase 4 生态）
 
-- **Phase 3B–3C 后续切片（Slices 17–21）**：Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3B–3C 后续切片（Slices 18–21）**：轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

@@ -91,9 +91,16 @@ pub struct Manifest {
     /// Serialized safely via Manifest epoch CAS; WAL writes never allocate `ColumnId`s.
     #[serde(default, skip_serializing_if = "ColumnCatalog::is_empty")]
     pub column_catalog: ColumnCatalog,
+    /// Bounded FIFO ring of recent `supersede` idempotency keys `(key, new_doc_id)` (`<= 1024`,
+    /// 0 bytes when unused) ensuring durable deduplication across compaction and cold restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_idempotency_keys: Vec<(String, String)>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
+
+/// Hard upper bound on persisted `Manifest::recent_idempotency_keys` entries per namespace.
+pub const MAX_MANIFEST_IDEMPOTENCY_KEYS: usize = 1024;
 
 impl Manifest {
     pub fn new_empty(namespace_id: &str, now_ms: i64) -> Self {
@@ -113,8 +120,36 @@ impl Manifest {
             pinned_snapshots: BTreeMap::new(),
             schema: None,
             column_catalog: ColumnCatalog::default(),
+            recent_idempotency_keys: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+        }
+    }
+
+    /// Looks up a previously committed `supersede` idempotency key, returning its `new_doc_id`.
+    #[inline]
+    pub fn find_idempotency_key(&self, key: &str) -> Option<&str> {
+        self.recent_idempotency_keys
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, doc_id)| doc_id.as_str())
+    }
+
+    /// Records `(key, new_doc_id)` while preserving the strict `MAX_MANIFEST_IDEMPOTENCY_KEYS` bound.
+    pub fn record_idempotency_key(&mut self, key: String, doc_id: String) {
+        if let Some(pos) = self
+            .recent_idempotency_keys
+            .iter()
+            .position(|(k, _)| k == &key)
+        {
+            self.recent_idempotency_keys[pos].1 = doc_id;
+            return;
+        }
+        self.recent_idempotency_keys.push((key, doc_id));
+        if self.recent_idempotency_keys.len() > MAX_MANIFEST_IDEMPOTENCY_KEYS {
+            let excess = self.recent_idempotency_keys.len() - MAX_MANIFEST_IDEMPOTENCY_KEYS;
+            self.recent_idempotency_keys.drain(0..excess);
         }
     }
 

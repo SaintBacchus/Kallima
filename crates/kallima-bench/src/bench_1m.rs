@@ -788,6 +788,7 @@ pub(crate) async fn run_compact_100k_bench(
                 attributes: attrs,
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             });
         }
         engine.upsert(ns, batch).await?;

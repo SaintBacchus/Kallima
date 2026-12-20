@@ -15,14 +15,26 @@ use crate::schema::{FieldType, NamespaceSchema, SchemaMode};
 use crate::storage::layout::stats::TableStats;
 
 /// Built-in document columns present on every Kallima namespace.
-const BUILTIN_COLUMNS: [(&str, DType); 7] = [
+const BUILTIN_COLUMNS: [(&str, DType); 19] = [
     ("id", DType::Utf8),
     ("_id", DType::Utf8),
     ("text", DType::Utf8),
     ("_text", DType::Utf8),
     ("created_at_ms", DType::I64),
+    ("_created_at_ms", DType::I64),
     ("updated_at_ms", DType::I64),
+    ("_updated_at_ms", DType::I64),
     ("expires_at_ms", DType::I64),
+    ("_expires_at_ms", DType::I64),
+    ("valid_from_ms", DType::I64),
+    ("_valid_from_ms", DType::I64),
+    ("valid_until_ms", DType::I64),
+    ("_valid_until_ms", DType::I64),
+    ("superseded_by", DType::Utf8),
+    ("_superseded_by", DType::Utf8),
+    ("access_count", DType::I64),
+    ("last_accessed_at_ms", DType::I64),
+    ("importance", DType::F64),
 ];
 
 /// Catalog & schema metadata supplied to Stage 1 [`Binder`].

@@ -353,6 +353,7 @@ async fn test_streaming_compaction_multipart_upload_patch_preservation_and_cold_
                     attributes: attrs,
                     ttl_secs: if i == 10 { Some(5) } else { None },
                     created_at_ms: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -373,6 +374,7 @@ async fn test_streaming_compaction_multipart_upload_patch_preservation_and_cold_
                     attributes: attrs,
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -389,6 +391,7 @@ async fn test_streaming_compaction_multipart_upload_patch_preservation_and_cold_
                 set_attributes: patch_attrs,
                 unset_attributes: Vec::new(),
                 ttl: PatchTtl::Keep,
+                ..Default::default()
             }],
         )
         .await
@@ -493,6 +496,7 @@ async fn test_krbq_flag3_bloom_pruning_zero_false_negatives_egress_drop_and_rena
                     attributes: attrs,
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -729,6 +733,7 @@ async fn test_warm_namespace_modes_single_flight_and_pin_eviction_exemption() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             })
             .collect();
         engine.upsert(ns, docs).await.unwrap();
@@ -902,6 +907,7 @@ async fn test_multi_query_weighted_rrf_parallel_fanout_and_guardrail() {
                     attributes: special_attr.clone(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
                 UpsertDoc {
                     id: "a2".into(),
@@ -910,6 +916,7 @@ async fn test_multi_query_weighted_rrf_parallel_fanout_and_guardrail() {
                     attributes: BTreeMap::new(),
                     ttl_secs: None,
                     created_at_ms: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -927,6 +934,7 @@ async fn test_multi_query_weighted_rrf_parallel_fanout_and_guardrail() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
@@ -943,6 +951,7 @@ async fn test_multi_query_weighted_rrf_parallel_fanout_and_guardrail() {
                 attributes: BTreeMap::new(),
                 ttl_secs: None,
                 created_at_ms: None,
+                ..Default::default()
             }],
         )
         .await
