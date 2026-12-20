@@ -15,8 +15,10 @@ allow = [
   "Zlib",
   "CC0-1.0",
   "MPL-2.0",
+  "CDLA-Permissive-2.0", # webpki-roots (Mozilla CA bundle, via reqwest/rustls)
 ]
 
 [bans]
 wildcards = "deny"
+allow-wildcard-paths = true # intra-workspace `path = ".."` deps carry no version
 multiple-versions = "warn"

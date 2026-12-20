@@ -35,3 +35,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+        with: { command: "check licenses bans sources" }
+  # Advisories depend on a moving external database: report, but do not block merges on
+  # vulnerabilities that appear in unrelated dependencies overnight.
+  deny-advisories:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with: { command: "check advisories" }

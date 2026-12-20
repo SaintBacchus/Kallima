@@ -14,6 +14,7 @@
 - 机械化 lint：`kallima-core` 库代码 `#![deny(clippy::unwrap_used, clippy::expect_used)]`（测试豁免）；根 `Cargo.toml` 新增 `[workspace.lints]`。
 
 ### Fixed
+- `deny.toml` 经本地 `cargo deny check licenses bans sources` 验证：补充 `CDLA-Permissive-2.0`（webpki-roots）、`allow-wildcard-paths`，`kallima-py` / `kallima-bench` 标记 `publish = false`；漏洞公告检查（advisories）拆为独立的非阻断 CI 任务。
 - clippy 基线清零（58 处既有告警：`needless_borrow`、`type_complexity`、`needless_range_loop`、`if_same_then_else` 等），`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --check` 成为 CI 硬闸门；纯格式化提交独立于逻辑改动。
 - 去抖：`test_usage_ledger_tracks_per_ns_egress_and_bounded_lru` 的严格 `>` 断言在 12 文档的微型段上约 40% 概率失败（基线同样如此），改为带容差的下界断言。
 - `docs.kcol` 读取路径在损坏/恶意输入下的稳健性（由新增的 `corrupt_formats` 对抗式测试发现）：未被校验和覆盖的 chunk 与列区域中，损坏的偏移曾导致越界切片 panic，损坏的 `StringList` 行偏移曾导致近 40 亿次空转循环与数 GB 分配。现在所有读取与切片均为 total 操作，行范围被限制在已校验的 `total_tags` 内，倒排 posting 的 `count` 不再被信任。

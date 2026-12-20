@@ -256,7 +256,7 @@ impl VectorReader for UsearchVectorReader {
         };
 
         let mut hits = Vec::with_capacity(matches.keys.len());
-        for (key, dist) in matches.keys.into_iter().zip(matches.distances.into_iter()) {
+        for (key, dist) in matches.keys.into_iter().zip(matches.distances) {
             if let Some(id) = self.doc_ids.get(key as usize) {
                 let score = match self.metric {
                     DistanceMetric::Cosine => 1.0 - dist,

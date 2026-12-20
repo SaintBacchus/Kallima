@@ -552,8 +552,8 @@ pub fn extract_kseg_v2_entry_atomic(
         }
     })();
 
-    // Failure leaves a half-written temp; success may still leave one if the builder did not
-    // consume it. Either way the temp path must not outlive this call.
+    // Failure leaves a half-written temp; success also leaves one when `rename` lost a race and
+    // another process already installed `final_path`. Either way the temp must not outlive us.
     if res.is_err() || tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_dir_all(&tmp_path);

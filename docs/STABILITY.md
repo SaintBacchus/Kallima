@@ -57,4 +57,4 @@
 - [ ] 保存各历史格式版本的 golden 样本，覆盖向后读取。
 - [ ] 统一字节单位解析器（区分 `MB` 与 `MiB`）。
 - [x] 稳定错误码 `KLM-Exxxx` + `ErrorKind` + `is_retryable()` 并有唯一性 / 区段 / 重试契约测试（`error.rs`、`tests/inspect_and_error_codes.rs`）；Python 异常层级已映射（`.code` / `.retryable`）。
-- [ ] Python 异常层级缺少端到端 pytest（需 `maturin build` 环境）。
+- [x] Python 异常层级与 `.code` / `.retryable` 的端到端 pytest（`python/tests/test_errors_and_inspect.py`）。
