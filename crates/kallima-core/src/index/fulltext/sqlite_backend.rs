@@ -469,7 +469,12 @@ impl FullTextReader for SqliteFtsReader {
             })
             .collect();
 
-        Ok(score_docs_bm25_with_options(&tokens, options, &field_docs, top_k))
+        Ok(score_docs_bm25_with_options(
+            &tokens,
+            options,
+            &field_docs,
+            top_k,
+        ))
     }
 
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet> {
@@ -491,7 +496,9 @@ impl FullTextReader for SqliteFtsReader {
         })?;
         let mut stmt = conn.prepare_cached(&sql).map_err(map_err)?;
         let rows = stmt
-            .query_map(params_from_iter(params.iter()), |row| row.get::<_, String>(0))
+            .query_map(params_from_iter(params.iter()), |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(map_err)?;
 
         let mut allow = HashSet::new();
@@ -654,8 +661,16 @@ fn cmp_attr_sql(
     }
     let fp = push_param(params, SqlValue::Text(field.to_string()));
     let (is_list, col, vp) = match value {
-        AttrValue::String(s) => (0i64, "val_str", push_param(params, SqlValue::Text(s.clone()))),
-        AttrValue::I64(i) => (0i64, "val_num", push_param(params, SqlValue::Real(*i as f64))),
+        AttrValue::String(s) => (
+            0i64,
+            "val_str",
+            push_param(params, SqlValue::Text(s.clone())),
+        ),
+        AttrValue::I64(i) => (
+            0i64,
+            "val_num",
+            push_param(params, SqlValue::Real(*i as f64)),
+        ),
         AttrValue::F64(f) => (0i64, "val_num", push_param(params, SqlValue::Real(*f))),
         AttrValue::Bool(b) => (
             0i64,
@@ -664,7 +679,11 @@ fn cmp_attr_sql(
         ),
         AttrValue::StringList(items) => {
             let canonical = serde_json::to_string(items).unwrap_or_default();
-            (2i64, "val_str", push_param(params, SqlValue::Text(canonical)))
+            (
+                2i64,
+                "val_str",
+                push_param(params, SqlValue::Text(canonical)),
+            )
         }
     };
     sql.push_str(&format!(

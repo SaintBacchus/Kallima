@@ -646,8 +646,8 @@ where
     inferred.into_iter().collect()
 }
 
-fn encode_attr_column<'a>(
-    maps: &[&'a BTreeMap<String, AttrValue>],
+fn encode_attr_column(
+    maps: &[&BTreeMap<String, AttrValue>],
     key: &str,
     kind: ExportAttrKind,
 ) -> ArrowArray {
@@ -789,12 +789,13 @@ impl StreamSource {
                 }
                 *emitted = true;
                 let len = docs.len();
-                let mut cols = Vec::new();
-                cols.push(encode_utf8_col(docs.iter().map(|d| Some(d.id.as_str())), len));
-                cols.push(encode_f32_col(docs.iter().map(|d| Some(d.score)), len));
-                cols.push(encode_f32_col(docs.iter().map(|d| d.bm25_score), len));
-                cols.push(encode_f32_col(docs.iter().map(|d| d.vector_score), len));
-                cols.push(encode_utf8_col(docs.iter().map(|d| d.text.as_deref()), len));
+                let mut cols = vec![
+                    encode_utf8_col(docs.iter().map(|d| Some(d.id.as_str())), len),
+                    encode_f32_col(docs.iter().map(|d| Some(d.score)), len),
+                    encode_f32_col(docs.iter().map(|d| d.bm25_score), len),
+                    encode_f32_col(docs.iter().map(|d| d.vector_score), len),
+                    encode_utf8_col(docs.iter().map(|d| d.text.as_deref()), len),
+                ];
                 if *include_vectors {
                     cols.push(encode_f32_list_col(
                         docs.iter().map(|d| d.vector.as_deref()),
@@ -932,10 +933,7 @@ unsafe extern "C" fn stream_get_schema(
     0
 }
 
-unsafe extern "C" fn stream_get_next(
-    stream: *mut ArrowArrayStream,
-    out: *mut ArrowArray,
-) -> c_int {
+unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
     if stream.is_null() || out.is_null() {
         return libc_einval();
     }
@@ -1360,7 +1358,11 @@ unsafe fn is_valid_at(arr: &ArrowArray, logical_row: usize) -> bool {
     }
 }
 
-unsafe fn read_arrow_str(arr: &ArrowArray, fmt: &str, row: usize) -> Result<Option<String>, String> {
+unsafe fn read_arrow_str(
+    arr: &ArrowArray,
+    fmt: &str,
+    row: usize,
+) -> Result<Option<String>, String> {
     unsafe {
         if !is_valid_at(arr, row) {
             return Ok(None);
@@ -1407,9 +1409,12 @@ unsafe fn read_arrow_str(arr: &ArrowArray, fmt: &str, row: usize) -> Result<Opti
                 let bytes = if len <= 12 {
                     std::slice::from_raw_parts(vptr.add(4), len)
                 } else {
-                    let buf_idx =
-                        i32::from_le_bytes([*vptr.add(8), *vptr.add(9), *vptr.add(10), *vptr.add(11)])
-                            as usize;
+                    let buf_idx = i32::from_le_bytes([
+                        *vptr.add(8),
+                        *vptr.add(9),
+                        *vptr.add(10),
+                        *vptr.add(11),
+                    ]) as usize;
                     let byte_off = i32::from_le_bytes([
                         *vptr.add(12),
                         *vptr.add(13),
@@ -1523,17 +1528,19 @@ unsafe fn read_arrow_vector(
         let data_ptr = *child_arr.buffers.add(1);
         match child_fmt.as_ref() {
             "f" => {
-                let slice = std::slice::from_raw_parts((data_ptr as *const f32).add(child_base), len);
+                let slice =
+                    std::slice::from_raw_parts((data_ptr as *const f32).add(child_base), len);
                 out.extend_from_slice(slice);
             }
             "g" => {
-                let slice = std::slice::from_raw_parts((data_ptr as *const f64).add(child_base), len);
+                let slice =
+                    std::slice::from_raw_parts((data_ptr as *const f64).add(child_base), len);
                 out.extend(slice.iter().map(|&x| x as f32));
             }
             other => {
                 return Err(format!(
-                    "vector list child element must be float32 ('f') or float64 ('g'), got '{other}'"
-                ))
+                "vector list child element must be float32 ('f') or float64 ('g'), got '{other}'"
+            ))
             }
         }
         Ok(Some(out))
@@ -1650,7 +1657,9 @@ pub fn import_arrow_c_stream(
             let cname = if (*ch_ptr).name.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr((*ch_ptr).name).to_string_lossy().into_owned()
+                CStr::from_ptr((*ch_ptr).name)
+                    .to_string_lossy()
+                    .into_owned()
             };
             let cfmt = CStr::from_ptr((*ch_ptr).format)
                 .to_string_lossy()
@@ -1713,8 +1722,7 @@ pub fn import_arrow_c_stream(
                 let text = match text_idx {
                     Some(ti) => {
                         let t_arr = &*(*arr_guard.0.children.add(ti));
-                        read_arrow_str(t_arr, &col_specs[ti].1, r)
-                            .map_err(PyValueError::new_err)?
+                        read_arrow_str(t_arr, &col_specs[ti].1, r).map_err(PyValueError::new_err)?
                     }
                     None => None,
                 };
@@ -1741,8 +1749,7 @@ pub fn import_arrow_c_stream(
                 let created_at_ms = match created_idx {
                     Some(ci) => {
                         let c_arr = &*(*arr_guard.0.children.add(ci));
-                        read_arrow_i64(c_arr, &col_specs[ci].1, r)
-                            .map_err(PyValueError::new_err)?
+                        read_arrow_i64(c_arr, &col_specs[ci].1, r).map_err(PyValueError::new_err)?
                     }
                     None => None,
                 };
@@ -1759,8 +1766,8 @@ pub fn import_arrow_c_stream(
                         continue;
                     }
                     let c_arr = &*(*arr_guard.0.children.add(c_idx));
-                    if let Some(av) = read_arrow_attr(c_arr, &**csch, cfmt, r)
-                        .map_err(PyValueError::new_err)?
+                    if let Some(av) =
+                        read_arrow_attr(c_arr, &**csch, cfmt, r).map_err(PyValueError::new_err)?
                     {
                         attributes.insert(cname.clone(), av);
                     }

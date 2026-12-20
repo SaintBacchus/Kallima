@@ -77,7 +77,9 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
             vec![
                 UpsertDoc {
                     id: "mem_new".into(),
-                    text: Some("User deploys Rust services on Cloudflare R2 对象存储冷热分离".into()),
+                    text: Some(
+                        "User deploys Rust services on Cloudflare R2 对象存储冷热分离".into(),
+                    ),
                     vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
                     attributes: BTreeMap::from([
                         ("category".into(), AttrValue::String("preference".into())),
@@ -446,7 +448,9 @@ async fn test_multi_instance_occ_zero_loss_and_single_flight_stampede() {
                     "shared_ns",
                     vec![UpsertDoc {
                         id: format!("w{writer_id}_d{seq}"),
-                        text: Some(format!("concurrent memory from writer {writer_id} item {seq}")),
+                        text: Some(format!(
+                            "concurrent memory from writer {writer_id} item {seq}"
+                        )),
                         vector: Some(vec![1.0, (writer_id as f32) * 0.1]),
                         attributes: BTreeMap::new(),
                         ttl_secs: None,
@@ -514,7 +518,11 @@ async fn test_multi_instance_occ_zero_loss_and_single_flight_stampede() {
     // Single-Flight invariant: 64 concurrent cold queries issued ONLY 1 LIST + 2 GETs (manifest + .kseg)!
     let sm = delayed_store.metrics();
     assert_eq!(sm.lists, 1, "expected 1 LIST, got {}", sm.lists);
-    assert_eq!(sm.gets, 2, "expected 2 GETs (manifest + kseg), got {}", sm.gets);
+    assert_eq!(
+        sm.gets, 2,
+        "expected 2 GETs (manifest + kseg), got {}",
+        sm.gets
+    );
 }
 
 #[tokio::test]
@@ -572,7 +580,10 @@ async fn test_zero_downtime_engine_swap_and_delete_namespace_zero_leak() {
     assert_eq!(before_migrate.results[0].id, "m1");
 
     let mig_rep = eng_v2.compact("swap_ns").await.unwrap();
-    assert!(mig_rep.performed, "compaction should rebuild into new default engine IDs");
+    assert!(
+        mig_rep.performed,
+        "compaction should rebuild into new default engine IDs"
+    );
 
     let after_migrate = eng_v2
         .query(

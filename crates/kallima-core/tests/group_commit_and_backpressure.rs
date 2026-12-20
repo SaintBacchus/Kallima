@@ -12,8 +12,8 @@ use kallima_core::{
 use tokio::sync::Barrier;
 
 #[tokio::test]
-async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_handles_occ_and_delete()
-{
+async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_handles_occ_and_delete(
+) {
     let tmp = tempfile::tempdir().unwrap();
     let obj_root = tmp.path().join("obj");
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
@@ -89,7 +89,10 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                         id: format!("burst_{i:02}"),
                         text: Some(format!("coalesced burst doc {i}")),
                         vector: Some(vec![0.0, 1.0, (i as f32) * 0.01, 0.0]),
-                        attributes: BTreeMap::from([("kind".into(), AttrValue::String("burst".into()))]),
+                        attributes: BTreeMap::from([(
+                            "kind".into(),
+                            AttrValue::String("burst".into()),
+                        )]),
                         ttl_secs: None,
                         created_at_ms: None,
                     }],
@@ -111,9 +114,10 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                     vec![PatchDoc {
                         id: format!("seed_{i:02}"),
                         text: None,
-                        set_attributes: BTreeMap::from([
-                            ("stage".into(), AttrValue::String("patched".into())),
-                        ]),
+                        set_attributes: BTreeMap::from([(
+                            "stage".into(),
+                            AttrValue::String("patched".into()),
+                        )]),
                         unset_attributes: Vec::new(),
                         ttl: PatchTtl::Keep,
                     }],
@@ -192,12 +196,22 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
 
     // Cold restart durability & exactness check: 10 seeded - 4 deleted + 20 burst = 26 live docs!
     let cold = make_engine("cache_gc_cold_verify", 0, 64);
-    assert_eq!(cold.count(ns, None, ConsistencyLevel::Strong).await.unwrap(), 26);
+    assert_eq!(
+        cold.count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        26
+    );
 
     let patched_docs = cold
         .get(
             ns,
-            &["seed_00".into(), "seed_03".into(), "seed_07".into(), "bad_dim_0".into()],
+            &[
+                "seed_00".into(),
+                "seed_03".into(),
+                "seed_07".into(),
+                "bad_dim_0".into(),
+            ],
             true,
             ConsistencyLevel::Strong,
         )
@@ -252,7 +266,12 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
     let healthy_res = t_healthy.await.unwrap().unwrap();
     assert_eq!(healthy_res.affected_count, 1);
     let peer_doc = engine
-        .get(cancel_ns, &["healthy_peer".into()], false, ConsistencyLevel::Strong)
+        .get(
+            cancel_ns,
+            &["healthy_peer".into()],
+            false,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap();
     assert_eq!(peer_doc.len(), 1);
@@ -399,7 +418,8 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         let engine =
-            KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), store).unwrap();
+            KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), store)
+                .unwrap();
 
         // 10 batches × 8 docs × 128d (~5.5 KiB heap each -> total ~55 KiB if unbounded!)
         for round in 0..10usize {
@@ -410,7 +430,10 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                         id: format!("bp_doc_{idx:03}"),
                         text: Some(format!("per-ns backpressure memory document {idx}")),
                         vector: Some(vec![(idx as f32 + 1.0) * 0.001; 128]),
-                        attributes: BTreeMap::from([("round".into(), AttrValue::I64(round as i64))]),
+                        attributes: BTreeMap::from([(
+                            "round".into(),
+                            AttrValue::I64(round as i64),
+                        )]),
                         ttl_secs: None,
                         created_at_ms: None,
                     }
@@ -489,7 +512,8 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         let engine =
-            KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), store).unwrap();
+            KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), store)
+                .unwrap();
 
         // Write ~7 KiB into each of 8 distinct namespaces (56 KiB total if unbounded!)
         for ns_i in 0..8usize {

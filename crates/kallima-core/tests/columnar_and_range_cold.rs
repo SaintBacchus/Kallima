@@ -26,9 +26,13 @@ use tempfile::tempdir;
 
 fn make_unit_vec(seed: usize, dim: usize) -> Vec<f32> {
     let mut v = Vec::with_capacity(dim);
-    let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let mut x = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(1);
     for _ in 0..dim {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let f = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
         v.push(f);
     }
@@ -50,9 +54,11 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
     let total_docs = 500usize;
 
     let open_engine = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: store_dir.clone(),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: store_dir.clone(),
+            },
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join(cache_sub);
         cfg.compaction.wal_count_threshold = 999;
@@ -71,7 +77,10 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
         let id = format!("doc_{i:04}");
         vec_by_id.insert(id.clone(), v.clone());
         let mut attrs = BTreeMap::new();
-        attrs.insert("category".into(), AttrValue::String(cats[i % cats.len()].into()));
+        attrs.insert(
+            "category".into(),
+            AttrValue::String(cats[i % cats.len()].into()),
+        );
         attrs.insert("priority".into(), AttrValue::I64((i % 50) as i64));
         attrs.insert("score".into(), AttrValue::F64((i % 20) as f64 * 0.5));
         attrs.insert("verified".into(), AttrValue::Bool(i % 2 == 0));
@@ -167,10 +176,7 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
         .unwrap();
     assert_eq!(agg_cat.total_matched, 480);
     assert_eq!(agg_cat.groups.len(), 5);
-    assert_eq!(
-        agg_cat.groups.iter().map(|g| g.count).sum::<usize>(),
-        480
-    );
+    assert_eq!(agg_cat.groups.iter().map(|g| g.count).sum::<usize>(), 480);
 
     let agg_tags = eng_a
         .aggregate(
@@ -214,7 +220,12 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
     }
 
     let got_docs = eng_a
-        .get("range_ns", &["doc_0025".into()], false, ConsistencyLevel::Strong)
+        .get(
+            "range_ns",
+            &["doc_0025".into()],
+            false,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap();
     assert_eq!(got_docs.len(), 1);
@@ -228,7 +239,10 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
         m_a.bytes_downloaded / 1024,
         m_a.range_gets
     );
-    assert!(m_a.range_gets >= 2, "expected HTTP Range reads for footer + docs.kcol");
+    assert!(
+        m_a.range_gets >= 2,
+        "expected HTTP Range reads for footer + docs.kcol"
+    );
     assert!(
         m_a.bytes_downloaded * 15 < seg_size_bytes,
         "expected > 93% egress reduction on cold DOCS_ONLY, downloaded {} / {} bytes",
@@ -399,7 +413,10 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
                 id: "doc_new_l0".into(),
                 text: Some("brand new l0 document".into()),
                 vector: Some(make_unit_vec(9999, dim)),
-                attributes: BTreeMap::from([("category".into(), AttrValue::String("infra".into()))]),
+                attributes: BTreeMap::from([(
+                    "category".into(),
+                    AttrValue::String("infra".into()),
+                )]),
                 created_at_ms: None,
                 ttl_secs: None,
             }],
@@ -460,7 +477,12 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
         .unwrap();
     assert_eq!(c_e, 1);
     let fetched = eng_e
-        .get("range_ns", &["doc_0042".into()], true, ConsistencyLevel::Strong)
+        .get(
+            "range_ns",
+            &["doc_0042".into()],
+            true,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap();
     assert_eq!(fetched.len(), 1);
@@ -518,7 +540,13 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
         .unwrap();
     reg.get_vector("flat-sq8-v1")
         .unwrap()
-        .build(&vec_records, dim, DistanceMetric::Cosine, &vec_path, &budget)
+        .build(
+            &vec_records,
+            dim,
+            DistanceMetric::Cosine,
+            &vec_path,
+            &budget,
+        )
         .unwrap();
 
     let seg_id = "SEG_LEGACY_V1";
@@ -541,7 +569,10 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
     assert!(parse_kseg_v2_trailer(&v1_bytes).is_none());
 
     storage
-        .put_overwrite(&storage.segment_key("legacy_ns", seg_id), Bytes::from(v1_bytes))
+        .put_overwrite(
+            &storage.segment_key("legacy_ns", seg_id),
+            Bytes::from(v1_bytes),
+        )
         .await
         .unwrap();
     let mut manifest = Manifest::new_empty("legacy_ns", 1_700_000_000_000);
@@ -565,9 +596,11 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
 
     // 2. Open fresh KallimaEngine cold against the legacy `.kseg v1` -> all reads work seamlessly!
     let open_eng = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: store_dir.clone(),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: store_dir.clone(),
+            },
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join(cache_sub);
         cfg.compaction.gc_grace_period_secs = 0;
@@ -684,8 +717,10 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
 
     let tmp = tempdir().unwrap();
     let make_cfg = |sub: &str, group_commit_ms: u64| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = oss_storage.clone();
+        let mut cfg = EngineConfig {
+            storage: oss_storage.clone(),
+            ..Default::default()
+        };
         cfg.cache.dir = tmp.path().join(sub);
         cfg.compaction.wal_count_threshold = 999;
         cfg.compaction.wal_bytes_threshold = 0;
@@ -697,8 +732,9 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
 
     // Load 400 real 1024d Bailian vectors from local cached fixture (¥0.00 API cost) if present,
     // else fall back to deterministic 512d unit vectors.
-    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst");
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst",
+    );
     let (dim, sample_vecs): (usize, Vec<Vec<f32>>) = if fixture_path.exists() {
         let comp = fs::read(&fixture_path).unwrap();
         let raw = zstd::stream::decode_all(&comp[..]).unwrap();
@@ -1067,4 +1103,3 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
         panic!("Live Aliyun OSS Slices 1-5 matrix failed: {err}");
     }
 }
-

@@ -432,8 +432,8 @@ mod tests {
 
     #[test]
     fn test_config_example_toml_parses() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../config.example.toml");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
         let cfg = EngineConfig::from_toml_file(path).unwrap();
         assert_eq!(cfg.default_fulltext_engine, "tantivy-split-v1");
         assert_eq!(cfg.default_vector_engine, "flat-sq8-v1");
@@ -465,6 +465,9 @@ mod tests {
 
         let prod = EngineConfig::production_defaults();
         assert!(prod.scheduler.auto_compact && prod.scheduler.auto_orphan_sweep);
-        assert_eq!(prod.io.max_parallel_ranges, EngineConfig::default().io.max_parallel_ranges);
+        assert_eq!(
+            prod.io.max_parallel_ranges,
+            EngineConfig::default().io.max_parallel_ranges
+        );
     }
 }

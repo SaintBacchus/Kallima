@@ -252,10 +252,11 @@ fn parse_consistency(consistency: &str) -> PyResult<ConsistencyLevel> {
 
 fn parse_filter_json(filter_json: Option<&str>) -> PyResult<Option<Filter>> {
     match filter_json {
-        Some(s) if !s.trim().is_empty() => Ok(Some(
-            serde_json::from_str(s)
-                .map_err(|e| PyValueError::new_err(format!("invalid filter JSON: {e}")))?,
-        )),
+        Some(s) if !s.trim().is_empty() => {
+            Ok(Some(serde_json::from_str(s).map_err(|e| {
+                PyValueError::new_err(format!("invalid filter JSON: {e}"))
+            })?))
+        }
         _ => Ok(None),
     }
 }
@@ -669,10 +670,13 @@ impl PyQueryResponse {
         requested_schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyObject> {
         let stream = self.arrow_stream();
-        stream.into_pyobject(py)?.call_method1(
-            "__arrow_c_stream__",
-            (requested_schema.map_or_else(|| py.None(), |s| s.clone().unbind()),),
-        ).map(|b| b.unbind())
+        stream
+            .into_pyobject(py)?
+            .call_method1(
+                "__arrow_c_stream__",
+                (requested_schema.map_or_else(|| py.None(), |s| s.clone().unbind()),),
+            )
+            .map(|b| b.unbind())
     }
 
     fn to_arrow(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -1213,7 +1217,9 @@ impl NativeEngine {
     ) -> PyResult<PyWriteResult> {
         let n = ids.len();
         if n == 0 {
-            return Err(PyValueError::new_err("upsert_columns 'ids' cannot be empty"));
+            return Err(PyValueError::new_err(
+                "upsert_columns 'ids' cannot be empty",
+            ));
         }
         if let Some(ref ts) = texts {
             if ts.len() != n {
@@ -1319,11 +1325,7 @@ impl NativeEngine {
         let mut ttls_iter = ttl_secs.map(Vec::into_iter);
         let mut created_iter = created_at_ms.map(Vec::into_iter);
 
-        for ((id, vec_opt), attrs) in ids
-            .into_iter()
-            .zip(extracted_vecs.into_iter())
-            .zip(row_attrs.into_iter())
-        {
+        for ((id, vec_opt), attrs) in ids.into_iter().zip(extracted_vecs).zip(row_attrs) {
             parsed_docs.push(UpsertDoc {
                 id,
                 text: texts_iter.as_mut().and_then(|it| it.next().flatten()),
@@ -1354,6 +1356,7 @@ impl NativeEngine {
         ttl_col = None,
         created_at_col = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn upsert_arrow(
         &self,
         py: Python<'_>,
@@ -1365,8 +1368,14 @@ impl NativeEngine {
         ttl_col: Option<&str>,
         created_at_col: Option<&str>,
     ) -> PyResult<PyWriteResult> {
-        let parsed_docs =
-            import_arrow_c_stream(stream_obj, id_col, text_col, vector_col, ttl_col, created_at_col)?;
+        let parsed_docs = import_arrow_c_stream(
+            stream_obj,
+            id_col,
+            text_col,
+            vector_col,
+            ttl_col,
+            created_at_col,
+        )?;
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
@@ -1899,6 +1908,7 @@ impl NativeEngine {
         max_qps = None,
         max_egress_bytes_per_min = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn set_namespace_quota(
         &self,
         py: Python<'_>,
@@ -2169,7 +2179,10 @@ fn usage_to_py_dict<'py>(
 
 #[pymodule]
 fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("QuotaExceededError", m.py().get_type::<QuotaExceededError>())?;
+    m.add(
+        "QuotaExceededError",
+        m.py().get_type::<QuotaExceededError>(),
+    )?;
     m.add(
         "PreconditionFailedError",
         m.py().get_type::<PreconditionFailedError>(),

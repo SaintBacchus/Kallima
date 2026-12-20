@@ -55,39 +55,28 @@ mod tests {
 
     fn sample_docs() -> Vec<Document> {
         let now = 1_000_000i64;
-        let mk = |id: &str,
-                  text: &str,
-                  cat: &str,
-                  imp: i64,
-                  tags: Option<&[&str]>,
-                  exp: Option<i64>| {
-            let mut attributes = BTreeMap::new();
-            attributes.insert("category".into(), AttrValue::String(cat.into()));
-            attributes.insert("importance".into(), AttrValue::I64(imp));
-            if let Some(ts) = tags {
-                attributes.insert(
-                    "tags".into(),
-                    AttrValue::StringList(ts.iter().map(|s| (*s).to_string()).collect()),
-                );
-            }
-            Document {
-                id: id.into(),
-                text: Some(text.into()),
-                vector: None,
-                attributes,
-                created_at_ms: now,
-                updated_at_ms: now,
-                expires_at_ms: exp,
-            }
-        };
-        let mut d4 = mk(
-            "d4",
-            "Scalar tag field test",
-            "misc",
-            3,
-            None,
-            None,
-        );
+        let mk =
+            |id: &str, text: &str, cat: &str, imp: i64, tags: Option<&[&str]>, exp: Option<i64>| {
+                let mut attributes = BTreeMap::new();
+                attributes.insert("category".into(), AttrValue::String(cat.into()));
+                attributes.insert("importance".into(), AttrValue::I64(imp));
+                if let Some(ts) = tags {
+                    attributes.insert(
+                        "tags".into(),
+                        AttrValue::StringList(ts.iter().map(|s| (*s).to_string()).collect()),
+                    );
+                }
+                Document {
+                    id: id.into(),
+                    text: Some(text.into()),
+                    vector: None,
+                    attributes,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    expires_at_ms: exp,
+                }
+            };
+        let mut d4 = mk("d4", "Scalar tag field test", "misc", 3, None, None);
         // Deliberately set "tags" to a scalar String on d4 to ensure Contains/Eq never cross-collide!
         d4.attributes
             .insert("tags".into(), AttrValue::String("rust".into()));

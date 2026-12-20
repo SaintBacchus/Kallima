@@ -374,7 +374,10 @@ async fn assert_fulltext_and_filter_matrix(engine: &KallimaEngine, ns: &str, sta
         )
         .await
         .unwrap();
-    assert_eq!(cnt_regex_scalar, 2, "[{stage}] Regex(code, ^ERR-[45]\\d{{3}}$)");
+    assert_eq!(
+        cnt_regex_scalar, 2,
+        "[{stage}] Regex(code, ^ERR-[45]\\d{{3}}$)"
+    );
 
     let cnt_regex_list = engine
         .count(
@@ -454,8 +457,13 @@ async fn test_slice7_parity_delta_vs_tantivy_vs_sqlite_and_kcol() {
             ..Default::default()
         };
         let storage = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
-        let engine = KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), storage.clone())
-            .unwrap();
+        let engine = KallimaEngine::open_with(
+            cfg.clone(),
+            default_registry(),
+            clock.clone(),
+            storage.clone(),
+        )
+        .unwrap();
 
         engine.upsert("s7_ns", build_corpus()).await.unwrap();
 
@@ -465,7 +473,8 @@ async fn test_slice7_parity_delta_vs_tantivy_vs_sqlite_and_kcol() {
         // Stage B: Compacted segment (`ft.idx` + `docs.kcol`)
         let rep = engine.compact_full("s7_ns").await.unwrap();
         assert!(rep.performed);
-        assert_fulltext_and_filter_matrix(&engine, "s7_ns", &format!("{ft_engine}/compacted")).await;
+        assert_fulltext_and_filter_matrix(&engine, "s7_ns", &format!("{ft_engine}/compacted"))
+            .await;
 
         // Stage C: Cold restart with fresh cache dir (verifies self-describing artifact persistence)
         let mut cfg_cold = cfg.clone();
@@ -654,7 +663,11 @@ async fn test_slice7_jieba_chinese_word_segmentation() {
             )
             .await
             .unwrap();
-        assert_eq!(res.results.len(), 1, "[{stage}] Jieba should only match real_hit");
+        assert_eq!(
+            res.results.len(),
+            1,
+            "[{stage}] Jieba should only match real_hit"
+        );
         assert_eq!(res.results[0].id, "real_hit");
         assert!(res.results[0]
             .snippet

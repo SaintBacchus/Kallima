@@ -54,9 +54,18 @@ async fn assert_namespaces_equivalent(
     probe_vec: &[f32],
 ) {
     // 1. Total live count & filtered counts
-    let total_a = eng_a.count(ns_a, None, ConsistencyLevel::Strong).await.unwrap();
-    let total_b = eng_b.count(ns_b, None, ConsistencyLevel::Strong).await.unwrap();
-    assert_eq!(total_a, total_b, "total count mismatch between {ns_a} and {ns_b}");
+    let total_a = eng_a
+        .count(ns_a, None, ConsistencyLevel::Strong)
+        .await
+        .unwrap();
+    let total_b = eng_b
+        .count(ns_b, None, ConsistencyLevel::Strong)
+        .await
+        .unwrap();
+    assert_eq!(
+        total_a, total_b,
+        "total count mismatch between {ns_a} and {ns_b}"
+    );
 
     let filters = [
         Filter::Eq {
@@ -174,10 +183,17 @@ async fn assert_namespaces_equivalent(
             break;
         }
     }
-    assert_eq!(all_a, all_b, "full lossless scan mismatch between {ns_a} and {ns_b}");
+    assert_eq!(
+        all_a, all_b,
+        "full lossless scan mismatch between {ns_a} and {ns_b}"
+    );
 
     // 4. Stale ghost-text & ghost-filter rejection + Vector/Hybrid search checks
-    for q_text in ["legacy_ghost_token", "omega_updated_token", "patched_memory_token"] {
+    for q_text in [
+        "legacy_ghost_token",
+        "omega_updated_token",
+        "patched_memory_token",
+    ] {
         let qa = eng_a
             .query(
                 ns_a,
@@ -231,7 +247,10 @@ async fn assert_namespaces_equivalent(
         .unwrap();
     let vec_ids_a: Vec<String> = va.results.into_iter().map(|r| r.id).collect();
     let vec_ids_b: Vec<String> = vb.results.into_iter().map(|r| r.id).collect();
-    assert_eq!(vec_ids_a, vec_ids_b, "Vector top-20 mismatch between multi-seg and single-seg");
+    assert_eq!(
+        vec_ids_a, vec_ids_b,
+        "Vector top-20 mismatch between multi-seg and single-seg"
+    );
 }
 
 #[tokio::test]
@@ -269,7 +288,8 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         (
-            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store.clone()).unwrap(),
+            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store.clone())
+                .unwrap(),
             store,
         )
     };
@@ -355,10 +375,7 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
             attributes: BTreeMap::from([
                 ("category".into(), AttrValue::String("updated_cat".into())),
                 ("priority".into(), AttrValue::I64(99)),
-                (
-                    "tags".into(),
-                    AttrValue::StringList(vec!["tag_hot".into()]),
-                ),
+                ("tags".into(), AttrValue::StringList(vec!["tag_hot".into()])),
             ]),
             ttl_secs: None,
             created_at_ms: None,
@@ -385,7 +402,10 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
     total_incremental_written += rep1.written_bytes;
 
     assert_eq!(rep1.segments_before, 1);
-    assert_eq!(rep1.segments_after, 2, "S_0 must NOT be rewritten; L0 S_1 must be added");
+    assert_eq!(
+        rep1.segments_after, 2,
+        "S_0 must NOT be rewritten; L0 S_1 must be added"
+    );
     assert_eq!(rep1.merged_segments, 0);
     assert_eq!(rep1.updated_del_bitmaps, 1);
     assert_eq!(rep1.live_docs, 2004);
@@ -394,7 +414,10 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(m1.segments[0].seg_id, s0_seg_id, "S_0 seg_id must be untouched");
+    assert_eq!(
+        m1.segments[0].seg_id, s0_seg_id,
+        "S_0 seg_id must be untouched"
+    );
     assert_eq!(m1.segments[0].del_gen, 1);
     assert_eq!(m1.segments[0].deleted_count, 8);
     assert_namespaces_equivalent(&lsm_eng, "lsm_ns", &oracle_eng, "oracle_ns", &probe_vec).await;
@@ -444,7 +467,10 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(m2.segments[0].seg_id, s0_seg_id, "S_0 must remain untouched across patches");
+    assert_eq!(
+        m2.segments[0].seg_id, s0_seg_id,
+        "S_0 must remain untouched across patches"
+    );
     assert_eq!(m2.segments[0].del_gen, 2);
     assert_eq!(m2.segments[0].deleted_count, 14);
 
@@ -476,7 +502,10 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
     total_incremental_written += rep3.written_bytes;
 
     assert!(rep3.performed);
-    assert_eq!(rep3.merged_segments, 0, "pure delete must build 0 .kseg files");
+    assert_eq!(
+        rep3.merged_segments, 0,
+        "pure delete must build 0 .kseg files"
+    );
     assert_eq!(rep3.updated_del_bitmaps, 2);
     assert!(
         rep3.written_bytes < 2048,
@@ -494,7 +523,10 @@ async fn test_lsm_tiered_compaction_deletion_bitmap_and_write_amplification() {
 
     assert!(rep4.performed);
     assert_eq!(rep4.ttl_purged_docs, 2);
-    assert_eq!(rep4.merged_segments, 0, "pure TTL purge under 25% threshold must build 0 .kseg");
+    assert_eq!(
+        rep4.merged_segments, 0,
+        "pure TTL purge under 25% threshold must build 0 .kseg"
+    );
     assert!(rep4.updated_del_bitmaps >= 1);
     assert!(rep4.written_bytes < 2048);
     assert_eq!(rep4.live_docs, 1990);
@@ -628,7 +660,8 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
         (
-            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store.clone()).unwrap(),
+            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), store.clone())
+                .unwrap(),
             store,
         )
     };
@@ -704,7 +737,7 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
     let mut base_docs = Vec::new();
     for i in 0..120usize {
         base_docs.push(UpsertDoc {
-            id: format!(" item_{i:03}" ).trim().to_string(),
+            id: format!(" item_{i:03}").trim().to_string(),
             text: Some(format!("orphan test doc {i}")),
             vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
             attributes: BTreeMap::new(),

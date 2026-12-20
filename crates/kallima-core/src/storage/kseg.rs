@@ -332,9 +332,23 @@ pub fn pack_kseg(
             &meta_bytes,
             &mut entries,
         )?;
-        append_v2_path(&mut out, &mut cursor, DOCS_KCOL_FILE, &kcol_path, 3, &mut entries)?;
+        append_v2_path(
+            &mut out,
+            &mut cursor,
+            DOCS_KCOL_FILE,
+            &kcol_path,
+            3,
+            &mut entries,
+        )?;
         if let Some(ft_path) = ft_artifact {
-            append_v2_path(&mut out, &mut cursor, FT_ARTIFACT_FILE, ft_path, 3, &mut entries)?;
+            append_v2_path(
+                &mut out,
+                &mut cursor,
+                FT_ARTIFACT_FILE,
+                ft_path,
+                3,
+                &mut entries,
+            )?;
         }
         if let Some(vec_path) = vec_artifact {
             // `ivf-rabitq*` stores `KRBQ` Raw so partitions are individually HTTP-Range addressable!
@@ -495,9 +509,8 @@ pub fn parse_kseg_v2_trailer(tail: &[u8]) -> Option<(u64, u32, u32)> {
     if version != KSEG_SCHEMA_VERSION {
         return None;
     }
-    let footer_offset = u64::from_le_bytes([
-        tr[8], tr[9], tr[10], tr[11], tr[12], tr[13], tr[14], tr[15],
-    ]);
+    let footer_offset =
+        u64::from_le_bytes([tr[8], tr[9], tr[10], tr[11], tr[12], tr[13], tr[14], tr[15]]);
     let footer_len = u32::from_le_bytes([tr[16], tr[17], tr[18], tr[19]]);
     let footer_crc32 = u32::from_le_bytes([tr[20], tr[21], tr[22], tr[23]]);
     Some((footer_offset, footer_len, footer_crc32))
@@ -610,10 +623,7 @@ pub fn extract_kseg_v2_entry_atomic(
         }
     })();
 
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_dir_all(&tmp_path);
-    } else if tmp_path.exists() {
+    if res.is_err() || tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_dir_all(&tmp_path);
     }

@@ -211,8 +211,11 @@ pub struct StorageClient {
     deletes: AtomicU64,
     conflicts: AtomicU64,
     /// Weak per-engine observers notified `(namespace, bytes)` on every download for egress metering.
-    egress_observers: Mutex<Vec<Weak<dyn Fn(&str, u64) + Send + Sync>>>,
+    egress_observers: Mutex<Vec<Weak<EgressObserver>>>,
 }
+
+/// Callback invoked `(namespace, bytes)` whenever `StorageClient` downloads bytes for a namespace.
+pub type EgressObserver = dyn Fn(&str, u64) + Send + Sync;
 
 struct RangeInflightGuard<'a> {
     inflight: &'a AtomicU64,
@@ -386,7 +389,7 @@ impl StorageClient {
 
     /// Registers a weak per-namespace download observer `(namespace, bytes)` for metering.
     /// Automatically pruned once the owning engine drops.
-    pub fn add_egress_observer(&self, observer: Weak<dyn Fn(&str, u64) + Send + Sync>) {
+    pub fn add_egress_observer(&self, observer: Weak<EgressObserver>) {
         let mut guard = self
             .egress_observers
             .lock()
@@ -417,7 +420,7 @@ impl StorageClient {
         let Some(ns) = self.extract_namespace_from_path(path) else {
             return;
         };
-        let callbacks: Vec<Arc<dyn Fn(&str, u64) + Send + Sync>> = {
+        let callbacks: Vec<Arc<EgressObserver>> = {
             let mut guard = self
                 .egress_observers
                 .lock()
@@ -920,7 +923,10 @@ mod tests {
         assert!(append_wal_conditional(&store, "ns1", &b1).await.is_ok());
         let dup = append_wal_conditional(&store, "ns1", &b1).await;
         assert!(matches!(dup, Err(KallimaError::AlreadyExists(_))));
-        assert_eq!(list_wal_seqs_after(&store, "ns1", 0).await.unwrap(), vec![1]);
+        assert_eq!(
+            list_wal_seqs_after(&store, "ns1", 0).await.unwrap(),
+            vec![1]
+        );
         let (loaded, _, _) = read_wal_batch(&store, "ns1", 1).await.unwrap().unwrap();
         assert_eq!(loaded.seq, 1);
 

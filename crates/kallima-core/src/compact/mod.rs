@@ -218,11 +218,14 @@ impl Compactor {
                     "non-contiguous WAL sequence for namespace '{ns}': expected {expected_seq}, found {seq}"
                 )));
             }
-            let (batch, _, crc) = read_wal_batch(&self.storage, ns, seq).await?.ok_or_else(|| {
-                KallimaError::CorruptArtifact(format!(
-                    "missing WAL object seq {seq} during compaction of namespace '{ns}'"
-                ))
-            })?;
+            let (batch, _, crc) =
+                read_wal_batch(&self.storage, ns, seq)
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "missing WAL object seq {seq} during compaction of namespace '{ns}'"
+                        ))
+                    })?;
             if batch.seq != seq {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "WAL header seq {} does not match key seq {seq} in '{ns}'",
@@ -371,8 +374,10 @@ impl Compactor {
             .iter()
             .any(|g| g.delete_after_ms <= now_ms && !pinned_protected.contains(&g.rel_key));
 
-        let needs_data_work =
-            !uncompacted_seqs.is_empty() || any_del_changed || engine_changed_any || force_merge_needed;
+        let needs_data_work = !uncompacted_seqs.is_empty()
+            || any_del_changed
+            || engine_changed_any
+            || force_merge_needed;
 
         if !needs_data_work && !has_due_gc {
             return Ok(CompactionReport {
@@ -421,7 +426,10 @@ impl Compactor {
         // Pure Grace-Period GC sweep fast path: zero `.kseg` or `.del` build/upload!
         if !needs_data_work {
             if listing.latest_manifest_epoch.is_some() {
-                schedule_gc(StorageClient::manifest_epoch_rel_key(ns, base_manifest.epoch));
+                schedule_gc(StorageClient::manifest_epoch_rel_key(
+                    ns,
+                    base_manifest.epoch,
+                ));
             }
             let live_keys = manifest_segment_rel_keys(ns, &base_manifest.segments);
             next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
@@ -510,8 +518,7 @@ impl Compactor {
                 }
 
                 let kept_prefix: Vec<usize> = (0..s).filter(|&j| rem_live[j] > 0).collect();
-                let merged_est =
-                    wal_upserts.len() + (s..k).map(|m| rem_live[m]).sum::<usize>();
+                let merged_est = wal_upserts.len() + (s..k).map(|m| rem_live[m]).sum::<usize>();
                 let after_count = kept_prefix.len() + usize::from(merged_est > 0);
                 if after_count > max_segs {
                     continue;
@@ -535,8 +542,7 @@ impl Compactor {
 
         // 6. Stream live unmasked documents ONLY from merged suffix `split_idx..k` + `wal_upserts`.
         //    Untouched prefix segments `0..split_idx` incur ZERO JSON/vector deserialization!
-        let merged_est_cap =
-            wal_upserts.len() + (split_idx..k).map(|m| rem_live[m]).sum::<usize>();
+        let merged_est_cap = wal_upserts.len() + (split_idx..k).map(|m| rem_live[m]).sum::<usize>();
         let mut suffix_live_docs: Vec<Document> = Vec::with_capacity(merged_est_cap);
         if split_idx < k {
             let mut seen_suffix_ids: HashSet<String> =
@@ -608,9 +614,7 @@ impl Compactor {
             let vec_id = self.vec_engine_id.clone();
             let tok_id = self.tokenizer_id.clone();
             let seg_id_clone = new_seg_id.clone();
-            let scratch_path = self
-                .cache
-                .tmp_build_dir(&format!("compact_{}", new_seg_id));
+            let scratch_path = self.cache.tmp_build_dir(&format!("compact_{}", new_seg_id));
 
             let built = tokio::task::spawn_blocking(move || -> Result<(Bytes, u64, usize)> {
                 let tmp = ScopedBuildDir::create(scratch_path)?;
@@ -670,7 +674,13 @@ impl Compactor {
                     built_at_ms: now_ms,
                 };
 
-                let sz = pack_kseg(&meta, &suffix_live_docs, Some(&ft_out), vec_path_opt, &kseg_out)?;
+                let sz = pack_kseg(
+                    &meta,
+                    &suffix_live_docs,
+                    Some(&ft_out),
+                    vec_path_opt,
+                    &kseg_out,
+                )?;
                 let raw = fs::read(&kseg_out)?;
                 Ok((Bytes::from(raw), sz, suffix_live_docs.len()))
             })
@@ -732,8 +742,8 @@ impl Compactor {
             }
 
             // Schedule merged suffix segments (`split_idx..k`) and their old `.del` sidecars for GC.
-            for m in split_idx..k {
-                let old_seg = &working_segs[m].seg_ref;
+            for seg in &working_segs[split_idx..k] {
+                let old_seg = &seg.seg_ref;
                 schedule_gc(StorageClient::segment_rel_key(ns, &old_seg.seg_id));
                 if old_seg.del_gen > 0 {
                     schedule_gc(StorageClient::del_bitmap_rel_key(
@@ -747,7 +757,9 @@ impl Compactor {
             if let Some((kseg_bytes, sz, count)) = build_result {
                 let rel = StorageClient::segment_rel_key(ns, &new_seg_id);
                 let seg_key = self.storage.key(&rel);
-                self.storage.put_create(&seg_key, kseg_bytes.clone()).await?;
+                self.storage
+                    .put_create(&seg_key, kseg_bytes.clone())
+                    .await?;
                 uploaded_rel_keys.push(rel);
                 written_bytes += sz;
 
@@ -784,7 +796,10 @@ impl Compactor {
             schedule_gc(StorageClient::wal_rel_key(ns, seq));
         }
         if listing.latest_manifest_epoch.is_some() {
-            schedule_gc(StorageClient::manifest_epoch_rel_key(ns, base_manifest.epoch));
+            schedule_gc(StorageClient::manifest_epoch_rel_key(
+                ns,
+                base_manifest.epoch,
+            ));
         }
 
         let mut next_setsum = base_manifest.compacted_setsum;
@@ -862,7 +877,8 @@ impl Compactor {
             let _wguard = handle.write_lock.lock().await;
             self.cache.refresh_while_write_locked(&handle).await?;
         }
-        self.cache.prune_local_old_segments(ns, &next_manifest.segments);
+        self.cache
+            .prune_local_old_segments(ns, &next_manifest.segments);
 
         self.compactions_completed.fetch_add(1, Ordering::Relaxed);
         self.ttl_purged_total
@@ -990,11 +1006,8 @@ impl Compactor {
                 for s in &m.segments {
                     reachable.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
                     if s.del_gen > 0 {
-                        reachable.insert(StorageClient::del_bitmap_rel_key(
-                            ns,
-                            &s.seg_id,
-                            s.del_gen,
-                        ));
+                        reachable
+                            .insert(StorageClient::del_bitmap_rel_key(ns, &s.seg_id, s.del_gen));
                     }
                 }
                 for g in &m.pending_gc {
@@ -1029,8 +1042,8 @@ impl Compactor {
             if reachable.contains(&obj.rel_key) {
                 continue;
             }
-            let age_ok = min_age_ms <= 0
-                || ref_now_ms.saturating_sub(obj.last_modified_ms) >= min_age_ms;
+            let age_ok =
+                min_age_ms <= 0 || ref_now_ms.saturating_sub(obj.last_modified_ms) >= min_age_ms;
             if !age_ok {
                 continue;
             }

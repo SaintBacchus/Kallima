@@ -8,15 +8,23 @@
 
 ## Why Kallima?
 
-- **Pure Embedded Engine (Zero Daemon)**: Modeled after **SlateDB** and **LanceDB Embedded** — link `kallima-core` directly into your Rust app or AI Agent runtime with zero database servers to deploy.
-- **Scale-to-Zero Multi-Tenancy**: Built for 100k–1M+ isolated Agent / user namespaces where 99% are idle at any moment. Dormant namespaces consume **0 bytes of RAM**.
+- **Pure Embedded Engine (Zero Daemon)**: Modeled after **SlateDB** and **LanceDB Embedded** — link `kallima-core` directly into your Rust app or Python AI Agent runtime with zero database servers, Raft clusters, or coordinators to operate.
+- **Scale-to-Zero Multi-Tenancy**: Built for 100k–1M+ isolated Agent / user namespaces where 99% are idle at any moment. Dormant namespaces consume **0 bytes of RAM** and **0 file descriptors**.
 - **Object Storage as Primary Storage**: Zero-dependency Local FS or In-Memory mode for dev/tests; one-config switch to AWS S3 / Cloudflare R2 / MinIO / Aliyun OSS / Tencent COS. Local disk is purely an ephemeral LRU cache.
-- **Lock-Free Optimistic Concurrency, Group Commit & Tiered LSM**: No Raft, no Etcd, no coordinator. Universal `PutMode::Create` (`If-None-Match: *` / `x-oss-forbid-overwrite`) WAL + optional heterogeneous **Group Commit (`group_commit_ms`)** + per-namespace/global **`DeltaOverlay` memory backpressure** + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`) + **Multi-Segment Tiered LSM with Roaring-style `KDEL` Deletion Bitmaps** (50×–750× lower write amplification) + Chroma `wal3`-style `Setsum` verification & crash-orphan GC sweeper.
-- **Agent-Memory-First Primitives**: Native bilingual BM25 + Vector Search + Scalar & Multi-Tag (`StringList`) Filter + Score-Calibrated RRF Fusion + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch` + Zero-Rebuild `branch_namespace`.
-- **Retrieval-Native Mini-Columnar `docs.kcol` + `.kseg v2` HTTP `Range` Partial Cold Queries**: Every `.kseg v2` (`KSG2`) segment stores an independently byte-addressable `docs.kcol` columnar store with dictionary-encoded strings/tags, inverted Bitmap indexes, per-256-row numeric ZoneMaps, and column-pruned scans/aggregations. Cold `count`/`aggregate`/`scan`/`get` and pure `BM25` queries fetch only the needed byte ranges — cutting object-storage egress by **98%–99.1%** while remaining 100% backward compatible with legacy `.kseg v1`.
-- **Hardware SIMD + Two-Stage Lossless Reranking**: Zero-dependency Layer 0 `AVX2+FMA+F16C` (x86_64) & `NEON` (ARM64) kernels accelerate `flat-sq8-v1` (`10k×768d` P99 `1.34 ms`, `50k×768d` `6.57 ms`) and K-Means++ `ivf-sq8-v1` (`50k×768d` build `1.12 s`, P99 `2.11 ms`). Default Stage-2 lossless `f32` reranking (`rerank_exact=True`) directly over `mmap`-ed `docs_vec.bin` pushes real Bailian 1024d SQ8 & IVF `Recall@10` from `0.962` to **`1.0000`**.
-- **Strict 5-Layer Pluggable SPI**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines are isolated behind clean traits and `EngineRegistry` (defaulting to empirically selected `tantivy-split-v1` + `flat-sq8-v1`, with `ivf-sq8-v1` for 50k+ namespaces) so backends can be swapped or hand-rolled with zero downtime.
-- **2C2G-Friendly by Design**: Builds, tests, and benchmarks comfortably on a 2 vCPU / 2 GiB RAM machine.
+- **Lock-Free OCC, Group Commit, Tiered LSM & Autonomous Maintenance**:
+  - Universal `PutMode::Create` (`If-None-Match: *` / `x-oss-forbid-overwrite`) WAL + heterogeneous **Group Commit** + per-namespace/global `DeltaOverlay` memory backpressure + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`).
+  - **Multi-Segment Tiered LSM + `KDEL` Deletion Bitmaps** (50×–750× lower write amplification) + `Setsum` verification + **Layer 1 priority-isolated async IO scheduler** (transient 429/5xx retry + Range coalescing) + **Layer 4 event-driven autonomous Compaction & budgeted orphan sweeper** (`shutdown()` graceful stop).
+- **Advanced Bilingual Hybrid Search & Retrieval-Native `docs.kcol` + `.kseg v2`**:
+  - Bilingual BM25 (**Phrase with slop, Prefix, Fuzzy Levenshtein, multi-field boosts, UTF-8 highlighted snippets**, pluggable tokenizers `bilingual-bigram-v1` / `en-stem-v1` / optional `jieba-v1`) + Vector Search + extended Filter DSL (`Eq/Ne/Gt/Gte/Lt/Lte/In/Contains/ContainsAny/ContainsAll/Exists/IsNull/Prefix/Regex`) + Score-Calibrated RRF + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch`.
+  - Independently byte-addressable **`docs.kcol`** columnar store (dictionary + inverted Bitmap + 256-row ZoneMap) cuts cold `count`/`aggregate`/`scan`/`get`/BM25 object-storage egress by **98%–99.45%** via coalesced HTTP `Range` GETs.
+- **Million-Scale `ivf-rabitq-v1` (4-bit FastScan SIMD + Partition-Level HTTP `Range` Cold Search)**:
+  - Layer 0 runtime SIMD (`AVX2+FMA+F16C` / `NEON`) powers 2-round deterministic FWHT orthogonal rotation, 16-vector parallel `vpshufb`/`vqtbl1q_u8` 4-bit FastScan, and 32× 1-bit POPCNT (`ivf-rabitq-1bit-v1`).
+  - **2C2G Out-of-Core Streaming Build (`build_streaming`)**: builds **`1,000,000 × 768d`** (`2.93 GiB` raw `f32`) in **`41.8 MiB` peak RSS (`VmHWM`)** under a `15 MiB` writer budget (`vec.idx = 532.1 MiB`).
+  - **Partition-Level Cold `Range` + Error-Bound Exact `f32` Rerank**: on a `3.47 GiB` `1M × 768d` segment, cold query #1 downloads only **`31.20 MiB` (`0.90%`, saving `99.10%` egress)** in **`71.1 ms`**, pruning **`99.9%`** of candidates to reach **`Recall@10 = 1.0000`** (`max_f32_err = 1.79e-7`); local `mmap` P50/P99 is **`9.15 ms / 13.68 ms`**.
+- **Enterprise Multi-Tenant Governance, Time Travel & Optional Schema**:
+  - Manifest-persisted per-namespace **Quotas** (`max_docs`, `max_storage_bytes`, `max_wal_pending_bytes`, `max_qps`, `max_egress_bytes_per_min`), bounded LRU **`UsageLedger`** with exact per-namespace OSS egress attribution, **`verify_namespace` (`fsck`)**, and zero-daemon **Prometheus text export**.
+  - **Time Travel (`as_of` Epoch / Timestamp / Tag)**, GC-protected **named snapshots**, O(1) zero-rebuild **`restore_namespace`**, zero-rebuild **`branch_namespace`**, document/manifest-level **conditional OCC (`WriteCondition`)**, and default-schemaless optional **`NamespaceSchema`** with zero-rewrite read-time defaults & safe `I64 -> F64` widening.
+- **Strict 5-Layer Pluggable SPI & 2C2G-First**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines sit behind clean traits and `EngineRegistry` (`tantivy-split-v1`, `sqlite-fts5-v1`, `flat-sq8-v1`, `flat-f16-v1`, `flat-f32-v1`, `ivf-sq8-v1`, `ivf-rabitq-v1`, `ivf-rabitq-1bit-v1`) so backends can be swapped with zero downtime.
 
 ---
 
@@ -34,7 +42,7 @@ import kallima
 # 1. Local directory (zero config) — or switch one URI to Aliyun OSS / AWS S3 / R2 / COS:
 #    embedder = kallima.BailianEmbedder(model="text-embedding-v4", dimensions=1024, region="intl")
 #    db = kallima.open("oss://your-bucket/prod", region="oss-ap-southeast-1", embedder=embedder)
-db = kallima.open("./my_agent_memory")
+db = kallima.open("./my_agent_memory", default_vector_engine="ivf-rabitq-v1")
 
 # 2. Upsert Agent memories (if `embedder=` is set, `text` is embedded automatically!)
 db.upsert(
@@ -55,10 +63,12 @@ db.upsert(
     ],
 )
 
-# 3. Vector-preserving partial patch (updates attributes/tags/TTL WITHOUT re-sending or re-embedding vectors!)
+# 3. Vector-preserving partial patch + named snapshot & Time Travel
 db.patch("agent_alice", [{"id": "mem_001", "set": {"importance": 10, "tags": ["coffee", "vip"]}}])
+db.compact("agent_alice")
+snap = db.create_snapshot("agent_alice", tag="v1-baseline")
 
-# 4. Hybrid Search: Bilingual BM25 + Vector + Multi-Tag & Scalar Filter DSL + Score-Calibrated RRF + Time-Decay
+# 4. Advanced Hybrid Search: Phrase/Fuzzy BM25 + Vector + Extended Filter DSL + Snippets + Time-Decay
 hits = db.query(
     "agent_alice",
     text="燕麦奶咖啡",
@@ -68,11 +78,18 @@ hits = db.query(
         "tags": {"$contains": "vip"},
         "importance": {"$gte": 4},
     },
+    include_snippet=True,
     time_decay_half_life_secs=7 * 86400,
     top_k=5,
 )
 for h in hits:
-    print(f"[{h.score:.4f}] {h.id}: {h.text} (tier={hits.cache_status}, {hits.took_ms:.2f}ms)")
+    print(f"[{h.score:.4f}] {h.id}: {h.snippet or h.text} (tier={hits.cache_status}, {hits.took_ms:.2f}ms)")
+
+# 5. Historical Time Travel query, zero-rebuild restore, quotas, fsck & Prometheus metrics
+old_hits = db.query("agent_alice", text="燕麦奶咖啡", as_of={"tag": "v1-baseline"})
+fsck = db.verify_namespace("agent_alice")
+prom_text = db.prometheus_metrics()
+db.close()
 ```
 
 ### Zero-Copy NumPy, Polars, PyArrow & DuckDB SQL Interchange (`__arrow_c_stream__`)
@@ -94,7 +111,7 @@ rel = db.scan_arrow("agent_alice", filter={"verified": True})
 duckdb.sql("SELECT category, COUNT(*), AVG(importance) FROM rel GROUP BY 1").show()
 ```
 
-Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` zero-rebuild namespace cloning, `db.compact(ns, force_full=False)`, `db.sweep_orphans(ns)` / `db.sweep_all_orphans()`, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
+Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` / `db.restore_namespace(ns, tag=...)`, `db.set_namespace_quota(...)` / `db.namespace_usage(ns)`, `db.set_namespace_schema(...)`, `db.upsert(..., condition=...)` OCC, `db.sweep_orphans(ns)`, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
 
 ---
 
@@ -151,6 +168,7 @@ async fn main() -> kallima_core::Result<()> {
         .await?;
 
     println!("Hits: {} (tier: {:?}, {:.2} ms)", resp.results.len(), resp.cache_status, resp.took_ms);
+    engine.shutdown().await?;
     Ok(())
 }
 ```
@@ -159,27 +177,34 @@ async fn main() -> kallima_core::Result<()> {
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, multi-segment Tiered LSM + `KDEL` deletion bitmaps, `docs_vec.bin` binary sidecar, `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and zero-copy Arrow/Python SDK.
-- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `291 ms` 10k OSS cold wake, `432 ms` 10k `.kseg v2` compaction, and **`99.0%–99.45%`** real OSS egress savings via HTTP `Range`).
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, Tiered LSM + `KDEL` deletion bitmaps, `docs.kcol` + `.kseg v2` Range cold search, `ivf-rabitq-v1` FastScan & streaming out-of-core build, Time Travel / Schema / Quotas, and zero-copy Arrow/Python SDK.
+- [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, Suite 1 (`lite` / `large-100k` / **`1m` million-scale streaming**), Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results**.
+- [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Implementation-grade kernel deepening design spec (Slices 6–10, all delivered).
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Release/Nightly CI pipelines & Phase 3–4 ecosystem).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
 
 ## Verification & Benchmarks (2C2G Safe)
 
+Every PR / push to `main` is gated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`scripts/check_invariants.py`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and Python `maturin` + `pytest`).
+
 ```bash
-# 1. Run all 35 Rust unit, docs.kcol/Range cold, SIMD/IVF/rerank, Tiered LSM, Group Commit, Oracle, live OSS & chaos tests
+# 1. Run AGENTS.md architecture & safety guardrails + all 68 Rust unit & integration tests
+python3 scripts/check_invariants.py
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
-# 2. Build & test the in-process Python SDK (including zero-copy NumPy / PyArrow / Polars / DuckDB SQL)
-CARGO_BUILD_JOBS=2 maturin build --release --out target/wheels
-pip install --force-reinstall target/wheels/kallima-*.whl
-pytest -v
+# 2. Build & test the in-process Python SDK (15 pytest tests incl. Arrow / Polars / DuckDB / Slices 1-10)
+CARGO_BUILD_JOBS=2 maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
+pip install --force-reinstall --no-deps target/wheels/kallima-*.whl
+pytest -v python/tests
 
-# 3. Run Suite 1 component micro-benchmarks (Full-text & Vector SPI backends)
+# 3. Suite 1 component micro-benchmarks (lite / large-100k / 1m streaming out-of-core + Partition Range)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile large-100k
+CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m
 
-# 4. Run Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
+# 4. Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --profile lite
 
 # 5. Live Aliyun OSS / S3 / COS smoke & Suite 4 real-embedding benchmark (Keep Bucket Versioning DISABLED!)
@@ -196,10 +221,11 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --
 
 ## Roadmap
 
-- **Phase 1 (v0.1 — Completed)**: Pure embedded `kallima-core` engine (Local/Memory/S3 + native Aliyun OSS & Tencent COS atomic conditional PUT, WAL + Numbered Manifest CAS + `.kseg` with binary `docs_vec.bin`, `tantivy-split-v1` + `flat-sq8-v1` SPI, Score-Calibrated Hybrid RRF + Time-Decay + TTL, Single-Flight + Hot/Disk LRU + background idle reaper), **in-process Python SDK (`kallima-py` / `import kallima`)**, and `kallima-bench` (Suites 1, 3, `oss-smoke`, and live Bailian+OSS Suite 4).
-- **Phase 2 (v0.2)**: Multi-tenant metering & quotas, TypeScript (`napi-rs`) SDK, zero-daemon stdio MCP tool, and 100k+ namespace stress suite.
-- **Phase 3 (v0.3)**: Interactive Playground & cost/token dashboard, OpenAI-compatible memory extraction plugin.
-- **Phase 4 (v1.0-rc)**: Full benchmark comparison report and PyPI / crates.io release automation.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the full prioritized task tracker:
+
+- **Completed — Phase 1 (v0.1) + Phase 2 Kernel Deepening (Slices 1–10) + PR Code-Admission CI**: Full embedded 5-layer engine, Tiered LSM + `KDEL`, Group Commit, `docs.kcol` + `.kseg v2` Range, Layer 1/4 IO & Maintenance Schedulers, Advanced Bilingual Full-Text & Filters, Multi-Tenant Quotas / `UsageLedger` / `fsck` / Prometheus, Time Travel / Snapshots / Restore / OCC / Optional Schema, Million-Scale `ivf-rabitq-v1` + Partition-Range Cold Search + 2C2G Out-of-Core Streaming Build, in-process Python SDK, and GitHub Actions code-admission CI.
+- **P1 (Next)**: Automated multi-platform Release Pipeline (PyPI / crates.io / GitHub Release) and Nightly / Dispatch Regression & Live-Cloud Benchmark Pipeline.
+- **P2 (Later — Phase 3–4 Ecosystem)**: Zero-daemon stdio MCP Server, TypeScript (`napi-rs`) SDK, Web Playground & Egress cost dashboard, OpenAI-compatible Agent memory extraction plugin, and v1.0-rc competitive benchmark report.
 
 ## License
 

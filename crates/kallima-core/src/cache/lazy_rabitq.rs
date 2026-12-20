@@ -26,9 +26,7 @@ use crate::cache::doc_store::MmapDocStore;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::DocIdPredicate;
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
-use crate::index::vector::ivf_rabitq::{
-    KrbqCoarseIndex, KrbqHeader, RabitqBits, RabitqCandidate,
-};
+use crate::index::vector::ivf_rabitq::{KrbqCoarseIndex, KrbqHeader, RabitqBits, RabitqCandidate};
 use crate::storage::kseg::{
     docs_vec_row_byte_range, EntryEncoding, KsegEntrySpec, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
 };
@@ -112,6 +110,14 @@ pub async fn ensure_krbq_coarse_header(
     Ok((coarse, false))
 }
 
+/// Per-query telemetry returned by [`LazyRabitqHandle::search_dense_slots_async`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LazyRabitqQueryStats {
+    pub partitions_probed: usize,
+    pub stage1_candidates: usize,
+    pub exact_reranked: usize,
+}
+
 /// Partition-addressable lazy reader for a large `ivf-rabitq-*` `.kseg v2` segment.
 pub struct LazyRabitqHandle {
     seg_dir: PathBuf,
@@ -128,6 +134,7 @@ pub struct LazyRabitqHandle {
 }
 
 impl LazyRabitqHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn open_from_cached_header(
         seg_dir: PathBuf,
         seg_key: ObjPath,
@@ -334,9 +341,7 @@ impl LazyRabitqHandle {
         while probed < ranked.len() {
             let end = (probed + wave_size).min(ranked.len());
             let wave = &ranked[probed..end];
-            let part_blobs = self
-                .fetch_partitions_batch(wave, &mut wrote_cache)
-                .await?;
+            let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
 
             for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
                 let count = self.coarse.directory[pid].count as usize;
@@ -466,6 +471,148 @@ impl LazyRabitqHandle {
             })
             .collect();
         Ok((hits, wrote_cache))
+    }
+
+    /// Executes partition-level HTTP `Range` search + RaBitQ error-bound exact `f32` random-row
+    /// reranking directly on dense vector slots (`doc_idx == vec_slot`), returning `(vec_slot, score)`
+    /// pairs and per-query pruning telemetry without requiring a `docs.kcol` table.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_dense_slots_async(
+        &self,
+        q_vec: &[f32],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        top_k: usize,
+        rerank_exact: bool,
+        is_filtered: bool,
+        slot_filter: impl Fn(u32) -> bool,
+    ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
+        if q_vec.len() != self.coarse.header.dim {
+            return Err(KallimaError::DimensionMismatch {
+                expected: self.coarse.header.dim,
+                actual: q_vec.len(),
+            });
+        }
+        if top_k == 0 || self.coarse.header.num_vecs == 0 {
+            return Ok((Vec::new(), LazyRabitqQueryStats::default()));
+        }
+
+        let pq = self.coarse.prepare_query(q_vec)?;
+        let ranked = self.coarse.rank_partitions(&pq);
+        if ranked.is_empty() {
+            return Ok((Vec::new(), LazyRabitqQueryStats::default()));
+        }
+
+        let mut wrote_cache = false;
+        let min_filtered_hits = if is_filtered {
+            (top_k.saturating_mul(6)).max(48)
+        } else {
+            0
+        };
+        let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
+        let mut probed = 0usize;
+        let mut wave_size = self.nprobe.min(ranked.len());
+
+        while probed < ranked.len() {
+            let end = (probed + wave_size).min(ranked.len());
+            let wave = &ranked[probed..end];
+            let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+            for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
+                let count = self.coarse.directory[pid].count as usize;
+                self.coarse.score_partition_bytes(
+                    bytes,
+                    count,
+                    &pq,
+                    c_base,
+                    q_res_norm,
+                    &slot_filter,
+                    &mut candidates,
+                )?;
+            }
+            probed = end;
+            if !is_filtered || candidates.len() >= min_filtered_hits {
+                break;
+            }
+            wave_size = (wave_size * 2).min(ranked.len().saturating_sub(probed));
+            if wave_size == 0 {
+                break;
+            }
+        }
+
+        let stage1_candidates = candidates.len();
+        if candidates.is_empty() {
+            return Ok((
+                Vec::new(),
+                LazyRabitqQueryStats {
+                    partitions_probed: probed,
+                    stage1_candidates: 0,
+                    exact_reranked: 0,
+                },
+            ));
+        }
+
+        candidates.sort_by(|a, b| {
+            b.est_score
+                .total_cmp(&a.est_score)
+                .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+        });
+
+        if !rerank_exact || self.docs_vec_entry.is_none() {
+            let out = candidates
+                .into_iter()
+                .take(top_k)
+                .map(|c| (c.vec_slot, c.est_score))
+                .collect();
+            return Ok((
+                out,
+                LazyRabitqQueryStats {
+                    partitions_probed: probed,
+                    stage1_candidates,
+                    exact_reranked: 0,
+                },
+            ));
+        }
+
+        let eval_k = top_k.max(1).min(candidates.len());
+        let mut lower_bounds: Vec<f32> = candidates.iter().map(|c| c.lower_bound).collect();
+        lower_bounds.sort_by(|a, b| b.total_cmp(a));
+        let kth_lower = lower_bounds[eval_k - 1];
+
+        let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
+        let max_rerank = (top_k.saturating_mul(6))
+            .min(64.max(top_k.saturating_mul(4)))
+            .min(candidates.len());
+
+        let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
+        for (idx, cand) in candidates.iter().enumerate() {
+            if survivors.len() >= max_rerank {
+                break;
+            }
+            if idx < min_rerank || cand.upper_bound >= kth_lower {
+                survivors.push((cand.vec_slot.to_string(), cand.vec_slot as usize));
+            }
+        }
+        let exact_reranked = survivors.len();
+
+        let exact_hits = self
+            .score_rows_via_range(&survivors, q_prepared, metric)
+            .await?;
+        let mut out: Vec<(u32, f32)> = Vec::with_capacity(exact_hits.len());
+        for hit in exact_hits {
+            if let Ok(slot) = hit.doc_id.parse::<u32>() {
+                out.push((slot, hit.score));
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(top_k);
+        Ok((
+            out,
+            LazyRabitqQueryStats {
+                partitions_probed: probed,
+                stage1_candidates,
+                exact_reranked,
+            },
+        ))
     }
 
     /// Loads cached local partitions and fetches ONLY missing partitions in parallel via

@@ -128,7 +128,7 @@ fn oracle_top_k(
 ) -> Vec<(String, f32)> {
     let mut scored: Vec<(String, f32)> = records
         .iter()
-        .filter(|r| allow.map_or(true, |s| s.contains(&r.doc_id)))
+        .filter(|r| allow.is_none_or(|s| s.contains(&r.doc_id)))
         .map(|r| (r.doc_id.clone(), exact_score(q, &r.vector, metric)))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -182,11 +182,17 @@ async fn test_ivf_rabitq_recall_and_error_bound_rerank_against_exact_oracle() {
     let backend4 = IvfRabitqVectorBackend::new_4bit();
 
     // 1. Verify all 3 metrics (Cosine, Dot, L2) + pre-filtering + error-bound rerank pruning!
-    for metric in [DistanceMetric::Cosine, DistanceMetric::Dot, DistanceMetric::L2] {
+    for metric in [
+        DistanceMetric::Cosine,
+        DistanceMetric::Dot,
+        DistanceMetric::L2,
+    ] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("vec.krbq");
         let t0 = Instant::now();
-        let art = backend4.build(&records, 512, metric, &path, &budget).unwrap();
+        let art = backend4
+            .build(&records, 512, metric, &path, &budget)
+            .unwrap();
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let reader = IvfRabitqVectorReader::open(&art.path, 0.16).unwrap();
 
@@ -322,8 +328,9 @@ async fn test_ivf_rabitq_recall_and_error_bound_rerank_against_exact_oracle() {
     }
 
     // 3. Real Bailian 1,000 x 1024d cached fixture verification (if present locally)!
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst",
+    );
     if fixture_path.exists() {
         let compressed = fs::read(&fixture_path).unwrap();
         let json_bytes = zstd::stream::decode_all(&compressed[..]).unwrap();
@@ -347,12 +354,14 @@ async fn test_ivf_rabitq_recall_and_error_bound_rerank_against_exact_oracle() {
         let root = tempdir().unwrap();
         let store_dir = root.path().join("bailian_store");
         let open_eng = |cache_sub: &str| {
-            let mut cfg = EngineConfig::default();
-            cfg.storage = StorageConfig::Local {
-                local_root: store_dir.clone(),
+            let mut cfg = EngineConfig {
+                storage: StorageConfig::Local {
+                    local_root: store_dir.clone(),
+                },
+                default_vector_engine: "ivf-rabitq-v1".to_string(),
+                ..Default::default()
             };
             cfg.cache.dir = root.path().join(cache_sub);
-            cfg.default_vector_engine = "ivf-rabitq-v1".to_string();
             cfg.compaction.gc_grace_period_secs = 0;
             KallimaEngine::open(cfg).unwrap()
         };
@@ -425,12 +434,14 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
     let total_docs = 10_000usize;
 
     let open_engine = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: store_dir.clone(),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: store_dir.clone(),
+            },
+            default_vector_engine: "ivf-rabitq-v1".to_string(),
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join(cache_sub);
-        cfg.default_vector_engine = "ivf-rabitq-v1".to_string();
         cfg.compaction.wal_count_threshold = 0;
         cfg.compaction.wal_bytes_threshold = 0;
         cfg.write.max_delta_bytes_per_ns = 128 * 1024 * 1024;
@@ -458,7 +469,14 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
                 attrs.insert("bucket".into(), AttrValue::I64((id_num % 100) as i64));
                 attrs.insert(
                     "group".into(),
-                    AttrValue::String(if id_num % 2 == 0 { "even" } else { "odd" }.into()),
+                    AttrValue::String(
+                        if id_num.is_multiple_of(2) {
+                            "even"
+                        } else {
+                            "odd"
+                        }
+                        .into(),
+                    ),
                 );
                 UpsertDoc {
                     id: r.doc_id.clone(),
@@ -558,7 +576,10 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
         pred_ids.push(h.id.clone());
     }
     let rec0 = recall_at_k(&gt0, &pred_ids, 10);
-    assert!(rec0 >= 0.90, "single-query cold Recall@10={rec0:.3} too low");
+    assert!(
+        rec0 >= 0.90,
+        "single-query cold Recall@10={rec0:.3} too low"
+    );
 
     // Verify average Recall@10 across all 8 queries >= 0.99 AND verify Warm cache hits reuse partitions!
     let mut rec_sum = rec0;
@@ -657,10 +678,7 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
             vec![PatchDoc {
                 id: "doc_00007".into(),
                 text: None,
-                set_attributes: BTreeMap::from([(
-                    "patched".into(),
-                    AttrValue::Bool(true),
-                )]),
+                set_attributes: BTreeMap::from([("patched".into(), AttrValue::Bool(true))]),
                 unset_attributes: Vec::new(),
                 ttl: kallima_core::types::PatchTtl::Keep,
             }],
@@ -668,22 +686,30 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
         .await
         .unwrap();
     let got = cold_c
-        .get("big_rabitq", &["doc_00007".into()], true, ConsistencyLevel::Strong)
+        .get(
+            "big_rabitq",
+            &["doc_00007".into()],
+            true,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].attributes.get("patched"), Some(&AttrValue::Bool(true)));
+    assert_eq!(
+        got[0].attributes.get("patched"),
+        Some(&AttrValue::Bool(true))
+    );
     assert_eq!(got[0].vector.as_ref().map(Vec::len), Some(dim));
 
     // 5. Sparse-vector namespace (50% docs lack vectors) verifies `docs_vec_slots.bin` mapping!
     let writer_sparse = open_engine("writer_sparse");
     let mut sparse_docs = Vec::with_capacity(400);
-    for i in 0..400 {
+    for (i, rec) in records.iter().enumerate().take(400) {
         sparse_docs.push(UpsertDoc {
             id: format!("sp_{i:04}"),
             text: Some(format!("sparse doc {i}")),
-            vector: if i % 2 == 0 {
-                Some(records[i].vector.clone())
+            vector: if i.is_multiple_of(2) {
+                Some(rec.vector.clone())
             } else {
                 None
             },
@@ -692,7 +718,10 @@ async fn test_ivf_rabitq_partition_range_cold_query_downloads_under_15_percent()
             ttl_secs: None,
         });
     }
-    writer_sparse.upsert("sparse_rabitq", sparse_docs).await.unwrap();
+    writer_sparse
+        .upsert("sparse_rabitq", sparse_docs)
+        .await
+        .unwrap();
     writer_sparse.compact("sparse_rabitq").await.unwrap();
     drop(writer_sparse);
 
@@ -735,7 +764,13 @@ fn test_ivf_rabitq_streaming_out_of_core_build_bounded_memory() {
         };
 
         let art_mem = backend
-            .build(&records, 512, DistanceMetric::Cosine, &mem_path, &large_budget)
+            .build(
+                &records,
+                512,
+                DistanceMetric::Cosine,
+                &mem_path,
+                &large_budget,
+            )
             .unwrap();
 
         let factory = || -> kallima_core::error::Result<
@@ -786,13 +821,18 @@ async fn test_live_aliyun_oss_ivf_rabitq_partition_range_if_env_present() {
     };
 
     let root = tempdir().unwrap();
-    let ns = format!("test_slice10_rabitq_{}", ulid::Ulid::new().to_string().to_lowercase());
+    let ns = format!(
+        "test_slice10_rabitq_{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    );
 
     let open_eng = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = storage_cfg.clone();
+        let mut cfg = EngineConfig {
+            storage: storage_cfg.clone(),
+            default_vector_engine: "ivf-rabitq-v1".to_string(),
+            ..Default::default()
+        };
         cfg.cache.dir = root.path().join(cache_sub);
-        cfg.default_vector_engine = "ivf-rabitq-v1".to_string();
         cfg.compaction.wal_count_threshold = 0;
         cfg.compaction.wal_bytes_threshold = 0;
         cfg.write.max_delta_bytes_per_ns = 128 * 1024 * 1024;

@@ -131,12 +131,7 @@ pub fn rrf_fuse(
 /// Applies smooth exponential half-life time decay:
 /// `final = base * ((1 - alpha) + alpha * 2^(-dt / H))`
 #[inline]
-pub fn apply_time_decay(
-    base_score: f32,
-    ref_ts_ms: i64,
-    now_ms: i64,
-    cfg: TimeDecayConfig,
-) -> f32 {
+pub fn apply_time_decay(base_score: f32, ref_ts_ms: i64, now_ms: i64, cfg: TimeDecayConfig) -> f32 {
     let alpha = cfg.weight.clamp(0.0, 1.0);
     if alpha == 0.0 || cfg.half_life_secs <= 0.0 {
         return base_score;
@@ -172,12 +167,24 @@ mod tests {
     #[test]
     fn test_rrf_fuse_prefers_both_branches() {
         let bm25 = vec![
-            TextHit { doc_id: "a".into(), score: 5.0 },
-            TextHit { doc_id: "b".into(), score: 4.0 },
+            TextHit {
+                doc_id: "a".into(),
+                score: 5.0,
+            },
+            TextHit {
+                doc_id: "b".into(),
+                score: 4.0,
+            },
         ];
         let vec = vec![
-            VectorHit { doc_id: "c".into(), score: 0.99 },
-            VectorHit { doc_id: "b".into(), score: 0.95 },
+            VectorHit {
+                doc_id: "c".into(),
+                score: 0.99,
+            },
+            VectorHit {
+                doc_id: "b".into(),
+                score: 0.95,
+            },
         ];
 
         let fused = rrf_fuse(&bm25, &vec, RrfConfig::default(), 3);
@@ -189,24 +196,48 @@ mod tests {
     fn test_rrf_fuse_cross_lingual_and_exact_id_dominance() {
         // 1. Cross-lingual: sharp Rank-1 vector match (absent from BM25) beats weak BM25 + weak Vec noise
         let noise_bm25 = vec![
-            TextHit { doc_id: "bg_noise".into(), score: 1.4 },
-            TextHit { doc_id: "bg_noise_2".into(), score: 1.2 },
+            TextHit {
+                doc_id: "bg_noise".into(),
+                score: 1.4,
+            },
+            TextHit {
+                doc_id: "bg_noise_2".into(),
+                score: 1.2,
+            },
         ];
         let semantic_vec = vec![
-            VectorHit { doc_id: "en_target".into(), score: 0.72 },
-            VectorHit { doc_id: "bg_noise".into(), score: 0.28 },
+            VectorHit {
+                doc_id: "en_target".into(),
+                score: 0.72,
+            },
+            VectorHit {
+                doc_id: "bg_noise".into(),
+                score: 0.28,
+            },
         ];
         let fused_a = rrf_fuse(&noise_bm25, &semantic_vec, RrfConfig::default(), 3);
         assert_eq!(fused_a[0].doc_id, "en_target");
 
         // 2. Exact identifier: strong BM25 exact-code match beats near-identical template vector distractor
         let id_bm25 = vec![
-            TextHit { doc_id: "inc_8472".into(), score: 18.0 },
-            TextHit { doc_id: "inc_8472_alt1".into(), score: 2.0 },
+            TextHit {
+                doc_id: "inc_8472".into(),
+                score: 18.0,
+            },
+            TextHit {
+                doc_id: "inc_8472_alt1".into(),
+                score: 2.0,
+            },
         ];
         let template_vec = vec![
-            VectorHit { doc_id: "inc_8472_alt1".into(), score: 0.75 },
-            VectorHit { doc_id: "inc_8472".into(), score: 0.72 },
+            VectorHit {
+                doc_id: "inc_8472_alt1".into(),
+                score: 0.75,
+            },
+            VectorHit {
+                doc_id: "inc_8472".into(),
+                score: 0.72,
+            },
         ];
         let fused_b = rrf_fuse(&id_bm25, &template_vec, RrfConfig::default(), 3);
         assert_eq!(fused_b[0].doc_id, "inc_8472");

@@ -45,9 +45,13 @@ async fn test_per_namespace_quotas_docs_storage_qps_and_egress() {
         },
         ..Default::default()
     };
-    let engine =
-        KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), storage.clone())
-            .unwrap();
+    let engine = KallimaEngine::open_with(
+        cfg.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
 
     // 1. Set quota on a brand-new namespace (creates epoch 0, 0 RAM tracked for dormant namespaces)
     let ep = engine
@@ -101,7 +105,11 @@ async fn test_per_namespace_quotas_docs_storage_qps_and_egress() {
     engine
         .upsert(
             "tenant_q",
-            vec![mk_doc("d1", "hello world alpha updated", vec![1.0, 0.0, 0.0, 0.0])],
+            vec![mk_doc(
+                "d1",
+                "hello world alpha updated",
+                vec![1.0, 0.0, 0.0, 0.0],
+            )],
         )
         .await
         .unwrap();
@@ -174,7 +182,11 @@ async fn test_per_namespace_quotas_docs_storage_qps_and_egress() {
     let storage_err = engine_cold
         .upsert(
             "tenant_q",
-            vec![mk_doc("d1", "too large for 100 byte storage cap", vec![1.0, 0.0, 0.0, 0.0])],
+            vec![mk_doc(
+                "d1",
+                "too large for 100 byte storage cap",
+                vec![1.0, 0.0, 0.0, 0.0],
+            )],
         )
         .await
         .unwrap_err();
@@ -242,9 +254,13 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
         usage_max_tracked_namespaces: 3, // tiny LRU cap to test eviction
         ..Default::default()
     };
-    let engine =
-        KallimaEngine::open_with(cfg.clone(), default_registry(), clock.clone(), storage.clone())
-            .unwrap();
+    let engine = KallimaEngine::open_with(
+        cfg.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
 
     // Populate and compact two namespaces with > 64 KiB `.kseg v2` segments so
     // `DOCS_ONLY` count deterministically exercises HTTP `Range` partial hydration
@@ -253,7 +269,9 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
         let mut v = Vec::with_capacity(256);
         let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
         for _ in 0..256 {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             v.push(((x >> 40) as f32) / ((1u32 << 24) as f32) - 0.5);
         }
         v
@@ -339,7 +357,10 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
         .unwrap();
 
     assert_eq!(cold_eng.metrics().usage_tracked_namespaces, 3);
-    assert!(cold_eng.namespace_usage("ns_a").is_none(), "oldest ns_a should be LRU-evicted");
+    assert!(
+        cold_eng.namespace_usage("ns_a").is_none(),
+        "oldest ns_a should be LRU-evicted"
+    );
     {
         let flushed = sink.events.lock().unwrap();
         assert!(
@@ -348,7 +369,10 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
         );
     }
     let drained = cold_eng.drain_usage_events();
-    assert!(drained.len() >= 4, "drained events should include evicted + active snapshots");
+    assert!(
+        drained.len() >= 4,
+        "drained events should include evicted + active snapshots"
+    );
 }
 
 #[tokio::test]
@@ -378,7 +402,13 @@ async fn test_verify_namespace_detects_corrupt_kseg_del_and_orphans() {
 
     // 1. Build a healthy namespace with base `.kseg` + `.del` bitmap sidecar + uncompacted WAL
     let base_docs: Vec<UpsertDoc> = (0..20)
-        .map(|i| mk_doc(&format!("d{i}"), &format!("base doc {i}"), vec![1.0, 0.0, 0.0, 0.0]))
+        .map(|i| {
+            mk_doc(
+                &format!("d{i}"),
+                &format!("base doc {i}"),
+                vec![1.0, 0.0, 0.0, 0.0],
+            )
+        })
         .collect();
     engine.upsert("fsck_ns", base_docs).await.unwrap();
     engine.compact_full("fsck_ns").await.unwrap();
@@ -389,7 +419,10 @@ async fn test_verify_namespace_detects_corrupt_kseg_del_and_orphans() {
 
     // Add 1 uncompacted WAL so verify checks WALs too
     engine
-        .upsert("fsck_ns", vec![mk_doc("d_wal", "uncompacted", vec![0.0, 1.0, 0.0, 0.0])])
+        .upsert(
+            "fsck_ns",
+            vec![mk_doc("d_wal", "uncompacted", vec![0.0, 1.0, 0.0, 0.0])],
+        )
         .await
         .unwrap();
 
@@ -483,7 +516,10 @@ async fn test_verify_namespace_detects_corrupt_kseg_del_and_orphans() {
         .verify_namespace("fsck_ns", VerifyOptions::default())
         .await
         .unwrap();
-    assert!(restored.healthy, "restored namespace must be healthy: {restored:?}");
+    assert!(
+        restored.healthy,
+        "restored namespace must be healthy: {restored:?}"
+    );
 }
 
 #[tokio::test]
@@ -516,7 +552,10 @@ async fn test_prometheus_text_format_validity() {
         .await
         .unwrap();
     engine
-        .upsert("prom_ns", vec![mk_doc("p1", "hello prometheus", vec![1.0, 0.0])])
+        .upsert(
+            "prom_ns",
+            vec![mk_doc("p1", "hello prometheus", vec![1.0, 0.0])],
+        )
         .await
         .unwrap();
     // Trigger 1 quota rejection
@@ -544,7 +583,10 @@ async fn test_prometheus_text_format_validity() {
             let mut parts = line.split_whitespace();
             let key = parts.next().expect("metric key");
             let val_str = parts.next().expect("metric value");
-            assert!(parts.next().is_none(), "unexpected trailing tokens in: {line}");
+            assert!(
+                parts.next().is_none(),
+                "unexpected trailing tokens in: {line}"
+            );
             let val: f64 = val_str.parse().expect("numeric prometheus value");
             samples.insert(key.to_string(), val);
         }
@@ -552,7 +594,16 @@ async fn test_prometheus_text_format_validity() {
 
     assert!(help_count >= 15 && help_count == type_count);
     assert_eq!(samples.get("kallima_quota_rejections_total"), Some(&1.0));
-    assert_eq!(samples.get("kallima_compactions_completed_total"), Some(&1.0));
+    assert_eq!(
+        samples.get("kallima_compactions_completed_total"),
+        Some(&1.0)
+    );
     assert_eq!(samples.get("kallima_usage_tracked_namespaces"), Some(&1.0));
-    assert!(samples.get("kallima_storage_requests_total{op=\"put\"}").copied().unwrap_or(0.0) >= 2.0);
+    assert!(
+        samples
+            .get("kallima_storage_requests_total{op=\"put\"}")
+            .copied()
+            .unwrap_or(0.0)
+            >= 2.0
+    );
 }

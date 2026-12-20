@@ -76,7 +76,7 @@ impl Document {
     /// Returns true if the document is still alive (not expired) at `now_ms`.
     #[inline]
     pub fn is_alive(&self, now_ms: i64) -> bool {
-        self.expires_at_ms.map_or(true, |exp| exp > now_ms)
+        self.expires_at_ms.is_none_or(|exp| exp > now_ms)
     }
 }
 
@@ -216,27 +216,67 @@ impl Default for FullTextOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
-    Eq { field: String, value: AttrValue },
-    Ne { field: String, value: AttrValue },
-    Gt { field: String, value: AttrValue },
-    Gte { field: String, value: AttrValue },
-    Lt { field: String, value: AttrValue },
-    Lte { field: String, value: AttrValue },
-    In { field: String, values: Vec<AttrValue> },
+    Eq {
+        field: String,
+        value: AttrValue,
+    },
+    Ne {
+        field: String,
+        value: AttrValue,
+    },
+    Gt {
+        field: String,
+        value: AttrValue,
+    },
+    Gte {
+        field: String,
+        value: AttrValue,
+    },
+    Lt {
+        field: String,
+        value: AttrValue,
+    },
+    Lte {
+        field: String,
+        value: AttrValue,
+    },
+    In {
+        field: String,
+        values: Vec<AttrValue>,
+    },
     /// True when `field` is present in `attributes` (any type).
-    Exists { field: String },
+    Exists {
+        field: String,
+    },
     /// True when `field` is absent from `attributes`.
-    IsNull { field: String },
+    IsNull {
+        field: String,
+    },
     /// True when `field` is a `String` starting with `prefix`, or a `StringList` with any element starting with `prefix`.
-    Prefix { field: String, prefix: String },
+    Prefix {
+        field: String,
+        prefix: String,
+    },
     /// True when `field` is a `String` matching Rust `regex::Regex`, or a `StringList` with any matching element.
-    Regex { field: String, pattern: String },
+    Regex {
+        field: String,
+        pattern: String,
+    },
     /// True when `field` is an `AttrValue::StringList` containing `value`.
-    Contains { field: String, value: String },
+    Contains {
+        field: String,
+        value: String,
+    },
     /// True when `field` is an `AttrValue::StringList` containing at least one of `values`.
-    ContainsAny { field: String, values: Vec<String> },
+    ContainsAny {
+        field: String,
+        values: Vec<String>,
+    },
     /// True when `field` is an `AttrValue::StringList` containing every element of `values` (non-empty).
-    ContainsAll { field: String, values: Vec<String> },
+    ContainsAll {
+        field: String,
+        values: Vec<String>,
+    },
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Not(Box<Filter>),
@@ -311,9 +351,9 @@ impl Filter {
                     return false;
                 }
                 match attrs.get(field) {
-                    Some(AttrValue::StringList(items)) => {
-                        values.iter().any(|target| items.iter().any(|x| x == target))
-                    }
+                    Some(AttrValue::StringList(items)) => values
+                        .iter()
+                        .any(|target| items.iter().any(|x| x == target)),
                     _ => false,
                 }
             }
@@ -322,9 +362,9 @@ impl Filter {
                     return false;
                 }
                 match attrs.get(field) {
-                    Some(AttrValue::StringList(items)) => {
-                        values.iter().all(|target| items.iter().any(|x| x == target))
-                    }
+                    Some(AttrValue::StringList(items)) => values
+                        .iter()
+                        .all(|target| items.iter().any(|x| x == target)),
                     _ => false,
                 }
             }
@@ -542,9 +582,7 @@ pub fn stem_en_ascii(word: &str) -> String {
         dedup_trailing_consonant(&mut s);
     } else if s.len() > 4 && s.ends_with("ly") {
         s.truncate(s.len() - 2);
-    } else if s.len() > 6 && s.ends_with("ment") {
-        s.truncate(s.len() - 4);
-    } else if s.len() > 6 && s.ends_with("ness") {
+    } else if s.len() > 6 && (s.ends_with("ment") || s.ends_with("ness")) {
         s.truncate(s.len() - 4);
     }
     s
@@ -757,11 +795,57 @@ fn is_en_stopword(tok: &str) -> bool {
 fn is_cjk_stopchar(ch: char) -> bool {
     matches!(
         ch,
-        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '有' | '吗' | '呢' | '啊' | '吧' | '着'
-            | '过' | '什' | '么' | '哪' | '些' | '这' | '那' | '个' | '为' | '对' | '把' | '被'
-            | '给' | '让' | '从' | '到' | '中' | '上' | '下' | '不' | '也' | '都' | '就' | '而'
-            | '及' | '以' | '之' | '于' | '要' | '会' | '能' | '可' | '并' | '将' | '已' | '如'
-            | '何' | '请' | '问'
+        '的' | '了'
+            | '在'
+            | '是'
+            | '和'
+            | '与'
+            | '或'
+            | '有'
+            | '吗'
+            | '呢'
+            | '啊'
+            | '吧'
+            | '着'
+            | '过'
+            | '什'
+            | '么'
+            | '哪'
+            | '些'
+            | '这'
+            | '那'
+            | '个'
+            | '为'
+            | '对'
+            | '把'
+            | '被'
+            | '给'
+            | '让'
+            | '从'
+            | '到'
+            | '中'
+            | '上'
+            | '下'
+            | '不'
+            | '也'
+            | '都'
+            | '就'
+            | '而'
+            | '及'
+            | '以'
+            | '之'
+            | '于'
+            | '要'
+            | '会'
+            | '能'
+            | '可'
+            | '并'
+            | '将'
+            | '已'
+            | '如'
+            | '何'
+            | '请'
+            | '问'
     )
 }
 

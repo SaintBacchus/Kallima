@@ -6,9 +6,9 @@ use kallima_core::index::default_registry;
 use kallima_core::storage::StorageClient;
 use kallima_core::{
     AggregateRequest, AttrValue, CacheConfig, CompactionConfig, ConsistencyLevel, EngineConfig,
-    FieldSpec, FieldType, Filter, KallimaEngine, KallimaError, NamespaceSchema, PatchDoc,
-    PatchTtl, QueryRequest, ScanRequest, SchemaMode, SnapshotRef, StorageConfig, UpsertDoc,
-    VerifyOptions, WriteCondition,
+    FieldSpec, FieldType, Filter, KallimaEngine, KallimaError, NamespaceSchema, PatchDoc, PatchTtl,
+    QueryRequest, ScanRequest, SchemaMode, SnapshotRef, StorageConfig, UpsertDoc, VerifyOptions,
+    WriteCondition,
 };
 
 fn make_doc(id: &str, text: &str, vec: Vec<f32>, attrs: Vec<(&str, AttrValue)>) -> UpsertDoc {
@@ -16,10 +16,7 @@ fn make_doc(id: &str, text: &str, vec: Vec<f32>, attrs: Vec<(&str, AttrValue)>) 
         id: id.to_string(),
         text: Some(text.to_string()),
         vector: Some(vec),
-        attributes: attrs
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
+        attributes: attrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         ttl_secs: None,
         created_at_ms: None,
     }
@@ -63,7 +60,8 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
     let tmp = tempfile::tempdir().unwrap();
     let obj_root = tmp.path().join("obj");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let (engine, storage) = open_test_engine(obj_root.clone(), tmp.path().join("cache_a"), clock.clone());
+    let (engine, storage) =
+        open_test_engine(obj_root.clone(), tmp.path().join("cache_a"), clock.clone());
     let ns = "ns_time_travel";
 
     // Epoch 1: initial docs (t = T0)
@@ -76,13 +74,19 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
                     "doc_1",
                     "rust serverless memory engine v1",
                     vec![1.0, 0.0, 0.0, 0.0],
-                    vec![("version", AttrValue::I64(1)), ("cat", AttrValue::String("core".into()))],
+                    vec![
+                        ("version", AttrValue::I64(1)),
+                        ("cat", AttrValue::String("core".into())),
+                    ],
                 ),
                 make_doc(
                     "doc_2",
                     "distributed object store v1",
                     vec![0.0, 1.0, 0.0, 0.0],
-                    vec![("version", AttrValue::I64(1)), ("cat", AttrValue::String("storage".into()))],
+                    vec![
+                        ("version", AttrValue::I64(1)),
+                        ("cat", AttrValue::String("storage".into())),
+                    ],
                 ),
             ],
         )
@@ -109,7 +113,10 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
                 "doc_3",
                 "temporary beta document",
                 vec![0.0, 0.0, 1.0, 0.0],
-                vec![("version", AttrValue::I64(2)), ("cat", AttrValue::String("beta".into()))],
+                vec![
+                    ("version", AttrValue::I64(2)),
+                    ("cat", AttrValue::String("beta".into())),
+                ],
             )],
         )
         .await
@@ -119,7 +126,12 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
     assert!(pin_temp.expires_at_ms.is_some());
     assert_eq!(
         engine
-            .count_at(ns, None, Some(SnapshotRef::Tag("temp_ttl".into())), ConsistencyLevel::Strong)
+            .count_at(
+                ns,
+                None,
+                Some(SnapshotRef::Tag("temp_ttl".into())),
+                ConsistencyLevel::Strong
+            )
             .await
             .unwrap(),
         3
@@ -136,13 +148,19 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
                     "doc_2",
                     "mutated storage engine v3",
                     vec![0.0, 1.0, 0.0, 0.0],
-                    vec![("version", AttrValue::I64(3)), ("cat", AttrValue::String("storage".into()))],
+                    vec![
+                        ("version", AttrValue::I64(3)),
+                        ("cat", AttrValue::String("storage".into())),
+                    ],
                 ),
                 make_doc(
                     "doc_4",
                     "fresh v3 document",
                     vec![0.0, 0.0, 0.0, 1.0],
-                    vec![("version", AttrValue::I64(3)), ("cat", AttrValue::String("new".into()))],
+                    vec![
+                        ("version", AttrValue::I64(3)),
+                        ("cat", AttrValue::String("new".into())),
+                    ],
                 ),
             ],
         )
@@ -161,10 +179,20 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
         .verify_namespace(ns, VerifyOptions::default())
         .await
         .unwrap();
-    assert!(fsck.healthy, "expected healthy fsck with pinned snapshot, got issues: {:?}", fsck.issues);
+    assert!(
+        fsck.healthy,
+        "expected healthy fsck with pinned snapshot, got issues: {:?}",
+        fsck.issues
+    );
 
     // Live queries reflect v3 state
-    assert_eq!(engine.count(ns, None, ConsistencyLevel::Strong).await.unwrap(), 3);
+    assert_eq!(
+        engine
+            .count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        3
+    );
     assert!(engine
         .get(ns, &["doc_1".into()], false, ConsistencyLevel::Strong)
         .await
@@ -174,7 +202,12 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
     // Time Travel via Tag("v1"): exact historical docs, counts, aggregates, scans, and hybrid scores!
     assert_eq!(
         engine
-            .count_at(ns, None, Some(SnapshotRef::Tag("v1".into())), ConsistencyLevel::Strong)
+            .count_at(
+                ns,
+                None,
+                Some(SnapshotRef::Tag("v1".into())),
+                ConsistencyLevel::Strong
+            )
             .await
             .unwrap(),
         2
@@ -193,7 +226,10 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
     assert_eq!(hist_docs[0].id, "doc_1");
     assert_eq!(hist_docs[1].id, "doc_2");
     assert_eq!(hist_docs[1].attributes["version"], AttrValue::I64(1));
-    assert_eq!(hist_docs[0].vector.as_deref(), Some(&[1.0, 0.0, 0.0, 0.0][..]));
+    assert_eq!(
+        hist_docs[0].vector.as_deref(),
+        Some(&[1.0, 0.0, 0.0, 0.0][..])
+    );
 
     // Hybrid query as_of Tag("v1"): doc_1 ranks #1 (exact BM25 + cosine 1.0); doc_2 ranks #2 (vector branch)
     let q_hist = engine
@@ -259,12 +295,19 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
 
     // Verify list_snapshots annotates epoch 1 with pinned tag "v1"
     let snaps = engine.list_snapshots(ns).await.unwrap();
-    let ep1_info = snaps.iter().find(|s| s.epoch == 1).expect("epoch 1 retained");
+    let ep1_info = snaps
+        .iter()
+        .find(|s| s.epoch == 1)
+        .expect("epoch 1 retained");
     assert!(ep1_info.pinned_names.contains(&"v1".to_string()));
     assert_eq!(ep1_info.live_docs, 2);
 
     // Cold restart with fresh cache dir still serves Tag("v1") cleanly!
-    let (cold_engine, _) = open_test_engine(obj_root.clone(), tmp.path().join("cache_cold"), clock.clone());
+    let (cold_engine, _) = open_test_engine(
+        obj_root.clone(),
+        tmp.path().join("cache_cold"),
+        clock.clone(),
+    );
     let cold_hist = cold_engine
         .get_at(
             ns,
@@ -296,7 +339,10 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
         .iter()
         .filter(|o| o.rel_key.ends_with(".kseg"))
         .count();
-    assert!(segs_before_unpin >= 2, "pinned v1 segment must still exist on disk");
+    assert!(
+        segs_before_unpin >= 2,
+        "pinned v1 segment must still exist on disk"
+    );
 
     // Unpin "v1" and run pure-GC compaction -> old pinned segment and manifests are reclaimed!
     assert!(engine.unpin_snapshot(ns, "v1").await.unwrap());
@@ -315,24 +361,49 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
         .iter()
         .filter(|o| o.rel_key.ends_with(".kseg"))
         .count();
-    assert_eq!(segs_after_gc, 1, "only latest segment should remain after unpin + GC");
+    assert_eq!(
+        segs_after_gc, 1,
+        "only latest segment should remain after unpin + GC"
+    );
 
     // Verify per-namespace retention_ms protects unpinned epochs even when gc_grace_period_secs == 0
-    engine.set_namespace_retention(ns, Some(60_000)).await.unwrap();
-    assert_eq!(engine.get_namespace_retention(ns).await.unwrap(), Some(60_000));
-    let before_ret_epoch = engine.list_snapshots(ns).await.unwrap().last().unwrap().epoch;
+    engine
+        .set_namespace_retention(ns, Some(60_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_namespace_retention(ns).await.unwrap(),
+        Some(60_000)
+    );
+    let before_ret_epoch = engine
+        .list_snapshots(ns)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .epoch;
     clock.advance_ms(1_000);
     engine
         .upsert(
             ns,
-            vec![make_doc("doc_5", "retention test", vec![1.0, 0.0, 0.0, 0.0], vec![])],
+            vec![make_doc(
+                "doc_5",
+                "retention test",
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![],
+            )],
         )
         .await
         .unwrap();
     engine.compact_full(ns).await.unwrap();
     // Immediately after compaction (within 60s retention), `before_ret_epoch` is STILL queryable!
     assert!(engine
-        .count_at(ns, None, Some(SnapshotRef::Epoch(before_ret_epoch)), ConsistencyLevel::Strong)
+        .count_at(
+            ns,
+            None,
+            Some(SnapshotRef::Epoch(before_ret_epoch)),
+            ConsistencyLevel::Strong
+        )
         .await
         .is_ok());
 
@@ -345,7 +416,11 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
         .verify_namespace(ns, VerifyOptions::default())
         .await
         .unwrap();
-    assert!(final_fsck.healthy, "final fsck issues: {:?}", final_fsck.issues);
+    assert!(
+        final_fsck.healthy,
+        "final fsck issues: {:?}",
+        final_fsck.issues
+    );
     assert!(t0 < t_after_v1);
 }
 
@@ -354,7 +429,11 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let obj_root = tmp.path().join("obj");
     let clock = Arc::new(ManualClock::new(1_700_000_100_000));
-    let (engine, _) = open_test_engine(obj_root.clone(), tmp.path().join("cache_main"), clock.clone());
+    let (engine, _) = open_test_engine(
+        obj_root.clone(),
+        tmp.path().join("cache_main"),
+        clock.clone(),
+    );
     let ns = "ns_restore";
 
     // Epoch 1: known-good state with 2 docs
@@ -417,7 +496,13 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
         .await
         .unwrap();
     engine.delete(ns, vec!["k2".into()]).await.unwrap();
-    assert_eq!(engine.count(ns, None, ConsistencyLevel::Strong).await.unwrap(), 2); // bad_compacted + bad_wal_only
+    assert_eq!(
+        engine
+            .count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        2
+    ); // bad_compacted + bad_wal_only
 
     // O(1) zero-rebuild restore to "known_good" (epoch 1)
     clock.advance_ms(2_000);
@@ -429,11 +514,22 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
     assert_eq!(restored_manifest.total_live_docs(), 2);
 
     // Immediately verify Hot state matches epoch 1 EXACTLY (no stale WALs replayed!)
-    assert_eq!(engine.count(ns, None, ConsistencyLevel::Strong).await.unwrap(), 2);
+    assert_eq!(
+        engine
+            .count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        2
+    );
     let docs_hot = engine
         .get(
             ns,
-            &["k1".into(), "k2".into(), "bad_compacted".into(), "bad_wal_only".into()],
+            &[
+                "k1".into(),
+                "k2".into(),
+                "bad_compacted".into(),
+                "bad_wal_only".into(),
+            ],
             true,
             ConsistencyLevel::Strong,
         )
@@ -441,12 +537,22 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
         .unwrap();
     let ids_hot: Vec<&str> = docs_hot.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids_hot, vec!["k1", "k2"]);
-    assert_eq!(docs_hot[0].attributes["stage"], AttrValue::String("good".into()));
+    assert_eq!(
+        docs_hot[0].attributes["stage"],
+        AttrValue::String("good".into())
+    );
 
     // Verify Cold restart (brand new engine + empty cache) ALSO never replays discarded pre-restore WALs!
-    let (cold_engine, _) = open_test_engine(obj_root.clone(), tmp.path().join("cache_cold"), clock.clone());
+    let (cold_engine, _) = open_test_engine(
+        obj_root.clone(),
+        tmp.path().join("cache_cold"),
+        clock.clone(),
+    );
     assert_eq!(
-        cold_engine.count(ns, None, ConsistencyLevel::Strong).await.unwrap(),
+        cold_engine
+            .count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
         2
     );
     let cold_ids: Vec<String> = cold_engine
@@ -479,7 +585,10 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
             vec![PatchDoc {
                 id: "k1".into(),
                 text: None,
-                set_attributes: BTreeMap::from([("stage".into(), AttrValue::String("patched".into()))]),
+                set_attributes: BTreeMap::from([(
+                    "stage".into(),
+                    AttrValue::String("patched".into()),
+                )]),
                 unset_attributes: vec![],
                 ttl: PatchTtl::Keep,
             }],
@@ -493,21 +602,36 @@ async fn test_zero_rebuild_restore_namespace_and_continued_writes() {
     let post_docs = engine
         .get(
             ns,
-            &["k1".into(), "k2".into(), "k3_post_restore".into(), "bad_wal_only".into()],
+            &[
+                "k1".into(),
+                "k2".into(),
+                "k3_post_restore".into(),
+                "bad_wal_only".into(),
+            ],
             false,
             ConsistencyLevel::Strong,
         )
         .await
         .unwrap();
     assert_eq!(post_docs.len(), 3);
-    assert_eq!(post_docs[0].attributes["stage"], AttrValue::String("patched".into()));
-    assert_eq!(post_docs[2].attributes["stage"], AttrValue::String("recovered".into()));
+    assert_eq!(
+        post_docs[0].attributes["stage"],
+        AttrValue::String("patched".into())
+    );
+    assert_eq!(
+        post_docs[2].attributes["stage"],
+        AttrValue::String("recovered".into())
+    );
 
     let fsck = engine
         .verify_namespace(ns, VerifyOptions::default())
         .await
         .unwrap();
-    assert!(fsck.healthy, "fsck after restore+write+compact had issues: {:?}", fsck.issues);
+    assert!(
+        fsck.healthy,
+        "fsck after restore+write+compact had issues: {:?}",
+        fsck.issues
+    );
 }
 
 #[tokio::test]
@@ -515,8 +639,10 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
     let tmp = tempfile::tempdir().unwrap();
     let obj_root = tmp.path().join("obj");
     let clock = Arc::new(ManualClock::new(1_700_000_200_000));
-    let (engine_a, _) = open_test_engine(obj_root.clone(), tmp.path().join("cache_a"), clock.clone());
-    let (engine_b, _) = open_test_engine(obj_root.clone(), tmp.path().join("cache_b"), clock.clone());
+    let (engine_a, _) =
+        open_test_engine(obj_root.clone(), tmp.path().join("cache_a"), clock.clone());
+    let (engine_b, _) =
+        open_test_engine(obj_root.clone(), tmp.path().join("cache_b"), clock.clone());
     let ns = "ns_occ_schema";
 
     // --- Part A: Conditional Write OCC (`IfDocUpdatedAtEq` & `IfManifestEpochEq`) ---
@@ -544,7 +670,12 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
     let dup = engine_a
         .upsert_if(
             ns,
-            vec![make_doc("shared", "duplicate", vec![1.0, 0.0, 0.0, 0.0], vec![])],
+            vec![make_doc(
+                "shared",
+                "duplicate",
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![],
+            )],
             WriteCondition::IfDocUpdatedAtEq {
                 id: "shared".into(),
                 expected_updated_at_ms: None,
@@ -600,7 +731,10 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
         }
     }
     assert_eq!(wins, 1, "EXACTLY 1 racing agent must win CAS");
-    assert_eq!(precondition_failures, 7, "all other 7 agents must get PreconditionFailed");
+    assert_eq!(
+        precondition_failures, 7,
+        "all other 7 agents must get PreconditionFailed"
+    );
 
     let winner_doc = engine_a
         .get(ns, &["shared".into()], false, ConsistencyLevel::Strong)
@@ -689,17 +823,28 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
         .set_namespace_schema(ns, Some(schema_v1.clone()))
         .await
         .unwrap();
-    assert_eq!(engine_a.get_namespace_schema(ns).await.unwrap(), Some(schema_v1.clone()));
+    assert_eq!(
+        engine_a.get_namespace_schema(ns).await.unwrap(),
+        Some(schema_v1.clone())
+    );
 
     // Legacy segment doc immediately serves `tier = "bronze"` default AND `score = F64(5.0)` widening
     // on `get`, `query`, and `scan` WITHOUT rewriting the legacy segment!
     let legacy_get = engine_a
-        .get(ns, &["legacy_seg_doc".into()], false, ConsistencyLevel::Strong)
+        .get(
+            ns,
+            &["legacy_seg_doc".into()],
+            false,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(legacy_get.attributes["tier"], AttrValue::String("bronze".into()));
+    assert_eq!(
+        legacy_get.attributes["tier"],
+        AttrValue::String("bronze".into())
+    );
     assert_eq!(legacy_get.attributes["score"], AttrValue::F64(5.0));
 
     let legacy_query = engine_a
@@ -795,7 +940,10 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
         .pop()
         .unwrap();
     assert_eq!(strict_doc.attributes["score"], AttrValue::F64(99.0));
-    assert_eq!(strict_doc.attributes["tier"], AttrValue::String("bronze".into()));
+    assert_eq!(
+        strict_doc.attributes["tier"],
+        AttrValue::String("bronze".into())
+    );
 
     // 4. Patch unknown field or wrong type rejected in Strict mode
     let bad_patch = engine_a
@@ -840,7 +988,12 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
         .await
         .unwrap();
     let legacy_evolved = engine_a
-        .get(ns, &["legacy_seg_doc".into()], false, ConsistencyLevel::Strong)
+        .get(
+            ns,
+            &["legacy_seg_doc".into()],
+            false,
+            ConsistencyLevel::Strong,
+        )
         .await
         .unwrap()
         .pop()

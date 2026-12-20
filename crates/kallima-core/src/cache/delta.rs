@@ -337,7 +337,9 @@ impl<'a> SegmentPlusDeltaPredicate<'a> {
         let is_unmasked = |id: &str| {
             !delta.is_shadowed(id)
                 && !seg.is_doc_deleted(id)
-                && !newer_segs.iter().any(|ns| ns.has_live_id_unexpired_unchecked(id))
+                && !newer_segs
+                    .iter()
+                    .any(|ns| ns.has_live_id_unexpired_unchecked(id))
         };
         let filtered_allow_cache = base_allow.exact_allow_set().map(|set| {
             set.iter()

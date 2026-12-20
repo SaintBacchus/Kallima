@@ -89,7 +89,12 @@ pub fn count_open_fds() -> usize {
         .unwrap_or(0)
 }
 
-fn make_agent_memory_docs(ns_idx: usize, doc_count: usize, dim: usize, rng: &mut Rng) -> Vec<UpsertDoc> {
+fn make_agent_memory_docs(
+    ns_idx: usize,
+    doc_count: usize,
+    dim: usize,
+    rng: &mut Rng,
+) -> Vec<UpsertDoc> {
     let mut out = Vec::with_capacity(doc_count);
     for d in 0..doc_count {
         let mut vec = vec![0.0f32; dim];
@@ -97,7 +102,7 @@ fn make_agent_memory_docs(ns_idx: usize, doc_count: usize, dim: usize, rng: &mut
             *v = rng.next_f32() * 2.0 - 1.0;
         }
         normalize(&mut vec);
-        let cat = if (ns_idx + d) % 2 == 0 {
+        let cat = if (ns_idx + d).is_multiple_of(2) {
             "preference"
         } else {
             "episodic"
@@ -155,7 +160,7 @@ pub async fn run_scale_suite(
     sim_s3_ttfb_ms: u64,
 ) -> Result<ScaleBenchReport, Box<dyn std::error::Error>> {
     let total_ns = namespaces_override.unwrap_or(match profile {
-        Profile::Lite | Profile::Large100k => 10_000,
+        Profile::Lite | Profile::Large100k | Profile::OneMillion => 10_000,
         Profile::Full => 50_000,
     });
     let compacted_head = 256usize.min(total_ns);
@@ -313,7 +318,10 @@ pub async fn run_scale_suite(
                     },
                 )
                 .await?;
-            Ok::<(f64, usize), KallimaError>((t0.elapsed().as_secs_f64() * 1000.0, resp.results.len()))
+            Ok::<(f64, usize), KallimaError>((
+                t0.elapsed().as_secs_f64() * 1000.0,
+                resp.results.len(),
+            ))
         }));
     }
 
@@ -338,7 +346,7 @@ pub async fn run_scale_suite(
     // Phase 3D: Zipf(s = 1.2) Mixed Multi-Tenant Workload across all `total_ns` namespaces
     let zipf_cdf = build_zipf_cdf(total_ns, 1.2);
     let total_ops = match profile {
-        Profile::Lite | Profile::Large100k => 2_000usize,
+        Profile::Lite | Profile::Large100k | Profile::OneMillion => 2_000usize,
         Profile::Full => 5_000usize,
     };
 
@@ -434,9 +442,7 @@ pub async fn run_scale_suite(
 
 fn print_scale_report(r: &ScaleBenchReport) {
     println!("\n### Suite 3A: Scale-to-Zero Dormancy & Single-Flight Stampede Protection");
-    println!(
-        "| Metric | Value | Notes |\n| :--- | ---: | :--- |"
-    );
+    println!("| Metric | Value | Notes |\n| :--- | ---: | :--- |");
     println!(
         "| Dormant Namespaces | **{}** | `{}` `.kseg` + `{}` `.wal` on object storage |",
         r.total_namespaces,
@@ -472,7 +478,10 @@ fn print_scale_report(r: &ScaleBenchReport) {
     for (name, st) in [
         ("Hot Hybrid Query (RAM mmap + Delta)", &r.hot_query),
         ("Warm Hybrid Query (NVMe zero-untar reopen)", &r.warm_query),
-        ("Cold Hybrid Query (Object-store pull + unpack)", &r.cold_query),
+        (
+            "Cold Hybrid Query (Object-store pull + unpack)",
+            &r.cold_query,
+        ),
         ("Lock-Free Conditional WAL Upsert", &r.wal_upsert),
     ] {
         println!(
@@ -705,7 +714,11 @@ pub async fn run_oss_smoke_suite(
     steps.push(OssSmokeStep {
         step: "4. Cold Wake Hybrid Query".into(),
         latency_ms: cold_ms,
-        detail: format!("PASS — tier {:?}, {}/12 hits recalled", cold_resp.cache_status, cold_resp.results.len()),
+        detail: format!(
+            "PASS — tier {:?}, {}/12 hits recalled",
+            cold_resp.cache_status,
+            cold_resp.results.len()
+        ),
     });
 
     // Step 5: Warm Reopen (`CacheStatus::Warm`)
@@ -734,7 +747,10 @@ pub async fn run_oss_smoke_suite(
     steps.push(OssSmokeStep {
         step: "6. Hot RAM mmap Hybrid Query".into(),
         latency_ms: hot_p50,
-        detail: format!("PASS — P50 {:.2} ms / P99 {:.2} ms (20 runs)", hot_p50, hot_p99),
+        detail: format!(
+            "PASS — P50 {:.2} ms / P99 {:.2} ms (20 runs)",
+            hot_p50, hot_p99
+        ),
     });
 
     // Step 7: Zero-Leak Namespace Cleanup
@@ -752,9 +768,15 @@ pub async fn run_oss_smoke_suite(
     let peak_rss_hwm_mib = read_hwm_mib();
     println!("\n| Step | Latency | Result |\n| :--- | ---: | :--- |");
     for s in &steps {
-        println!("| {:<34} | {:>7.2} ms | {} |", s.step, s.latency_ms, s.detail);
+        println!(
+            "| {:<34} | {:>7.2} ms | {} |",
+            s.step, s.latency_ms, s.detail
+        );
     }
-    println!("\nAll 7 Live Object-Storage Checks PASSED! Peak RSS (VmHWM): {:.1} MiB", peak_rss_hwm_mib);
+    println!(
+        "\nAll 7 Live Object-Storage Checks PASSED! Peak RSS (VmHWM): {:.1} MiB",
+        peak_rss_hwm_mib
+    );
 
     Ok(OssSmokeReport {
         backend_summary,

@@ -147,11 +147,7 @@ pub trait FullTextReader: Send + Sync {
         self.search_bm25(query, filter, now_ms, top_k)
     }
 
-    fn evaluate_filter(
-        &self,
-        filter: Option<&Filter>,
-        now_ms: i64,
-    ) -> Result<DocFilterSet>;
+    fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet>;
 }
 
 /// Layer 2 SPI: Factory for building and opening a pluggable Vector engine.

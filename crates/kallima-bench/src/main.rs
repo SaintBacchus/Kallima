@@ -1,3 +1,4 @@
+mod bench_1m;
 mod dataset;
 mod real_cloud;
 mod scale_and_oss;
@@ -12,13 +13,14 @@ use kallima_core::index::spi::{BuildBudget, DocFilterSet, FullTextBackend, Vecto
 use kallima_core::types::{AttrValue, DistanceMetric, Filter};
 use serde::Serialize;
 
+use bench_1m::run_1m_streaming_bench;
 use dataset::{generate_clustered_vectors, generate_documents, BASE_NOW_MS};
 use real_cloud::{run_real_cloud_suite, RealCloudOptions};
 use scale_and_oss::{run_oss_smoke_suite, run_scale_suite, ScaleBenchReport};
 
 pub(crate) const SEED: u64 = 2026_1219;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Profile {
     /// 2C2G dev-safe profile (peak RSS < 512 MiB)
     Lite,
@@ -27,6 +29,9 @@ pub(crate) enum Profile {
     /// Single-namespace large 100k x 768d vector profile (streaming IVF-RaBitQ / IVF-SQ8)
     #[value(name = "large-100k")]
     Large100k,
+    /// Single-namespace 1,000,000 x 768d 2C2G streaming out-of-core + Partition-Range profile
+    #[value(name = "1m")]
+    OneMillion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -172,6 +177,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if args.profile == Profile::OneMillion && args.suite == Suite::Component {
+        let rep = run_1m_streaming_bench().await?;
+        if let Some(ref path) = args.json_out {
+            fs::write(path, serde_json::to_string_pretty(&rep)?)?;
+            println!("Saved JSON report to {path}");
+        }
+        return Ok(());
+    }
+
     let mut ft_rows = Vec::new();
     let mut vec_rows = Vec::new();
     if matches!(args.suite, Suite::Component | Suite::All) {
@@ -213,15 +227,21 @@ fn run_component_suite(
 
     println!("=== Kallima Suite 1 Component Micro-Benchmark ===");
     println!("Profile: {:?}", profile);
-    println!("Active SIMD ISA:              {}", kallima_core::simd::active_simd_isa());
-    println!("Registered FullText backends: {:?}", registry.fulltext_ids());
+    println!(
+        "Active SIMD ISA:              {}",
+        kallima_core::simd::active_simd_isa()
+    );
+    println!(
+        "Registered FullText backends: {:?}",
+        registry.fulltext_ids()
+    );
     println!("Registered Vector backends:   {:?}", registry.vector_ids());
     println!("Initial RSS: {:.1} MiB\n", read_rss_mib());
 
     let ft_scales: &[usize] = match profile {
         Profile::Lite => &[1_000, 10_000, 50_000],
         Profile::Full => &[1_000, 10_000, 50_000, 100_000],
-        Profile::Large100k => &[],
+        Profile::Large100k | Profile::OneMillion => &[],
     };
 
     let vec_scales: &[(usize, usize)] = match profile {
@@ -233,7 +253,7 @@ fn run_component_suite(
             (100_000, 768),
             (10_000, 1536),
         ],
-        Profile::Large100k => &[(100_000, 768)],
+        Profile::Large100k | Profile::OneMillion => &[(100_000, 768)],
     };
 
     let mut ft_rows = Vec::new();
@@ -356,7 +376,11 @@ fn bench_fulltext(
         let t = Instant::now();
         let hits = reader.search_bm25(q, Some(&filter_10pct), BASE_NOW_MS, 10)?;
         en_lat.push(t.elapsed().as_secs_f64() * 1000.0);
-        assert!(!hits.is_empty(), "en bm25 returned empty for {}", backend.engine_id());
+        assert!(
+            !hits.is_empty(),
+            "en bm25 returned empty for {}",
+            backend.engine_id()
+        );
     }
 
     let mut zh_lat = Vec::with_capacity(40);
@@ -365,7 +389,11 @@ fn bench_fulltext(
         let t = Instant::now();
         let hits = reader.search_bm25(q, None, BASE_NOW_MS, 10)?;
         zh_lat.push(t.elapsed().as_secs_f64() * 1000.0);
-        assert!(!hits.is_empty(), "zh bm25 returned empty for {}", backend.engine_id());
+        assert!(
+            !hits.is_empty(),
+            "zh bm25 returned empty for {}",
+            backend.engine_id()
+        );
     }
 
     let mut f1_lat = Vec::with_capacity(30);
@@ -483,7 +511,7 @@ pub(crate) fn exact_ground_truth(
         .map(|q| {
             let mut scored: Vec<(f32, &str)> = records
                 .iter()
-                .filter(|r| allow.map_or(true, |set| set.contains(&r.doc_id)))
+                .filter(|r| allow.is_none_or(|set| set.contains(&r.doc_id)))
                 .map(|r| {
                     let dot: f32 = q.iter().zip(r.vector.iter()).map(|(a, b)| a * b).sum();
                     (dot, r.doc_id.as_str())
@@ -499,7 +527,11 @@ pub(crate) fn exact_ground_truth(
         .collect()
 }
 
-pub(crate) fn recall_at_k(hits: &[kallima_core::types::VectorHit], gt: &HashSet<String>, k: usize) -> f64 {
+pub(crate) fn recall_at_k(
+    hits: &[kallima_core::types::VectorHit],
+    gt: &HashSet<String>,
+    k: usize,
+) -> f64 {
     if gt.is_empty() {
         return 1.0;
     }
@@ -543,7 +575,15 @@ fn print_fulltext_table(rows: &[FullTextBenchRow]) {
     println!("### Suite 1A: Full-Text + Scalar Filter Backends");
     println!(
         "| {:<18} | {:>6} | {:>8} | {:>9} | {:>9} | {:>10} | {:>10} | {:>10} | {:>8} |",
-        "Engine", "Docs", "Build ms", "Size KiB", "Open ms", "EN P50/99", "ZH P50/99", "1% Flt P99", "RSS MiB"
+        "Engine",
+        "Docs",
+        "Build ms",
+        "Size KiB",
+        "Open ms",
+        "EN P50/99",
+        "ZH P50/99",
+        "1% Flt P99",
+        "RSS MiB"
     );
     println!(
         "|{:-<20}|{:-<8}|{:-<10}|{:-<11}|{:-<11}|{:-<12}|{:-<12}|{:-<12}|{:-<10}|",
@@ -571,7 +611,16 @@ fn print_vector_table(rows: &[VectorBenchRow]) {
     println!("### Suite 1B: Vector Backends (Cosine, Top-10)");
     println!(
         "| {:<18} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
-        "Engine", "Scale", "Build ms", "Size MiB", "Open ms", "All P99", "Rec@10", "10% P99/R", "1% P99/R", "RSS MiB"
+        "Engine",
+        "Scale",
+        "Build ms",
+        "Size MiB",
+        "Open ms",
+        "All P99",
+        "Rec@10",
+        "10% P99/R",
+        "1% P99/R",
+        "RSS MiB"
     );
     println!(
         "|{:-<20}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",

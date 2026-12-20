@@ -525,8 +525,16 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                         }
                     }
                     zones.push(F64Zone {
-                        min: if any && !zmin.is_infinite() { zmin } else { 0.0 },
-                        max: if any && !zmax.is_infinite() { zmax } else { 0.0 },
+                        min: if any && !zmin.is_infinite() {
+                            zmin
+                        } else {
+                            0.0
+                        },
+                        max: if any && !zmax.is_infinite() {
+                            zmax
+                        } else {
+                            0.0
+                        },
                         has_any: any,
                         has_nan,
                     });
@@ -569,7 +577,11 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     .collect();
 
                 let mut present = vec![0u8; bit_bytes(n)];
-                let code_width: u8 = if dict_count <= u16::MAX as usize { 2 } else { 4 };
+                let code_width: u8 = if dict_count <= u16::MAX as usize {
+                    2
+                } else {
+                    4
+                };
                 let has_bitmap_index = dict_count > 0 && dict_count <= KCOL_BITMAP_MAX_CARDINALITY;
                 let mut codes: Vec<u32> = vec![0u32; n];
                 let mut postings: Vec<Vec<u32>> = if has_bitmap_index {
@@ -704,10 +716,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
             ColKind::Mixed => {
                 let mut mixed_chunks = Vec::with_capacity(n.div_ceil(KCOL_BLOCK_SIZE));
                 for chunk in docs.chunks(KCOL_BLOCK_SIZE) {
-                    let vals: Vec<Option<&AttrValue>> = chunk
-                        .iter()
-                        .map(|d| d.attributes.get(&col_name))
-                        .collect();
+                    let vals: Vec<Option<&AttrValue>> =
+                        chunk.iter().map(|d| d.attributes.get(&col_name)).collect();
                     let raw = serde_json::to_vec(&vals)
                         .map_err(|e| KallimaError::Serialization(e.to_string()))?;
                     let (payload, compressed) = maybe_compress_chunk(&raw)?;
@@ -759,7 +769,9 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
     file.flush()?;
 
     // 6. Patch 32-byte header at offset 0
-    let mut inner = file.into_inner().map_err(|e| KallimaError::Io(e.into_error()))?;
+    let mut inner = file
+        .into_inner()
+        .map_err(|e| KallimaError::Io(e.into_error()))?;
     use std::io::{Seek, SeekFrom};
     inner.seek(SeekFrom::Start(0))?;
     let mut hdr = [0u8; KCOL_HEADER_LEN];
@@ -1211,7 +1223,8 @@ impl KcolReader {
                     if !z.has_any {
                         continue;
                     }
-                    if !z.has_nan && (target < z.min - f64::EPSILON || target > z.max + f64::EPSILON)
+                    if !z.has_nan
+                        && (target < z.min - f64::EPSILON || target > z.max + f64::EPSILON)
                     {
                         continue;
                     }
@@ -1638,7 +1651,8 @@ impl KcolReader {
                 } else {
                     let present = &col[..p_len];
                     for i in 0..n {
-                        if get_bit(present, i) && view.row_has_code_in_range(i, lo as u32, hi as u32)
+                        if get_bit(present, i)
+                            && view.row_has_code_in_range(i, lo as u32, hi as u32)
                         {
                             out.set(i);
                         }
@@ -1776,8 +1790,9 @@ impl KcolReader {
         }
         let raw = &self.mmap[s..e];
         if span.compressed {
-            zstd::stream::decode_all(raw)
-                .map_err(|err| KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}")))
+            zstd::stream::decode_all(raw).map_err(|err| {
+                KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}"))
+            })
         } else {
             Ok(raw.to_vec())
         }
@@ -1960,7 +1975,11 @@ impl KcolReader {
         let n = self.num_docs;
         let Some(&col_idx) = self.col_by_name.get(field) else {
             let total = visible_bits.count_ones();
-            return Ok(if total > 0 { vec![(None, total)] } else { Vec::new() });
+            return Ok(if total > 0 {
+                vec![(None, total)]
+            } else {
+                Vec::new()
+            });
         };
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
@@ -1989,7 +2008,10 @@ impl KcolReader {
                 }
                 for (cid, cnt) in counts.into_iter().enumerate() {
                     if cnt > 0 {
-                        out.push((Some(AttrValue::String(view.dict_str(cid as u32).to_string())), cnt));
+                        out.push((
+                            Some(AttrValue::String(view.dict_str(cid as u32).to_string())),
+                            cnt,
+                        ));
                     }
                 }
                 Ok(out)
@@ -2021,7 +2043,10 @@ impl KcolReader {
                 }
                 for (cid, cnt) in counts.into_iter().enumerate() {
                     if cnt > 0 {
-                        out.push((Some(AttrValue::String(view.dict_str(cid as u32).to_string())), cnt));
+                        out.push((
+                            Some(AttrValue::String(view.dict_str(cid as u32).to_string())),
+                            cnt,
+                        ));
                     }
                 }
                 Ok(out)
@@ -2113,9 +2138,10 @@ impl KcolReader {
                 if get_bit(&buf[..p_len], local) {
                     let s = read_u32_le(&buf, p_len + local * 4) as usize;
                     let e = read_u32_le(&buf, p_len + (local + 1) * 4) as usize;
-                    let txt = std::str::from_utf8(&buf[str_base + s..str_base + e]).map_err(
-                        |err| KallimaError::CorruptArtifact(format!("invalid text utf8: {err}")),
-                    )?;
+                    let txt =
+                        std::str::from_utf8(&buf[str_base + s..str_base + e]).map_err(|err| {
+                            KallimaError::CorruptArtifact(format!("invalid text utf8: {err}"))
+                        })?;
                     docs[base + local].text = Some(txt.to_string());
                 }
             }
@@ -2136,9 +2162,9 @@ impl KcolReader {
                     }
                 }
             } else {
-                for i in 0..n {
+                for (i, doc) in docs.iter_mut().enumerate().take(n) {
                     if let Some(val) = self.load_attr_by_idx(col_idx, i as u32)? {
-                        docs[i].attributes.insert(meta.name.clone(), val);
+                        doc.attributes.insert(meta.name.clone(), val);
                     }
                 }
             }
@@ -2343,7 +2369,10 @@ impl<'a> StringColView<'a> {
             let s = read_u32_le(self.col, self.posting_offsets_pos + (cid as usize) * 4) as usize;
             let e =
                 read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
-            or_encoded_posting(&self.col[self.postings_base + s..self.postings_base + e], out);
+            or_encoded_posting(
+                &self.col[self.postings_base + s..self.postings_base + e],
+                out,
+            );
         } else {
             let p_len = bit_bytes(self.num_docs);
             let present = &self.col[..p_len];
@@ -2523,7 +2552,10 @@ impl<'a> StringListColView<'a> {
             let s = read_u32_le(self.col, self.posting_offsets_pos + (cid as usize) * 4) as usize;
             let e =
                 read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
-            or_encoded_posting(&self.col[self.postings_base + s..self.postings_base + e], out);
+            or_encoded_posting(
+                &self.col[self.postings_base + s..self.postings_base + e],
+                out,
+            );
         } else {
             let p_len = bit_bytes(self.num_docs);
             let present = &self.col[..p_len];
@@ -2653,52 +2685,142 @@ mod tests {
             .unwrap();
         assert_eq!(p_doc.id, docs[15].id);
         assert!(p_doc.text.is_none());
-        assert_eq!(p_doc.attributes.get("category"), docs[15].attributes.get("category"));
-        assert_eq!(p_doc.attributes.get("priority"), docs[15].attributes.get("priority"));
+        assert_eq!(
+            p_doc.attributes.get("category"),
+            docs[15].attributes.get("category")
+        );
+        assert_eq!(
+            p_doc.attributes.get("priority"),
+            docs[15].attributes.get("priority")
+        );
         assert!(!p_doc.attributes.contains_key("verified"));
         assert!(!p_doc.attributes.contains_key("tags"));
 
         // 3. Exhaustive differential parity across every Filter operator + TTL + Missing fields + Mixed col
         let now_ms = 1_700_000_100_000;
         let filters = vec![
-            Filter::Eq { field: "category".into(), value: AttrValue::String("beta".into()) },
-            Filter::Ne { field: "category".into(), value: AttrValue::String("beta".into()) },
-            Filter::Gt { field: "category".into(), value: AttrValue::String("beta".into()) },
-            Filter::Lte { field: "category".into(), value: AttrValue::String("gamma".into()) },
+            Filter::Eq {
+                field: "category".into(),
+                value: AttrValue::String("beta".into()),
+            },
+            Filter::Ne {
+                field: "category".into(),
+                value: AttrValue::String("beta".into()),
+            },
+            Filter::Gt {
+                field: "category".into(),
+                value: AttrValue::String("beta".into()),
+            },
+            Filter::Lte {
+                field: "category".into(),
+                value: AttrValue::String("gamma".into()),
+            },
             Filter::In {
                 field: "category".into(),
-                values: vec![AttrValue::String("alpha".into()), AttrValue::String("omega".into())],
+                values: vec![
+                    AttrValue::String("alpha".into()),
+                    AttrValue::String("omega".into()),
+                ],
             },
-            Filter::Eq { field: "priority".into(), value: AttrValue::I64(10) },
-            Filter::Eq { field: "priority".into(), value: AttrValue::F64(10.0) },
-            Filter::Ne { field: "priority".into(), value: AttrValue::I64(10) },
-            Filter::Gt { field: "priority".into(), value: AttrValue::I64(50) },
-            Filter::Gte { field: "priority".into(), value: AttrValue::F64(50.5) },
-            Filter::Lt { field: "priority".into(), value: AttrValue::I64(0) },
-            Filter::Lte { field: "priority".into(), value: AttrValue::I64(-15) },
-            Filter::Gt { field: "score".into(), value: AttrValue::F64(7.5) },
-            Filter::Lte { field: "score".into(), value: AttrValue::I64(2) },
-            Filter::Eq { field: "verified".into(), value: AttrValue::Bool(true) },
-            Filter::Ne { field: "verified".into(), value: AttrValue::Bool(true) },
-            Filter::Contains { field: "tags".into(), value: "vip".into() },
-            Filter::ContainsAny { field: "tags".into(), values: vec!["oss".into(), "rust".into()] },
-            Filter::ContainsAll { field: "tags".into(), values: vec!["rust".into(), "s3".into()] },
-            Filter::Eq { field: "missing_col".into(), value: AttrValue::I64(1) },
-            Filter::Ne { field: "missing_col".into(), value: AttrValue::I64(1) },
-            Filter::Not(Box::new(Filter::Eq { field: "missing_col".into(), value: AttrValue::I64(1) })),
-            Filter::Eq { field: "mixed".into(), value: AttrValue::I64(22) },
-            Filter::Gt { field: "mixed".into(), value: AttrValue::I64(100) },
+            Filter::Eq {
+                field: "priority".into(),
+                value: AttrValue::I64(10),
+            },
+            Filter::Eq {
+                field: "priority".into(),
+                value: AttrValue::F64(10.0),
+            },
+            Filter::Ne {
+                field: "priority".into(),
+                value: AttrValue::I64(10),
+            },
+            Filter::Gt {
+                field: "priority".into(),
+                value: AttrValue::I64(50),
+            },
+            Filter::Gte {
+                field: "priority".into(),
+                value: AttrValue::F64(50.5),
+            },
+            Filter::Lt {
+                field: "priority".into(),
+                value: AttrValue::I64(0),
+            },
+            Filter::Lte {
+                field: "priority".into(),
+                value: AttrValue::I64(-15),
+            },
+            Filter::Gt {
+                field: "score".into(),
+                value: AttrValue::F64(7.5),
+            },
+            Filter::Lte {
+                field: "score".into(),
+                value: AttrValue::I64(2),
+            },
+            Filter::Eq {
+                field: "verified".into(),
+                value: AttrValue::Bool(true),
+            },
+            Filter::Ne {
+                field: "verified".into(),
+                value: AttrValue::Bool(true),
+            },
+            Filter::Contains {
+                field: "tags".into(),
+                value: "vip".into(),
+            },
+            Filter::ContainsAny {
+                field: "tags".into(),
+                values: vec!["oss".into(), "rust".into()],
+            },
+            Filter::ContainsAll {
+                field: "tags".into(),
+                values: vec!["rust".into(), "s3".into()],
+            },
+            Filter::Eq {
+                field: "missing_col".into(),
+                value: AttrValue::I64(1),
+            },
+            Filter::Ne {
+                field: "missing_col".into(),
+                value: AttrValue::I64(1),
+            },
+            Filter::Not(Box::new(Filter::Eq {
+                field: "missing_col".into(),
+                value: AttrValue::I64(1),
+            })),
+            Filter::Eq {
+                field: "mixed".into(),
+                value: AttrValue::I64(22),
+            },
+            Filter::Gt {
+                field: "mixed".into(),
+                value: AttrValue::I64(100),
+            },
             Filter::And(vec![
-                Filter::Contains { field: "tags".into(), value: "memory".into() },
-                Filter::Gte { field: "priority".into(), value: AttrValue::I64(10) },
+                Filter::Contains {
+                    field: "tags".into(),
+                    value: "memory".into(),
+                },
+                Filter::Gte {
+                    field: "priority".into(),
+                    value: AttrValue::I64(10),
+                },
                 Filter::Not(Box::new(Filter::Eq {
                     field: "verified".into(),
                     value: AttrValue::Bool(false),
                 })),
             ]),
             Filter::Or(vec![
-                Filter::Eq { field: "category".into(), value: AttrValue::String("alpha".into()) },
-                Filter::Lt { field: "score".into(), value: AttrValue::F64(1.0) },
+                Filter::Eq {
+                    field: "category".into(),
+                    value: AttrValue::String("alpha".into()),
+                },
+                Filter::Lt {
+                    field: "score".into(),
+                    value: AttrValue::F64(1.0),
+                },
             ]),
         ];
 

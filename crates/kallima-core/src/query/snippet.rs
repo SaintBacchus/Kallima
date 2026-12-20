@@ -65,7 +65,8 @@ pub fn generate_snippet(
 
     // Prefer the highest-priority candidate that actually contains at least one match span.
     // Tie-break `doc.text` first when weights are equal by keeping insertion order via stable sort.
-    let mut best: Option<(f32, &str, Vec<(usize, usize)>)> = None;
+    type HighlightCandidate<'a> = (f32, &'a str, Vec<(usize, usize)>);
+    let mut best: Option<HighlightCandidate<'_>> = None;
     for (weight, text) in &candidates {
         let spans = find_highlight_char_spans(text, &q_tokens, options.mode, tokenizer_id);
         if !spans.is_empty() {
@@ -331,7 +332,9 @@ mod tests {
         let long_prefix = "背景描述".repeat(30);
         let long_suffix = "补充说明".repeat(30);
         let doc = mk_doc(
-            Some(&format!("{long_prefix} Kallima serverless engine {long_suffix}")),
+            Some(&format!(
+                "{long_prefix} Kallima serverless engine {long_suffix}"
+            )),
             BTreeMap::new(),
         );
         let opts = FullTextOptions {
@@ -349,7 +352,10 @@ mod tests {
     #[test]
     fn test_boosted_attribute_snippet_fallback() {
         let mut attrs = BTreeMap::new();
-        attrs.insert("title".into(), AttrValue::String("Zero-Copy Vector Search".into()));
+        attrs.insert(
+            "title".into(),
+            AttrValue::String("Zero-Copy Vector Search".into()),
+        );
         let doc = mk_doc(Some("Unrelated body paragraph."), attrs);
         let mut boosts = BTreeMap::new();
         boosts.insert("title".into(), 3.0);

@@ -143,8 +143,7 @@ impl OpenedSegment {
             return false;
         }
         if needs.vector && self.has_remote_vec {
-            let ok = self.vec_reader.is_some()
-                || (needs.lazy_vec_ok && self.lazy_rabitq.is_some());
+            let ok = self.vec_reader.is_some() || (needs.lazy_vec_ok && self.lazy_rabitq.is_some());
             if !ok {
                 return false;
             }
@@ -228,7 +227,9 @@ impl ActiveSegment {
         if self.get_live_meta(doc_id, now_ms).is_none() {
             return Ok(None);
         }
-        self.reader.docs.load_doc_with_vector(doc_id, include_vector)
+        self.reader
+            .docs
+            .load_doc_with_vector(doc_id, include_vector)
     }
 }
 
@@ -320,6 +321,8 @@ pub struct CacheMetrics {
 /// - Hot Handle LRU bounds open readers (`max_hot_namespaces`, default 64 on 2C2G)
 /// - Bounded read-only Snapshot Handle LRU (`max_snapshot_handles`, default 16) isolates `as_of` queries
 /// - Local Disk LRU bounds unpacked segment directories (`max_disk_bytes`, default 2 GiB on 2C2G)
+type SnapshotInflightMap = Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>;
+
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
     storage: Arc<StorageClient>,
@@ -329,7 +332,7 @@ pub struct NamespaceCacheManager {
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
-    snapshot_inflight: Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>,
+    snapshot_inflight: SnapshotInflightMap,
     disk_lru: Mutex<HashMap<String, DiskCacheEntry>>,
 
     hits_hot: AtomicU64,
@@ -423,10 +426,11 @@ impl NamespaceCacheManager {
             let st = h.state.read().unwrap_or_else(|e| e.into_inner());
             let bytes = st.delta.estimated_heap_bytes;
             total = total.saturating_add(bytes);
-            if st.delta.uncompacted_wal_count > 0 && bytes > 0 {
-                if heaviest.as_ref().is_none_or(|(_, best)| bytes > *best) {
-                    heaviest = Some((ns, bytes));
-                }
+            if st.delta.uncompacted_wal_count > 0
+                && bytes > 0
+                && heaviest.as_ref().is_none_or(|(_, best)| bytes > *best)
+            {
+                heaviest = Some((ns, bytes));
             }
         }
         (total, heaviest)
@@ -795,7 +799,11 @@ impl NamespaceCacheManager {
 
         let (cur_epoch, cur_wal_seq, prev_segments) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.epoch, st.delta.latest_wal_seq, st.segments.clone())
+            (
+                st.manifest.epoch,
+                st.delta.latest_wal_seq,
+                st.segments.clone(),
+            )
         };
 
         let remote_epoch = listing.latest_manifest_epoch;
@@ -951,7 +959,7 @@ impl NamespaceCacheManager {
 
         let mut out = Vec::with_capacity(plans.len());
         let mut all_warm = true;
-        for (plan, (_, res)) in plans.iter().zip(hydrated.into_iter()) {
+        for (plan, (_, res)) in plans.iter().zip(hydrated) {
             let seg = res?;
             if !seg.seg_warm || !seg.del_warm {
                 all_warm = false;
@@ -1038,10 +1046,8 @@ impl NamespaceCacheManager {
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = local_path.with_file_name(format!(
-            ".tmp_del_{seg_id}_{del_gen:06}_{}",
-            Ulid::new()
-        ));
+        let tmp =
+            local_path.with_file_name(format!(".tmp_del_{seg_id}_{del_gen:06}_{}", Ulid::new()));
         fs::write(&tmp, bytes)?;
         let _ = fs::rename(&tmp, &local_path);
         let _ = fs::remove_file(&tmp);
@@ -1081,8 +1087,7 @@ impl NamespaceCacheManager {
             if use_lazy {
                 if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
                     let (_, hdr_warm) =
-                        ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir)
-                            .await?;
+                        ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
                     if !hdr_warm {
                         all_warm = false;
                     }
@@ -1198,8 +1203,7 @@ impl NamespaceCacheManager {
         }
         if use_lazy {
             if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
-                let _ = ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir)
-                    .await?;
+                let _ = ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
             }
         }
         write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
@@ -1274,8 +1278,13 @@ impl NamespaceCacheManager {
             .materialize_segment_components(ns, seg_ref, needs)
             .await?;
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
-        let opened =
-            self.open_local_segment_dir_for_ns(Some(ns), &seg_ref.seg_id, &seg_dir, seg_ref, needs)?;
+        let opened = self.open_local_segment_dir_for_ns(
+            Some(ns),
+            &seg_ref.seg_id,
+            &seg_dir,
+            seg_ref,
+            needs,
+        )?;
         self.record_disk_usage(ns);
         Ok((opened, is_warm))
     }
@@ -1613,8 +1622,7 @@ impl NamespaceCacheManager {
             let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
             let c = hot.len();
             hot.clear();
-            self.hot_evictions
-                .fetch_add(c as u64, Ordering::Relaxed);
+            self.hot_evictions.fetch_add(c as u64, Ordering::Relaxed);
             c
         };
         self.snapshots
@@ -1625,7 +1633,12 @@ impl NamespaceCacheManager {
     }
 
     fn touch_disk_lru(&self, ns: &str, now_ms: i64) {
-        if let Some(entry) = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).get_mut(ns) {
+        if let Some(entry) = self
+            .disk_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(ns)
+        {
             entry.last_access_ms = now_ms;
         }
     }
@@ -1718,18 +1731,27 @@ impl NamespaceCacheManager {
                 break;
             };
             let _ = fs::remove_dir_all(self.ns_cache_dir(&v_ns));
-            self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(&v_ns);
+            self.disk_lru
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&v_ns);
             self.disk_evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn purge_local(&self, ns: &str) {
-        self.hot.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
+        self.hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
         self.snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(s_ns, _), _| s_ns != ns);
-        self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
+        self.disk_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
     }
 }
@@ -1785,5 +1807,3 @@ fn missing_entries_for_needs(
     }
     missing
 }
-
-

@@ -17,7 +17,10 @@ enum Container {
     /// Sorted, deduplicated low-16-bit offsets (`len <= 4096`).
     Array(Vec<u16>),
     /// Dense 65,536-bit chunk (`8 KiB`) with cached cardinality.
-    Bitset { words: Box<[u64; BITSET_WORDS]>, len: usize },
+    Bitset {
+        words: Box<[u64; BITSET_WORDS]>,
+        len: usize,
+    },
 }
 
 impl Container {

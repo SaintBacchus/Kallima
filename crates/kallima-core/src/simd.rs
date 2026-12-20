@@ -11,8 +11,7 @@ use half::f16;
 pub fn active_simd_isa() -> &'static str {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             if std::arch::is_x86_feature_detected!("f16c") {
                 return "avx2+fma+f16c";
@@ -34,8 +33,7 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let (a, b) = (&a[..n], &b[..n]);
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: CPU feature flags checked at runtime and slices have equal length `n`.
             return unsafe { x86_avx2::dot_f32_avx2(a, b) };
@@ -56,8 +54,7 @@ pub fn l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     let (a, b) = (&a[..n], &b[..n]);
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: CPU feature flags checked at runtime and slices have equal length `n`.
             return unsafe { x86_avx2::l2_sq_f32_avx2(a, b) };
@@ -85,8 +82,7 @@ pub fn dot_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
     let bytes = &bytes[..n * 4];
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: CPU flags verified; `bytes.len() == n * 4`; `_mm256_loadu_ps` supports unaligned pointers.
             return unsafe { x86_avx2::dot_f32_bytes_avx2(q, bytes) };
@@ -108,8 +104,7 @@ pub fn l2_sq_f32_bytes(q: &[f32], bytes: &[u8]) -> f32 {
     let bytes = &bytes[..n * 4];
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: CPU flags verified; `bytes.len() == n * 4`; unaligned loads supported.
             return unsafe { x86_avx2::l2_sq_f32_bytes_avx2(q, bytes) };
@@ -241,8 +236,7 @@ pub fn l2_sq_sq8(q: &[f32], min_v: f32, scale: f32, codes: &[u8]) -> f32 {
     let (q, codes) = (&q[..n], &codes[..n]);
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA verified; `q.len() == codes.len() == n`.
             return unsafe { x86_avx2::l2_sq_sq8_avx2(q, min_v, scale, codes) };
@@ -376,7 +370,7 @@ pub fn rabitq_build_lut4(q_rot: &[f32], lut_out: &mut [u8]) -> (f32, f32) {
         let q3 = q_rot[base + 3];
         let g_min = q0.min(0.0) + q1.min(0.0) + q2.min(0.0) + q3.min(0.0);
         let dst = &mut lut_out[g * 16..(g + 1) * 16];
-        for mask in 0usize..16 {
+        for (mask, cell) in dst.iter_mut().enumerate() {
             let mut val = 0.0f32;
             if (mask & 1) != 0 {
                 val += q0;
@@ -390,7 +384,7 @@ pub fn rabitq_build_lut4(q_rot: &[f32], lut_out: &mut [u8]) -> (f32, f32) {
             if (mask & 8) != 0 {
                 val += q3;
             }
-            dst[mask] = ((val - g_min) * inv_delta).round().clamp(0.0, 255.0) as u8;
+            *cell = ((val - g_min) * inv_delta).round().clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -463,7 +457,6 @@ pub fn rabitq1_dot_u64(q_bits: &[u64], v_bits: &[u64]) -> u32 {
     sum
 }
 
-
 pub(crate) mod scalar {
     use super::f16;
 
@@ -532,8 +525,8 @@ pub(crate) mod scalar {
             s3 += q[idx + 3] * le_f32(bytes, b + 12);
         }
         let mut sum = (s0 + s1) + (s2 + s3);
-        for idx in (chunks * 4)..q.len() {
-            sum += q[idx] * le_f32(bytes, idx * 4);
+        for (idx, &qv) in q.iter().enumerate().skip(chunks * 4) {
+            sum += qv * le_f32(bytes, idx * 4);
         }
         sum
     }
@@ -573,9 +566,9 @@ pub(crate) mod scalar {
             s3 += q[idx + 3] * f16::from_le_bytes([bytes[b + 6], bytes[b + 7]]).to_f32();
         }
         let mut sum = (s0 + s1) + (s2 + s3);
-        for idx in (chunks * 4)..q.len() {
+        for (idx, &qv) in q.iter().enumerate().skip(chunks * 4) {
             let b = idx * 2;
-            sum += q[idx] * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
+            sum += qv * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
         }
         sum
     }
@@ -1124,9 +1117,9 @@ mod x86_avx2 {
             let g = num_groups - 1;
             let p_base = pairs * 16;
             let l0 = g * 16;
-            for j in 0..16 {
+            for (j, slot) in out.iter_mut().enumerate() {
                 let lo = (*pp.add(p_base + j) & 0x0F) as usize;
-                out[j] += *pl.add(l0 + lo) as u32;
+                *slot += *pl.add(l0 + lo) as u32;
             }
         }
     }
@@ -1212,7 +1205,11 @@ mod arm_neon {
         let mut i = 0usize;
 
         while i + 8 <= n {
-            acc0 = vfmaq_f32(acc0, vld1q_f32(pq.add(i)), load_unaligned_f32x4(pb.add(i * 4)));
+            acc0 = vfmaq_f32(
+                acc0,
+                vld1q_f32(pq.add(i)),
+                load_unaligned_f32x4(pb.add(i * 4)),
+            );
             acc1 = vfmaq_f32(
                 acc1,
                 vld1q_f32(pq.add(i + 4)),
@@ -1222,7 +1219,11 @@ mod arm_neon {
         }
         acc0 = vaddq_f32(acc0, acc1);
         while i + 4 <= n {
-            acc0 = vfmaq_f32(acc0, vld1q_f32(pq.add(i)), load_unaligned_f32x4(pb.add(i * 4)));
+            acc0 = vfmaq_f32(
+                acc0,
+                vld1q_f32(pq.add(i)),
+                load_unaligned_f32x4(pb.add(i * 4)),
+            );
             i += 4;
         }
         let mut sum = vaddvq_f32(acc0);
@@ -1416,7 +1417,9 @@ mod tests {
 
     #[test]
     fn test_simd_kernels_match_scalar_reference_all_lengths_and_unaligned_offsets() {
-        let lengths = [0, 1, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 127, 768, 1024, 1536];
+        let lengths = [
+            0, 1, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 127, 768, 1024, 1536,
+        ];
         for &n in &lengths {
             let mut a = Vec::with_capacity(n);
             let mut b = Vec::with_capacity(n);
@@ -1544,7 +1547,9 @@ mod tests {
 
     #[test]
     fn test_rabitq4_lut_scan_block16_bit_exact_and_rabitq1_dot_u64() {
-        let group_counts = [0usize, 1, 2, 7, 15, 16, 17, 33, 64, 100, 128, 129, 256, 384, 512];
+        let group_counts = [
+            0usize, 1, 2, 7, 15, 16, 17, 33, 64, 100, 128, 129, 256, 384, 512,
+        ];
         for &num_groups in &group_counts {
             let pairs = num_groups.div_ceil(2);
             // Intentionally unaligned offsets (+3 for packed, +5 for lut)
@@ -1581,8 +1586,8 @@ mod tests {
         let mut bits = [[0u8; 256]; 16];
         let mut packed = vec![0u8; (num_groups / 2) * 16];
         for j in 0..16 {
-            for d in 0..pad {
-                bits[j][d] = (((j * 31 + d * 17 + 5) >> 3) & 1) as u8;
+            for (d, bit) in bits[j].iter_mut().enumerate().take(pad) {
+                *bit = (((j * 31 + d * 17 + 5) >> 3) & 1) as u8;
             }
             for k in 0..(num_groups / 2) {
                 let g0 = 2 * k;

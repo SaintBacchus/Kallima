@@ -18,7 +18,9 @@ use ulid::Ulid;
 
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend, VectorReader};
-use crate::index::vector::flat::{finalize_heap, le_f32, le_u32, le_u64, prepare_vec, push_top_k, HeapItem};
+use crate::index::vector::flat::{
+    finalize_heap, le_f32, le_u32, le_u64, prepare_vec, push_top_k, HeapItem,
+};
 use crate::simd::{
     dot_f16_bytes, dot_f32, fwht_padded_dim, fwht_rotate_f32, l2_sq_f32, norm_sq_f32,
     rabitq1_dot_u64, rabitq4_lut_scan_block16, rabitq_build_lut4,
@@ -291,8 +293,7 @@ impl KrbqCoarseIndex {
             let offset = le_u64(bytes, base);
             let byte_len = le_u32(bytes, base + 8);
             let count = le_u32(bytes, base + 12);
-            let expected_len =
-                partition_byte_len(header.bits, header.padded_dim, count as usize)?;
+            let expected_len = partition_byte_len(header.bits, header.padded_dim, count as usize)?;
             if byte_len as usize != expected_len {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "KRBQ partition {i} byte_len mismatch: header={byte_len}, expected={expected_len}"
@@ -446,6 +447,7 @@ impl KrbqCoarseIndex {
 
     /// Scores all allowed vectors in a single contiguous partition byte slice using AVX2/NEON
     /// FastScan (`Bits4`) or `u64` POPCNT (`Bits1`), appending candidates with theoretical error bounds.
+    #[allow(clippy::too_many_arguments)]
     pub fn score_partition_bytes(
         &self,
         part_bytes: &[u8],
@@ -560,9 +562,9 @@ impl KrbqCoarseIndex {
                     }
                     let c_base_off = codes_off + idx * vec_bytes;
                     let mut pop_v = 0u32;
-                    for w in 0..words {
+                    for (w, slot) in v_bits.iter_mut().enumerate() {
                         let val = le_u64(part_bytes, c_base_off + w * 8);
-                        v_bits[w] = val;
+                        *slot = val;
                         pop_v += val.count_ones();
                     }
                     let q_dot_int = rabitq1_dot_u64(&pq.q1_planes[0], &v_bits)
@@ -640,9 +642,9 @@ impl KrbqCoarseIndex {
                 let c_base_off = codes_off + in_part_idx * words * 8;
                 let mut v_bits = vec![0u64; words];
                 let mut pop_v = 0u32;
-                for w in 0..words {
+                for (w, slot) in v_bits.iter_mut().enumerate() {
                     let val = le_u64(part_bytes, c_base_off + w * 8);
-                    v_bits[w] = val;
+                    *slot = val;
                     pop_v += val.count_ones();
                 }
                 let q_dot_int = rabitq1_dot_u64(&pq.q1_planes[0], &v_bits)
@@ -889,8 +891,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
         let id_offsets_path = spill_dir.join("id_offsets.bin");
         let id_bytes_path = spill_dir.join("id_bytes.bin");
-        let mut id_off_writer = BufWriter::with_capacity(64 * 1024, File::create(&id_offsets_path)?);
-        let mut id_bytes_writer = BufWriter::with_capacity(64 * 1024, File::create(&id_bytes_path)?);
+        let mut id_off_writer =
+            BufWriter::with_capacity(64 * 1024, File::create(&id_offsets_path)?);
+        let mut id_bytes_writer =
+            BufWriter::with_capacity(64 * 1024, File::create(&id_bytes_path)?);
         id_off_writer.write_all(&0u32.to_le_bytes())?;
         let mut id_bytes_cursor: u32 = 0;
 
@@ -911,9 +915,11 @@ impl VectorBackend for IvfRabitqVectorBackend {
             // Stream doc_id metadata directly to spill files (zero RAM growth for 1M IDs).
             let id_b = rec.doc_id.as_bytes();
             id_bytes_writer.write_all(id_b)?;
-            id_bytes_cursor = id_bytes_cursor.checked_add(id_b.len() as u32).ok_or_else(|| {
-                KallimaError::InvalidArgument("total doc_id bytes exceed u32::MAX".into())
-            })?;
+            id_bytes_cursor = id_bytes_cursor
+                .checked_add(id_b.len() as u32)
+                .ok_or_else(|| {
+                    KallimaError::InvalidArgument("total doc_id bytes exceed u32::MAX".into())
+                })?;
             id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
 
             let v = prepare_vec(&rec.vector, metric, &mut scratch);
@@ -926,12 +932,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
             }
 
             let (f_add, f_rescale, f_error) = match self.bits {
-                RabitqBits::Bits4 => {
-                    quantize_rabitq4(&residual, c_rot, metric, &mut raw_code_buf)
-                }
-                RabitqBits::Bits1 => {
-                    quantize_rabitq1(&residual, c_rot, metric, &mut raw_code_buf)
-                }
+                RabitqBits::Bits4 => quantize_rabitq4(&residual, c_rot, metric, &mut raw_code_buf),
+                RabitqBits::Bits1 => quantize_rabitq1(&residual, c_rot, metric, &mut raw_code_buf),
             };
 
             let buf = &mut spill_bufs[best_c];
@@ -1204,9 +1206,9 @@ impl IvfRabitqVectorReader {
         // Validate partition byte ranges against mmap length.
         for (i, entry) in coarse.directory.iter().enumerate() {
             let start = entry.offset as usize;
-            let end = start
-                .checked_add(entry.byte_len as usize)
-                .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ partition end overflow".into()))?;
+            let end = start.checked_add(entry.byte_len as usize).ok_or_else(|| {
+                KallimaError::CorruptArtifact("KRBQ partition end overflow".into())
+            })?;
             if end > mmap.len() {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "KRBQ partition {i} out of bounds: {end} > {}",
@@ -1547,10 +1549,7 @@ fn quantize_rabitq4(
             }
         }
         let max_unit = (max_abs * inv_r).max(1e-12);
-        let candidate_ts = [
-            (7.5 * sqrt_pad / 2.75) * inv_r,
-            (7.5 / max_unit) * inv_r,
-        ];
+        let candidate_ts = [(7.5 * sqrt_pad / 2.75) * inv_r, (7.5 / max_unit) * inv_r];
         let mut chosen = candidate_ts[1];
         let mut best_cos = -1.0f32;
         for &t in &candidate_ts {
@@ -1576,12 +1575,12 @@ fn quantize_rabitq4(
     let mut dot_ou = 0.0f32;
     let mut norm_u_sq = 0.0f32;
     let mut dot_cu = 0.0f32;
-    for i in 0..(pad / 2) {
+    for (i, out_b) in out_packed.iter_mut().enumerate().take(pad / 2) {
         let d0 = i * 2;
         let d1 = d0 + 1;
         let c0 = (o[d0] * best_t + 7.5).round().clamp(0.0, 15.0) as u8;
         let c1 = (o[d1] * best_t + 7.5).round().clamp(0.0, 15.0) as u8;
-        out_packed[i] = c0 | (c1 << 4);
+        *out_b = c0 | (c1 << 4);
 
         let b0 = (c0 as f32) - 7.5;
         let b1 = (c1 as f32) - 7.5;

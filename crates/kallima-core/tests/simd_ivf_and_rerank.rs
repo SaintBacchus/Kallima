@@ -123,7 +123,7 @@ fn oracle_top_k(
 ) -> Vec<(String, f32)> {
     let mut scored: Vec<(String, f32)> = records
         .iter()
-        .filter(|r| allow.map_or(true, |s| s.contains(&r.doc_id)))
+        .filter(|r| allow.is_none_or(|s| s.contains(&r.doc_id)))
         .map(|r| (r.doc_id.clone(), exact_score(q, &r.vector, metric)))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -150,8 +150,7 @@ fn test_simd_isa_and_kmeans_pp_ivf_high_recall_and_fast_build() {
     assert!(!isa.is_empty());
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             assert!(
                 isa.starts_with("avx2+fma"),
@@ -286,12 +285,14 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
 
         let make_engine = |c_dir: &Path| {
-            let mut cfg = EngineConfig::default();
-            cfg.storage = StorageConfig::Local {
-                local_root: store_dir.clone(),
+            let mut cfg = EngineConfig {
+                storage: StorageConfig::Local {
+                    local_root: store_dir.clone(),
+                },
+                default_vector_engine: vector_engine.to_string(),
+                ..Default::default()
             };
             cfg.cache.dir = c_dir.to_path_buf();
-            cfg.default_vector_engine = vector_engine.to_string();
             cfg.compaction.wal_count_threshold = 999; // manual compact control
             cfg.compaction.gc_grace_period_secs = 0;
             let storage = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
@@ -358,10 +359,7 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
             vec![PatchDoc {
                 id: records[25].doc_id.clone(),
                 text: None,
-                set_attributes: BTreeMap::from([(
-                    "tier".into(),
-                    AttrValue::String("even".into()),
-                )]),
+                set_attributes: BTreeMap::from([("tier".into(), AttrValue::String("even".into()))]),
                 unset_attributes: Vec::new(),
                 ttl: PatchTtl::Keep,
             }],
@@ -492,8 +490,9 @@ struct CachedEmbeddingFixture {
 
 #[tokio::test]
 async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst",
+    );
     if !fixture_path.exists() {
         eprintln!(
             "Skipping real Bailian 1024d test (fixture not present at {})",
@@ -532,12 +531,14 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
 
     for (engine_id, min_rerank_recall) in [("flat-sq8-v1", 0.99), ("ivf-sq8-v1", 0.95)] {
         let root = tempdir().unwrap();
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: root.path().join("store"),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: root.path().join("store"),
+            },
+            default_vector_engine: engine_id.to_string(),
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join("cache");
-        cfg.default_vector_engine = engine_id.to_string();
         cfg.compaction.gc_grace_period_secs = 0;
 
         let eng = KallimaEngine::open(cfg).unwrap();
@@ -591,7 +592,10 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
                 let exact = exact_score(q, vec_by_id[h.id.as_str()], DistanceMetric::Cosine);
                 let err = (h.vector_score.unwrap() - exact).abs();
                 max_err = max_err.max(err);
-                assert!(err < 1e-5, "Bailian 1024d exact rerank error {err} too large");
+                assert!(
+                    err < 1e-5,
+                    "Bailian 1024d exact rerank error {err} too large"
+                );
             }
 
             let ids_off: Vec<String> = r_off.results.into_iter().map(|r| r.id).collect();

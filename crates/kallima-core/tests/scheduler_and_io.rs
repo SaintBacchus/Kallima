@@ -744,10 +744,7 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
 
     // ---- Scenario E: tombstone ratio triggers a proactive MAJOR compaction ----
     {
-        let mut tomb_cfg = engine_cfg(
-            tmp.path().join("tomb_obj"),
-            tmp.path().join("tomb_cache"),
-        );
+        let mut tomb_cfg = engine_cfg(tmp.path().join("tomb_obj"), tmp.path().join("tomb_cache"));
         // WAL thresholds disabled so only tombstone pressure can drive the scheduler.
         tomb_cfg.compaction.wal_count_threshold = 0;
         tomb_cfg.compaction.wal_bytes_threshold = 0;
@@ -762,7 +759,9 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
             tomb_cfg,
             default_registry(),
             clock.clone(),
-            Arc::new(StorageClient::from_config(&local_store(tmp.path().join("tomb_obj"))).unwrap()),
+            Arc::new(
+                StorageClient::from_config(&local_store(tmp.path().join("tomb_obj"))).unwrap(),
+            ),
         )
         .unwrap();
         let docs = (0..10).map(small_doc).collect();
@@ -779,15 +778,21 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
         assert_eq!(tomb.scheduler_stats().auto_compactions_triggered, 0);
 
         // A third delete crosses 25% -> major compaction purges tombstones and WALs.
-        tomb.delete("ns_tomb", vec!["d_000002".into()]).await.unwrap();
-        assert!(wait_until(Duration::from_secs(20), || {
-            tomb.scheduler_stats().auto_compactions_completed >= 1
-        })
-        .await);
-        assert!(wait_until(Duration::from_secs(10), || {
-            tomb.scheduler_stats().dirty_namespaces == 0
-        })
-        .await);
+        tomb.delete("ns_tomb", vec!["d_000002".into()])
+            .await
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                tomb.scheduler_stats().auto_compactions_completed >= 1
+            })
+            .await
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                tomb.scheduler_stats().dirty_namespaces == 0
+            })
+            .await
+        );
         assert_eq!(
             tomb.count("ns_tomb", None, ConsistencyLevel::Strong)
                 .await

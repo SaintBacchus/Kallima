@@ -368,7 +368,10 @@ pub fn validate_snapshot_name(name: &str) -> Result<()> {
             "snapshot name must be between 1 and 128 bytes".into(),
         ));
     }
-    if name.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/') {
+    if name
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+    {
         return Err(KallimaError::InvalidArgument(format!(
             "invalid snapshot name '{name}': whitespace, control chars, and '/' are disallowed"
         )));
@@ -410,7 +413,9 @@ mod tests {
         );
 
         let mut attrs = BTreeMap::from([("score".into(), AttrValue::I64(42))]);
-        schema.apply_to_upsert_attrs(&mut attrs).expect("widens I64->F64");
+        schema
+            .apply_to_upsert_attrs(&mut attrs)
+            .expect("widens I64->F64");
         assert_eq!(attrs["score"], AttrValue::F64(42.0));
         assert_eq!(attrs["tier"], AttrValue::String("free".into()));
 
@@ -432,6 +437,8 @@ mod tests {
                 },
             )]),
         };
-        assert!(narrowed.validate_evolution_from(Some(&schema), true).is_err());
+        assert!(narrowed
+            .validate_evolution_from(Some(&schema), true)
+            .is_err());
     }
 }

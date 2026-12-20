@@ -1,0 +1,77 @@
+name: Code Admission CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  RUST_BACKTRACE: 1
+
+jobs:
+  invariants-and-rust:
+    name: Rust Gate (Invariants, Fmt, Clippy, Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check AGENTS.md architecture & safety invariants
+        run: python3 scripts/check_invariants.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace (cargo clippy)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace unit & integration tests
+        run: cargo test --workspace
+
+  python-sdk:
+    name: Python SDK Gate (Maturin Build & Pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Python test & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install maturin pytest numpy pyarrow polars duckdb
+
+      - name: Build kallima-py wheel (release)
+        run: maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
+
+      - name: Install built wheel & run pytest suite
+        run: |
+          pip install --force-reinstall --no-deps target/wheels/kallima-*.whl
+          pytest -v python/tests

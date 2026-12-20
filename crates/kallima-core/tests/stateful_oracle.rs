@@ -536,8 +536,7 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
                 for _ in 0..n {
                     let id = format!("doc_{:02}", rng.range_usize(0, 40));
                     let mut set_attributes = BTreeMap::new();
-                    set_attributes
-                        .insert("importance".into(), AttrValue::I64(rng.range_i64(1, 5)));
+                    set_attributes.insert("importance".into(), AttrValue::I64(rng.range_i64(1, 5)));
                     if rng.chance(50) {
                         set_attributes.insert(
                             "tags".into(),
