@@ -17,6 +17,7 @@ use ulid::Ulid;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{KallimaError, Result};
 use crate::observability::QueryProfileCollector;
+use crate::runtime::guardrails::{QueryGuardrailTracker, QueryMemoryGuard};
 
 /// Polling stride mask for cooperative cancellation in tight loops (every 2,048 items).
 pub const INTERRUPT_CHECK_MASK: usize = 2_048 - 1;
@@ -73,7 +74,8 @@ impl CancellationToken {
 }
 
 /// Per-request execution context carrying trace correlation, deadline, cancellation,
-/// cache-admission bypass hint, and optional stage-level [`QueryProfileCollector`].
+/// cache-admission bypass hint, optional stage-level [`QueryProfileCollector`],
+/// and optional per-query [`QueryGuardrailTracker`].
 pub struct ExecutionContext {
     pub trace_id: String,
     pub deadline_ms: Option<i64>,
@@ -82,6 +84,7 @@ pub struct ExecutionContext {
     /// in-memory `SegmentedBlockCache` so one-shot scans cannot pollute hot query partitions.
     pub bypass_cache: bool,
     pub profile: Option<Arc<QueryProfileCollector>>,
+    pub guardrails: Option<Arc<QueryGuardrailTracker>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -93,6 +96,7 @@ impl ExecutionContext {
             cancel_token: CancellationToken::new(),
             bypass_cache: false,
             profile: None,
+            guardrails: None,
             clock,
         })
     }
@@ -104,6 +108,7 @@ impl ExecutionContext {
             cancel_token: CancellationToken::new(),
             bypass_cache: true,
             profile: None,
+            guardrails: None,
             clock,
         })
     }
@@ -115,6 +120,7 @@ impl ExecutionContext {
             cancel_token: CancellationToken::new(),
             bypass_cache: false,
             profile: None,
+            guardrails: None,
             clock,
         }
     }
@@ -123,7 +129,8 @@ impl ExecutionContext {
         Self::new(Arc::new(SystemClock))
     }
 
-    /// Immediately checks cancellation token and deadline against the injected `Clock`.
+    /// Immediately checks cancellation token, deadline against the injected `Clock`,
+    /// and any attached per-query resource guardrails.
     #[inline]
     pub fn check_interrupt_now(&self) -> Result<()> {
         if self.cancel_token.is_cancelled() {
@@ -136,6 +143,9 @@ impl ExecutionContext {
             if self.clock.now_ms() >= dl {
                 return Err(KallimaError::DeadlineExceeded { deadline_ms: dl });
             }
+        }
+        if let Some(ref g) = self.guardrails {
+            g.check_limits_now()?;
         }
         Ok(())
     }
@@ -164,6 +174,7 @@ pub struct ExecutionContextBuilder {
     cancel_token: CancellationToken,
     bypass_cache: bool,
     profile: Option<Arc<QueryProfileCollector>>,
+    guardrails: Option<Arc<QueryGuardrailTracker>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -198,6 +209,11 @@ impl ExecutionContextBuilder {
         self
     }
 
+    pub fn guardrails(mut self, guardrails: Option<Arc<QueryGuardrailTracker>>) -> Self {
+        self.guardrails = guardrails;
+        self
+    }
+
     pub fn build(self) -> Arc<ExecutionContext> {
         Arc::new(ExecutionContext {
             trace_id: self.trace_id.unwrap_or_else(|| Ulid::new().to_string()),
@@ -205,6 +221,7 @@ impl ExecutionContextBuilder {
             cancel_token: self.cancel_token,
             bypass_cache: self.bypass_cache,
             profile: self.profile,
+            guardrails: self.guardrails,
             clock: self.clock,
         })
     }
@@ -276,6 +293,58 @@ pub fn current_bypass_cache() -> bool {
 #[inline]
 pub fn current_profile() -> Option<Arc<QueryProfileCollector>> {
     current_exec_context().and_then(|c| c.profile.clone())
+}
+
+/// Returns the active per-query [`QueryGuardrailTracker`], if attached to the current task/thread.
+#[inline]
+pub fn current_guardrails() -> Option<Arc<QueryGuardrailTracker>> {
+    current_exec_context().and_then(|c| c.guardrails.clone())
+}
+
+/// Records `delta` rows scanned against the active query's `max_rows_to_read` guardrail.
+#[inline]
+pub fn record_current_rows_read(delta: u64) -> Result<()> {
+    if let Some(g) = current_guardrails() {
+        g.record_rows_read(delta)?;
+    }
+    Ok(())
+}
+
+/// Records `delta` storage/Range bytes downloaded against the active query's `max_bytes_to_read`.
+#[inline]
+pub fn record_current_bytes_read(delta: u64) -> Result<()> {
+    if let Some(g) = current_guardrails() {
+        g.record_bytes_read(delta)?;
+    }
+    Ok(())
+}
+
+/// Checks fuzzy/prefix term expansion count against the active query's `max_expanded_terms`.
+#[inline]
+pub fn check_current_expanded_terms(count: usize) -> Result<()> {
+    if let Some(g) = current_guardrails() {
+        g.check_expanded_terms(count)?;
+    }
+    Ok(())
+}
+
+/// Checks materialized output row count against the active query's `max_result_rows`.
+#[inline]
+pub fn check_current_result_rows(count: usize) -> Result<()> {
+    if let Some(g) = current_guardrails() {
+        g.check_result_rows(count)?;
+    }
+    Ok(())
+}
+
+/// Reserves `bytes` from the active query's `max_memory_per_query` budget with RAII auto-release.
+#[inline]
+pub fn reserve_current_query_memory(bytes: u64) -> Result<QueryMemoryGuard> {
+    if let Some(g) = current_guardrails() {
+        g.try_reserve_memory(bytes)
+    } else {
+        Ok(QueryMemoryGuard::empty())
+    }
 }
 
 /// Cooperative interrupt poll for tight loops (checks every 2,048 items).

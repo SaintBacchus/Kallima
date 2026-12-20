@@ -464,5 +464,29 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **前端无关查询 IR、Kleene 三值 `NULL` 与 `ReadSnapshot`** | 16B `InlineStringView`（`size_of == 16`）+ `2048` 行 `ColumnBatch`；严格 SQL 三值逻辑（`NOT (NULL == 1) == Unknown`）；`ORDER BY`（`NaN` 排末、`NULLS LAST`）+ `SUM/AVG/MIN/MAX` 相对 Oracle 100% 一致；并发写入+Compaction 期间 `ReadSnapshot` 分页零重复、零漏行、零漂移 | 未来按需接入轻量 SQL/DSL 前端无需重构 Layer 1–3 |
 | **结构化 `KLM-xxxx` 错误体系 + `:memory:` DX + 全量门禁** | Rust **93/93** + Python **17/17** 全绿通过；`open(":memory:")` / `KallimaEngine::open_in_memory()` 退出自动清理临时目录；错误码、`is_retriable()` 与 Damerau-Levenshtein `"Did you mean?"` 提示全链路贯通 | DuckDB 级零配置开箱体验与生产级可观测错误诊断 |
 
+---
+
+## 12. Phase 3A（Slice 13）验证基线：ES 式分级熔断器、单查询护栏与 `__sys_*` 系统自省虚表
+
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 峰值内存（`VmHWM`）** | **`320.2 MiB`**（较 Slice 12 `338.6 MiB` 下降 `18.4 MiB`，严守 `< 512 MiB`） | 引入熔断器注册表、每查询护栏与 6 张虚表零常驻内存回退 |
+| **热路径零回退（`50k × 768d`, `avx2+fma+f16c`）** | `ivf-rabitq-v1` All P99 **`1.19 ms`** / 10% Flt P99 **`1.57 ms`** / 1% Flt P99 **`1.45 ms`**（`R@10=0.98`）；`tantivy-split-v1` 50k EN/ZH P99 **`1.61 / 1.54 ms`** | 熔断预检与协作护栏在热路径上零额外性能开销 |
+| **ES 式分配前熔断器（`KLM-3010`）** | `max_top_k`、`max_expanded_terms`（贯通 Delta / Tantivy / SQLite 前缀与模糊展开）、`regex_dfa_size`（区分 `KLM-1001` 语法错与 `KLM-3010` DFA 超限）、`multi_query_fanout`、`memory_headroom`（`is_retriable=true`）与单请求覆写全绿 | 在大块堆分配前快速阻断病态单查询，避免 2C2G OOM 或长尾雪崩 |
+| **单查询协作护栏与 RAII 零泄漏** | `max_rows_to_read`、`max_result_rows`、`max_bytes_to_read`（冷态对象存储 Range 拦截）、`max_memory_per_query`（中断后 `memory_bytes == 0` 且零 `Arc` 泄漏）与 `ManualClock` 确定性 `max_execution_ms` 全绿 | 任意慢扫描在 batch/Range 边界立即安全中止且释放全部内存 |
+| **`__sys_*` 六张系统虚表 + 零拷贝 DuckDB SQL** | `__sys_namespaces`/`__sys_segments`/`__sys_memory_pools`/`__sys_slow_queries`/`__sys_usage`/`__sys_heatmap` 支持 `LogicalPlan` / `Expr`（`Filter`/`Sort`/`GROUP BY`+`SUM/AVG/MIN/MAX`）、Python `TableBatch` / `scan_arrow("__sys_*")` 直通 PyArrow / Polars / DuckDB SQL；14 个写/删接口全部只读拒绝、拼写错误提示 `"Did you mean?"`；Rust **98/98** + Python **18/18** 全绿 | ClickHouse `system.*` / DuckDB 级原位 SQL 运维自省体验 |
+
+
 
 

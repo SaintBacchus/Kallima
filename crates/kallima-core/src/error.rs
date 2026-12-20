@@ -26,6 +26,7 @@ impl ErrorCode {
     pub const CANCELLED: Self = Self("KLM-3003");
     pub const DEADLINE_EXCEEDED: Self = Self("KLM-3004");
     pub const ENGINE_CLOSED: Self = Self("KLM-3005");
+    pub const CIRCUIT_BREAKER_TRIPPED: Self = Self("KLM-3010");
     pub const STORAGE: Self = Self("KLM-4001");
     pub const IO: Self = Self("KLM-4002");
     pub const SERIALIZATION: Self = Self("KLM-4003");
@@ -111,6 +112,16 @@ pub enum KallimaError {
     #[error("[KLM-3004] operation deadline exceeded (deadline_ms={deadline_ms})")]
     DeadlineExceeded { deadline_ms: i64 },
 
+    #[error(
+        "[KLM-3010] circuit breaker tripped ({breaker}): {detail} (observed={observed}, limit={limit})"
+    )]
+    CircuitBreakerTripped {
+        breaker: &'static str,
+        detail: String,
+        limit: u64,
+        observed: u64,
+    },
+
     #[error("[KLM-1003] unsupported engine id: {0}")]
     UnsupportedEngine(String),
 
@@ -151,6 +162,7 @@ impl KallimaError {
             KallimaError::Cancelled(_) => ErrorCode::CANCELLED,
             KallimaError::DeadlineExceeded { .. } => ErrorCode::DEADLINE_EXCEEDED,
             KallimaError::EngineClosed => ErrorCode::ENGINE_CLOSED,
+            KallimaError::CircuitBreakerTripped { .. } => ErrorCode::CIRCUIT_BREAKER_TRIPPED,
             KallimaError::Storage(_) => ErrorCode::STORAGE,
             KallimaError::Io(_) => ErrorCode::IO,
             KallimaError::Serialization(_) => ErrorCode::SERIALIZATION,
@@ -171,6 +183,7 @@ impl KallimaError {
             KallimaError::ConflictExhausted(_)
             | KallimaError::ResourceExhausted { .. }
             | KallimaError::DeadlineExceeded { .. } => true,
+            KallimaError::CircuitBreakerTripped { breaker, .. } => *breaker == "memory_headroom",
             KallimaError::Storage(msg) => {
                 let low = msg.to_ascii_lowercase();
                 low.contains("429")

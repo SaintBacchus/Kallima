@@ -8,33 +8,61 @@ use crate::error::{KallimaError, Result};
 
 /// Bounded global cache of compiled regexes (prevents per-row recompilation and unbounded RAM on 2C2G).
 const MAX_CACHED_REGEXES: usize = 256;
-const MAX_REGEX_COMPILED_BYTES: usize = 1024 * 1024;
+/// Default maximum compiled regex NFA/DFA size in bytes (1 MiB, ES-style circuit breaker).
+pub const MAX_REGEX_COMPILED_BYTES: usize = 1024 * 1024;
 
 static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
 
 /// Compiles (or fetches from the bounded cache) a Rust `regex::Regex` with a 1 MiB compiled-DFA cap.
-/// Invalid syntax or oversized patterns return `KallimaError::InvalidArgument`.
+/// Invalid syntax returns `InvalidArgument`; exceeding compiled DFA cap trips `KLM-3010 CircuitBreakerTripped`.
 pub fn compile_cached_regex(pattern: &str) -> Result<Regex> {
-    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(re) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(pattern)
-        .cloned()
-    {
-        return Ok(re);
+    compile_regex_with_limit(pattern, MAX_REGEX_COMPILED_BYTES)
+}
+
+/// Compiles a Rust `regex::Regex` enforcing a strict compiled-size & DFA cap (`max_bytes`).
+/// Trips `KLM-3010 CircuitBreakerTripped { breaker: "regex_dfa_size" }` before executing any scan
+/// if the pattern's NFA/DFA exceeds `max_bytes`.
+pub fn compile_regex_with_limit(pattern: &str, max_bytes: usize) -> Result<Regex> {
+    let limit = if max_bytes == 0 {
+        MAX_REGEX_COMPILED_BYTES
+    } else {
+        max_bytes
+    };
+    let use_default_cache = limit == MAX_REGEX_COMPILED_BYTES;
+    if use_default_cache {
+        let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(re) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pattern)
+            .cloned()
+        {
+            return Ok(re);
+        }
     }
     let compiled = RegexBuilder::new(pattern)
-        .size_limit(MAX_REGEX_COMPILED_BYTES)
+        .size_limit(limit)
+        .dfa_size_limit(limit)
         .build()
-        .map_err(|e| {
-            KallimaError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(lim) => KallimaError::CircuitBreakerTripped {
+                breaker: "regex_dfa_size",
+                detail: format!("regex pattern exceeds compiled DFA/NFA budget ({lim} bytes)"),
+                limit: lim as u64,
+                observed: (lim as u64).saturating_add(1),
+            },
+            other => {
+                KallimaError::InvalidArgument(format!("invalid regex pattern '{pattern}': {other}"))
+            }
         })?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_CACHED_REGEXES {
-        guard.clear();
+    if use_default_cache {
+        let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_REGEXES {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), compiled.clone());
     }
-    guard.insert(pattern.to_string(), compiled.clone());
     Ok(compiled)
 }
 

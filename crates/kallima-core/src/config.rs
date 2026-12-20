@@ -21,6 +21,8 @@ pub struct EngineConfig {
     pub runtime: RuntimeConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub guardrails: QueryGuardrailsConfig,
     #[serde(default = "default_fulltext_engine")]
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
@@ -58,6 +60,7 @@ impl Default for EngineConfig {
             scheduler: SchedulerConfig::default(),
             runtime: RuntimeConfig::default(),
             observability: ObservabilityConfig::default(),
+            guardrails: QueryGuardrailsConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             default_tokenizer: crate::types::default_tokenizer_id(),
@@ -618,6 +621,145 @@ impl Default for ObservabilityConfig {
             max_slow_queries: default_max_slow_queries(),
             heatmap_slot_secs: default_heatmap_slot_secs(),
             heatmap_slots: default_heatmap_slots(),
+        }
+    }
+}
+
+/// ES-style pre-allocation circuit breakers & per-query cooperative resource guardrails (Slice 13).
+/// All defaults are tuned for 2C2G serverless safety; `0` disables a specific cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryGuardrailsConfig {
+    /// Maximum `top_k` accepted by `query` (0 = unlimited; default: 10_000).
+    #[serde(default = "default_max_top_k")]
+    pub max_top_k: usize,
+    /// Maximum fuzzy/prefix expanded terms per query term (0 = unlimited; default: 128).
+    #[serde(default = "default_max_expanded_terms")]
+    pub max_expanded_terms: usize,
+    /// Maximum compiled regex NFA/DFA size in bytes (0 = 1 MiB default; default: 1 MiB).
+    #[serde(default = "default_max_regex_dfa_bytes")]
+    pub max_regex_dfa_bytes: usize,
+    /// Maximum namespace fan-out for multi-query operations (0 = unlimited; default: 32).
+    #[serde(default = "default_max_multi_query_fanout")]
+    pub max_multi_query_fanout: usize,
+    /// Check estimated working set against remaining global `MemoryManager` headroom before allocating (default: true).
+    #[serde(default = "default_guardrail_true")]
+    pub enforce_memory_headroom: bool,
+    /// Per-query working-set memory cap in bytes (0 = unlimited; 2C2G default: 64 MiB).
+    #[serde(default = "default_max_memory_per_query")]
+    pub max_memory_per_query: u64,
+    /// Cooperative cap on rows read/scanned per query (0 = unlimited; default: 1_000_000).
+    #[serde(default = "default_max_rows_to_read")]
+    pub max_rows_to_read: u64,
+    /// Cooperative cap on storage/Range bytes downloaded per query (0 = unlimited; default: 128 MiB).
+    #[serde(default = "default_max_bytes_to_read")]
+    pub max_bytes_to_read: u64,
+    /// Optional default per-query execution timeout in milliseconds (`None` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_execution_ms: Option<u64>,
+    /// Maximum output rows emitted by `scan` / `execute_plan` / `aggregate` (0 = unlimited; default: 100_000).
+    #[serde(default = "default_max_result_rows")]
+    pub max_result_rows: usize,
+}
+
+fn default_max_top_k() -> usize {
+    10_000
+}
+
+fn default_max_expanded_terms() -> usize {
+    128
+}
+
+fn default_max_regex_dfa_bytes() -> usize {
+    1024 * 1024
+}
+
+fn default_max_multi_query_fanout() -> usize {
+    32
+}
+
+fn default_guardrail_true() -> bool {
+    true
+}
+
+fn default_max_memory_per_query() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_max_rows_to_read() -> u64 {
+    1_000_000
+}
+
+fn default_max_bytes_to_read() -> u64 {
+    128 * 1024 * 1024
+}
+
+fn default_max_result_rows() -> usize {
+    100_000
+}
+
+impl Default for QueryGuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            max_top_k: default_max_top_k(),
+            max_expanded_terms: default_max_expanded_terms(),
+            max_regex_dfa_bytes: default_max_regex_dfa_bytes(),
+            max_multi_query_fanout: default_max_multi_query_fanout(),
+            enforce_memory_headroom: true,
+            max_memory_per_query: default_max_memory_per_query(),
+            max_rows_to_read: default_max_rows_to_read(),
+            max_bytes_to_read: default_max_bytes_to_read(),
+            max_execution_ms: None,
+            max_result_rows: default_max_result_rows(),
+        }
+    }
+}
+
+/// Optional per-request overrides layered on top of [`EngineConfig::guardrails`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryGuardrailsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_top_k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expanded_terms: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regex_dfa_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_multi_query_fanout: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_memory_headroom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_per_query: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows_to_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes_to_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_result_rows: Option<usize>,
+}
+
+impl QueryGuardrailsConfig {
+    /// Merges optional per-request overrides on top of engine-level guardrail defaults.
+    pub fn apply_override(&self, ov: Option<&QueryGuardrailsOverride>) -> Self {
+        let Some(o) = ov else {
+            return self.clone();
+        };
+        Self {
+            max_top_k: o.max_top_k.unwrap_or(self.max_top_k),
+            max_expanded_terms: o.max_expanded_terms.unwrap_or(self.max_expanded_terms),
+            max_regex_dfa_bytes: o.max_regex_dfa_bytes.unwrap_or(self.max_regex_dfa_bytes),
+            max_multi_query_fanout: o
+                .max_multi_query_fanout
+                .unwrap_or(self.max_multi_query_fanout),
+            enforce_memory_headroom: o
+                .enforce_memory_headroom
+                .unwrap_or(self.enforce_memory_headroom),
+            max_memory_per_query: o.max_memory_per_query.unwrap_or(self.max_memory_per_query),
+            max_rows_to_read: o.max_rows_to_read.unwrap_or(self.max_rows_to_read),
+            max_bytes_to_read: o.max_bytes_to_read.unwrap_or(self.max_bytes_to_read),
+            max_execution_ms: o.max_execution_ms.or(self.max_execution_ms),
+            max_result_rows: o.max_result_rows.unwrap_or(self.max_result_rows),
         }
     }
 }

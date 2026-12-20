@@ -27,8 +27,9 @@ pub mod types;
 
 pub use compact::{CompactionReport, MaintenanceScheduler, OrphanSweepReport, SchedulerStats};
 pub use config::{
-    CacheConfig, CompactionConfig, EngineConfig, IoConfig, ObservabilityConfig, RuntimeConfig,
-    SchedulerConfig, StorageConfig, WriteConfig,
+    CacheConfig, CompactionConfig, EngineConfig, IoConfig, ObservabilityConfig,
+    QueryGuardrailsConfig, QueryGuardrailsOverride, RuntimeConfig, SchedulerConfig, StorageConfig,
+    WriteConfig,
 };
 pub use dtype::{
     DType, FloatWidth, IntWidth, KleeneBool, ScalarValue, StructField, TableId, TimeUnit, UIntWidth,
@@ -42,16 +43,20 @@ pub use error::{
     format_did_you_mean, suggest_did_you_mean, ErrorCode, ErrorEnvelope, KallimaError, Result,
 };
 pub use governance::{
-    NamespaceQuota, NamespaceUsageSnapshot, UsageSink, VerifyIssue, VerifyOptions, VerifyReport,
+    NamespaceQuota, NamespaceUsageSnapshot, UsageIntrospectionRow, UsageSink, VerifyIssue,
+    VerifyOptions, VerifyReport,
 };
 pub use observability::{HeatmapSnapshot, LogHistogram, QueryProfile, RollingHeatmap};
 pub use plan::{
-    AggMetric, AggOp, BinaryOp, ColumnBatch, ColumnVector, Expr, InlineStringVec, InlineStringView,
-    ListOpKind, LogicalPlan, ReadSnapshot, SelectionVector, SortKey, StringOpKind, UnaryOp,
+    is_sys_table_name, reject_sys_table_mutation, AggMetric, AggOp, BinaryOp, ColumnBatch,
+    ColumnVector, Expr, InlineStringVec, InlineStringView, ListOpKind, LogicalPlan, ReadSnapshot,
+    SelectionVector, SortKey, StringOpKind, SysTableKind, UnaryOp, SYS_TABLE_NAMES,
 };
 pub use runtime::{
-    CancellationToken, ContainerLimits, ExecutionContext, ExecutorStats, MemoryManager,
-    MemoryPoolKind, MemoryPoolStats, MemoryReservation, MemoryStats, RuntimeExecutor,
+    CancellationToken, CircuitBreakerRegistry, CircuitBreakerStats, ContainerLimits,
+    ExecutionContext, ExecutorStats, MemoryManager, MemoryPoolKind, MemoryPoolStats,
+    MemoryReservation, MemoryStats, QueryGuardrailTracker, QueryGuardrailUsage, QueryMemoryGuard,
+    RuntimeExecutor,
 };
 pub use schema::{
     FieldSpec, FieldType, NamespaceSchema, PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef,

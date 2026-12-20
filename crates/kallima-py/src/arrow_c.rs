@@ -11,7 +11,8 @@ use std::ptr;
 use std::sync::Arc;
 
 use kallima_core::{
-    AttrValue, ConsistencyLevel, Document, Filter, KallimaEngine, ScanRequest, ScoredDoc, UpsertDoc,
+    AttrValue, ColumnBatch, ConsistencyLevel, DType, Document, Filter, FloatWidth, IntWidth,
+    KallimaEngine, ScalarValue, ScanRequest, ScoredDoc, UIntWidth, UpsertDoc,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -415,6 +416,100 @@ where
     )
 }
 
+fn encode_u64_col<I>(rows: I, len: usize) -> ArrowArray
+where
+    I: IntoIterator<Item = Option<u64>>,
+{
+    let mut valid = Vec::with_capacity(len);
+    let mut vals = Vec::with_capacity(len);
+    for item in rows {
+        match item {
+            Some(v) => {
+                valid.push(true);
+                vals.push(v);
+            }
+            None => {
+                valid.push(false);
+                vals.push(0u64);
+            }
+        }
+    }
+    let (null_count, validity) = build_validity(&valid);
+    build_c_array(
+        len,
+        null_count,
+        validity,
+        vec![AlignedBuf::from_pod_slice(&vals)],
+        Vec::new(),
+    )
+}
+
+fn batch_dtype_to_arrow_format(dtype: &DType) -> &'static str {
+    match dtype {
+        DType::Bool => "b",
+        DType::Int {
+            width: IntWidth::I8 | IntWidth::I16 | IntWidth::I32 | IntWidth::I64,
+        }
+        | DType::Date32
+        | DType::Timestamp { .. } => "l",
+        DType::UInt {
+            width: UIntWidth::U8 | UIntWidth::U16 | UIntWidth::U32 | UIntWidth::U64,
+        } => "L",
+        DType::Float {
+            width: FloatWidth::F16 | FloatWidth::F32 | FloatWidth::F64,
+        } => "g",
+        _ => "u",
+    }
+}
+
+fn encode_batch_column(batch: &ColumnBatch, col_idx: usize) -> ArrowArray {
+    let len = batch.num_rows();
+    let dtype = &batch.schema[col_idx].1;
+    let col = &batch.columns[col_idx];
+    let rows = batch.selection.iter_rows();
+    match dtype {
+        DType::Bool => encode_bool_col(
+            rows.into_iter().map(|r| match col.get_scalar(r as usize) {
+                ScalarValue::Bool(b) => Some(b),
+                _ => None,
+            }),
+            len,
+        ),
+        DType::Int { .. } | DType::Date32 | DType::Timestamp { .. } => encode_i64_col(
+            rows.into_iter()
+                .map(|r| col.get_scalar(r as usize).as_i64()),
+            len,
+        ),
+        DType::UInt { .. } => encode_u64_col(
+            rows.into_iter().map(|r| match col.get_scalar(r as usize) {
+                ScalarValue::U8(v) => Some(u64::from(v)),
+                ScalarValue::U16(v) => Some(u64::from(v)),
+                ScalarValue::U32(v) => Some(u64::from(v)),
+                ScalarValue::U64(v) => Some(v),
+                ScalarValue::I64(v) if v >= 0 => Some(v as u64),
+                _ => None,
+            }),
+            len,
+        ),
+        DType::Float { .. } => encode_f64_col(
+            rows.into_iter()
+                .map(|r| col.get_scalar(r as usize).as_f64()),
+            len,
+        ),
+        _ => {
+            let owned: Vec<Option<String>> = rows
+                .into_iter()
+                .map(|r| match col.get_scalar(r as usize) {
+                    ScalarValue::Null => None,
+                    ScalarValue::Utf8(s) => Some(s),
+                    other => serde_json::to_string(&other).ok(),
+                })
+                .collect();
+            encode_utf8_col(owned.iter().map(|o| o.as_deref()), len)
+        }
+    }
+}
+
 fn encode_f64_col<I>(rows: I, len: usize) -> ArrowArray
 where
     I: IntoIterator<Item = Option<f64>>,
@@ -715,6 +810,10 @@ enum StreamSource {
         finished: bool,
         last_err: Option<CString>,
     },
+    Batch {
+        batch: ColumnBatch,
+        emitted: bool,
+    },
 }
 
 impl StreamSource {
@@ -771,12 +870,31 @@ impl StreamSource {
                     children.push(kind.to_schema(name));
                 }
             }
+            StreamSource::Batch { batch, .. } => {
+                for (name, dtype) in &batch.schema {
+                    let fmt = batch_dtype_to_arrow_format(dtype);
+                    children.push(build_c_schema(fmt, name, true, Vec::new()));
+                }
+            }
         }
         build_c_schema("+s", "", false, children)
     }
 
     fn next_batch(&mut self) -> Result<Option<ArrowArray>, String> {
         match self {
+            StreamSource::Batch { batch, emitted } => {
+                if *emitted || batch.num_rows() == 0 {
+                    *emitted = true;
+                    return Ok(None);
+                }
+                *emitted = true;
+                let len = batch.num_rows();
+                let mut cols = Vec::with_capacity(batch.schema.len());
+                for ci in 0..batch.schema.len() {
+                    cols.push(encode_batch_column(batch, ci));
+                }
+                Ok(Some(build_c_array(len, 0, None, Vec::new(), cols)))
+            }
             StreamSource::QueryResults {
                 docs,
                 include_vectors,
@@ -1072,6 +1190,9 @@ enum MutexStreamFactory {
         consistency: ConsistencyLevel,
         columns: Option<Vec<String>>,
     },
+    Batch {
+        batch: ColumnBatch,
+    },
 }
 
 impl PyArrowStream {
@@ -1081,6 +1202,12 @@ impl PyArrowStream {
                 docs,
                 include_vectors,
             },
+        }
+    }
+
+    pub fn from_column_batch(batch: ColumnBatch) -> Self {
+        Self {
+            factory: MutexStreamFactory::Batch { batch },
         }
     }
 
@@ -1134,6 +1261,10 @@ impl PyArrowStream {
                     emitted: false,
                 }
             }
+            MutexStreamFactory::Batch { batch } => StreamSource::Batch {
+                batch: batch.clone(),
+                emitted: false,
+            },
             MutexStreamFactory::Scan {
                 rt,
                 engine,
@@ -1223,6 +1354,13 @@ impl PyArrowStream {
             MutexStreamFactory::Scan { namespace, .. } => {
                 format!("ArrowStream(source='scan', namespace={namespace:?})")
             }
+            MutexStreamFactory::Batch { batch } => {
+                format!(
+                    "ArrowStream(source='batch', rows={}, cols={})",
+                    batch.num_rows(),
+                    batch.schema.len()
+                )
+            }
         }
     }
 }
@@ -1236,6 +1374,9 @@ impl PyArrowStream {
             } => MutexStreamFactory::Query {
                 docs: docs.clone(),
                 include_vectors: *include_vectors,
+            },
+            MutexStreamFactory::Batch { batch } => MutexStreamFactory::Batch {
+                batch: batch.clone(),
             },
             MutexStreamFactory::Scan {
                 rt,

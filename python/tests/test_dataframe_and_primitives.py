@@ -1134,4 +1134,194 @@ def test_slice12_memory_uri_sort_metrics_snapshot_and_error_codes_python_sdk():
         assert "Did you mean 'prod_v1'?" in msg
 
 
+def test_slice13_guardrails_circuit_breakers_and_sys_tables_arrow_duckdb_python_sdk():
+    """End-to-end Slice 13 Python SDK test: ES-style CircuitBreakerTrippedError, per-query
+    guardrail overrides, all 6 __sys_* virtual tables, and zero-copy Arrow/Polars/DuckDB SQL."""
+    import duckdb
+
+    assert issubclass(kallima.CircuitBreakerTrippedError, RuntimeError)
+
+    with kallima.open(
+        ":memory:",
+        slow_query_threshold_ms=0,
+        guardrails={
+            "max_top_k": 8,
+            "max_expanded_terms": 4,
+            "max_regex_dfa_bytes": 2048,
+            "max_multi_query_fanout": 3,
+        },
+    ) as db:
+        docs = [
+            {
+                "id": f"d{i:02d}",
+                "text": f"prefix{i:02d} k{chr(ord('a') + i)}zz shared_token",
+                "vector": [1.0, float(i) * 0.05, 0.0, 0.0],
+                "attributes": {"category": f"cat_{i % 4}", "score": i * 10},
+            }
+            for i in range(12)
+        ]
+        db.upsert("ns_hot", docs)
+
+        # 1. Pre-allocation circuit breakers
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_topk:
+            db.query("ns_hot", text="shared_token", top_k=20)
+        assert "KLM-3010" in str(e_topk.value)
+        assert "max_top_k" in str(e_topk.value)
+
+        # Per-request guardrail override loosens max_top_k
+        relaxed = db.query(
+            "ns_hot",
+            text="shared_token",
+            top_k=12,
+            guardrails={"max_top_k": 16},
+        )
+        assert len(relaxed) == 12
+
+        # Regex DFA size breaker vs syntax error
+        huge_regex = "(a|b|c|d){200}(e|f|g|h){200}"
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_rx:
+            db.query(
+                "ns_hot",
+                text="shared_token",
+                top_k=5,
+                filter={"category": {"$regex": huge_regex}},
+            )
+        assert "KLM-3010" in str(e_rx.value)
+        assert "regex_dfa_size" in str(e_rx.value)
+        with pytest.raises(ValueError):
+            db.query(
+                "ns_hot",
+                text="shared_token",
+                top_k=5,
+                filter={"category": {"$regex": "[bad"}},
+            )
+
+        # Expanded terms breaker (Prefix on delta AND compacted segment)
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_exp_delta:
+            db.query("ns_hot", text="prefix", fulltext_mode="prefix", top_k=5)
+        assert "KLM-3010" in str(e_exp_delta.value)
+
+        db.compact("ns_hot", force_full=True)
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_exp_seg:
+            db.query("ns_hot", text="prefix", fulltext_mode="prefix", top_k=5)
+        assert "KLM-3010" in str(e_exp_seg.value)
+
+        # Fanout breaker + override
+        db.check_multi_query_fanout(3)
+        with pytest.raises(kallima.CircuitBreakerTrippedError):
+            db.check_multi_query_fanout(10)
+        db.check_multi_query_fanout(10, guardrails={"max_multi_query_fanout": 16})
+
+        # Cooperative guardrails on scan & aggregate (max_rows_to_read & max_result_rows)
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_rows:
+            db.scan("ns_hot", limit=12, guardrails={"max_rows_to_read": 5})
+        assert "max_rows_to_read" in str(e_rows.value)
+
+        with pytest.raises(kallima.CircuitBreakerTrippedError) as e_res:
+            db.aggregate(
+                "ns_hot",
+                group_by="category",
+                guardrails={"max_result_rows": 2},
+            )
+        assert "max_result_rows" in str(e_res.value)
+
+        cb_stats = db.circuit_breaker_stats()
+        assert cb_stats["top_k_trips"] == 1
+        assert cb_stats["regex_dfa_trips"] == 1
+        assert cb_stats["expanded_terms_trips"] == 2
+        assert cb_stats["fanout_trips"] == 1
+        assert cb_stats["rows_read_trips"] == 1
+        assert cb_stats["result_rows_trips"] == 1
+        assert cb_stats["trips_total"] >= 7
+
+        # 2. Populate a second namespace + quota + query so all 6 __sys_* tables have rich rows
+        db.set_quota("ns_hot", max_docs=500, max_qps=200)
+        db.upsert("ns_second", [{"id": "s1", "text": "second namespace", "vector": [0.0, 1.0, 0.0, 0.0]}])
+        db.compact("ns_second", force_full=True)
+        db.query("ns_hot", text="shared_token", vector=[1.0, 0.0, 0.0, 0.0], top_k=5, profile=True)
+
+        assert db.sys_tables() == [
+            "__sys_namespaces",
+            "__sys_segments",
+            "__sys_memory_pools",
+            "__sys_slow_queries",
+            "__sys_usage",
+            "__sys_heatmap",
+        ]
+
+        # Query __sys_namespaces with filter + order_by + columns + zero-copy Arrow/Polars/DuckDB!
+        ns_tbl = db.sys_table(
+            "__sys_namespaces",
+            order_by=[("namespace", "asc")],
+            columns=["namespace", "state", "live_docs"],
+        )
+        assert isinstance(ns_tbl, kallima.TableBatch)
+        assert len(ns_tbl) == 2
+        assert ns_tbl.columns == ["namespace", "state", "live_docs"]
+        ns_dicts = ns_tbl.to_dicts()
+        assert [r["namespace"] for r in ns_dicts] == ["ns_hot", "ns_second"]
+        assert ns_dicts[0]["live_docs"] == 12
+
+        # Direct DuckDB SQL over TableBatch via __arrow_c_stream__!
+        duck_ns = duckdb.sql(
+            "SELECT namespace, live_docs FROM ns_tbl WHERE live_docs > 5 ORDER BY live_docs DESC"
+        ).fetchall()
+        assert duck_ns == [("ns_hot", 12)]
+
+        # Polars & PyArrow export directly from TableBatch & db.to_polars("__sys_*")
+        seg_tbl = db.sys_table("__sys_segments", filter={"namespace": "ns_hot"})
+        pa_seg = seg_tbl.to_arrow()
+        assert pa_seg.num_rows == 1
+        assert pa_seg.column("kcol_edition").to_pylist() == [1]
+        assert pa_seg.column("fulltext_engine").to_pylist() == ["tantivy-split-v1"]
+
+        pl_pools = db.to_polars("__sys_memory_pools")
+        assert len(pl_pools) >= 4
+        assert "pool" in pl_pools.columns and "current_bytes" in pl_pools.columns
+
+        sq_tbl = db.sys_table("__sys_slow_queries", order_by=[("total_us", "desc")], limit=5)
+        assert sq_tbl.num_rows >= 1
+        assert "query_phase_us" in sq_tbl.columns and "fetch_phase_us" in sq_tbl.columns
+
+        usage_tbl = db.sys_table("__sys_usage", filter={"namespace": "ns_hot"})
+        assert usage_tbl.num_rows == 1
+        usage_duck = duckdb.sql(
+            "SELECT namespace, quota_max_docs, read_queries FROM usage_tbl"
+        ).fetchall()
+        assert usage_duck[0][0] == "ns_hot"
+        assert usage_duck[0][1] == 500
+        assert usage_duck[0][2] >= 1
+
+        hm_tbl = db.sys_table("__sys_heatmap")
+        assert hm_tbl.num_rows >= 1
+        hm_summary = duckdb.sql(
+            "SELECT metric, SUM(count) AS samples FROM hm_tbl GROUP BY metric"
+        ).fetchall()
+        assert len(hm_summary) >= 1 and hm_summary[0][1] >= 1
+
+        # Transparent scan & aggregate on __sys_*
+        agg_ns = db.aggregate(
+            "__sys_namespaces",
+            group_by="state",
+            metrics=[{"op": "count"}, {"op": "sum", "field": "live_docs"}],
+        )
+        assert agg_ns.total_matched == 2
+
+        # Typo suggestion + read-only rejection
+        with pytest.raises(ValueError) as e_typo:
+            db.sys_table("__sys_mem_pools")
+        assert "KLM-1001" in str(e_typo.value)
+        assert "Did you mean '__sys_memory_pools'?" in str(e_typo.value)
+
+        with pytest.raises(ValueError) as e_ro:
+            db.upsert("__sys_namespaces", [{"id": "x", "text": "nope"}])
+        assert "read-only system virtual table" in str(e_ro.value)
+
+        with pytest.raises(ValueError):
+            db.delete("__sys_segments", ["x"])
+        with pytest.raises(ValueError):
+            db.delete_namespace("__sys_usage")
+
+
+
 

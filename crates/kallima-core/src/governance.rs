@@ -72,6 +72,19 @@ pub struct NamespaceUsageSnapshot {
     pub cold_hits: u64,
 }
 
+/// Detailed per-namespace usage + live QPS/egress + quota utilization row for `__sys_usage`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageIntrospectionRow {
+    pub snapshot: NamespaceUsageSnapshot,
+    pub current_qps: u64,
+    pub egress_last_min_bytes: u64,
+    pub quota_max_docs: Option<u64>,
+    pub quota_max_storage_bytes: Option<u64>,
+    pub quota_max_qps: Option<u64>,
+    pub quota_max_egress_bytes_per_min: Option<u64>,
+    pub storage_utilization_pct: Option<f64>,
+}
+
 /// Optional callback invoked whenever a namespace entry is evicted from `UsageLedger` or drained.
 pub trait UsageSink: Send + Sync {
     fn on_usage_flush(&self, snapshot: NamespaceUsageSnapshot);
@@ -362,6 +375,38 @@ impl UsageLedger {
         let mut out: Vec<NamespaceUsageSnapshot> =
             st.entries.values().map(|e| e.snapshot.clone()).collect();
         out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        out
+    }
+
+    /// Returns detailed per-namespace usage + live sliding-window QPS/egress + effective quota
+    /// limits for the `__sys_usage` virtual table.
+    pub fn all_active_detailed(
+        &self,
+        default_quota: Option<&NamespaceQuota>,
+        now_ms: i64,
+    ) -> Vec<UsageIntrospectionRow> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<UsageIntrospectionRow> = Vec::with_capacity(st.entries.len());
+        for entry in st.entries.values_mut() {
+            entry.prune_qps(now_ms);
+            entry.prune_egress(now_ms);
+            let eff = entry.cached_quota.as_ref().or(default_quota);
+            let storage_util_pct = eff
+                .and_then(|q| q.max_storage_bytes)
+                .filter(|&lim| lim > 0)
+                .map(|lim| (entry.snapshot.storage_bytes as f64 / lim as f64) * 100.0);
+            out.push(UsageIntrospectionRow {
+                snapshot: entry.snapshot.clone(),
+                current_qps: entry.qps_window.len() as u64,
+                egress_last_min_bytes: entry.egress_window_bytes,
+                quota_max_docs: eff.and_then(|q| q.max_docs),
+                quota_max_storage_bytes: eff.and_then(|q| q.max_storage_bytes),
+                quota_max_qps: eff.and_then(|q| q.max_qps.map(u64::from)),
+                quota_max_egress_bytes_per_min: eff.and_then(|q| q.max_egress_bytes_per_min),
+                storage_utilization_pct: storage_util_pct,
+            });
+        }
+        out.sort_by(|a, b| a.snapshot.namespace.cmp(&b.snapshot.namespace));
         out
     }
 

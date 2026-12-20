@@ -45,6 +45,7 @@ from ._kallima import (
     AggregateResponse,
     ArrowStream,
     BranchReport,
+    CircuitBreakerTrippedError,
     CompactionReport,
     DeadlineExceededError,
     Document,
@@ -55,6 +56,7 @@ from ._kallima import (
     ResourceExhaustedError,
     ScanResponse,
     ScoredDoc,
+    TableBatch,
     WriteResult,
     _NativeEngine,
 )
@@ -69,6 +71,7 @@ __all__ = [
     "PreconditionFailedError",
     "ResourceExhaustedError",
     "DeadlineExceededError",
+    "CircuitBreakerTrippedError",
     "Document",
     "ScoredDoc",
     "QueryResponse",
@@ -76,6 +79,7 @@ __all__ = [
     "AggregateResponse",
     "BranchReport",
     "ArrowStream",
+    "TableBatch",
     "WriteResult",
     "CompactionReport",
     "OrphanSweepReport",
@@ -717,6 +721,7 @@ class KallimaClient:
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
+        guardrails: Mapping[str, Any] | None = None,
     ) -> AggregateResponse:
         """Grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation over live filtered documents."""
         compiled = parse_filter(filter)
@@ -736,6 +741,7 @@ class KallimaClient:
             limit=limit,
             consistency=consistency,
             as_of=as_of,
+            guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
     def scan(
@@ -753,6 +759,7 @@ class KallimaClient:
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
         snapshot: Mapping[str, Any] | None = None,
+        guardrails: Mapping[str, Any] | None = None,
     ) -> ScanResponse:
         """Keyset-paginated (`after_id`), sortable (`order_by`), snapshot-consistent (`snapshot`),
         and column-projected scan over live matching documents."""
@@ -772,6 +779,7 @@ class KallimaClient:
             consistency=consistency,
             as_of=as_of,
             snapshot=dict(snapshot) if snapshot is not None else None,
+            guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
     def scan_arrow(
@@ -849,6 +857,7 @@ class KallimaClient:
         as_of: int | str | Mapping[str, Any] | None = None,
         profile: bool = False,
         timeout_ms: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
     ) -> QueryResponse:
         """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
 
@@ -862,6 +871,9 @@ class KallimaClient:
         - `as_of`: optional point-in-time snapshot (`epoch: int`, `tag: str`, or `{"epoch"|"timestamp_ms"|"tag": ...}`).
         - `profile=True`: attaches ES-style Query Phase vs Fetch Phase timing & IO bill in `response.profile`.
         - `timeout_ms`: optional cooperative execution deadline in ms (raises `DeadlineExceededError`).
+        - `guardrails`: optional per-query guardrail override dict (`max_top_k`, `max_expanded_terms`,
+          `max_regex_dfa_bytes`, `max_memory_per_query`, `max_rows_to_read`, `max_bytes_to_read`,
+          `max_execution_ms`, `max_result_rows`, `max_multi_query_fanout`, `enforce_memory_headroom`).
         - `rerank_exact=True` (default): rescores quantized Stage-1 vector hits losslessly against
           `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
@@ -911,6 +923,7 @@ class KallimaClient:
             as_of=as_of,
             profile=bool(profile),
             timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
+            guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
@@ -960,6 +973,54 @@ class KallimaClient:
     def block_cache_stats(self) -> dict[str, Any]:
         """Returns scan-resistant SegmentedBlockCache (Probation / Protected LRU) stats."""
         return self._native.block_cache_stats()
+
+    def circuit_breaker_stats(self) -> dict[str, int]:
+        """Returns per-breaker trip counters for ES-style pre-allocation & cooperative guardrails."""
+        return self._native.circuit_breaker_stats()
+
+    def check_multi_query_fanout(
+        self,
+        fanout: int,
+        *,
+        guardrails: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Checks a multi-query fanout count against `guardrails.max_multi_query_fanout` (raises `CircuitBreakerTrippedError`)."""
+        self._native.check_multi_query_fanout(
+            int(fanout),
+            guardrails=dict(guardrails) if guardrails is not None else None,
+        )
+
+    def sys_tables(self) -> list[str]:
+        """Lists all built-in read-only `__sys_*` system introspection virtual table names."""
+        return self._native.sys_tables()
+
+    def sys_table(
+        self,
+        table: str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        order_by: Sequence[str | tuple[str, str] | Mapping[str, Any]] | None = None,
+        columns: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> TableBatch:
+        """Queries a built-in read-only `__sys_*` virtual table as a typed columnar `TableBatch`.
+
+        The returned `TableBatch` implements `__arrow_c_stream__` so DuckDB SQL, Polars, PyArrow,
+        and Pandas can query it directly with zero copy::
+
+            pools = db.sys_table("__sys_memory_pools")
+            duckdb.sql("SELECT pool, allocated_bytes FROM pools ORDER BY allocated_bytes DESC").show()
+        """
+        compiled = parse_filter(filter)
+        filter_json = json.dumps(compiled) if compiled is not None else None
+        cols = [str(c) for c in columns] if columns is not None else None
+        return self._native.sys_table(
+            table,
+            filter_json=filter_json,
+            order_by=list(order_by) if order_by is not None else None,
+            columns=cols,
+            limit=int(limit) if limit is not None else None,
+        )
 
     def slow_queries(self) -> list[dict[str, Any]]:
         """Returns recent slow-query profiles exceeding `slow_query_threshold_ms`."""
@@ -1078,6 +1139,9 @@ class KallimaClient:
     def get_schema(self, namespace: str) -> dict[str, Any] | None:
         """Reads the durable per-namespace attribute schema from the latest Manifest."""
         return self._native.get_namespace_schema(namespace)
+
+    async def asys_table(self, table: str, **kwargs: Any) -> TableBatch:
+        return await asyncio.to_thread(self.sys_table, table, **kwargs)
 
     async def aset_quota(self, namespace: str, **kwargs: Any) -> int:
         return await asyncio.to_thread(self.set_quota, namespace, **kwargs)
@@ -1237,6 +1301,7 @@ def open(
     memory_budget_bytes: int = 512 * 1024 * 1024,
     block_cache_bytes: int = 64 * 1024 * 1024,
     slow_query_threshold_ms: int = 250,
+    guardrails: Mapping[str, Any] | None = None,
     worker_threads: int = 2,
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
@@ -1326,7 +1391,7 @@ def open(
             os.fspath(cache_dir) if cache_dir is not None else str(local_base / "cache")
         )
 
-    engine_cfg = {
+    engine_cfg: dict[str, Any] = {
         "storage": storage_cfg,
         "cache": {
             "dir": resolved_cache_dir,
@@ -1374,6 +1439,8 @@ def open(
         "default_vector_engine": vector_engine,
         "default_tokenizer": default_tokenizer,
     }
+    if guardrails is not None:
+        engine_cfg["guardrails"] = dict(guardrails)
 
     native = _NativeEngine.open_from_json(json.dumps(engine_cfg), worker_threads)
     return KallimaClient(native, embedder=embedder, temp_cache_dir=temp_dir_obj)

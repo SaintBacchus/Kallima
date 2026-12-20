@@ -10,14 +10,14 @@ use tokio::sync::{oneshot, watch, Notify};
 use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
-    SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
+    NamespaceCacheSnapshot, SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
     manifest_segment_rel_keys, CompactionReport, Compactor, DirtySnapshot, MaintenanceScheduler,
     OrphanSweepReport, SchedulerStats,
 };
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, QueryGuardrailsConfig, QueryGuardrailsOverride};
 use crate::dtype::{ScalarValue, TableId};
 use crate::error::{format_did_you_mean, KallimaError, Result};
 use crate::governance::{
@@ -30,14 +30,20 @@ use crate::observability::{
     HeatmapSnapshot, ObservabilityHub, QueryProfile, QueryProfileCollector,
 };
 use crate::plan::{
-    eval_doc_predicate_kleene, finalize_metric_accs, lookup_doc_field, sort_documents,
-    AggAccumulator, AggMetric, AggOp, ColumnBatch, Expr, LogicalPlan, ReadSnapshot, SortKey,
+    build_sys_heatmap_batch, build_sys_memory_pools_batch, build_sys_namespaces_batch,
+    build_sys_segments_batch, build_sys_slow_queries_batch, build_sys_usage_batch,
+    eval_doc_predicate_kleene, finalize_metric_accs, is_sys_table_name, lookup_doc_field,
+    reject_sys_table_mutation, sort_documents, AggAccumulator, AggMetric, AggOp, ColumnBatch, Expr,
+    LogicalPlan, ReadSnapshot, SortKey, SysTableKind, SYS_TABLE_NAMES,
 };
 use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
 use crate::runtime::{
-    check_current_interrupt, check_current_interrupt_now, with_exec_context, ExecutionContext,
-    ExecutorStats, MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryStats, RuntimeExecutor,
+    check_current_interrupt, check_current_interrupt_now, check_current_result_rows,
+    estimate_query_working_set_bytes, record_current_rows_read, reserve_current_query_memory,
+    with_exec_context, CircuitBreakerRegistry, CircuitBreakerStats, ExecutionContext,
+    ExecutorStats, MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryStats,
+    QueryGuardrailTracker, RuntimeExecutor,
 };
 use crate::schema::{
     validate_snapshot_name, NamespaceSchema, PinnedSnapshot, SnapshotInfo, SnapshotRef,
@@ -131,6 +137,9 @@ pub struct QueryRequest {
     /// Optional cooperative execution deadline in milliseconds (aborts with `DeadlineExceeded`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Optional per-request overrides for ES-style circuit breakers and resource guardrails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<QueryGuardrailsOverride>,
 }
 
 fn default_true() -> bool {
@@ -162,6 +171,7 @@ impl Default for QueryRequest {
             as_of: None,
             profile: false,
             timeout_ms: None,
+            guardrails: None,
         }
     }
 }
@@ -221,6 +231,9 @@ pub struct AggregateRequest {
     /// Optional point-in-time snapshot target for read-only time-travel aggregation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// Optional per-request overrides for ES-style circuit breakers and resource guardrails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<QueryGuardrailsOverride>,
 }
 
 impl Default for AggregateRequest {
@@ -234,6 +247,7 @@ impl Default for AggregateRequest {
             limit: 100,
             consistency: ConsistencyLevel::Strong,
             as_of: None,
+            guardrails: None,
         }
     }
 }
@@ -287,6 +301,9 @@ pub struct ScanRequest {
     /// Optional first-class immutable [`ReadSnapshot`] for consistent multi-page pagination under concurrent writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<ReadSnapshot>,
+    /// Optional per-request overrides for ES-style circuit breakers and resource guardrails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<QueryGuardrailsOverride>,
 }
 
 impl Default for ScanRequest {
@@ -304,6 +321,7 @@ impl Default for ScanRequest {
             consistency: ConsistencyLevel::Strong,
             as_of: None,
             snapshot: None,
+            guardrails: None,
         }
     }
 }
@@ -506,6 +524,7 @@ struct EngineInner {
     flushers_idle: Notify,
     queued_writes: AtomicUsize,
     usage: Arc<UsageLedger>,
+    circuit_breakers: Arc<CircuitBreakerRegistry>,
     _egress_observer: Arc<crate::storage::EgressObserver>,
     ephemeral_cache_dir: Option<PathBuf>,
 }
@@ -634,6 +653,7 @@ impl KallimaEngine {
             clock.clone(),
         ));
         let usage = Arc::new(UsageLedger::new(cfg.usage_max_tracked_namespaces));
+        let circuit_breakers = CircuitBreakerRegistry::new();
         let egress_observer: Arc<crate::storage::EgressObserver> = {
             let usage_weak = Arc::downgrade(&usage);
             let clock_clone = clock.clone();
@@ -669,6 +689,7 @@ impl KallimaEngine {
             flushers_idle: Notify::new(),
             queued_writes: AtomicUsize::new(0),
             usage,
+            circuit_breakers,
             _egress_observer: egress_observer,
             ephemeral_cache_dir,
         });
@@ -866,6 +887,31 @@ impl KallimaEngine {
         self.inner.block_cache.stats()
     }
 
+    /// Snapshot of engine-wide ES-style pre-allocation circuit breaker & guardrail trips.
+    pub fn circuit_breaker_stats(&self) -> CircuitBreakerStats {
+        self.inner.circuit_breakers.stats()
+    }
+
+    /// Returns the engine's configured default [`QueryGuardrailsConfig`].
+    pub fn guardrails_config(&self) -> &QueryGuardrailsConfig {
+        &self.inner.cfg.guardrails
+    }
+
+    /// Pre-allocation circuit breaker validating multi-namespace query fan-out before spawning tasks.
+    pub fn check_multi_query_fanout(
+        &self,
+        fanout: usize,
+        override_cfg: Option<&QueryGuardrailsOverride>,
+    ) -> Result<()> {
+        let limits = self.inner.cfg.guardrails.apply_override(override_cfg);
+        self.inner.circuit_breakers.check_fanout(&limits, fanout)
+    }
+
+    /// Direct reference to the engine's [`CircuitBreakerRegistry`].
+    pub fn circuit_breaker_registry(&self) -> &Arc<CircuitBreakerRegistry> {
+        &self.inner.circuit_breakers
+    }
+
     /// Returns recent slow queries exceeding `observability.slow_query_threshold_ms`.
     pub fn slow_queries(&self) -> Vec<QueryProfile> {
         self.inner.observability.slow_queries()
@@ -918,6 +964,7 @@ impl KallimaEngine {
         ns: &str,
         quota: Option<NamespaceQuota>,
     ) -> Result<u64> {
+        reject_sys_table_mutation(ns, "set_namespace_quota")?;
         validate_namespace_id(ns)?;
         if self.is_shutdown() {
             return Err(KallimaError::EngineClosed);
@@ -1004,6 +1051,7 @@ impl KallimaEngine {
         ns: &str,
         retention_ms: Option<i64>,
     ) -> Result<u64> {
+        reject_sys_table_mutation(ns, "set_namespace_retention")?;
         validate_namespace_id(ns)?;
         if self.is_shutdown() {
             return Err(KallimaError::EngineClosed);
@@ -1093,6 +1141,7 @@ impl KallimaEngine {
         ns: &str,
         schema: Option<NamespaceSchema>,
     ) -> Result<u64> {
+        reject_sys_table_mutation(ns, "set_namespace_schema")?;
         validate_namespace_id(ns)?;
         if self.is_shutdown() {
             return Err(KallimaError::EngineClosed);
@@ -1200,6 +1249,7 @@ impl KallimaEngine {
         name: &str,
         ttl_secs: Option<u64>,
     ) -> Result<PinnedSnapshot> {
+        reject_sys_table_mutation(ns, "pin_snapshot")?;
         validate_namespace_id(ns)?;
         validate_snapshot_name(name)?;
         if self.is_shutdown() {
@@ -1294,6 +1344,7 @@ impl KallimaEngine {
     /// Removes a named snapshot pin, allowing Compactor GC to reclaim any objects exclusively
     /// retained by that snapshot on subsequent compaction cycles.
     pub async fn unpin_snapshot(&self, ns: &str, name: &str) -> Result<bool> {
+        reject_sys_table_mutation(ns, "unpin_snapshot")?;
         validate_namespace_id(ns)?;
         validate_snapshot_name(name)?;
         if self.is_shutdown() {
@@ -1395,6 +1446,7 @@ impl KallimaEngine {
     /// and `schema`, and advancing `compacted_wal_seq` past all existing WALs so stale post-target
     /// WALs are cleanly ignored while prior history and pinned snapshots remain intact.
     pub async fn restore_namespace(&self, ns: &str, target: SnapshotRef) -> Result<Manifest> {
+        reject_sys_table_mutation(ns, "restore_namespace")?;
         validate_namespace_id(ns)?;
         if self.is_shutdown() {
             return Err(KallimaError::EngineClosed);
@@ -1762,6 +1814,7 @@ impl KallimaEngine {
         condition: WriteCondition,
     ) -> Result<WriteResult> {
         validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "upsert")?;
         if docs.is_empty() {
             return Err(KallimaError::InvalidArgument(
                 "upsert documents batch cannot be empty".into(),
@@ -1806,6 +1859,7 @@ impl KallimaEngine {
         condition: WriteCondition,
     ) -> Result<WriteResult> {
         validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "patch")?;
         if patches.is_empty() {
             return Err(KallimaError::InvalidArgument(
                 "patch documents batch cannot be empty".into(),
@@ -1843,6 +1897,7 @@ impl KallimaEngine {
         condition: WriteCondition,
     ) -> Result<WriteResult> {
         validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "delete")?;
         if ids.is_empty() {
             return Err(KallimaError::InvalidArgument(
                 "delete ids batch cannot be empty".into(),
@@ -1967,7 +2022,7 @@ impl KallimaEngine {
 
     /// Executes Hybrid Search (BM25 + Vector + Scalar Filter + RRF + Time-Decay + mandatory TTL gate).
     /// Supports read-only point-in-time queries when `req.as_of` is set, stage-level Query/Fetch
-    /// profiling when `req.profile` is true, and cooperative deadlines when `req.timeout_ms` is set.
+    /// profiling when `req.profile` is true, and cooperative deadlines/guardrails.
     pub async fn query(&self, ns: &str, req: QueryRequest) -> Result<QueryResponse> {
         let now_ms = self.inner.clock.now_ms();
         let trace_id = ulid::Ulid::new().to_string();
@@ -1976,16 +2031,25 @@ impl KallimaEngine {
             ns.to_string(),
             now_ms,
         ));
+        let limits = self
+            .inner
+            .cfg
+            .guardrails
+            .apply_override(req.guardrails.as_ref());
+        let tracker =
+            QueryGuardrailTracker::new(limits.clone(), Some(self.inner.circuit_breakers.clone()));
+        let effective_timeout = req.timeout_ms.or(limits.max_execution_ms);
         let ctx = ExecutionContext::builder(self.inner.clock.clone())
             .trace_id(trace_id)
-            .timeout_ms(req.timeout_ms)
+            .timeout_ms(effective_timeout)
             .profile(Some(collector))
+            .guardrails(Some(tracker))
             .build();
         self.query_with_context(ns, req, ctx).await
     }
 
     /// Executes Hybrid Search bound to a caller-supplied [`ExecutionContext`] (enabling external
-    /// [`CancellationToken`] aborts, custom trace IDs, and explicit deadlines).
+    /// [`CancellationToken`] aborts, custom trace IDs, explicit deadlines, and per-request guardrails).
     pub async fn query_with_context(
         &self,
         ns: &str,
@@ -1993,6 +2057,32 @@ impl KallimaEngine {
         ctx: Arc<ExecutionContext>,
     ) -> Result<QueryResponse> {
         use tracing::Instrument;
+        let ctx = if ctx.guardrails.is_some() {
+            ctx
+        } else {
+            let limits = self
+                .inner
+                .cfg
+                .guardrails
+                .apply_override(req.guardrails.as_ref());
+            let tracker = QueryGuardrailTracker::new(
+                limits.clone(),
+                Some(self.inner.circuit_breakers.clone()),
+            );
+            let deadline_ms = ctx.deadline_ms.or_else(|| {
+                req.timeout_ms
+                    .or(limits.max_execution_ms)
+                    .map(|ms| self.inner.clock.now_ms().saturating_add(ms as i64))
+            });
+            ExecutionContext::builder(self.inner.clock.clone())
+                .trace_id(ctx.trace_id.clone())
+                .deadline_ms(deadline_ms)
+                .cancel_token(ctx.cancel_token.clone())
+                .bypass_cache(ctx.bypass_cache)
+                .profile(ctx.profile.clone())
+                .guardrails(Some(tracker))
+                .build()
+        };
         let span = tracing::info_span!(
             "kallima.query",
             trace_id = %ctx.trace_id,
@@ -2000,9 +2090,13 @@ impl KallimaEngine {
             top_k = req.top_k
         );
         let ctx_clone = ctx.clone();
-        with_exec_context(ctx, self.query_inner(ns, req, ctx_clone))
+        let res = with_exec_context(ctx, Box::pin(self.query_inner(ns, req, ctx_clone)))
             .instrument(span)
-            .await
+            .await;
+        if matches!(res, Err(KallimaError::DeadlineExceeded { .. })) {
+            self.inner.circuit_breakers.record_trip("max_execution_ms");
+        }
+        res
     }
 
     async fn query_inner(
@@ -2012,9 +2106,39 @@ impl KallimaEngine {
         ctx: Arc<ExecutionContext>,
     ) -> Result<QueryResponse> {
         validate_namespace_id(ns)?;
+        let limits = ctx
+            .guardrails
+            .as_ref()
+            .map(|g| g.limits().clone())
+            .unwrap_or_else(|| {
+                self.inner
+                    .cfg
+                    .guardrails
+                    .apply_override(req.guardrails.as_ref())
+            });
+
+        // ES-Style Pre-Allocation Circuit Breakers (checked BEFORE any heap allocation or IO!).
+        self.inner
+            .circuit_breakers
+            .check_top_k(&limits, req.top_k)?;
         if let Some(ref f) = req.filter {
+            self.inner.circuit_breakers.check_filter_regex(&limits, f)?;
             f.validate()?;
         }
+        let est_dim = req.vector.as_ref().map_or(0, Vec::len);
+        let est_working_bytes = estimate_query_working_set_bytes(
+            req.top_k,
+            est_dim,
+            req.include_vectors,
+            req.rerank_exact,
+        );
+        self.inner.circuit_breakers.check_memory_headroom(
+            &limits,
+            &self.inner.memory,
+            est_working_bytes,
+        )?;
+        let _query_mem_guard = reserve_current_query_memory(est_working_bytes)?;
+
         ctx.check_interrupt_now()?;
         let t0 = Instant::now();
         let collector = ctx.profile.clone().unwrap_or_else(|| {
@@ -2456,6 +2580,7 @@ impl KallimaEngine {
                 };
 
                 // 4. Mandatory TTL double-check + optional Time-Decay rescoring
+                record_current_rows_read(candidates.len() as u64)?;
                 candidates.retain(|c| is_candidate_alive(&c.doc_id, &segments, &delta, now_ms));
 
                 if let Some(td) = req.time_decay {
@@ -2472,6 +2597,7 @@ impl KallimaEngine {
                 }
 
                 candidates.truncate(req.top_k);
+                check_current_result_rows(candidates.len())?;
                 collector_cpu.add_rrf_decay_us(t_rrf.elapsed().as_micros() as u64);
                 let query_phase_us = t_qphase
                     .elapsed()
@@ -2484,6 +2610,7 @@ impl KallimaEngine {
                 let mut out = Vec::with_capacity(candidates.len());
                 for (i, c) in candidates.into_iter().enumerate() {
                     check_current_interrupt(i)?;
+                    record_current_rows_read(1)?;
                     let t_hyd = Instant::now();
                     let doc_opt = load_effective_live_doc(
                         &c.doc_id,
@@ -2886,18 +3013,154 @@ impl KallimaEngine {
     /// Uses `docs.kcol` dictionary-accelerated column aggregation (zero JSON parsing, zero `text` read)
     /// when only counting, and Kleene 3-valued [`Expr`] + checked [`AggAccumulator`] for analytical metrics.
     pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
+        let limits = self
+            .inner
+            .cfg
+            .guardrails
+            .apply_override(req.guardrails.as_ref());
+        let tracker =
+            QueryGuardrailTracker::new(limits.clone(), Some(self.inner.circuit_breakers.clone()));
+        let ctx = ExecutionContext::builder(self.inner.clock.clone())
+            .timeout_ms(limits.max_execution_ms)
+            .guardrails(Some(tracker))
+            .build();
+        self.aggregate_with_context(ns, req, ctx).await
+    }
+
+    /// Executes `aggregate` bound to a caller-supplied [`ExecutionContext`] (enabling external
+    /// cancellation, explicit deadlines, and per-request resource guardrails).
+    pub async fn aggregate_with_context(
+        &self,
+        ns: &str,
+        req: AggregateRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<AggregateResponse> {
+        use tracing::Instrument;
+        let ctx = if ctx.guardrails.is_some() {
+            ctx
+        } else {
+            let limits = self
+                .inner
+                .cfg
+                .guardrails
+                .apply_override(req.guardrails.as_ref());
+            let tracker = QueryGuardrailTracker::new(
+                limits.clone(),
+                Some(self.inner.circuit_breakers.clone()),
+            );
+            let deadline_ms = ctx.deadline_ms.or_else(|| {
+                limits
+                    .max_execution_ms
+                    .map(|ms| self.inner.clock.now_ms().saturating_add(ms as i64))
+            });
+            ExecutionContext::builder(self.inner.clock.clone())
+                .trace_id(ctx.trace_id.clone())
+                .deadline_ms(deadline_ms)
+                .cancel_token(ctx.cancel_token.clone())
+                .bypass_cache(ctx.bypass_cache)
+                .profile(ctx.profile.clone())
+                .guardrails(Some(tracker))
+                .build()
+        };
+        let span = tracing::info_span!("kallima.aggregate", trace_id = %ctx.trace_id, ns);
+        let ctx_clone = ctx.clone();
+        let res = with_exec_context(ctx, Box::pin(self.aggregate_inner(ns, req, ctx_clone)))
+            .instrument(span)
+            .await;
+        if matches!(res, Err(KallimaError::DeadlineExceeded { .. })) {
+            self.inner.circuit_breakers.record_trip("max_execution_ms");
+        }
+        res
+    }
+
+    async fn aggregate_inner(
+        &self,
+        ns: &str,
+        req: AggregateRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<AggregateResponse> {
         validate_namespace_id(ns)?;
+        let limits = ctx
+            .guardrails
+            .as_ref()
+            .map(|g| g.limits().clone())
+            .unwrap_or_else(|| {
+                self.inner
+                    .cfg
+                    .guardrails
+                    .apply_override(req.guardrails.as_ref())
+            });
         if let Some(ref f) = req.filter {
+            self.inner.circuit_breakers.check_filter_regex(&limits, f)?;
             f.validate()?;
         }
         if let Some(ref e) = req.expr {
+            self.inner.circuit_breakers.check_expr_regex(&limits, e)?;
             e.validate()?;
         }
         for m in &req.metrics {
             m.validate()?;
         }
-        self.enforce_pre_hydrate_read_quota(ns)?;
+        ctx.check_interrupt_now()?;
         let t0 = Instant::now();
+        if is_sys_table_name(ns) {
+            let mut batch = self.read_sys_table(ns).await?;
+            record_current_rows_read(batch.num_rows() as u64)?;
+            let pred = match (&req.filter, &req.expr) {
+                (Some(f), Some(e)) => Some(Expr::and(Expr::from_filter(f), e.clone())),
+                (Some(f), None) => Some(Expr::from_filter(f)),
+                (None, Some(e)) => Some(e.clone()),
+                (None, None) => None,
+            };
+            if let Some(ref p) = pred {
+                batch = batch.filter_expr(p)?;
+            }
+            let total_matched = batch.num_rows();
+            let mut groups = Vec::new();
+            if !req.group_by.is_empty() || !req.metrics.is_empty() {
+                let mut metrics_with_cnt = vec![AggMetric::count().with_alias("__kallima_row_cnt")];
+                metrics_with_cnt.extend(req.metrics.iter().cloned());
+                let agg_batch = batch.aggregate(&req.group_by, &metrics_with_cnt)?;
+                let limited = if req.limit == 0 {
+                    agg_batch.slice(0, 0)
+                } else {
+                    agg_batch.slice(0, req.limit)
+                };
+                check_current_result_rows(limited.num_rows())?;
+                for row in limited.to_rows() {
+                    let mut key = BTreeMap::new();
+                    for g in &req.group_by {
+                        let av = row.get(g).and_then(ScalarValue::to_attr);
+                        key.insert(g.clone(), av);
+                    }
+                    let cnt = row
+                        .get("__kallima_row_cnt")
+                        .and_then(ScalarValue::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let mut metrics_map = BTreeMap::new();
+                    for m in &req.metrics {
+                        let mn = m.output_name();
+                        if let Some(v) = row.get(&mn) {
+                            metrics_map.insert(mn, v.clone());
+                        }
+                    }
+                    groups.push(AggregateGroup {
+                        key,
+                        count: cnt,
+                        metrics: metrics_map,
+                    });
+                }
+            }
+            return Ok(AggregateResponse {
+                namespace: ns.to_string(),
+                total_matched,
+                groups,
+                cache_status: CacheStatus::Hot,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        self.enforce_pre_hydrate_read_quota(ns)?;
 
         let (cache_status, storage_bytes, now_ms, schema, segments, delta) =
             if let Some(ref target) = req.as_of {
@@ -2997,6 +3260,7 @@ impl KallimaEngine {
                         now_ms,
                     )?;
                     total_matched += visible.count_ones();
+                    record_current_rows_read(visible.count_ones() as u64)?;
                     if visible.is_empty() {
                         continue;
                     }
@@ -3011,6 +3275,7 @@ impl KallimaEngine {
                 }
             }
             for doc in delta.upserts.values() {
+                record_current_rows_read(1)?;
                 if !doc.is_alive(now_ms)
                     || !req
                         .filter
@@ -3061,11 +3326,12 @@ impl KallimaEngine {
             if req.limit > 0 && ranked.len() > req.limit {
                 ranked.truncate(req.limit);
             }
-            let groups = ranked
+            let groups: Vec<AggregateGroup> = ranked
                 .into_iter()
                 .take(if req.limit == 0 { 0 } else { usize::MAX })
                 .map(|(_, g)| g)
                 .collect();
+            check_current_result_rows(groups.len())?;
 
             self.inner.usage.record_read(
                 ns,
@@ -3105,6 +3371,8 @@ impl KallimaEngine {
         let need_text = proj_refs.contains("_text") || proj_refs.contains("text");
 
         let mut total_matched = 0usize;
+        let mut agg_mem_guard = reserve_current_query_memory(0)?;
+        let mut tracked_buckets = 0usize;
         #[allow(clippy::type_complexity)]
         let mut buckets: HashMap<
             String,
@@ -3117,6 +3385,7 @@ impl KallimaEngine {
 
         for (i, id) in matched_ids.iter().enumerate() {
             check_current_interrupt(i)?;
+            record_current_rows_read(1)?;
             let Some(mut doc) = load_effective_live_doc_projected(
                 id, &segments, &delta, need_text, false, true, proj_opt, now_ms,
             )?
@@ -3132,6 +3401,11 @@ impl KallimaEngine {
                 }
             }
             total_matched += 1;
+            if buckets.len() > tracked_buckets {
+                let delta_b = (buckets.len() - tracked_buckets) as u64;
+                tracked_buckets = buckets.len();
+                agg_mem_guard.grow(delta_b.saturating_mul(256))?;
+            }
 
             let observe_into = |entry: &mut (
                 BTreeMap<String, Option<AttrValue>>,
@@ -3250,11 +3524,12 @@ impl KallimaEngine {
         if req.limit > 0 && ranked.len() > req.limit {
             ranked.truncate(req.limit);
         }
-        let groups = ranked
+        let groups: Vec<AggregateGroup> = ranked
             .into_iter()
             .take(if req.limit == 0 { 0 } else { usize::MAX })
             .map(|(_, g)| g)
             .collect();
+        check_current_result_rows(groups.len())?;
 
         self.inner
             .usage
@@ -3273,22 +3548,98 @@ impl KallimaEngine {
     /// Uses `docs.kcol` column pruning and partial `.kseg v2` HTTP `Range` hydration with
     /// `bypass_cache = true` so full scans never pollute hot caches.
     pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
-        use tracing::Instrument;
-        let span = tracing::info_span!("kallima.scan", ns, limit = req.limit);
-        let ctx = ExecutionContext::background(self.inner.clock.clone());
-        with_exec_context(ctx, self.scan_inner(ns, req))
-            .instrument(span)
-            .await
+        let limits = self
+            .inner
+            .cfg
+            .guardrails
+            .apply_override(req.guardrails.as_ref());
+        let tracker =
+            QueryGuardrailTracker::new(limits.clone(), Some(self.inner.circuit_breakers.clone()));
+        let ctx = ExecutionContext::builder(self.inner.clock.clone())
+            .bypass_cache(true)
+            .timeout_ms(limits.max_execution_ms)
+            .guardrails(Some(tracker))
+            .build();
+        self.scan_with_context(ns, req, ctx).await
     }
 
-    async fn scan_inner(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
+    /// Executes `scan` bound to a caller-supplied [`ExecutionContext`] (enabling external
+    /// cancellation, explicit deadlines, and per-request resource guardrails).
+    pub async fn scan_with_context(
+        &self,
+        ns: &str,
+        req: ScanRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<ScanResponse> {
+        use tracing::Instrument;
+        let ctx = if ctx.guardrails.is_some() {
+            ctx
+        } else {
+            let limits = self
+                .inner
+                .cfg
+                .guardrails
+                .apply_override(req.guardrails.as_ref());
+            let tracker = QueryGuardrailTracker::new(
+                limits.clone(),
+                Some(self.inner.circuit_breakers.clone()),
+            );
+            let deadline_ms = ctx.deadline_ms.or_else(|| {
+                limits
+                    .max_execution_ms
+                    .map(|ms| self.inner.clock.now_ms().saturating_add(ms as i64))
+            });
+            ExecutionContext::builder(self.inner.clock.clone())
+                .trace_id(ctx.trace_id.clone())
+                .deadline_ms(deadline_ms)
+                .cancel_token(ctx.cancel_token.clone())
+                .bypass_cache(true)
+                .profile(ctx.profile.clone())
+                .guardrails(Some(tracker))
+                .build()
+        };
+        let span = tracing::info_span!(
+            "kallima.scan",
+            trace_id = %ctx.trace_id,
+            ns,
+            limit = req.limit
+        );
+        let ctx_clone = ctx.clone();
+        let res = with_exec_context(ctx, Box::pin(self.scan_inner(ns, req, ctx_clone)))
+            .instrument(span)
+            .await;
+        if matches!(res, Err(KallimaError::DeadlineExceeded { .. })) {
+            self.inner.circuit_breakers.record_trip("max_execution_ms");
+        }
+        res
+    }
+
+    async fn scan_inner(
+        &self,
+        ns: &str,
+        req: ScanRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<ScanResponse> {
         validate_namespace_id(ns)?;
+        let limits = ctx
+            .guardrails
+            .as_ref()
+            .map(|g| g.limits().clone())
+            .unwrap_or_else(|| {
+                self.inner
+                    .cfg
+                    .guardrails
+                    .apply_override(req.guardrails.as_ref())
+            });
         if let Some(ref f) = req.filter {
+            self.inner.circuit_breakers.check_filter_regex(&limits, f)?;
             f.validate()?;
         }
         if let Some(ref e) = req.expr {
+            self.inner.circuit_breakers.check_expr_regex(&limits, e)?;
             e.validate()?;
         }
+        ctx.check_interrupt_now()?;
         let t0 = Instant::now();
         if req.limit == 0 {
             return Ok(ScanResponse {
@@ -3298,6 +3649,42 @@ impl KallimaEngine {
                 snapshot: req.snapshot.clone(),
                 cache_status: CacheStatus::Hot,
                 took_ms: 0.0,
+            });
+        }
+        if is_sys_table_name(ns) {
+            let mut batch = self.read_sys_table(ns).await?;
+            record_current_rows_read(batch.num_rows() as u64)?;
+            let pred = match (&req.filter, &req.expr) {
+                (Some(f), Some(e)) => Some(Expr::and(Expr::from_filter(f), e.clone())),
+                (Some(f), None) => Some(Expr::from_filter(f)),
+                (None, Some(e)) => Some(e.clone()),
+                (None, None) => None,
+            };
+            if let Some(ref p) = pred {
+                batch = batch.filter_expr(p)?;
+            }
+            if !req.order_by.is_empty() {
+                batch = batch.sort_by(&req.order_by)?;
+            }
+            if let Some(ref proj) = req.attribute_projection {
+                batch = batch.project(proj)?;
+            }
+            let has_more = batch.num_rows() > req.limit;
+            let sliced = batch.slice(0, req.limit);
+            check_current_result_rows(sliced.num_rows())?;
+            let documents = sliced.to_documents(ns);
+            let next_cursor = if has_more {
+                documents.last().map(|d| d.id.clone())
+            } else {
+                None
+            };
+            return Ok(ScanResponse {
+                namespace: ns.to_string(),
+                documents,
+                next_cursor,
+                snapshot: None,
+                cache_status: CacheStatus::Hot,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
             });
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
@@ -3417,14 +3804,17 @@ impl KallimaEngine {
             .as_ref()
             .map(|cols| cols.iter().map(String::as_str).collect());
 
+        let mut scan_mem_guard = reserve_current_query_memory(0)?;
         let (documents, has_more) = if !needs_custom_sort && !has_expr {
             let has_more = matched_ids.len() > req.limit;
             if has_more {
                 matched_ids.truncate(req.limit);
             }
+            check_current_result_rows(matched_ids.len())?;
             let mut docs = Vec::with_capacity(matched_ids.len());
             for (idx, id) in matched_ids.into_iter().enumerate() {
                 check_current_interrupt(idx)?;
+                record_current_rows_read(1)?;
                 if let Some(mut doc) = load_effective_live_doc_projected(
                     &id,
                     &segments,
@@ -3440,6 +3830,7 @@ impl KallimaEngine {
                             s.apply_read_defaults(&mut doc.attributes, user_proj_set.as_ref());
                         }
                     }
+                    scan_mem_guard.grow(estimate_doc_mem_bytes(&doc))?;
                     docs.push(doc);
                 }
             }
@@ -3458,9 +3849,10 @@ impl KallimaEngine {
                 .as_ref()
                 .map(|cols| cols.iter().map(String::as_str).collect());
 
-            let mut all_docs = Vec::with_capacity(matched_ids.len());
+            let mut all_docs = Vec::with_capacity(matched_ids.len().min(4096));
             for (idx, id) in matched_ids.into_iter().enumerate() {
                 check_current_interrupt(idx)?;
+                record_current_rows_read(1)?;
                 if let Some(mut doc) = load_effective_live_doc_projected(
                     &id,
                     &segments,
@@ -3481,6 +3873,7 @@ impl KallimaEngine {
                             continue;
                         }
                     }
+                    scan_mem_guard.grow(estimate_doc_mem_bytes(&doc))?;
                     all_docs.push(doc);
                 }
             }
@@ -3498,6 +3891,7 @@ impl KallimaEngine {
             if has_more {
                 all_docs.truncate(req.limit);
             }
+            check_current_result_rows(all_docs.len())?;
 
             // Trim back to exact requested projection / text inclusion after sorting & filtering!
             for doc in &mut all_docs {
@@ -3553,8 +3947,117 @@ impl KallimaEngine {
         Ok(LogicalPlan::from_aggregate_request(table, req))
     }
 
+    /// Lists all supported read-only system introspection virtual tables (`__sys_*`).
+    pub fn sys_table_names() -> &'static [&'static str] {
+        &SYS_TABLE_NAMES
+    }
+
+    /// Reads one read-only system introspection virtual table (`__sys_namespaces`,
+    /// `__sys_segments`, `__sys_memory_pools`, `__sys_slow_queries`, `__sys_usage`,
+    /// `__sys_heatmap`) into a typed [`ColumnBatch`].
+    pub async fn read_sys_table(&self, table: &str) -> Result<ColumnBatch> {
+        let kind = SysTableKind::parse(table)?;
+        match kind {
+            SysTableKind::Namespaces => {
+                let (mut rows, _) = self.inner.cache.introspect_namespaces_and_segments();
+                let seen: HashSet<String> = rows.iter().map(|r| r.namespace.clone()).collect();
+                if let Ok(all_remote) = self.inner.storage.list_namespaces(None).await {
+                    for ns in all_remote {
+                        if !seen.contains(&ns) {
+                            rows.push(NamespaceCacheSnapshot {
+                                namespace: ns,
+                                state: "cold",
+                                pinned: false,
+                                epoch: 0,
+                                live_docs: 0,
+                                segment_count: 0,
+                                segment_bytes: 0,
+                                delta_bytes: 0,
+                                uncompacted_wals: 0,
+                                disk_cache_bytes: 0,
+                                last_access_ms: 0,
+                            });
+                        }
+                    }
+                    rows.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+                }
+                build_sys_namespaces_batch(&rows)
+            }
+            SysTableKind::Segments => {
+                let (_, segs) = self.inner.cache.introspect_namespaces_and_segments();
+                build_sys_segments_batch(&segs)
+            }
+            SysTableKind::MemoryPools => {
+                let stats = self.memory_stats();
+                build_sys_memory_pools_batch(&stats)
+            }
+            SysTableKind::SlowQueries => {
+                let slow = self.slow_queries();
+                build_sys_slow_queries_batch(&slow)
+            }
+            SysTableKind::Usage => {
+                let now_ms = self.inner.clock.now_ms();
+                let rows = self
+                    .inner
+                    .usage
+                    .all_active_detailed(self.inner.cfg.default_quota.as_ref(), now_ms);
+                build_sys_usage_batch(&rows)
+            }
+            SysTableKind::Heatmap => {
+                let hms: Vec<HeatmapSnapshot> = self
+                    .inner
+                    .observability
+                    .available_metrics()
+                    .into_iter()
+                    .filter_map(|m| self.inner.observability.heatmap(m))
+                    .collect();
+                build_sys_heatmap_batch(&hms)
+            }
+        }
+    }
+
+    /// Queries a read-only `__sys_*` virtual table with optional filter [`Expr`], `ORDER BY`,
+    /// column projection, and `LIMIT` — returning a typed [`ColumnBatch`] ready for Arrow C Stream export.
+    pub async fn query_sys_table(
+        &self,
+        table: &str,
+        filter: Option<Expr>,
+        order_by: Vec<SortKey>,
+        projection: Option<Vec<String>>,
+        limit: Option<usize>,
+    ) -> Result<ColumnBatch> {
+        let mut plan = LogicalPlan::Scan {
+            table: TableId::from_namespace(table),
+            snapshot: None,
+            projection: None,
+            filter,
+            limit: None,
+        };
+        if !order_by.is_empty() {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                keys: order_by,
+            };
+        }
+        if let Some(cols) = projection {
+            plan = LogicalPlan::Project {
+                input: Box::new(plan),
+                columns: cols,
+            };
+        }
+        if let Some(lim) = limit {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                offset: 0,
+                limit: lim,
+            };
+        }
+        self.execute_plan(plan).await
+    }
+
     /// Executes a frontend-agnostic [`LogicalPlan`] (`Scan`, `Filter`, `Sort`, `Aggregate`,
-    /// `Project`, `Limit`) directly into a vectorized [`ColumnBatch`].
+    /// `Project`, `Limit`) directly into a vectorized [`ColumnBatch`] — supporting both regular
+    /// namespaces and read-only `__sys_*` system introspection virtual tables.
     pub fn execute_plan<'a>(
         &'a self,
         plan: LogicalPlan,
@@ -3568,6 +4071,24 @@ impl KallimaEngine {
                     filter,
                     limit,
                 } => {
+                    if is_sys_table_name(&table.namespace) {
+                        let mut batch = self.read_sys_table(&table.namespace).await?;
+                        if let Some(ref pred) = filter {
+                            self.inner
+                                .circuit_breakers
+                                .check_expr_regex(&self.inner.cfg.guardrails, pred)?;
+                            pred.validate()?;
+                            batch = batch.filter_expr(pred)?;
+                        }
+                        if let Some(ref cols) = projection {
+                            batch = batch.project(cols)?;
+                        }
+                        if let Some(lim) = limit {
+                            batch = batch.slice(0, lim);
+                        }
+                        check_current_result_rows(batch.num_rows())?;
+                        return Ok(batch);
+                    }
                     let ns = table.storage_namespace();
                     let resp = self
                         .scan(
@@ -3585,12 +4106,17 @@ impl KallimaEngine {
                                 consistency: ConsistencyLevel::Strong,
                                 as_of: None,
                                 snapshot,
+                                guardrails: None,
                             },
                         )
                         .await?;
                     ColumnBatch::from_documents(&resp.documents, projection.as_deref())
                 }
                 LogicalPlan::Filter { input, predicate } => {
+                    self.inner
+                        .circuit_breakers
+                        .check_expr_regex(&self.inner.cfg.guardrails, &predicate)?;
+                    predicate.validate()?;
                     let batch = self.execute_plan(*input).await?;
                     batch.filter_expr(&predicate)
                 }
@@ -3615,21 +4141,26 @@ impl KallimaEngine {
                     group_by,
                     metrics,
                     unwind_list,
-                } => {
-                    if let LogicalPlan::Scan { table, filter, .. } = *input {
+                } => match *input {
+                    LogicalPlan::Scan {
+                        ref table,
+                        ref filter,
+                        ..
+                    } if !is_sys_table_name(&table.namespace) => {
                         let ns = table.storage_namespace();
                         let agg = self
                             .aggregate(
                                 &ns,
                                 AggregateRequest {
                                     filter: None,
-                                    expr: filter,
+                                    expr: filter.clone(),
                                     group_by: group_by.clone(),
                                     metrics: metrics.clone(),
                                     unwind_list,
                                     limit: 100_000,
                                     consistency: ConsistencyLevel::Strong,
                                     as_of: None,
+                                    guardrails: None,
                                 },
                             )
                             .await?;
@@ -3672,12 +4203,12 @@ impl KallimaEngine {
                             final_schema.push((name, dt));
                         }
                         ColumnBatch::new(final_schema, final_cols)
-                    } else {
-                        Err(KallimaError::InvalidArgument(
-                            "Aggregate plan execution currently expects a Scan child node".into(),
-                        ))
                     }
-                }
+                    other_input => {
+                        let child = self.execute_plan(other_input).await?;
+                        child.aggregate(&group_by, &metrics)
+                    }
+                },
                 other => Err(KallimaError::InvalidArgument(format!(
                     "plan operator not supported by direct batch executor: {}",
                     other.format_tree().trim()
@@ -3692,6 +4223,8 @@ impl KallimaEngine {
     pub async fn branch_namespace(&self, source_ns: &str, target_ns: &str) -> Result<BranchReport> {
         validate_namespace_id(source_ns)?;
         validate_namespace_id(target_ns)?;
+        reject_sys_table_mutation(source_ns, "branch")?;
+        reject_sys_table_mutation(target_ns, "branch")?;
         if source_ns == target_ns {
             return Err(KallimaError::InvalidArgument(
                 "source_ns and target_ns must be distinct".into(),
@@ -3830,6 +4363,7 @@ impl KallimaEngine {
 
     /// Manually triggers a bounded tiered LSM compaction for `ns`.
     pub async fn compact(&self, ns: &str) -> Result<CompactionReport> {
+        reject_sys_table_mutation(ns, "compact")?;
         validate_namespace_id(ns)?;
         let rep = self.inner.compactor.compact_namespace(ns).await?;
         self.sync_scheduler_after_compaction(ns);
@@ -3839,6 +4373,7 @@ impl KallimaEngine {
     /// Forces a full major compaction for `ns`, collapsing all LSM tiers and deletion bitmaps
     /// into a single clean base `.kseg` (`del_gen == 0`).
     pub async fn compact_full(&self, ns: &str) -> Result<CompactionReport> {
+        reject_sys_table_mutation(ns, "compact_full")?;
         validate_namespace_id(ns)?;
         let rep = self.inner.compactor.compact_namespace_full(ns).await?;
         self.sync_scheduler_after_compaction(ns);
@@ -3895,6 +4430,7 @@ impl KallimaEngine {
     /// 3. Evicts local Hot handle & Warm disk cache directory;
     /// 4. Purges all objects under `ns/{ns}/` (including tombstone) leaving 0 leaked objects.
     pub async fn delete_namespace(&self, ns: &str) -> Result<usize> {
+        reject_sys_table_mutation(ns, "delete_namespace")?;
         validate_namespace_id(ns)?;
         let hot_handle = self.inner.cache.peek_hot(ns);
         let _wguard = match hot_handle.as_ref() {
@@ -5140,4 +5676,19 @@ fn push_pending_gc_dedup(
             delete_after_ms,
         });
     }
+}
+
+#[inline]
+fn estimate_doc_mem_bytes(doc: &Document) -> u64 {
+    let mut bytes = 128u64 + doc.id.len() as u64;
+    if let Some(ref t) = doc.text {
+        bytes = bytes.saturating_add(t.len() as u64);
+    }
+    if let Some(ref v) = doc.vector {
+        bytes = bytes.saturating_add((v.len() as u64).saturating_mul(4));
+    }
+    for (k, v) in &doc.attributes {
+        bytes = bytes.saturating_add(k.len() as u64 + estimate_attr_heap_bytes(v) as u64 + 32);
+    }
+    bytes
 }

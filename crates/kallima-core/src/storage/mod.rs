@@ -639,9 +639,9 @@ impl StorageClient {
                 })
                 .await?;
             if let Some(ref b) = res {
-                self.io
-                    .throttle_background_bytes(priority, b.len() as u64)
-                    .await?;
+                let len = b.len() as u64;
+                self.io.throttle_background_bytes(priority, len).await?;
+                crate::runtime::record_current_bytes_read(len)?;
             }
             Ok(res)
         }
@@ -707,6 +707,9 @@ impl StorageClient {
                 if let Some(ref b) = out {
                     prof.add_bytes_downloaded(b.len() as u64);
                 }
+            }
+            if let Some(ref b) = out {
+                crate::runtime::record_current_bytes_read(b.len() as u64)?;
             }
             Ok(out)
         }

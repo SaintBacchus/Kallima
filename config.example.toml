@@ -97,3 +97,17 @@ slow_query_threshold_ms = 250        # Queries exceeding this wall-clock duratio
 max_slow_queries = 64                # Maximum slow queries retained in memory
 heatmap_slot_secs = 10               # Width of each rolling latency heatmap column in seconds
 heatmap_slots = 60                   # Number of rolling columns retained (default: 60 slots = 10 min)
+
+[guardrails]
+# Slice 13 ES-style pre-allocation circuit breakers & per-query cooperative guardrails (KLM-3010).
+max_top_k = 10000                    # Reject oversized top_k before candidate heap allocation
+max_expanded_terms = 128             # Cap prefix/fuzzy term expansion before BooleanQuery construction
+max_regex_dfa_bytes = 1048576        # Cap compiled regex DFA/NFA size (1 MiB) before scanning rows
+max_multi_query_fanout = 32          # Cap multi-query namespace fan-out
+enforce_memory_headroom = true       # Pre-check estimated working set against remaining MemoryManager headroom
+max_memory_per_query = 67108864      # Per-query cooperative working-set cap (64 MiB; RAII zero-leak release)
+max_rows_to_read = 1000000           # Per-query scanned rows hard cap
+max_bytes_to_read = 134217728        # Per-query storage/Range download cap (128 MiB)
+max_result_rows = 100000             # Per-query materialized output row cap
+# max_execution_ms = 30000           # Optional default cooperative execution timeout in ms (unset = unlimited)
+

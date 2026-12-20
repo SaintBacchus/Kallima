@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::cache::ActiveSegment;
 use crate::error::Result;
-use crate::index::fulltext::scorer::{score_docs_bm25_with_options, FieldTokenizedDoc};
+use crate::index::fulltext::scorer::{score_docs_bm25_with_options_checked, FieldTokenizedDoc};
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{
@@ -232,9 +232,7 @@ impl DeltaOverlay {
             .filter(|d| !d.body_segments.is_empty() || !d.attr_segments.is_empty())
             .collect();
 
-        Ok(score_docs_bm25_with_options(
-            &q_tokens, options, &eligible, top_k,
-        ))
+        score_docs_bm25_with_options_checked(&q_tokens, options, &eligible, top_k)
     }
 
     /// Evaluates exact vector similarity over alive, filter-matching delta documents.

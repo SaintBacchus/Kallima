@@ -8,7 +8,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 
 use crate::error::{KallimaError, Result};
-use crate::index::fulltext::scorer::{score_docs_bm25_with_options, FieldTokenizedDoc};
+use crate::index::fulltext::scorer::{score_docs_bm25_with_options_checked, FieldTokenizedDoc};
 use crate::index::spi::{
     BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
 };
@@ -469,12 +469,7 @@ impl FullTextReader for SqliteFtsReader {
             })
             .collect();
 
-        Ok(score_docs_bm25_with_options(
-            &tokens,
-            options,
-            &field_docs,
-            top_k,
-        ))
+        score_docs_bm25_with_options_checked(&tokens, options, &field_docs, top_k)
     }
 
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet> {

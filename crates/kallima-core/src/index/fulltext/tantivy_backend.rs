@@ -496,6 +496,14 @@ impl TantivyReader {
                 Ok(Some(Box::new(pq)))
             }
             TextMatchMode::Prefix => {
+                let breaker_limit = crate::runtime::current_guardrails()
+                    .map(|g| g.limits().max_expanded_terms)
+                    .unwrap_or(0);
+                let probe_limit = if breaker_limit > 0 {
+                    breaker_limit.saturating_add(1)
+                } else {
+                    MAX_EXPANDED_TERMS_PER_TOKEN
+                };
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
                 for tok in tokens {
                     let prefix_str = match field_prefix {
@@ -506,10 +514,11 @@ impl TantivyReader {
                         searcher,
                         field,
                         prefix_str.as_bytes(),
-                        MAX_EXPANDED_TERMS_PER_TOKEN,
+                        probe_limit,
                         self.engine_id,
                     )?;
-                    for term_str in matched {
+                    crate::runtime::check_current_expanded_terms(matched.len())?;
+                    for term_str in matched.into_iter().take(MAX_EXPANDED_TERMS_PER_TOKEN) {
                         let q: Box<dyn Query> = Box::new(TermQuery::new(
                             Term::from_field_text(field, &term_str),
                             IndexRecordOption::WithFreqs,
@@ -534,6 +543,14 @@ impl TantivyReader {
                         TextMatchMode::Standard,
                     );
                 }
+                let breaker_limit = crate::runtime::current_guardrails()
+                    .map(|g| g.limits().max_expanded_terms)
+                    .unwrap_or(0);
+                let probe_limit = if breaker_limit > 0 {
+                    breaker_limit.saturating_add(1)
+                } else {
+                    MAX_EXPANDED_TERMS_PER_TOKEN
+                };
                 if let Some(p) = field_prefix {
                     // Expand fuzzy terms strictly inside this attribute's prefix namespace so
                     // edits can NEVER leak into a different attribute name.
@@ -545,10 +562,12 @@ impl TantivyReader {
                             p,
                             tok,
                             dist as usize,
-                            MAX_EXPANDED_TERMS_PER_TOKEN,
+                            probe_limit,
                             self.engine_id,
                         )?;
-                        for (full_term, d) in matched {
+                        crate::runtime::check_current_expanded_terms(matched.len())?;
+                        for (full_term, d) in matched.into_iter().take(MAX_EXPANDED_TERMS_PER_TOKEN)
+                        {
                             let base: Box<dyn Query> = Box::new(TermQuery::new(
                                 Term::from_field_text(field, &full_term),
                                 IndexRecordOption::WithFreqs,
@@ -567,6 +586,20 @@ impl TantivyReader {
                         Ok(Some(Box::new(BooleanQuery::new(clauses))))
                     }
                 } else {
+                    if breaker_limit > 0 {
+                        for tok in tokens {
+                            let matched = expand_fuzzy_prefixed_terms(
+                                searcher,
+                                field,
+                                "",
+                                tok,
+                                dist as usize,
+                                probe_limit,
+                                self.engine_id,
+                            )?;
+                            crate::runtime::check_current_expanded_terms(matched.len())?;
+                        }
+                    }
                     let clauses: Vec<(Occur, Box<dyn Query>)> = tokens
                         .iter()
                         .map(|tok| {

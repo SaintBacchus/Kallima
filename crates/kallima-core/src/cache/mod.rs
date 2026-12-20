@@ -349,6 +349,59 @@ pub struct CacheMetrics {
     pub disk_block_evictions: u64,
 }
 
+/// Read-only per-namespace introspection snapshot for `__sys_namespaces`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceCacheSnapshot {
+    pub namespace: String,
+    pub state: &'static str,
+    pub pinned: bool,
+    pub epoch: u64,
+    pub live_docs: u64,
+    pub segment_count: u64,
+    pub segment_bytes: u64,
+    pub delta_bytes: u64,
+    pub uncompacted_wals: u64,
+    pub disk_cache_bytes: u64,
+    pub last_access_ms: i64,
+}
+
+/// Read-only per-segment introspection snapshot for `__sys_segments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentCacheSnapshot {
+    pub namespace: String,
+    pub seg_id: String,
+    pub level: u64,
+    pub fulltext_engine: String,
+    pub vector_engine: String,
+    pub tokenizer_id: String,
+    pub kcol_edition: u64,
+    pub size_bytes: u64,
+    pub doc_count: u64,
+    pub live_docs: u64,
+    pub del_gen: u64,
+    pub tombstones: u64,
+    pub cache_state: String,
+}
+
+fn detect_segment_kcol_edition(seg_dir: &Path) -> u64 {
+    let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
+    let Ok(mut f) = fs::File::open(kcol_path) else {
+        return 0;
+    };
+    let mut magic = [0u8; 4];
+    use std::io::Read as _;
+    if f.read_exact(&mut magic).is_err() {
+        return 0;
+    }
+    if &magic == crate::storage::layout::tree::KCOL2_MAGIC {
+        2
+    } else if &magic == b"KCOL" {
+        1
+    } else {
+        0
+    }
+}
+
 /// Layer 3 Scale-to-Zero Cache & Namespace Lifecycle Manager:
 /// - Dormant namespaces consume **0 bytes** in RAM and **0 bytes** on local disk
 /// - Cancellation-safe Per-Namespace Single-Flight prevents cold-start stampedes
@@ -1948,6 +2001,140 @@ impl NamespaceCacheManager {
                 self.disk_evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Lock-safe read-only introspection snapshot of all Hot and Warm namespaces and their segments
+    /// for `__sys_namespaces` and `__sys_segments` virtual tables (never triggers remote IO).
+    pub fn introspect_namespaces_and_segments(
+        &self,
+    ) -> (Vec<NamespaceCacheSnapshot>, Vec<SegmentCacheSnapshot>) {
+        let hot_handles: Vec<(String, Arc<HotNamespace>)> = {
+            let guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let disk_map: HashMap<String, DiskCacheEntry> = self
+            .disk_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let mut ns_rows: Vec<NamespaceCacheSnapshot> = Vec::new();
+        let mut seg_rows: Vec<SegmentCacheSnapshot> = Vec::new();
+        let mut seen_ns: HashSet<String> = HashSet::new();
+
+        for (ns, handle) in hot_handles {
+            if handle.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            seen_ns.insert(ns.clone());
+            let disk_bytes = disk_map.get(&ns).map_or(0, |d| d.size_bytes);
+            let last_access_ms = handle.last_access_ms.load(Ordering::Relaxed);
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+
+            let seg_live: u64 = st
+                .manifest
+                .segments
+                .iter()
+                .map(|s| s.live_docs() as u64)
+                .sum();
+            let live_docs = seg_live
+                .saturating_add(st.delta.upserts.len() as u64)
+                .saturating_sub(st.delta.deleted_ids.len() as u64);
+
+            ns_rows.push(NamespaceCacheSnapshot {
+                namespace: ns.clone(),
+                state: "hot",
+                pinned: false,
+                epoch: st.manifest.epoch,
+                live_docs,
+                segment_count: st.manifest.segments.len() as u64,
+                segment_bytes: st.manifest.total_segment_bytes(),
+                delta_bytes: st.delta.estimated_heap_bytes as u64,
+                uncompacted_wals: st.delta.uncompacted_wal_count as u64,
+                disk_cache_bytes: disk_bytes,
+                last_access_ms,
+            });
+
+            let active_by_id: HashMap<&str, &ActiveSegment> = st
+                .segments
+                .iter()
+                .map(|a| (a.reader.seg_id.as_str(), a))
+                .collect();
+
+            for seg_ref in &st.manifest.segments {
+                let (kcol_edition, cache_state) =
+                    if let Some(active) = active_by_id.get(seg_ref.seg_id.as_str()) {
+                        let kcol_ed = detect_segment_kcol_edition(&active.reader.seg_dir);
+                        let cstate = if active.reader.ft_reader.is_some()
+                            && (active.reader.vec_reader.is_some() || !active.reader.has_remote_vec)
+                        {
+                            "loaded_full"
+                        } else if active.reader.lazy_rabitq.is_some()
+                            && active.reader.vec_reader.is_none()
+                        {
+                            "loaded_lazy_rabitq"
+                        } else {
+                            "loaded_partial"
+                        };
+                        (kcol_ed, cstate.to_string())
+                    } else {
+                        let seg_dir = self.seg_cache_dir(&ns, &seg_ref.seg_id);
+                        if seg_dir.exists() {
+                            (
+                                detect_segment_kcol_edition(&seg_dir),
+                                "disk_warm".to_string(),
+                            )
+                        } else {
+                            (0, "remote_only".to_string())
+                        }
+                    };
+
+                seg_rows.push(SegmentCacheSnapshot {
+                    namespace: ns.clone(),
+                    seg_id: seg_ref.seg_id.clone(),
+                    level: u64::from(seg_ref.level),
+                    fulltext_engine: seg_ref.fulltext_engine.clone(),
+                    vector_engine: seg_ref.vector_engine.clone(),
+                    tokenizer_id: seg_ref.tokenizer_id.clone(),
+                    kcol_edition,
+                    size_bytes: seg_ref.size_bytes,
+                    doc_count: seg_ref.doc_count as u64,
+                    live_docs: seg_ref.live_docs() as u64,
+                    del_gen: seg_ref.del_gen,
+                    tombstones: seg_ref.deleted_count as u64,
+                    cache_state,
+                });
+            }
+        }
+
+        // Include Warm namespaces present in local disk LRU but unloaded from Hot RAM handles.
+        for (ns, entry) in disk_map {
+            if seen_ns.contains(&ns) {
+                continue;
+            }
+            ns_rows.push(NamespaceCacheSnapshot {
+                namespace: ns,
+                state: "warm",
+                pinned: false,
+                epoch: 0,
+                live_docs: 0,
+                segment_count: 0,
+                segment_bytes: 0,
+                delta_bytes: 0,
+                uncompacted_wals: 0,
+                disk_cache_bytes: entry.size_bytes,
+                last_access_ms: entry.last_access_ms,
+            });
+        }
+
+        ns_rows.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        seg_rows.sort_by(|a, b| {
+            a.namespace
+                .cmp(&b.namespace)
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.seg_id.cmp(&b.seg_id))
+        });
+        (ns_rows, seg_rows)
     }
 
     pub fn purge_local(&self, ns: &str) {

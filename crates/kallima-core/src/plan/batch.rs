@@ -554,6 +554,189 @@ impl ColumnBatch {
         }
         out
     }
+
+    /// Vectorized `GROUP BY` + SQL `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` directly over any [`ColumnBatch`],
+    /// enabling full analytical aggregation over `__sys_*` virtual tables and arbitrary subplans!
+    pub fn aggregate(
+        &self,
+        group_by: &[String],
+        metrics: &[crate::plan::logical::AggMetric],
+    ) -> Result<Self> {
+        use std::collections::HashMap;
+
+        let effective_metrics = if metrics.is_empty() {
+            vec![crate::plan::logical::AggMetric::count()]
+        } else {
+            for m in metrics {
+                m.validate()?;
+            }
+            metrics.to_vec()
+        };
+
+        let mut group_col_indices = Vec::with_capacity(group_by.len());
+        for g in group_by {
+            let ci = self.column_index(g).ok_or_else(|| {
+                let hint = format_did_you_mean(g, self.column_names());
+                KallimaError::InvalidArgument(format!(
+                    "unknown group_by column '{g}' in batch aggregate{hint}"
+                ))
+            })?;
+            group_col_indices.push(ci);
+        }
+
+        let mut metric_col_indices: Vec<Option<usize>> =
+            Vec::with_capacity(effective_metrics.len());
+        for m in &effective_metrics {
+            if let Some(ref field) = m.field {
+                let ci = self.column_index(field).ok_or_else(|| {
+                    let hint = format_did_you_mean(field, self.column_names());
+                    KallimaError::InvalidArgument(format!(
+                        "unknown aggregate metric column '{field}'{hint}"
+                    ))
+                })?;
+                metric_col_indices.push(Some(ci));
+            } else {
+                metric_col_indices.push(None);
+            }
+        }
+
+        let mut buckets: HashMap<
+            String,
+            (
+                Vec<ScalarValue>,
+                usize,
+                Vec<crate::plan::logical::AggAccumulator>,
+            ),
+        > = HashMap::new();
+
+        for pos in 0..self.num_rows() {
+            check_current_interrupt(pos)?;
+            let Some(phys) = self.selection.row_at(pos) else {
+                continue;
+            };
+            let phys = phys as usize;
+            let key_vals: Vec<ScalarValue> = group_col_indices
+                .iter()
+                .map(|&ci| self.columns[ci].get_scalar(phys))
+                .collect();
+            let kstr = serde_json::to_string(&key_vals).unwrap_or_default();
+            let entry = buckets.entry(kstr).or_insert_with(|| {
+                let accs = effective_metrics
+                    .iter()
+                    .map(|m| crate::plan::logical::AggAccumulator::new(m.op))
+                    .collect();
+                (key_vals, 0, accs)
+            });
+            entry.1 += 1;
+            for ((m, ci_opt), acc) in effective_metrics
+                .iter()
+                .zip(metric_col_indices.iter())
+                .zip(entry.2.iter_mut())
+            {
+                match (m.op, ci_opt) {
+                    (crate::plan::logical::AggOp::Count, None) => acc.observe_row_count(),
+                    (_, Some(ci)) => {
+                        let val = self.columns[*ci].get_scalar(phys);
+                        acc.observe(&val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if group_by.is_empty() && buckets.is_empty() {
+            let accs = effective_metrics
+                .iter()
+                .map(|m| crate::plan::logical::AggAccumulator::new(m.op))
+                .collect();
+            buckets.insert(String::new(), (Vec::new(), 0, accs));
+        }
+
+        let mut ranked: Vec<(
+            String,
+            Vec<ScalarValue>,
+            usize,
+            Vec<crate::plan::logical::AggAccumulator>,
+        )> = buckets
+            .into_iter()
+            .map(|(k, (kv, cnt, accs))| (k, kv, cnt, accs))
+            .collect();
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let out_rows = ranked.len();
+        let metric_names: Vec<String> = effective_metrics
+            .iter()
+            .map(crate::plan::logical::AggMetric::output_name)
+            .collect();
+        let total_cols = group_by.len() + effective_metrics.len();
+        let mut col_vals: Vec<Vec<ScalarValue>> = (0..total_cols)
+            .map(|_| Vec::with_capacity(out_rows))
+            .collect();
+        for (_, kv, _, accs) in ranked {
+            for (i, v) in kv.into_iter().enumerate() {
+                col_vals[i].push(v);
+            }
+            for (j, acc) in accs.iter().enumerate() {
+                col_vals[group_by.len() + j].push(acc.finalize());
+            }
+        }
+
+        let mut out_schema = Vec::with_capacity(total_cols);
+        let mut out_cols = Vec::with_capacity(total_cols);
+        for (i, vals) in col_vals.into_iter().enumerate() {
+            let (name, fallback_dt) = if i < group_by.len() {
+                (
+                    group_by[i].clone(),
+                    self.schema[group_col_indices[i]].1.clone(),
+                )
+            } else {
+                let mn = metric_names[i - group_by.len()].clone();
+                let dt = match effective_metrics[i - group_by.len()].op {
+                    crate::plan::logical::AggOp::Count => DType::I64,
+                    crate::plan::logical::AggOp::Avg => DType::F64,
+                    _ => DType::Null,
+                };
+                (mn, dt)
+            };
+            let dt = vals
+                .iter()
+                .find(|v| !v.is_null())
+                .map(ScalarValue::dtype)
+                .unwrap_or(fallback_dt);
+            out_cols.push(ColumnVector::from_scalars(&dt, &vals));
+            out_schema.push((name, dt));
+        }
+
+        ColumnBatch::new(out_schema, out_cols)
+    }
+
+    /// Converts visible rows of a virtual/tabular [`ColumnBatch`] into [`Document`]s so callers can
+    /// also inspect `__sys_*` tables through `engine.scan("__sys_...", req)`.
+    pub fn to_documents(&self, id_prefix: &str) -> Vec<Document> {
+        let mut out = Vec::with_capacity(self.num_rows());
+        for pos in 0..self.num_rows() {
+            let Some(phys) = self.selection.row_at(pos) else {
+                continue;
+            };
+            let mut attributes = BTreeMap::new();
+            for ((name, _), col) in self.schema.iter().zip(self.columns.iter()) {
+                let sv = col.get_scalar(phys as usize);
+                if let Some(av) = sv.to_attr() {
+                    attributes.insert(name.clone(), av);
+                }
+            }
+            out.push(Document {
+                id: format!("{id_prefix}:{pos:06}"),
+                text: None,
+                vector: None,
+                attributes,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                expires_at_ms: None,
+            });
+        }
+        out
+    }
 }
 
 fn infer_column_dtype(name: &str, scalars: &[ScalarValue]) -> DType {

@@ -71,8 +71,19 @@ pub fn score_docs_bm25_with_options(
     docs: &[FieldTokenizedDoc<'_>],
     top_k: usize,
 ) -> Vec<TextHit> {
+    score_docs_bm25_with_options_checked(q_tokens, options, docs, top_k).unwrap_or_default()
+}
+
+/// Guardrail-checked BM25 scorer enforcing `max_expanded_terms` on `Prefix` / `Fuzzy`
+/// term expansion and cooperative interrupts across `DeltaOverlay` and `sqlite-fts5-v1`.
+pub fn score_docs_bm25_with_options_checked(
+    q_tokens: &[String],
+    options: &FullTextOptions,
+    docs: &[FieldTokenizedDoc<'_>],
+    top_k: usize,
+) -> crate::error::Result<Vec<TextHit>> {
     if top_k == 0 || q_tokens.is_empty() || docs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let text_weight = options.field_boosts.get("text").copied().unwrap_or(1.0);
@@ -86,7 +97,7 @@ pub fn score_docs_bm25_with_options(
         }
     }
     if active_fields.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut total_scores: HashMap<&str, f32> = HashMap::new();
@@ -117,7 +128,7 @@ pub fn score_docs_bm25_with_options(
             boost,
             &field_docs,
             &mut total_scores,
-        );
+        )?;
     }
 
     let mut hits: Vec<TextHit> = total_scores
@@ -135,7 +146,7 @@ pub fn score_docs_bm25_with_options(
             .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
     hits.truncate(top_k);
-    hits
+    Ok(hits)
 }
 
 fn score_single_field<'a>(
@@ -144,7 +155,7 @@ fn score_single_field<'a>(
     boost: f32,
     field_docs: &[(&'a str, &[Vec<String>], usize)],
     acc: &mut HashMap<&'a str, f32>,
-) {
+) -> crate::error::Result<()> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
 
@@ -184,7 +195,7 @@ fn score_single_field<'a>(
                 }
             }
             if q_idf.is_empty() {
-                return;
+                return Ok(());
             }
 
             for ((doc_id, _, dlen), tf_map) in field_docs.iter().zip(per_doc_tf.iter()) {
@@ -215,7 +226,7 @@ fn score_single_field<'a>(
                 doc_phrase_tfs.push(tf);
             }
             if df == 0 {
-                return;
+                return Ok(());
             }
             let idf = (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln()
                 * (q_tokens.len() as f32);
@@ -240,15 +251,25 @@ fn score_single_field<'a>(
                 }
             }
 
+            let check_terms = crate::runtime::current_guardrails()
+                .is_some_and(|g| g.limits().max_expanded_terms > 0);
             for qt in q_unique {
                 let mut tfs: Vec<usize> = Vec::with_capacity(field_docs.len());
                 let mut df = 0usize;
-                for (_, segs, _) in field_docs {
-                    let tf: usize = segs
-                        .iter()
-                        .flat_map(|s| s.iter())
-                        .filter(|t| t.starts_with(qt))
-                        .count();
+                let mut expanded: HashSet<&str> = HashSet::new();
+                for (i, (_, segs, _)) in field_docs.iter().enumerate() {
+                    crate::runtime::check_current_interrupt(i)?;
+                    let mut tf = 0usize;
+                    for seg in *segs {
+                        for t in seg {
+                            if t.starts_with(qt) {
+                                tf += 1;
+                                if check_terms && expanded.insert(t.as_str()) {
+                                    crate::runtime::check_current_expanded_terms(expanded.len())?;
+                                }
+                            }
+                        }
+                    }
                     if tf > 0 {
                         df += 1;
                     }
@@ -272,8 +293,13 @@ fn score_single_field<'a>(
         TextMatchMode::Fuzzy { distance } => {
             let max_dist = (distance as usize).min(2);
             if max_dist == 0 {
-                score_single_field(q_tokens, TextMatchMode::Standard, boost, field_docs, acc);
-                return;
+                return score_single_field(
+                    q_tokens,
+                    TextMatchMode::Standard,
+                    boost,
+                    field_docs,
+                    acc,
+                );
             }
 
             let mut q_unique: Vec<&str> = Vec::new();
@@ -284,15 +310,22 @@ fn score_single_field<'a>(
                 }
             }
 
+            let check_terms = crate::runtime::current_guardrails()
+                .is_some_and(|g| g.limits().max_expanded_terms > 0);
             for qt in q_unique {
                 let mut wtfs: Vec<f32> = Vec::with_capacity(field_docs.len());
                 let mut df = 0usize;
-                for (_, segs, _) in field_docs {
+                let mut expanded: HashSet<&str> = HashSet::new();
+                for (i, (_, segs, _)) in field_docs.iter().enumerate() {
+                    crate::runtime::check_current_interrupt(i)?;
                     let mut wtf = 0.0f32;
                     for seg in *segs {
                         for tok in seg {
                             if let Some(d) = damerau_levenshtein_bounded(tok, qt, max_dist) {
                                 wtf += 1.0 / (1.0 + d as f32);
+                                if check_terms && expanded.insert(tok.as_str()) {
+                                    crate::runtime::check_current_expanded_terms(expanded.len())?;
+                                }
                             }
                         }
                     }
@@ -316,6 +349,7 @@ fn score_single_field<'a>(
             }
         }
     }
+    Ok(())
 }
 
 /// Counts phrase occurrences of `phrase` inside `tokens` under Lucene / Tantivy sloppy-phrase

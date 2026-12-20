@@ -127,6 +127,9 @@ impl DType {
     pub const I64: Self = Self::Int {
         width: IntWidth::I64,
     };
+    pub const U64: Self = Self::UInt {
+        width: UIntWidth::U64,
+    };
     pub const F32: Self = Self::Float {
         width: FloatWidth::F32,
     };

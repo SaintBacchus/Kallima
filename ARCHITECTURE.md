@@ -590,21 +590,21 @@ Kallima/
     │   ├── src/
     │   │   ├── lib.rs
     │   │   ├── clock.rs        # Clock trait (SystemClock / ManualClock)
-    │   │   ├── config.rs       # EngineConfig (含 cgroup v1/v2 auto_detect)、RuntimeConfig / ObservabilityConfig / IoConfig v2
+    │   │   ├── config.rs       # EngineConfig (含 cgroup v1/v2 auto_detect)、Runtime / Observability / Io v2 / QueryGuardrailsConfig
     │   │   ├── dtype.rs        # Layer 0 逻辑类型树 DType / ScalarValue / KleeneBool / TableId (零外部依赖)
-    │   │   ├── error.rs        # 统一 KallimaError + 结构化 KLM-xxxx 错误码 / ErrorEnvelope / Did-you-mean 建议
+    │   │   ├── error.rs        # 统一 KallimaError + 结构化 KLM-xxxx (含 KLM-3010 CircuitBreakerTripped) / ErrorEnvelope / Did-you-mean
     │   │   ├── simd.rs         # Layer 0 运行时硬件 SIMD 内核 (AVX2+FMA+F16C / NEON / 标量回退)
-    │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
-    │   │   ├── runtime/        # 统一 5 池 MemoryManager (RAII+协作驱逐)、ExecutionContext 取消/截止、Query/Bg 隔离线程池、cgroup 检测
+    │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词 / 正则 DFA 字节上限编译
+    │   │   ├── runtime/        # 统一 5 池 MemoryManager (RAII+协作驱逐)、ExecutionContext、ES 式熔断器与单查询护栏 (guardrails.rs)、隔离线程池、cgroup 检测
     │   │   ├── observability/  # 64 桶 LogHistogram 滚动延迟热力图 (JSON/ASCII/HTML/Prometheus)、Query/Fetch QueryProfile、SlowQueryRing
     │   │   ├── storage/        # object_store + OpenDAL OSS/COS + IoScheduler v2 + Manifest CAS + WAL + .kseg v2 + KDEL + KCOL v1/v2 Layout Tree
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry
     │   │   ├── cache/          # Single-Flight + Hot Handle LRU + 分段防污染 SegmentedBlockCache + 块级 Disk LRU (Metadata高优保留) + DeltaOverlay
-    │   │   ├── plan/           # 前端无关查询 IR：Expr (Kleene 三值 NULL) / LogicalPlan / ReadSnapshot / 2048 行 ColumnBatch (16B InlineStringView)
+    │   │   ├── plan/           # 前端无关查询 IR：Expr / LogicalPlan / ReadSnapshot / 2048 行 ColumnBatch (16B InlineStringView) / 只读系统虚表 (sys_tables.rs)
     │   │   ├── query/          # Score-Calibrated RRF 融合 + Time-Decay 打分
     │   │   ├── compact/        # 受控并发 WAL/Segment 合并、Setsum 校验与纯 GC 零放大快路径
-    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 (含 open_in_memory / ReadSnapshot / execute_plan) + 渐进式写背压 + 后台空闲收割
-    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos、运行时韧性与 KCOL v2/Query IR 测试
+    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 (含 open_in_memory / ReadSnapshot / execute_plan / __sys_* / circuit_breaker_stats)
+    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos、运行时韧性、KCOL v2/IR 与熔断器/虚表测试
     ├── kallima-py/             # PyO3 原生进程内扩展模块 (kallima._kallima)
     └── kallima-bench/          # Suite 1 组件微基准、Suite 3 万租户压测与 Suite 4 百炼+OSS 真云评测
 ```
@@ -672,13 +672,25 @@ slow_query_threshold_ms = 250        # 慢查询环记录阈值（ms）
 max_slow_queries = 64                # 慢查询有界环形缓冲容量
 heatmap_slot_secs = 10               # 延迟热力图每个时间列宽度（秒）
 heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 列 = 最近 10 分钟）
+
+[guardrails]
+# Slice 13 ES 式分配前熔断器与单查询协作式资源护栏（触发 KLM-3010 CircuitBreakerTripped）
+max_top_k = 10000                    # 分配候选堆前拦截超大 top_k
+max_expanded_terms = 128             # Prefix / Fuzzy 词项展开上限（拦截在 BooleanQuery 构建前）
+max_regex_dfa_bytes = 1048576        # 正则 DFA/NFA 编译字节上限（1 MiB）
+max_multi_query_fanout = 32          # 多租户扇出查询上限
+enforce_memory_headroom = true       # 分配前校验估算工作集不超过 MemoryManager 剩余空间
+max_memory_per_query = 67108864      # 单查询工作集上限（64 MiB；RAII QueryMemoryGuard 零泄漏释放）
+max_rows_to_read = 1000000           # 单查询扫描行数硬上限
+max_bytes_to_read = 134217728        # 单查询对象存储/Range 下行字节上限（128 MiB）
+max_result_rows = 100000             # 单查询结果物化行数上限
 ```
 
 ---
 
 ## 10. 可观测性、性能目标与工程风险应对
 
-### 10.1 核心可观测指标、延迟热力图与 Query/Fetch 剖析（Slice 8 & Slice 11）
+### 10.1 核心可观测指标、延迟热力图、熔断器与 `__sys_*` 系统虚表（Slice 8 / 11 / 13）
 
 - **冷热与成本指标**：`hot_namespaces`、`warm_namespaces`、`disk_cache_bytes`、`cache_hits_{hot,warm,cold}`、`evictions_total`。
 - **存储与一致性指标**：`storage_gets`、`storage_puts`、`storage_lists`、`conditional_conflicts`、`compactions_completed`、`ttl_purged_docs`。
@@ -688,6 +700,9 @@ heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 �
   - 引擎零外部依赖内置 9 条 `10 µs .. 60 s` 对数分桶 60 列滚动延迟热力图（`query_e2e_{hot,warm,cold}`、`query_phase`、`fetch_phase`、`storage_{fg,bg}`、`io_queue_wait`、`cpu_queue_wait`）；
   - 通过 `latency_heatmap(metric, format="json"|"ascii"|"html")` 零部署直接导出终端 Unicode 字符热力图或独立交互式深色 HTML 热力图；`render_prometheus_text()` 自动输出单调递增 `_bucket`/`_sum`/`_count`（直连 Grafana Heatmap 面板）及 5 池内存 Gauge；
   - `QueryRequest.profile = true` 返回拆分 **Query Phase**（`manifest_us`/`wal_replay_us`/`filter_us`/`bm25_us`/`vec_coarse_us`/`vec_part_io_us`/`vec_fastscan_us`/`rrf_decay_us`）与 **Fetch Phase**（`rerank_io_us`/`rerank_cpu_us`/`doc_hydrate_us`/`snippet_us`）以及 `io_queue_wait_us`/`cpu_queue_wait_us`、分区裁剪与 IO 账单的完整 `QueryProfile`，超过 `slow_query_threshold_ms` 的慢查询自动归档至有界 `SlowQueryRing`（`slow_queries()`），全链路绑定 `tracing` Span 与 `trace_id`。
+- **ES 式分配前熔断器、单查询护栏与 `__sys_*` 系统自省虚表（Slice 13）**：
+  - `circuit_breaker_stats()` 按熔断器维度统计 `max_top_k`/`max_expanded_terms`/`regex_dfa_size`/`multi_query_fanout`/`memory_headroom`/`max_memory_per_query`/`max_rows_to_read`/`max_bytes_to_read`/`max_result_rows`/`max_execution_ms` 累计触发次数；所有熔断均返回结构化 `KLM-3010 CircuitBreakerTripped`（仅 `memory_headroom` 标记 `is_retriable() == true`），Python 侧映射为 `kallima.CircuitBreakerTrippedError`；
+  - 内置 6 张只读系统自省虚表（`__sys_namespaces`、`__sys_segments`、`__sys_memory_pools`、`__sys_slow_queries`、`__sys_usage`、`__sys_heatmap`），全面支持 `LogicalPlan` / `Expr`（`Filter`、`ORDER BY`、`GROUP BY` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`、`Project`、`Limit`）、`scan` / `aggregate`，以及 Python `TableBatch` / `scan_arrow("__sys_*")` 零拷贝导出至 PyArrow / Polars / DuckDB SQL；所有写/删/变更操作强制拒绝，表名拼写错误提供 `"Did you mean '...'?"` 提示。
 
 ### 10.2 阶段性压测目标
 
@@ -713,9 +728,9 @@ heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 �
 
 ---
 
-## 11. 演进路线图与 Phase 2 内核深化成果（Slices 6–10 已全部交付）
+## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Kernel Deepening Slices 1–10）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A Slices 11–13）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -746,10 +761,14 @@ heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 �
     - Layer 0 `error.rs` 升级为结构化 `KLM-1001..KLM-5001` 错误码、`ErrorEnvelope`、`is_retriable()` 分类与 DuckDB 风格 Damerau-Levenshtein `"Did you mean '...'?"` 拼写建议（贯通引擎、分词器、Schema 严格字段、Snapshot Tag 与列名查找）；
     - Layer 1 新增 100% 纯 Rust 自研 `storage::layout`（`KCOL v2`）：`LayoutRegistry` + `EncodingRegistry`（`plain-v1`/`bitpacked-v1`/`delta-bitpacked-v1`/`zstd-v1`/`raw-v1` 与 1% 采样自适应压缩）、可组合 `LayoutNode` 树（`Struct`/`Chunked`/`ZoneMap`/`Dict`/`InvertedBitmap`/`Flat`）、`min_reader_edition` 前向兼容门禁、临时文件原子 `rename` 写入、强制块级 CRC32 Verify-on-Read、`KcolVersionedReader`（`KCOL v1 -> v2` 100% 无缝兼容）与基于 `IoScheduler v2` 的异步远端 HTTP `Range` ZoneMap 剪枝 + Late Materialization；
     - Layer 4 新增极薄前端无关 `plan` 模块：`Expr` AST（`Expr::from_filter` 桥接 + Kleene 三值 `NULL` 求值）、`2,048` 行缓存友好 `ColumnBatch`（精确 16 字节 `InlineStringView` + `SelectionVector`）、`LogicalPlan`（`Scan`/`VectorSearch`/`FullTextSearch`/`GraphExpand`/`HybridFuse`/`Filter`/`Sort`/`Aggregate`/`Project`/`Limit` + `format_tree()`）、一等公民 `ReadSnapshot` 跨并发写/Compaction 一致性快照分页、`ORDER BY` 排序与 `SUM/AVG/MIN/MAX` 聚合、`KallimaEngine::open_in_memory()` / Python `kallima.open(":memory:")` 自动清理极简体验。
+  - **Slice 13（ES 式分配前熔断器、单查询协作式护栏与 `__sys_*` 系统自省虚表，已交付，零外部新增 crate 依赖）**：
+    - Layer 0 新增 `KLM-3010 CircuitBreakerTripped`（仅 `memory_headroom` 标记 `is_retriable() == true`）、`QueryGuardrailsConfig`（挂入 `EngineConfig` 2C2G 安全默认档）与单请求 `QueryGuardrailsOverride`、`compile_regex_with_limit` 正则 DFA/NFA 字节限制（区分语法错误 `KLM-1001` 与超限熔断 `KLM-3010`）；
+    - Layer 1/2/3/4 全链路接入 `runtime::guardrails`（`CircuitBreakerRegistry` + `QueryGuardrailTracker` + RAII 零泄漏 `QueryMemoryGuard`）：覆盖分配前熔断（`max_top_k`、`max_expanded_terms` 贯通 Delta / Tantivy / SQLite 前缀与模糊展开、`regex_dfa_size`、`multi_query_fanout`、`memory_headroom`）与执行期协作护栏（`max_memory_per_query`、`max_rows_to_read`、`max_bytes_to_read` 接入 `StorageClient` Range/GET、`max_execution_ms`、`max_result_rows`），同步通过 `Box::pin` 优化 `query_inner`/`scan_inner`/`aggregate_inner` 异步栈帧；
+    - Layer 4 新增 `plan::sys_tables` 只读系统自省虚表（`__sys_namespaces`、`__sys_segments`、`__sys_memory_pools`、`__sys_slow_queries`、`__sys_usage`、`__sys_heatmap`）及 `ColumnBatch::aggregate` 向量化聚合：统一通过 `LogicalPlan` / `Expr`、`scan` / `aggregate` 查询，全写/删/变更接口严格只读拦截，Python SDK 暴露 `CircuitBreakerTrippedError`、`TableBatch`、`sys_table(...)` 与 `scan_arrow("__sys_*")` 直通零拷贝 PyArrow / Polars / DuckDB SQL。
 
 ### 11.2 后续演进（Phase 3 其余切片与 Phase 4 生态）
 
-- **Phase 3A–3C 后续切片（Slices 13–21）**：单查询熔断器与 `__sys_*` 虚表（Slice 13）、HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3A–3C 后续切片（Slices 14–21）**：HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

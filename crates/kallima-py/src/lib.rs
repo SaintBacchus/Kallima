@@ -8,12 +8,12 @@ use kallima_core::cache::CacheStatus;
 use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
-    AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport,
-    ConsistencyLevel, Document, EngineConfig, FieldSpec, FieldType, Filter, FullTextOptions,
+    AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport, ColumnBatch,
+    ConsistencyLevel, Document, EngineConfig, Expr, FieldSpec, FieldType, Filter, FullTextOptions,
     KallimaEngine, KallimaError, NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc,
-    PatchTtl, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest, ScanResponse,
-    SchemaMode, ScoredDoc, SnapshotRef, SortKey, TextMatchMode, UpsertDoc, VerifyOptions,
-    WriteCondition, WriteResult,
+    PatchTtl, QueryGuardrailsOverride, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue,
+    ScanRequest, ScanResponse, SchemaMode, ScoredDoc, SnapshotRef, SortKey, TextMatchMode,
+    UpsertDoc, VerifyOptions, WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -49,6 +49,13 @@ create_exception!(
     "Raised when an operation exceeds its cooperative execution deadline (`timeout_ms`)."
 );
 
+create_exception!(
+    _kallima,
+    CircuitBreakerTrippedError,
+    PyRuntimeError,
+    "Raised when an ES-style pre-allocation circuit breaker or per-query guardrail trips (KLM-3010)."
+);
+
 fn to_py_err(err: KallimaError) -> PyErr {
     match &err {
         KallimaError::InvalidArgument(_) | KallimaError::DimensionMismatch { .. } => {
@@ -58,8 +65,32 @@ fn to_py_err(err: KallimaError) -> PyErr {
         KallimaError::PreconditionFailed(_) => PreconditionFailedError::new_err(err.to_string()),
         KallimaError::ResourceExhausted { .. } => ResourceExhaustedError::new_err(err.to_string()),
         KallimaError::DeadlineExceeded { .. } => DeadlineExceededError::new_err(err.to_string()),
+        KallimaError::CircuitBreakerTripped { .. } => {
+            CircuitBreakerTrippedError::new_err(err.to_string())
+        }
         _ => PyRuntimeError::new_err(err.to_string()),
     }
+}
+
+fn parse_guardrails_override(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<QueryGuardrailsOverride>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    let json_str: String = if let Ok(s) = val.extract::<String>() {
+        s
+    } else {
+        let json_mod = py.import("json")?;
+        json_mod.call_method1("dumps", (val,))?.extract()?
+    };
+    let ov: QueryGuardrailsOverride = serde_json::from_str(&json_str)
+        .map_err(|e| PyValueError::new_err(format!("invalid guardrails override: {e}")))?;
+    Ok(Some(ov))
 }
 
 fn scalar_to_py_obj(py: Python<'_>, val: &ScalarValue) -> PyResult<PyObject> {
@@ -1320,6 +1351,106 @@ impl PyOrphanSweepReport {
     }
 }
 
+#[pyclass(name = "TableBatch")]
+#[derive(Clone)]
+pub struct PyTableBatch {
+    inner: ColumnBatch,
+}
+
+#[pymethods]
+impl PyTableBatch {
+    #[getter]
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    #[getter]
+    fn columns(&self) -> Vec<String> {
+        self.inner
+            .schema
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    #[getter]
+    fn schema(&self) -> Vec<(String, String)> {
+        self.inner
+            .schema
+            .iter()
+            .map(|(name, dt)| (name.clone(), dt.arrow_format_string()))
+            .collect()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn to_dicts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for row in self.inner.to_rows() {
+            let d = PyDict::new(py);
+            for (k, v) in row {
+                d.set_item(k, scalar_to_py_obj(py, &v)?)?;
+            }
+            out.append(d)?;
+        }
+        Ok(out)
+    }
+
+    fn arrow_stream(&self) -> PyArrowStream {
+        PyArrowStream::from_column_batch(self.inner.clone())
+    }
+
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__(
+        &self,
+        py: Python<'_>,
+        requested_schema: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let stream = self.arrow_stream();
+        stream
+            .into_pyobject(py)?
+            .call_method1(
+                "__arrow_c_stream__",
+                (requested_schema.map_or_else(|| py.None(), |s| s.clone().unbind()),),
+            )
+            .map(|b| b.unbind())
+    }
+
+    fn to_arrow(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let pa = py.import("pyarrow")?;
+        let reader = pa
+            .getattr("RecordBatchReader")?
+            .call_method1("from_stream", (self.arrow_stream(),))?;
+        Ok(reader.call_method0("read_all")?.unbind())
+    }
+
+    fn to_polars(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let pl = py.import("polars")?;
+        let obj = pl.call_method1("from_arrow", (self.arrow_stream(),))?;
+        let series_cls = pl.getattr("Series")?;
+        if obj.is_instance(&series_cls)? {
+            Ok(obj.getattr("struct")?.call_method0("unnest")?.unbind())
+        } else {
+            Ok(obj.unbind())
+        }
+    }
+
+    fn to_pandas(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let tbl = self.to_arrow(py)?;
+        Ok(tbl.bind(py).call_method0("to_pandas")?.unbind())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "TableBatch(rows={}, columns={:?})",
+            self.inner.num_rows(),
+            self.columns()
+        )
+    }
+}
+
 #[pyclass(name = "_NativeEngine")]
 pub struct NativeEngine {
     rt: Arc<Runtime>,
@@ -1760,6 +1891,7 @@ impl NativeEngine {
         limit = 100,
         consistency = "strong",
         as_of = None,
+        guardrails = None,
     ))]
     fn aggregate(
         &self,
@@ -1772,11 +1904,13 @@ impl NativeEngine {
         limit: usize,
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
+        guardrails: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyAggregateResponse> {
         let filter = parse_filter_json(filter_json)?;
         let parsed_metrics = parse_agg_metrics(metrics)?;
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let gr = parse_guardrails_override(py, guardrails)?;
         let req = AggregateRequest {
             filter,
             group_by,
@@ -1785,6 +1919,7 @@ impl NativeEngine {
             limit,
             consistency: cons,
             as_of: snap,
+            guardrails: gr,
             ..AggregateRequest::default()
         };
         let ns = namespace.to_string();
@@ -1810,6 +1945,7 @@ impl NativeEngine {
         consistency = "strong",
         as_of = None,
         snapshot = None,
+        guardrails = None,
     ))]
     fn scan(
         &self,
@@ -1826,12 +1962,14 @@ impl NativeEngine {
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
         snapshot: Option<&Bound<'_, PyAny>>,
+        guardrails: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyScanResponse> {
         let filter = parse_filter_json(filter_json)?;
         let parsed_order = parse_order_by(order_by)?;
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
         let read_snap = parse_read_snapshot(snapshot)?;
+        let gr = parse_guardrails_override(py, guardrails)?;
         let req = ScanRequest {
             filter,
             after_id,
@@ -1844,6 +1982,7 @@ impl NativeEngine {
             consistency: cons,
             as_of: snap,
             snapshot: read_snap,
+            guardrails: gr,
             ..ScanRequest::default()
         };
         let ns = namespace.to_string();
@@ -1867,6 +2006,7 @@ impl NativeEngine {
     ))]
     fn scan_arrow(
         &self,
+        py: Python<'_>,
         namespace: &str,
         filter_json: Option<&str>,
         batch_size: usize,
@@ -1876,6 +2016,18 @@ impl NativeEngine {
         consistency: &str,
     ) -> PyResult<PyArrowStream> {
         let filter = parse_filter_json(filter_json)?;
+        if kallima_core::is_sys_table_name(namespace) {
+            let expr = filter.as_ref().map(Expr::from_filter);
+            let tbl = namespace.to_string();
+            let eng = self.engine.clone();
+            let rt = self.rt.clone();
+            let batch = py
+                .allow_threads(move || {
+                    rt.block_on(eng.query_sys_table(&tbl, expr, Vec::new(), columns, None))
+                })
+                .map_err(to_py_err)?;
+            return Ok(PyArrowStream::from_column_batch(batch));
+        }
         let cons = parse_consistency(consistency)?;
         Ok(PyArrowStream::from_namespace_scan(
             self.rt.clone(),
@@ -1931,6 +2083,7 @@ impl NativeEngine {
         as_of = None,
         profile = false,
         timeout_ms = None,
+        guardrails = None,
     ))]
     fn query(
         &self,
@@ -1958,10 +2111,12 @@ impl NativeEngine {
         as_of: Option<&Bound<'_, PyAny>>,
         profile: bool,
         timeout_ms: Option<u64>,
+        guardrails: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let gr = parse_guardrails_override(py, guardrails)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
             "standard" => TextMatchMode::Standard,
@@ -2006,6 +2161,7 @@ impl NativeEngine {
             as_of: snap,
             profile,
             timeout_ms,
+            guardrails: gr,
         };
 
         let ns = namespace.to_string();
@@ -2481,6 +2637,60 @@ impl NativeEngine {
             Some(s) => Ok(Some(schema_to_py_dict(py, &s)?)),
         }
     }
+
+    fn sys_tables(&self) -> Vec<String> {
+        KallimaEngine::sys_table_names()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    #[pyo3(signature = (
+        table,
+        filter_json = None,
+        order_by = None,
+        columns = None,
+        limit = None,
+    ))]
+    fn sys_table(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        filter_json: Option<&str>,
+        order_by: Option<&Bound<'_, PyAny>>,
+        columns: Option<Vec<String>>,
+        limit: Option<usize>,
+    ) -> PyResult<PyTableBatch> {
+        let filter = parse_filter_json(filter_json)?;
+        let expr = filter.as_ref().map(Expr::from_filter);
+        let parsed_order = parse_order_by(order_by)?;
+        let tbl = table.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let batch = py
+            .allow_threads(move || {
+                rt.block_on(eng.query_sys_table(&tbl, expr, parsed_order, columns, limit))
+            })
+            .map_err(to_py_err)?;
+        Ok(PyTableBatch { inner: batch })
+    }
+
+    fn circuit_breaker_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        serde_to_py_obj(py, &self.engine.circuit_breaker_stats())
+    }
+
+    #[pyo3(signature = (fanout, guardrails = None))]
+    fn check_multi_query_fanout(
+        &self,
+        py: Python<'_>,
+        fanout: usize,
+        guardrails: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let gr = parse_guardrails_override(py, guardrails)?;
+        self.engine
+            .check_multi_query_fanout(fanout, gr.as_ref())
+            .map_err(to_py_err)
+    }
 }
 
 fn serde_to_py_obj<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<PyObject> {
@@ -2524,12 +2734,17 @@ fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "DeadlineExceededError",
         m.py().get_type::<DeadlineExceededError>(),
     )?;
+    m.add(
+        "CircuitBreakerTrippedError",
+        m.py().get_type::<CircuitBreakerTrippedError>(),
+    )?;
     m.add_class::<NativeEngine>()?;
     m.add_class::<PyDocument>()?;
     m.add_class::<PyScoredDoc>()?;
     m.add_class::<PyQueryResponse>()?;
     m.add_class::<PyScanResponse>()?;
     m.add_class::<PyAggregateResponse>()?;
+    m.add_class::<PyTableBatch>()?;
     m.add_class::<PyBranchReport>()?;
     m.add_class::<PyWriteResult>()?;
     m.add_class::<PyCompactionReport>()?;
