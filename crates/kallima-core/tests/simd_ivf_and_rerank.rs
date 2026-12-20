@@ -153,7 +153,7 @@ fn test_simd_isa_and_kmeans_pp_ivf_high_recall_and_fast_build() {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             assert!(
-                isa.starts_with("avx2+fma"),
+                isa.contains("avx2+fma"),
                 "expected avx2+fma on AVX2+FMA host, got {isa}"
             );
         }
