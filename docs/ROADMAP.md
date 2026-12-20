@@ -33,6 +33,7 @@
 - [ ] **Slice 12（Agent 原生双时间轴 + 原子 `supersede` + 条件批量 DML + ACT-R 衰减）**：补齐事件有效时间轴（`valid_from_ms`/`valid_until_ms`，与 `as_of` 构成真双时间轴）、原子事实替换 `supersede` + 演化链 `lineage`、`delete_where`/`patch_where` 条件批操作，以及访问/重要性强化衰减模型。
 - [ ] **Slice 13（零守护进程轻量图记忆 `edges.kcol` + 多向量空间 + `ORDER BY`/数值聚合）**：嵌入式列式 CSR 边表支持 1–2 跳双时间轴子图扩展与 BM25-Vector-Graph 三路 RRF；支持异构命名多向量列独立 Range 冷查；补齐 `docs.kcol` 任意列排序 `ORDER BY` 与 `SUM/AVG/MIN/MAX` 聚合。
 - [ ] **Slice 14（千万级冷查：Tantivy `Hotcache` 词项 Range + 两级 `KRBQ v2`/`AVX-512` + 分块 AEAD BYOK 加密）**：Quickwit 式 `tantivy-split-v2` 词项级 Range 冷查（`< 5%` `ft.idx` 下载）；两级分层聚类突破 `nlist = 1024` + 多核 Pass 2 + `AVX-512 VPOPCNTDQ`；64 KiB 分块 AEAD（`KENC v1`）实现不破坏 HTTP `Range` 的租户级客户端加密。
+- [ ] **Slice 15（零守护进程诊断运维工具 `kallima-cli`）**：极薄单二进制 CLI（直接链接 `kallima-core`，零后台常驻），支持直连 `local://` / `oss://` / `s3://` / `cos://` 执行 `inspect`、`fsck`、`compact`、`sweep-orphans`、`snapshots`、`restore`、`quota`、`usage` 与快速只读查询诊断。
 
 ---
 
