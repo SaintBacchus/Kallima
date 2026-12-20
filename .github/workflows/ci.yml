@@ -18,10 +18,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@v2
-      # TODO(ratchet): 仓库尚未 rustfmt 干净（~247 处差异）、clippy 基线未清点；一次性 `cargo fmt --all` 提交后，
-      # 删除下面两处 continue-on-error 使其成为硬闸门。
       - run: cargo fmt --all -- --check
-        continue-on-error: true
+      # TODO(ratchet): clippy 基线约 58 处 lib 错误（needless_borrow ×36、type_complexity ×6 等），
+      # 清零后删除 continue-on-error 使其成为硬闸门。
       - run: cargo clippy --workspace --all-targets -- -D warnings
         continue-on-error: true
       - run: cargo test --workspace
