@@ -1,7 +1,7 @@
 # Kallima Roadmap & Backlog (`docs/ROADMAP.md`)
 
-> 本文档追踪 Kallima 从内核深化（Phase 1–2）到工程发布、重度回归与生态拓展（Phase 3–4）的优先级排期与任务状态。
-> 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md) 与 [SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md)。
+> 本文档追踪 Kallima 从内核深化（Phase 1–3）到工程发布、重度回归与生态拓展（Phase 4）的优先级排期与任务状态。
+> 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md)、[SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md) 与 [SLICE_11_TO_14_DESIGN.md](SLICE_11_TO_14_DESIGN.md)。
 
 ---
 
@@ -22,6 +22,17 @@
 
 ### 工程基础设施（PR 代码准入）
 - [x] **PR 代码准入流水线**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) + [`scripts/check_invariants.py`](../scripts/check_invariants.py)）：每次 PR / `push main` 自动校验 `AGENTS.md` 架构与安全红线、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 Python `maturin` + `pytest` 门禁。
+
+---
+
+## P0：Phase 3 内核深化计划（Slices 11–14，已定稿设计）
+
+详细接口、二进制布局与验收矩阵见 [SLICE_11_TO_14_DESIGN.md](SLICE_11_TO_14_DESIGN.md)：
+
+- [ ] **Slice 11（端到端全流式 Compaction + 分区过滤剪枝 + `warm`/`pin`/`multi_query`）**：打通 `Compactor` 到对象存储 multipart 的端到端流式低内存合并；`KRBQ` 分区头内嵌 64B Bloom 摘要实现下载前分区过滤剪枝；新增 `warm_namespace`、`pin_namespace` 与跨租户并发扇出 `multi_query`。
+- [ ] **Slice 12（Agent 原生双时间轴 + 原子 `supersede` + 条件批量 DML + ACT-R 衰减）**：补齐事件有效时间轴（`valid_from_ms`/`valid_until_ms`，与 `as_of` 构成真双时间轴）、原子事实替换 `supersede` + 演化链 `lineage`、`delete_where`/`patch_where` 条件批操作，以及访问/重要性强化衰减模型。
+- [ ] **Slice 13（零守护进程轻量图记忆 `edges.kcol` + 多向量空间 + `ORDER BY`/数值聚合）**：嵌入式列式 CSR 边表支持 1–2 跳双时间轴子图扩展与 BM25-Vector-Graph 三路 RRF；支持异构命名多向量列独立 Range 冷查；补齐 `docs.kcol` 任意列排序 `ORDER BY` 与 `SUM/AVG/MIN/MAX` 聚合。
+- [ ] **Slice 14（千万级冷查：Tantivy `Hotcache` 词项 Range + 两级 `KRBQ v2`/`AVX-512` + 分块 AEAD BYOK 加密）**：Quickwit 式 `tantivy-split-v2` 词项级 Range 冷查（`< 5%` `ft.idx` 下载）；两级分层聚类突破 `nlist = 1024` + 多核 Pass 2 + `AVX-512 VPOPCNTDQ`；64 KiB 分块 AEAD（`KENC v1`）实现不破坏 HTTP `Range` 的租户级客户端加密。
 
 ---
 
