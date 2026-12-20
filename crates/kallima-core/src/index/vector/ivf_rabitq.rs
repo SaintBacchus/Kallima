@@ -1314,12 +1314,17 @@ impl IvfRabitqVectorReader {
         }
         let pq = self.coarse.prepare_query(query)?;
 
-        // Adaptive pre-filter fast-path: for ultra-selective allow-sets (<= 512 docs),
-        // sort by `(pid, in_part_idx)` for cache locality and score directly with zero IVF misses!
-        // Broader filters (> 512 docs, e.g. 10% of 50k) run through AVX2/NEON FastScan probing
-        // with adaptive expansion, which is 10x+ faster than scalar random access.
+        // Cost-guided pre-filter fast-path: for ultra-selective allow-sets below the
+        // analytical break-even cutoff, sort by `(pid, in_part_idx)` for cache locality
+        // and score directly with zero IVF misses; broader filters use AVX2/NEON FastScan.
         if let Some(allow_set) = filter.and_then(|f| f.exact_allow_set()) {
-            if allow_set.len() <= 512 {
+            let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
+                self.coarse.header.num_vecs,
+                self.coarse.header.dim,
+                self.coarse.directory.len(),
+                false,
+            );
+            if allow_set.len() <= direct_cutoff {
                 let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(allow_set.len());
                 for id in allow_set {
                     if let Some(&slot) = self.id_to_slot.get(id) {
@@ -1438,10 +1443,17 @@ impl VectorReader for IvfRabitqVectorReader {
         let pq = self.coarse.prepare_query(query)?;
         let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(top_k + 1);
 
-        // Adaptive pre-filter fast-path: ultra-selective allow-sets (<= 512 docs) jump directly
-        // in sorted `(pid, in_part_idx)` order; broader filters use AVX2/NEON FastScan probing!
+        // Cost-guided pre-filter fast-path: ultra-selective allow-sets below the analytical
+        // break-even cutoff jump directly in sorted `(pid, in_part_idx)` order; broader filters
+        // use AVX2/NEON FastScan probing.
         if let Some(allow_set) = filter.and_then(|f| f.exact_allow_set()) {
-            if allow_set.len() <= 512 {
+            let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
+                self.coarse.header.num_vecs,
+                self.coarse.header.dim,
+                self.coarse.directory.len(),
+                false,
+            );
+            if allow_set.len() <= direct_cutoff {
                 let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(allow_set.len());
                 for id in allow_set {
                     if let Some(&slot) = self.id_to_slot.get(id) {

@@ -2691,6 +2691,131 @@ impl NativeEngine {
             .check_multi_query_fanout(fanout, gr.as_ref())
             .map_err(to_py_err)
     }
+
+    fn table_stats(&self, py: Python<'_>, namespace: &str) -> PyResult<PyObject> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let stats = py
+            .allow_threads(move || rt.block_on(eng.table_stats(&ns)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        text = None,
+        vector = None,
+        top_k = 10,
+        filter_json = None,
+        rrf_k = 60.0,
+        bm25_weight = 1.0,
+        vector_weight = 1.0,
+        time_decay_half_life_secs = None,
+        time_decay_weight = 0.35,
+        consistency = "strong",
+        include_attributes = true,
+        include_vectors = false,
+        rerank_exact = true,
+        fulltext_mode = "standard",
+        phrase_slop = 0,
+        fuzzy_distance = 1,
+        field_boosts = None,
+        include_snippets = false,
+        snippet_max_chars = 160,
+        as_of = None,
+        timeout_ms = None,
+        guardrails = None,
+        analyze = false,
+    ))]
+    fn explain(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        text: Option<String>,
+        vector: Option<Vec<f32>>,
+        top_k: usize,
+        filter_json: Option<&str>,
+        rrf_k: f32,
+        bm25_weight: f32,
+        vector_weight: f32,
+        time_decay_half_life_secs: Option<f64>,
+        time_decay_weight: f64,
+        consistency: &str,
+        include_attributes: bool,
+        include_vectors: bool,
+        rerank_exact: bool,
+        fulltext_mode: &str,
+        phrase_slop: u32,
+        fuzzy_distance: u8,
+        field_boosts: Option<BTreeMap<String, f32>>,
+        include_snippets: bool,
+        snippet_max_chars: usize,
+        as_of: Option<&Bound<'_, PyAny>>,
+        timeout_ms: Option<u64>,
+        guardrails: Option<&Bound<'_, PyAny>>,
+        analyze: bool,
+    ) -> PyResult<PyObject> {
+        let filter = parse_filter_json(filter_json)?;
+        let consistency_level = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
+        let gr = parse_guardrails_override(py, guardrails)?;
+
+        let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
+            "standard" => TextMatchMode::Standard,
+            "phrase" => TextMatchMode::Phrase { slop: phrase_slop },
+            "prefix" => TextMatchMode::Prefix,
+            "fuzzy" => TextMatchMode::Fuzzy {
+                distance: fuzzy_distance,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "fulltext_mode must be 'standard', 'phrase', 'prefix', or 'fuzzy', got '{other}'"
+                )));
+            }
+        };
+
+        let time_decay = time_decay_half_life_secs.map(|hl| TimeDecayConfig {
+            half_life_secs: hl,
+            weight: time_decay_weight,
+        });
+
+        let req = QueryRequest {
+            text,
+            vector,
+            top_k,
+            filter,
+            rrf: RrfConfig {
+                k: rrf_k,
+                bm25_weight,
+                vector_weight,
+            },
+            time_decay,
+            consistency: consistency_level,
+            include_attributes,
+            include_vectors,
+            rerank_exact,
+            fulltext_options: FullTextOptions {
+                mode: ft_mode,
+                field_boosts: field_boosts.unwrap_or_default(),
+                include_snippets,
+                snippet_max_chars,
+            },
+            as_of: snap,
+            profile: analyze,
+            timeout_ms,
+            guardrails: gr,
+        };
+
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let report = py
+            .allow_threads(move || rt.block_on(eng.explain(&ns, req, analyze)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &report)
+    }
 }
 
 fn serde_to_py_obj<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<PyObject> {

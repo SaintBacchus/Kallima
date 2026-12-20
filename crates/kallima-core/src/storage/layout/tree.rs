@@ -173,6 +173,9 @@ pub struct StructFieldLayout {
     #[serde(default)]
     pub column_id: u32,
     pub layout: LayoutNode,
+    /// Compact per-column HLL NDV + Top-16 MCV + min/max statistics (Slice 14, zero extra RTT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<crate::storage::layout::stats::ColumnStats>,
 }
 
 /// Metadata for one row chunk inside [`LayoutNode::Chunked`].
@@ -265,6 +268,16 @@ impl LayoutNode {
         }
     }
 
+    /// Returns `true` if this subtree contains an `InvertedBitmap` index node.
+    pub fn has_inverted_bitmap(&self) -> bool {
+        match self {
+            LayoutNode::InvertedBitmap { .. } => true,
+            LayoutNode::ZoneMap { child, .. } => child.has_inverted_bitmap(),
+            LayoutNode::Dict { codes, .. } => codes.has_inverted_bitmap(),
+            _ => false,
+        }
+    }
+
     /// Finds the underlying [`LayoutNode::Chunked`] chunk list if present.
     pub fn chunks(&self) -> Option<&[ChunkMeta]> {
         match self {
@@ -327,5 +340,20 @@ impl KcolV2Footer {
             LayoutNode::Struct { fields } => fields.iter().map(|f| f.name.as_str()).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Returns all per-column [`crate::storage::layout::stats::ColumnStats`] embedded in this footer.
+    pub fn column_stats(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::storage::layout::stats::ColumnStats> {
+        let mut out = std::collections::BTreeMap::new();
+        if let LayoutNode::Struct { fields } = &self.root {
+            for f in fields {
+                if let Some(ref st) = f.stats {
+                    out.insert(f.name.clone(), st.clone());
+                }
+            }
+        }
+        out
     }
 }

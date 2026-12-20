@@ -926,6 +926,94 @@ class KallimaClient:
             guardrails=dict(guardrails) if guardrails is not None else None,
         )
 
+    def explain(
+        self,
+        namespace: str,
+        *,
+        text: str | None = None,
+        vector: Sequence[float] | None = None,
+        filter: Mapping[str, Any] | None = None,
+        top_k: int = 10,
+        mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
+        rrf_k: float = 60.0,
+        bm25_weight: float = 1.0,
+        vector_weight: float = 1.0,
+        time_decay_half_life_secs: float | None = None,
+        time_decay_weight: float = 0.35,
+        consistency: Literal["strong", "eventual"] = "strong",
+        include_attributes: bool = True,
+        include_vectors: bool = False,
+        rerank_exact: bool = True,
+        fulltext_mode: Literal["standard", "phrase", "prefix", "fuzzy"] = "standard",
+        phrase_slop: int = 0,
+        fuzzy_distance: int = 1,
+        field_boosts: Mapping[str, float] | None = None,
+        include_snippets: bool = False,
+        snippet_max_chars: int = 160,
+        as_of: int | str | Mapping[str, Any] | None = None,
+        timeout_ms: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+        analyze: bool = False,
+    ) -> dict[str, Any]:
+        """Runs the 3-stage Binder -> LogicalOptimizer -> Cost-Guided PhysicalPlanner pipeline.
+
+        - `analyze=False` (default): returns logical & physical plan trees, estimated cardinality,
+          selectivity, and cost-chosen vector strategy with **0 remote segment data IO**.
+        - `analyze=True`: executes the query with profiling enabled and annotates operators with
+          actual rows, per-stage µs timings, partition pruning, and Range bytes downloaded.
+        """
+        q_text = text
+        q_vec = list(vector) if vector is not None else None
+
+        if mode == "bm25":
+            q_vec = None
+        elif mode == "vector":
+            if q_vec is None and q_text and self.embedder is not None:
+                q_vec = list(self.embedder([q_text])[0])
+            q_text = None
+        else:
+            if q_vec is None and q_text and self.embedder is not None:
+                q_vec = list(self.embedder([q_text])[0])
+
+        compiled_filter = parse_filter(filter)
+        filter_json = json.dumps(compiled_filter) if compiled_filter is not None else None
+        boosts_dict = (
+            {str(k): float(v) for k, v in field_boosts.items()}
+            if field_boosts is not None
+            else None
+        )
+
+        return self._native.explain(
+            namespace,
+            text=q_text,
+            vector=q_vec,
+            top_k=top_k,
+            filter_json=filter_json,
+            rrf_k=rrf_k,
+            bm25_weight=bm25_weight,
+            vector_weight=vector_weight,
+            time_decay_half_life_secs=time_decay_half_life_secs,
+            time_decay_weight=time_decay_weight,
+            consistency=consistency,
+            include_attributes=include_attributes,
+            include_vectors=include_vectors,
+            rerank_exact=rerank_exact,
+            fulltext_mode=fulltext_mode,
+            phrase_slop=int(phrase_slop),
+            fuzzy_distance=int(fuzzy_distance),
+            field_boosts=boosts_dict,
+            include_snippets=bool(include_snippets),
+            snippet_max_chars=int(snippet_max_chars),
+            as_of=as_of,
+            timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
+            guardrails=dict(guardrails) if guardrails is not None else None,
+            analyze=bool(analyze),
+        )
+
+    def table_stats(self, namespace: str) -> dict[str, Any]:
+        """Returns merged per-column HLL NDV, Top-16 MCV, null_fraction, and min/max stats (0 data IO)."""
+        return self._native.table_stats(namespace)
+
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
         """Compacts incremental WALs via tiered LSM + deletion bitmaps (`force_full=True` collapses to 1 segment)."""
         return self._native.compact(namespace, force_full=force_full)
@@ -1228,6 +1316,12 @@ class KallimaClient:
 
     async def aquery(self, namespace: str, **kwargs: Any) -> QueryResponse:
         return await asyncio.to_thread(self.query, namespace, **kwargs)
+
+    async def aexplain(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.explain, namespace, **kwargs)
+
+    async def atable_stats(self, namespace: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.table_stats, namespace)
 
     async def acompact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
         return await asyncio.to_thread(self.compact, namespace, force_full=force_full)

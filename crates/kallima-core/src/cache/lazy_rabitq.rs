@@ -47,9 +47,6 @@ pub const PARTITIONS_CACHE_DIR: &str = "partitions";
 /// for typical segments up to `nlist <= 250, dim = 512` or `nlist <= 125, dim = 1024`).
 const INITIAL_HEADER_PROBE_BYTES: u64 = 256 * 1024;
 
-/// Maximum allow-set size for ultra-selective direct `docs_vec.bin` row-Range fast-path.
-const DIRECT_ROW_RANGE_MAX_ALLOW: usize = 256;
-
 #[derive(Debug, Clone)]
 struct VecSlotsMapping {
     slot_to_doc_idx: Vec<u32>,
@@ -213,6 +210,11 @@ impl LazyRabitqHandle {
     }
 
     #[inline]
+    pub fn nlist(&self) -> usize {
+        self.coarse.directory.len()
+    }
+
+    #[inline]
     fn is_dense_vectors(&self) -> bool {
         self.vector_count == self.doc_count
     }
@@ -295,11 +297,17 @@ impl LazyRabitqHandle {
         let slots_map = self.ensure_slots_map(&mut wrote_cache).await?;
 
         // =====================================================================
-        // Step 1: Ultra-selective filter fast-path (<= 256 docs) -> skip ALL partitions,
+        // Step 1: Cost-guided ultra-selective filter fast-path -> skip ALL partitions,
         //         fetch ONLY the allowed rows directly from `docs_vec.bin` via Range!
         // =====================================================================
         if let Some(allow_set) = pred.exact_allow_set() {
-            if allow_set.len() <= DIRECT_ROW_RANGE_MAX_ALLOW
+            let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
+                self.coarse.header.num_vecs,
+                self.coarse.header.dim,
+                self.coarse.directory.len(),
+                !docs.has_lossless_vectors(),
+            );
+            if allow_set.len() <= direct_cutoff
                 && (docs.has_lossless_vectors() || self.docs_vec_entry.is_some())
             {
                 if let Some(ref p) = profile {

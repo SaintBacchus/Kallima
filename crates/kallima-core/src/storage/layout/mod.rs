@@ -4,7 +4,13 @@
 
 pub mod codec;
 pub mod encodings;
+pub mod stats;
 pub mod tree;
+
+pub use stats::{
+    build_column_stats_from_docs, build_column_stats_from_scalars, ColumnStats, ColumnStatsBuilder,
+    HyperLogLog10, McvEntry, TableStats, HLL_PRECISION, HLL_REGISTERS, MCV_MAX_ENTRIES,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -125,11 +131,15 @@ impl KcolV2Writer {
             let mut struct_fields = Vec::with_capacity(columns.len());
             for col in columns {
                 let layout = self.write_column(&mut w, &mut cursor, col, num_rows, chunk_size)?;
+                let has_bitmap = layout.has_inverted_bitmap();
+                let has_zonemap = layout.zones().is_some();
+                let stats = build_column_stats_from_scalars(&col.values, has_bitmap, has_zonemap);
                 struct_fields.push(StructFieldLayout {
                     name: col.name.clone(),
                     dtype: col.dtype.clone(),
                     column_id: col.column_id,
                     layout,
+                    stats: Some(stats),
                 });
             }
 

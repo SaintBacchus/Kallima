@@ -899,3 +899,37 @@ pub fn is_cjk(ch: char) -> bool {
             | 0xAC00..=0xD7AF
     )
 }
+
+/// Analytical break-even row count below which direct row scoring (`ScalarIndexDirectRowRange`)
+/// beats IVF/RaBitQ partition probing (`PartitionBloomPrunedVectorScan`).
+///
+/// Placed in Layer 0 (pure math, zero external deps) so Layer 2 (`ivf-rabitq`), Layer 3
+/// (`LazyRabitqHandle`), and Layer 4 (`PhysicalPlanner`) share a single cost-guided source of truth
+/// instead of scattered hardcoded `<= 256` / `<= 512` magic constants.
+#[inline]
+pub fn cost_guided_direct_row_cutoff(
+    total_rows: usize,
+    vector_dim: usize,
+    nlist: usize,
+    is_cold: bool,
+) -> usize {
+    if total_rows == 0 {
+        return 0;
+    }
+    let dim = vector_dim.max(64) as f64;
+    let parts = nlist.max(1) as f64;
+    let avg_part_rows = (total_rows as f64) / parts;
+    let nprobe = ((parts / 12.0).round() as usize).clamp(4, 16) as f64;
+
+    if is_cold {
+        let per_row_cost = 0.65 + (dim / 768.0) * 0.25;
+        let partition_scan_cost = nprobe * (16.0 + avg_part_rows * 0.018 * (dim / 768.0));
+        let breakeven = (partition_scan_cost / per_row_cost).round() as usize;
+        breakeven.clamp(128, 512).min(total_rows)
+    } else {
+        let per_row_cost = 0.45 + (dim / 768.0) * 0.18;
+        let partition_scan_cost = nprobe * (18.0 + avg_part_rows * 0.065 * (dim / 768.0));
+        let breakeven = (partition_scan_cost / per_row_cost).round() as usize;
+        breakeven.clamp(256, 1024).min(total_rows)
+    }
+}

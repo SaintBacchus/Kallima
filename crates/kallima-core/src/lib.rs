@@ -48,9 +48,13 @@ pub use governance::{
 };
 pub use observability::{HeatmapSnapshot, LogHistogram, QueryProfile, RollingHeatmap};
 pub use plan::{
-    is_sys_table_name, reject_sys_table_mutation, AggMetric, AggOp, BinaryOp, ColumnBatch,
-    ColumnVector, Expr, InlineStringVec, InlineStringView, ListOpKind, LogicalPlan, ReadSnapshot,
-    SelectionVector, SortKey, StringOpKind, SysTableKind, UnaryOp, SYS_TABLE_NAMES,
+    choose_vector_strategy, cost_guided_direct_row_cutoff, estimate_expr_selectivity,
+    is_sys_table_name, reject_sys_table_mutation, reorder_and_conjuncts, AggMetric, AggOp,
+    BinaryOp, Binder, BoundPlan, CatalogContext, ColumnBatch, ColumnVector, ExactStatsOracle,
+    ExplainReport, Expr, InlineStringVec, InlineStringView, ListOpKind, LogicalOptimizer,
+    LogicalPlan, NoopStatsOracle, OptimizedPlan, PhysicalPlanNode, PhysicalPlanner, ReadSnapshot,
+    SelectionVector, SortKey, StringOpKind, SysTableKind, UnaryOp, VectorAccessStrategy,
+    VectorStrategyDecision, SYS_TABLE_NAMES,
 };
 pub use runtime::{
     CancellationToken, CircuitBreakerRegistry, CircuitBreakerStats, ContainerLimits,
@@ -62,6 +66,7 @@ pub use schema::{
     FieldSpec, FieldType, NamespaceSchema, PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef,
     WriteCondition,
 };
+pub use storage::layout::{ColumnStats, ColumnStatsBuilder, HyperLogLog10, McvEntry, TableStats};
 pub use types::{
     AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,
     TextMatchMode, DEFAULT_TOKENIZER_ID, TOKENIZER_BILINGUAL_BIGRAM, TOKENIZER_EN_STEM,

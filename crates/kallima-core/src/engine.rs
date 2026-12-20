@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, watch, Notify};
 use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
-    NamespaceCacheSnapshot, SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
+    NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
@@ -32,9 +32,11 @@ use crate::observability::{
 use crate::plan::{
     build_sys_heatmap_batch, build_sys_memory_pools_batch, build_sys_namespaces_batch,
     build_sys_segments_batch, build_sys_slow_queries_batch, build_sys_usage_batch,
-    eval_doc_predicate_kleene, finalize_metric_accs, is_sys_table_name, lookup_doc_field,
-    reject_sys_table_mutation, sort_documents, AggAccumulator, AggMetric, AggOp, ColumnBatch, Expr,
-    LogicalPlan, ReadSnapshot, SortKey, SysTableKind, SYS_TABLE_NAMES,
+    eval_doc_predicate_kleene, finalize_metric_accs, format_explain_analyze_summary,
+    is_sys_table_name, lookup_doc_field, reject_sys_table_mutation, sort_documents, AggAccumulator,
+    AggMetric, AggOp, Binder, CatalogContext, ColumnBatch, ExactStatsOracle, ExplainReport, Expr,
+    LogicalOptimizer, LogicalPlan, NoopStatsOracle, PhysicalPlanner, ReadSnapshot, SortKey,
+    SysTableKind, SYS_TABLE_NAMES,
 };
 use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
@@ -49,6 +51,9 @@ use crate::schema::{
     validate_snapshot_name, NamespaceSchema, PinnedSnapshot, SnapshotInfo, SnapshotRef,
     WriteCondition,
 };
+use crate::storage::kcol::KcolReader;
+use crate::storage::kseg::{DOCS_KCOL_FILE, DOCS_VEC_FILE};
+use crate::storage::layout::stats::TableStats;
 use crate::storage::manifest::{
     commit_next_manifest, create_initial_manifest, has_tombstone, list_manifest_epochs,
     load_latest_manifest, load_manifest_epoch, write_tombstone, Manifest, PendingGcObject,
@@ -3947,6 +3952,446 @@ impl KallimaEngine {
         Ok(LogicalPlan::from_aggregate_request(table, req))
     }
 
+    /// Collects merged column statistics (`HLL NDV` + `Top-16 MCV` + `null_fraction` + `min/max`)
+    /// and an optional local `KcolReader` Bitmap/ZoneMap oracle with **0 remote segment data IO**.
+    ///
+    /// - **Hot** namespaces read directly from in-memory `OpenedSegment` + `DeltaOverlay` (**0 IO**).
+    /// - **Warm** namespaces read manifest metadata + local disk `docs.kcol` footers (**0 remote data GETs**).
+    /// - **Cold** namespaces read only manifest metadata (`manifests/{epoch:012}.json`, **0 `.kseg` downloads**).
+    async fn collect_table_stats_and_oracle(
+        &self,
+        ns: &str,
+    ) -> Result<(TableStats, Option<NamespaceSchema>, KcolSegmentOracle)> {
+        let now_ms = self.inner.clock.now_ms();
+        if let Some(hot) = self.inner.cache.peek_hot(ns) {
+            let st = hot.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut stats = TableStats {
+                namespace: ns.to_string(),
+                segment_count: st.segments.len(),
+                vector_dim: st.manifest.vector_dim.unwrap_or(0),
+                vector_engine: st
+                    .manifest
+                    .segments
+                    .last()
+                    .map(|s| s.vector_engine.clone())
+                    .unwrap_or_else(|| self.inner.cfg.default_vector_engine.clone()),
+                fulltext_engine: st
+                    .manifest
+                    .segments
+                    .last()
+                    .map(|s| s.fulltext_engine.clone())
+                    .unwrap_or_else(|| self.inner.cfg.default_fulltext_engine.clone()),
+                is_cold: false,
+                ..TableStats::default()
+            };
+
+            let mut has_kcol_stats = false;
+            let mut all_clean_kcol = st.delta.is_empty() && !st.segments.is_empty();
+            let mut hot_arcs = Vec::with_capacity(st.segments.len());
+            for seg in &st.segments {
+                if seg.reader.docs.has_lossless_vectors() {
+                    stats.has_lossless_vectors = true;
+                }
+                if let Some(ref lazy) = seg.reader.lazy_rabitq {
+                    stats.vector_nlist = stats.vector_nlist.max(lazy.nlist());
+                }
+                if let Some(kcol) = seg.reader.docs.kcol() {
+                    let seg_cols = kcol.column_stats();
+                    if !seg_cols.is_empty() {
+                        has_kcol_stats = true;
+                        stats.merge_column_stats(&seg_cols);
+                    }
+                    if all_clean_kcol && seg.del_bitmap.is_empty() {
+                        hot_arcs.push(Arc::clone(&seg.reader));
+                    } else {
+                        all_clean_kcol = false;
+                    }
+                } else {
+                    all_clean_kcol = false;
+                }
+            }
+
+            if stats.vector_dim == 0 {
+                if let Some(dim) = st
+                    .delta
+                    .upserts
+                    .values()
+                    .find_map(|d| d.vector.as_ref().map(Vec::len))
+                {
+                    stats.vector_dim = dim;
+                }
+            }
+
+            let mut live_total = st.manifest.total_live_docs() as i64;
+            for (id, doc) in &st.delta.upserts {
+                let in_seg = st
+                    .segments
+                    .iter()
+                    .any(|s| s.has_live_id_unexpired_unchecked(id));
+                if doc.is_alive(now_ms) {
+                    if !in_seg {
+                        live_total += 1;
+                    }
+                } else if in_seg {
+                    live_total -= 1;
+                }
+            }
+            for id in &st.delta.deleted_ids {
+                if st
+                    .segments
+                    .iter()
+                    .any(|s| s.has_live_id_unexpired_unchecked(id))
+                {
+                    live_total -= 1;
+                }
+            }
+            stats.total_rows = live_total.max(0) as u64;
+
+            if !st.delta.upserts.is_empty() {
+                stats.merge_live_docs(st.delta.upserts.values().filter(|d| d.is_alive(now_ms)));
+            }
+
+            stats.stats_source = match (has_kcol_stats, !st.delta.is_empty()) {
+                (true, true) => "hot_kcol_footer+delta".into(),
+                (true, false) => "hot_kcol_footer".into(),
+                (false, true) => "hot_delta".into(),
+                (false, false) => "hot_manifest".into(),
+            };
+            let schema = st.manifest.schema.clone();
+            let oracle = if all_clean_kcol {
+                KcolSegmentOracle::Hot(hot_arcs)
+            } else {
+                KcolSegmentOracle::None
+            };
+            return Ok((stats, schema, oracle));
+        }
+
+        // Warm / Cold path: fetch ONLY manifest metadata (0 `.kseg` or `.wal` downloads!).
+        let manifest_opt = load_latest_manifest(&self.inner.storage, ns).await?;
+        let Some(manifest) = manifest_opt else {
+            if has_tombstone(&self.inner.storage, ns).await? {
+                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            }
+            let stats = TableStats {
+                namespace: ns.to_string(),
+                vector_engine: self.inner.cfg.default_vector_engine.clone(),
+                fulltext_engine: self.inner.cfg.default_fulltext_engine.clone(),
+                is_cold: true,
+                stats_source: "empty_namespace".into(),
+                ..TableStats::default()
+            };
+            return Ok((stats, None, KcolSegmentOracle::None));
+        };
+
+        let mut stats = TableStats {
+            namespace: ns.to_string(),
+            total_rows: manifest.total_live_docs() as u64,
+            segment_count: manifest.segments.len(),
+            vector_dim: manifest.vector_dim.unwrap_or(0),
+            vector_engine: manifest
+                .segments
+                .last()
+                .map(|s| s.vector_engine.clone())
+                .unwrap_or_else(|| self.inner.cfg.default_vector_engine.clone()),
+            fulltext_engine: manifest
+                .segments
+                .last()
+                .map(|s| s.fulltext_engine.clone())
+                .unwrap_or_else(|| self.inner.cfg.default_fulltext_engine.clone()),
+            ..TableStats::default()
+        };
+
+        let mut warm_kcols = Vec::new();
+        let mut all_clean = !manifest.segments.is_empty();
+        for seg_ref in &manifest.segments {
+            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            if seg_dir.join(DOCS_VEC_FILE).exists() {
+                stats.has_lossless_vectors = true;
+            }
+            let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
+            if kcol_path.exists() {
+                if let Ok(kcol) = KcolReader::open(&kcol_path) {
+                    let seg_cols = kcol.column_stats();
+                    if !seg_cols.is_empty() {
+                        stats.merge_column_stats(&seg_cols);
+                    }
+                    if seg_ref.del_gen == 0 {
+                        warm_kcols.push(kcol);
+                    } else {
+                        all_clean = false;
+                    }
+                    continue;
+                }
+            }
+            all_clean = false;
+        }
+
+        stats.is_cold = warm_kcols.is_empty() && !manifest.segments.is_empty();
+        stats.stats_source =
+            if !warm_kcols.is_empty() && warm_kcols.len() == manifest.segments.len() {
+                "warm_disk_kcol_footer".into()
+            } else if !warm_kcols.is_empty() {
+                "partial_warm_kcol_footer+manifest".into()
+            } else {
+                "cold_manifest_only".into()
+            };
+
+        let oracle = if all_clean && warm_kcols.len() == manifest.segments.len() {
+            KcolSegmentOracle::Warm(warm_kcols)
+        } else {
+            KcolSegmentOracle::None
+        };
+        Ok((stats, manifest.schema, oracle))
+    }
+
+    /// Returns merged namespace-wide column statistics (`HLL NDV` + `Top-16 MCV` + `null_fraction`
+    /// + `min/max`) with **0 remote segment data IO**.
+    pub async fn table_stats(&self, ns: &str) -> Result<TableStats> {
+        if is_sys_table_name(ns) {
+            let batch = self.read_sys_table(ns).await?;
+            return Ok(TableStats {
+                namespace: ns.to_string(),
+                total_rows: batch.num_rows() as u64,
+                stats_source: "sys_virtual_table".into(),
+                ..TableStats::default()
+            });
+        }
+        validate_namespace_id(ns)?;
+        let (stats, _, _) = self.collect_table_stats_and_oracle(ns).await?;
+        Ok(stats)
+    }
+
+    /// Runs the 3-Stage Query Pipeline (**Binder -> LogicalOptimizer -> Cost-Guided PhysicalPlanner**)
+    /// for a hybrid [`QueryRequest`].
+    ///
+    /// - `analyze = false`: returns logical + physical plan trees, estimated cardinality/selectivity,
+    ///   and cost-chosen [`crate::plan::VectorAccessStrategy`] with **0 remote segment data IO**.
+    /// - `analyze = true`: executes the query with [`QueryProfile`] attached and annotates operators
+    ///   with side-by-side `est_rows` vs `act_rows`, per-stage µs timings, partition pruning, and Range IO.
+    pub async fn explain(
+        &self,
+        ns: &str,
+        req: QueryRequest,
+        analyze: bool,
+    ) -> Result<ExplainReport> {
+        validate_namespace_id(ns)?;
+        let table = TableId::parse(ns)?;
+        let raw_plan = LogicalPlan::from_query_request(table, &req);
+        let (stats, schema, oracle) = self.collect_table_stats_and_oracle(ns).await?;
+        let ctx = CatalogContext::from_namespace(ns, schema, Some(&stats));
+        let bound = Binder::bind(raw_plan, &ctx)?;
+        let optimized = LogicalOptimizer::optimize(bound.plan);
+
+        let (mut physical_plan, chosen_vector_strategy, planner_rules) =
+            PhysicalPlanner::plan(&optimized.plan, &stats, &oracle);
+
+        let mut rules = Vec::new();
+        if bound.inserted_casts > 0 {
+            rules.push("binder_cast_insertion".into());
+        }
+        rules.extend(optimized.applied_rules);
+        rules.extend(planner_rules);
+
+        let logical_plan = optimized.plan.format_tree();
+        let estimated_rows = physical_plan.est_rows;
+        let estimated_selectivity = physical_plan.est_selectivity;
+
+        if !analyze {
+            let physical_plan_text = physical_plan.render_tree(false);
+            return Ok(ExplainReport {
+                namespace: ns.to_string(),
+                analyze: false,
+                table_rows: stats.total_rows,
+                segment_count: stats.segment_count,
+                stats_source: stats.stats_source,
+                estimated_rows,
+                estimated_selectivity,
+                chosen_vector_strategy,
+                optimizer_rules_applied: rules,
+                logical_plan,
+                physical_plan,
+                physical_plan_text,
+                actual_rows: None,
+                profile: None,
+            });
+        }
+
+        // Dead-branch short-circuit (`Empty` plan): 0 IO, 0 rows!
+        if matches!(optimized.plan, LogicalPlan::Empty { .. }) {
+            physical_plan.actual_rows = Some(0);
+            physical_plan.actual_time_us = Some(0);
+            let physical_plan_text = physical_plan.render_tree(true);
+            return Ok(ExplainReport {
+                namespace: ns.to_string(),
+                analyze: true,
+                table_rows: stats.total_rows,
+                segment_count: stats.segment_count,
+                stats_source: stats.stats_source,
+                estimated_rows,
+                estimated_selectivity,
+                chosen_vector_strategy,
+                optimizer_rules_applied: rules,
+                logical_plan,
+                physical_plan,
+                physical_plan_text,
+                actual_rows: Some(0),
+                profile: None,
+            });
+        }
+
+        let mut exec_req = req;
+        exec_req.profile = true;
+        let resp = self.query(ns, exec_req).await?;
+        let actual_rows = resp.results.len() as u64;
+        if let Some(ref prof) = resp.profile {
+            physical_plan.annotate_from_profile(prof, actual_rows);
+        } else {
+            physical_plan.actual_rows = Some(actual_rows);
+        }
+        let mut physical_plan_text = physical_plan.render_tree(true);
+        if let Some(ref prof) = resp.profile {
+            physical_plan_text.push_str(&format_explain_analyze_summary(prof));
+        }
+
+        Ok(ExplainReport {
+            namespace: ns.to_string(),
+            analyze: true,
+            table_rows: stats.total_rows,
+            segment_count: stats.segment_count,
+            stats_source: stats.stats_source,
+            estimated_rows,
+            estimated_selectivity,
+            chosen_vector_strategy,
+            optimizer_rules_applied: rules,
+            logical_plan,
+            physical_plan,
+            physical_plan_text,
+            actual_rows: Some(actual_rows),
+            profile: resp.profile,
+        })
+    }
+
+    /// Runs the 3-Stage Query Pipeline (**Binder -> LogicalOptimizer -> Cost-Guided PhysicalPlanner**)
+    /// for a [`ScanRequest`] against either a regular namespace or a fixed-schema `__sys_*` virtual table.
+    pub async fn explain_scan(
+        &self,
+        ns: &str,
+        req: ScanRequest,
+        analyze: bool,
+    ) -> Result<ExplainReport> {
+        let is_sys = is_sys_table_name(ns);
+        let (table, stats, ctx, oracle) = if is_sys {
+            let kind = SysTableKind::parse(ns)?;
+            let table = TableId::from_namespace(ns);
+            let ctx = CatalogContext::from_fixed_schema(ns, &kind.schema());
+            let stats = TableStats {
+                namespace: ns.to_string(),
+                stats_source: "sys_virtual_table".into(),
+                ..TableStats::default()
+            };
+            (table, stats, ctx, KcolSegmentOracle::None)
+        } else {
+            validate_namespace_id(ns)?;
+            let table = TableId::parse(ns)?;
+            let (stats, schema, oracle) = self.collect_table_stats_and_oracle(ns).await?;
+            let ctx = CatalogContext::from_namespace(ns, schema, Some(&stats));
+            (table, stats, ctx, oracle)
+        };
+
+        let raw_plan = LogicalPlan::from_scan_request(table, &req);
+        let bound = Binder::bind(raw_plan, &ctx)?;
+        let optimized = LogicalOptimizer::optimize(bound.plan);
+
+        let (mut physical_plan, chosen_vector_strategy, planner_rules) = if is_sys {
+            PhysicalPlanner::plan(&optimized.plan, &stats, &NoopStatsOracle)
+        } else {
+            PhysicalPlanner::plan(&optimized.plan, &stats, &oracle)
+        };
+
+        let mut rules = Vec::new();
+        if bound.inserted_casts > 0 {
+            rules.push("binder_cast_insertion".into());
+        }
+        rules.extend(optimized.applied_rules);
+        rules.extend(planner_rules);
+
+        let logical_plan = optimized.plan.format_tree();
+        let estimated_rows = physical_plan.est_rows;
+        let estimated_selectivity = physical_plan.est_selectivity;
+
+        if !analyze {
+            let physical_plan_text = physical_plan.render_tree(false);
+            return Ok(ExplainReport {
+                namespace: ns.to_string(),
+                analyze: false,
+                table_rows: stats.total_rows,
+                segment_count: stats.segment_count,
+                stats_source: stats.stats_source,
+                estimated_rows,
+                estimated_selectivity,
+                chosen_vector_strategy,
+                optimizer_rules_applied: rules,
+                logical_plan,
+                physical_plan,
+                physical_plan_text,
+                actual_rows: None,
+                profile: None,
+            });
+        }
+
+        if matches!(optimized.plan, LogicalPlan::Empty { .. }) {
+            physical_plan.actual_rows = Some(0);
+            physical_plan.actual_time_us = Some(0);
+            let physical_plan_text = physical_plan.render_tree(true);
+            return Ok(ExplainReport {
+                namespace: ns.to_string(),
+                analyze: true,
+                table_rows: stats.total_rows,
+                segment_count: stats.segment_count,
+                stats_source: stats.stats_source,
+                estimated_rows,
+                estimated_selectivity,
+                chosen_vector_strategy,
+                optimizer_rules_applied: rules,
+                logical_plan,
+                physical_plan,
+                physical_plan_text,
+                actual_rows: Some(0),
+                profile: None,
+            });
+        }
+
+        let t0 = Instant::now();
+        let actual_rows = if is_sys {
+            let batch = self.execute_plan(optimized.plan.clone()).await?;
+            batch.num_rows() as u64
+        } else {
+            let resp = self.scan(ns, req).await?;
+            resp.documents.len() as u64
+        };
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        physical_plan.actual_rows = Some(actual_rows);
+        physical_plan.actual_time_us = Some(elapsed_us);
+        let physical_plan_text = physical_plan.render_tree(true);
+
+        Ok(ExplainReport {
+            namespace: ns.to_string(),
+            analyze: true,
+            table_rows: stats.total_rows,
+            segment_count: stats.segment_count,
+            stats_source: stats.stats_source,
+            estimated_rows,
+            estimated_selectivity,
+            chosen_vector_strategy,
+            optimizer_rules_applied: rules,
+            logical_plan,
+            physical_plan,
+            physical_plan_text,
+            actual_rows: Some(actual_rows),
+            profile: None,
+        })
+    }
+
     /// Lists all supported read-only system introspection virtual tables (`__sys_*`).
     pub fn sys_table_names() -> &'static [&'static str] {
         &SYS_TABLE_NAMES
@@ -4209,6 +4654,7 @@ impl KallimaEngine {
                         child.aggregate(&group_by, &metrics)
                     }
                 },
+                LogicalPlan::Empty { .. } => Ok(ColumnBatch::empty()),
                 other => Err(KallimaError::InvalidArgument(format!(
                     "plan operator not supported by direct batch executor: {}",
                     other.format_tree().trim()
@@ -5691,4 +6137,66 @@ fn estimate_doc_mem_bytes(doc: &Document) -> u64 {
         bytes = bytes.saturating_add(k.len() as u64 + estimate_attr_heap_bytes(v) as u64 + 32);
     }
     bytes
+}
+
+/// Zero-remote-IO index oracle over locally loaded Hot (`Arc<OpenedSegment>`) or Warm (`KcolReader`)
+/// segments so [`PhysicalPlanner`] combines exact Bitmap/ZoneMap counts with HLL/MCV footer stats.
+enum KcolSegmentOracle {
+    None,
+    Hot(Vec<Arc<OpenedSegment>>),
+    Warm(Vec<KcolReader>),
+}
+
+impl KcolSegmentOracle {
+    fn sum_kcol<F>(&self, mut f: F) -> Option<u64>
+    where
+        F: FnMut(&KcolReader) -> Option<u64>,
+    {
+        match self {
+            Self::None => None,
+            Self::Hot(segs) => {
+                if segs.is_empty() {
+                    return None;
+                }
+                let mut total = 0u64;
+                for seg in segs {
+                    let kcol = seg.docs.kcol()?;
+                    total = total.saturating_add(f(kcol)?);
+                }
+                Some(total)
+            }
+            Self::Warm(kcols) => {
+                if kcols.is_empty() {
+                    return None;
+                }
+                let mut total = 0u64;
+                for kcol in kcols {
+                    total = total.saturating_add(f(kcol)?);
+                }
+                Some(total)
+            }
+        }
+    }
+}
+
+impl ExactStatsOracle for KcolSegmentOracle {
+    fn exact_eq_count(&self, field: &str, value: &ScalarValue) -> Option<u64> {
+        let ScalarValue::Utf8(target) = value else {
+            return None;
+        };
+        self.sum_kcol(|k| k.exact_bitmap_eq_count(field, target))
+    }
+
+    fn exact_contains_count(&self, field: &str, value: &str) -> Option<u64> {
+        self.sum_kcol(|k| k.exact_bitmap_contains_count(field, value))
+    }
+
+    fn zonemap_range_rows(
+        &self,
+        field: &str,
+        lo: Option<(f64, bool)>,
+        hi: Option<(f64, bool)>,
+    ) -> Option<u64> {
+        self.sum_kcol(|k| k.zonemap_surviving_rows(field, lo, hi))
+    }
 }

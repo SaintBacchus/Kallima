@@ -1323,5 +1323,112 @@ def test_slice13_guardrails_circuit_breakers_and_sys_tables_arrow_duckdb_python_
             db.delete_namespace("__sys_usage")
 
 
+def test_slice14_stats_planner_and_explain_python_sdk(tmp_path):
+    import asyncio
+    import math
 
+    db = kallima.open(
+        tmp_path / "slice14_py",
+        vector_engine="ivf-rabitq-v1",
+        wal_count_threshold=0,
+        gc_grace_period_secs=0,
+    )
+    dim = 16
 
+    def _vec(i: int) -> list[float]:
+        v = [0.0] * dim
+        v[i % dim] = 1.0
+        v[(i * 5 + 1) % dim] += 0.5
+        n = math.sqrt(sum(x * x for x in v))
+        return [x / n for x in v]
+
+    docs = []
+    for i in range(600):
+        tier = "rare_gem" if i < 4 else ("mid" if i < 80 else "common")
+        docs.append(
+            {
+                "id": f"p_{i:04d}",
+                "text": f"python planner doc {i} in {tier}",
+                "vector": _vec(i),
+                "attributes": {
+                    "tier": tier,
+                    "rank": i,
+                    "uid": f"u_{i:04d}",
+                },
+            }
+        )
+    db.upsert("py_plan", docs)
+    db.compact("py_plan", force_full=True)
+
+    # Warm namespace so Hot table_stats & explain(analyze=False) do 0 remote storage GETs.
+    db.query("py_plan", vector=_vec(0), top_k=5)
+    m_before = db.metrics()
+
+    stats = db.table_stats("py_plan")
+    assert stats["total_rows"] == 600
+    assert stats["segment_count"] == 1
+    assert stats["stats_source"] == "hot_kcol_footer"
+    assert "tier" in stats["columns"]
+    assert "uid" in stats["columns"]
+
+    # Low selectivity (~0.67%) -> scalar_index_direct_row_range
+    exp_low = db.explain(
+        "py_plan",
+        vector=_vec(1),
+        top_k=5,
+        filter={"tier": "rare_gem"},
+        analyze=False,
+    )
+    assert exp_low["analyze"] is False
+    assert exp_low["table_rows"] == 600
+    assert exp_low["chosen_vector_strategy"] == "scalar_index_direct_row_range"
+    assert exp_low.get("actual_rows") is None
+    assert exp_low.get("profile") is None
+    assert "ScalarIndexDirectRowRange" in exp_low["physical_plan_text"]
+
+    # High selectivity (~86%) -> vector_fast_scan_late_materialized_post_filter
+    exp_high = db.explain(
+        "py_plan",
+        vector=_vec(100),
+        top_k=10,
+        filter={"tier": "common"},
+        analyze=False,
+    )
+    assert exp_high["chosen_vector_strategy"] == "vector_fast_scan_late_materialized_post_filter"
+    assert exp_high["estimated_selectivity"] > 0.80
+
+    # Zero storage IO for Hot explain(analyze=False) + table_stats
+    m_after = db.metrics()
+    assert m_after["storage"]["gets"] == m_before["storage"]["gets"]
+    assert m_after["storage"]["range_gets"] == m_before["storage"]["range_gets"]
+
+    # EXPLAIN ANALYZE executes query with profile & renders Execution Summary + act_rows
+    exp_ana = db.explain(
+        "py_plan",
+        text="rare_gem",
+        vector=_vec(1),
+        top_k=4,
+        filter={"tier": "rare_gem"},
+        analyze=True,
+    )
+    assert exp_ana["analyze"] is True
+    assert exp_ana["actual_rows"] == 4
+    assert exp_ana["profile"] is not None
+    assert "act_rows=" in exp_ana["physical_plan_text"]
+    assert "Execution Summary:" in exp_ana["physical_plan_text"]
+
+    # Async wrappers `aexplain` and `atable_stats`
+    async def _run_async():
+        st = await db.atable_stats("py_plan")
+        ex = await db.aexplain(
+            "py_plan",
+            vector=_vec(1),
+            top_k=5,
+            filter={"tier": "rare_gem"},
+            analyze=False,
+        )
+        return st, ex
+
+    a_stats, a_exp = asyncio.run(_run_async())
+    assert a_stats["total_rows"] == 600
+    assert a_exp["physical_plan_text"] == exp_low["physical_plan_text"]

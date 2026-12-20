@@ -361,6 +361,8 @@ pub enum LogicalPlan {
         offset: usize,
         limit: usize,
     },
+    /// Zero-row short-circuit produced by dead-branch elimination (`WHERE false` / empty `IN`).
+    Empty { reason: String },
 }
 
 impl LogicalPlan {
@@ -606,6 +608,9 @@ impl LogicalPlan {
             } => {
                 out.push_str(&format!("{pad}Limit(offset={offset}, limit={limit})\n"));
                 input.write_tree(out, depth + 1);
+            }
+            LogicalPlan::Empty { reason } => {
+                out.push_str(&format!("{pad}Empty(reason={reason:?})\n"));
             }
         }
     }

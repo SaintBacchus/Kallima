@@ -487,6 +487,25 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **单查询协作护栏与 RAII 零泄漏** | `max_rows_to_read`、`max_result_rows`、`max_bytes_to_read`（冷态对象存储 Range 拦截）、`max_memory_per_query`（中断后 `memory_bytes == 0` 且零 `Arc` 泄漏）与 `ManualClock` 确定性 `max_execution_ms` 全绿 | 任意慢扫描在 batch/Range 边界立即安全中止且释放全部内存 |
 | **`__sys_*` 六张系统虚表 + 零拷贝 DuckDB SQL** | `__sys_namespaces`/`__sys_segments`/`__sys_memory_pools`/`__sys_slow_queries`/`__sys_usage`/`__sys_heatmap` 支持 `LogicalPlan` / `Expr`（`Filter`/`Sort`/`GROUP BY`+`SUM/AVG/MIN/MAX`）、Python `TableBatch` / `scan_arrow("__sys_*")` 直通 PyArrow / Polars / DuckDB SQL；14 个写/删接口全部只读拒绝、拼写错误提示 `"Did you mean?"`；Rust **98/98** + Python **18/18** 全绿 | ClickHouse `system.*` / DuckDB 级原位 SQL 运维自省体验 |
 
+---
 
+## 13. Phase 3A（Slice 14）验证基线：轻量列统计（HLL NDV + MCV）、代价引导物理规划器与 `EXPLAIN [ANALYZE]`
 
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
 
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 峰值内存（`VmHWM`）** | **`320.8 MiB`**（严守 `< 512 MiB`，与 Slice 13 `320.2 MiB` 持平） | Footer 内嵌 ~1 KiB HLL/MCV 与三段式规划管线零常驻内存回退 |
+| **热路径零回退（`50k × 768d`, `avx2+fma+f16c`）** | `ivf-rabitq-v1` All P99 **`1.09 ms`** / 10% Flt P99 **`1.45 ms`** / 1% Flt P99 **`1.55 ms`**（`R@10=0.98`）；`tantivy-split-v1` 50k EN/ZH P99 **`1.67 / 1.53 ms`** | 代价解析阈值取代散落魔数常量，热查询路径零性能回退 |
+| **10-bit HLL NDV + Top-16 MCV 多段归并精度** | `50,000` 行跨越 5 段 O(1024) 寄存器取大归并 NDV 相对误差 **`<= 6%`**，单列 JSON 序列化 `< 2 KiB`；`KCOL v1` (`docs.kcol`) 与 `KCOL v2` Footer 双写入并零额外 RTT 随 Footer 读取 | 支持多层 LSM 增量合并的紧凑列级统计，消除全表扫描统计开销 |
+| **三段式管线（Binder -> LogicalOptimizer -> PhysicalPlanner）** | 严格 Schema / `__sys_*` 拼写纠错（`KLM-1001` + `"Did you mean?"`）、安全拓宽 `Cast`、常量折叠/Kleene 三值 `NULL`/`IN` 去重收敛/谓词下推/投影裁剪/死分支消除；`0.1% / 5% / 80%` 三档选择率精确切换 `ScalarIndexDirectRowRange` / `PartitionBloomPrunedVectorScan` / `VectorFastScanLateMaterializedPostFilter`，多谓词 `AND` 自动将低选择率低代价 Bitmap 等值排在 `Regex` 之前 | 以统一解析代价模型彻底替代 `<= 256` / `<= 512` 硬编码阈值 |
+| **`EXPLAIN` / `EXPLAIN ANALYZE` 与 Python SDK** | Hot `table_stats` / `explain(..., analyze=false)` **0 次存储 GET / 0 Range GET / 0 B 下载**，Warm/Cold **0 段数据下载**；`analyze=true` 挂载 `QueryProfile` 输出 `est_rows` vs `act_rows`、`time_us` 与 `Execution Summary`；Rust **106/106** + Python **19/19** 全绿 | 生产级零数据 IO 计划诊断与端到端执行剖析能力 |

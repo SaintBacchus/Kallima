@@ -6,7 +6,11 @@ use std::path::Path;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
+use crate::dtype::ScalarValue;
 use crate::error::{KallimaError, Result};
+use crate::storage::layout::stats::{
+    build_column_stats_from_docs, ColumnStats, ColumnStatsBuilder,
+};
 use crate::types::{AttrValue, Document, Filter};
 
 pub const KCOL_MAGIC: &[u8; 4] = b"KCOL";
@@ -226,6 +230,9 @@ struct AttrColumnMeta {
     zone_f64: Vec<F64Zone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mixed_chunks: Vec<ChunkSpan>,
+    /// Compact HLL NDV + Top-16 MCV + min/max statistics embedded in footer (Slice 14, 0 extra RTT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats: Option<ColumnStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +246,10 @@ struct KcolFooter {
     max_expires_at_ms: i64,
     text_chunks: Vec<ChunkSpan>,
     columns: Vec<AttrColumnMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at_stats: Option<Box<ColumnStats>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at_stats: Option<Box<ColumnStats>>,
 }
 
 #[inline]
@@ -438,6 +449,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                 file.write_all(&present)?;
                 file.write_all(&values)?;
                 cursor += (present.len() + values.len()) as u64;
+                let col_stats = build_column_stats_from_docs(docs, &col_name, false, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -451,6 +463,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: Vec::new(),
                     zone_f64: Vec::new(),
                     mixed_chunks: Vec::new(),
+                    stats: Some(col_stats),
                 });
             }
             ColKind::I64 => {
@@ -482,6 +495,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     file.write_all(&v.to_le_bytes())?;
                 }
                 cursor += (present.len() + n * 8) as u64;
+                let col_stats =
+                    build_column_stats_from_docs(docs, &col_name, false, !zones.is_empty());
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -495,6 +510,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: zones,
                     zone_f64: Vec::new(),
                     mixed_chunks: Vec::new(),
+                    stats: Some(col_stats),
                 });
             }
             ColKind::F64 => {
@@ -544,6 +560,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     file.write_all(&v.to_le_bytes())?;
                 }
                 cursor += (present.len() + n * 8) as u64;
+                let col_stats =
+                    build_column_stats_from_docs(docs, &col_name, false, !zones.is_empty());
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -557,6 +575,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: Vec::new(),
                     zone_f64: zones,
                     mixed_chunks: Vec::new(),
+                    stats: Some(col_stats),
                 });
             }
             ColKind::String => {
@@ -621,6 +640,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
 
                 file.write_all(&col_buf)?;
                 cursor += col_buf.len() as u64;
+                let col_stats =
+                    build_column_stats_from_docs(docs, &col_name, has_bitmap_index, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -634,6 +655,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: Vec::new(),
                     zone_f64: Vec::new(),
                     mixed_chunks: Vec::new(),
+                    stats: Some(col_stats),
                 });
             }
             ColKind::StringList => {
@@ -698,6 +720,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
 
                 file.write_all(&col_buf)?;
                 cursor += col_buf.len() as u64;
+                let col_stats =
+                    build_column_stats_from_docs(docs, &col_name, has_bitmap_index, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -711,6 +735,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: Vec::new(),
                     zone_f64: Vec::new(),
                     mixed_chunks: Vec::new(),
+                    stats: Some(col_stats),
                 });
             }
             ColKind::Mixed => {
@@ -729,6 +754,7 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     file.write_all(&payload)?;
                     cursor += payload.len() as u64;
                 }
+                let col_stats = build_column_stats_from_docs(docs, &col_name, false, false);
                 columns_meta.push(AttrColumnMeta {
                     name: col_name,
                     kind,
@@ -742,12 +768,19 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
                     zone_i64: Vec::new(),
                     zone_f64: Vec::new(),
                     mixed_chunks,
+                    stats: Some(col_stats),
                 });
             }
         }
     }
 
-    // 5. Write checksummed JSON footer
+    // 5. Write checksummed JSON footer (including built-in timestamp ColumnStats)
+    let mut b_created = ColumnStatsBuilder::new();
+    let mut b_updated = ColumnStatsBuilder::new();
+    for d in docs {
+        b_created.push_scalar(&ScalarValue::I64(d.created_at_ms));
+        b_updated.push_scalar(&ScalarValue::I64(d.updated_at_ms));
+    }
     let footer = KcolFooter {
         num_docs: n as u32,
         block_size: KCOL_BLOCK_SIZE as u32,
@@ -758,6 +791,8 @@ pub fn write_kcol(docs: &[Document], path: &Path) -> Result<u64> {
         max_expires_at_ms,
         text_chunks,
         columns: columns_meta,
+        created_at_stats: Some(Box::new(b_created.finish())),
+        updated_at_stats: Some(Box::new(b_updated.finish())),
     };
     let footer_bytes =
         serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
@@ -1031,6 +1066,130 @@ impl KcolReader {
 
     pub fn iter_ids(&self) -> impl Iterator<Item = (&str, u32)> {
         self.id_to_idx.iter().map(|(k, &v)| (k.as_str(), v))
+    }
+
+    /// Returns all per-column [`ColumnStats`] embedded in the `docs.kcol` footer (0 data IO!).
+    pub fn column_stats(&self) -> BTreeMap<String, ColumnStats> {
+        let mut out = BTreeMap::new();
+        for col in &self.footer.columns {
+            if let Some(ref st) = col.stats {
+                out.insert(col.name.clone(), st.clone());
+            }
+        }
+        if let Some(ref st) = self.footer.created_at_stats {
+            out.insert("created_at_ms".into(), st.as_ref().clone());
+        }
+        if let Some(ref st) = self.footer.updated_at_stats {
+            out.insert("updated_at_ms".into(), st.as_ref().clone());
+        }
+        out
+    }
+
+    /// Returns the attribute column names and physical kinds present in this `docs.kcol`.
+    pub fn column_kinds(&self) -> BTreeMap<String, ColKind> {
+        self.footer
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.kind))
+            .collect()
+    }
+
+    /// O(1) exact posting-bitmap cardinality lookup for indexed `String` equality (`col = target`).
+    pub fn exact_bitmap_eq_count(&self, field: &str, target: &str) -> Option<u64> {
+        let &col_idx = self.col_by_name.get(field)?;
+        let meta = &self.footer.columns[col_idx];
+        if meta.kind != ColKind::String || !meta.has_bitmap_index {
+            return None;
+        }
+        let col = self.col_slice(meta);
+        let view = StringColView::parse(col, self.num_docs, true).ok()?;
+        let mut bits = RowBitset::empty(self.num_docs);
+        if let Some(cid) = view.find_dict_id(target) {
+            view.or_posting_into(cid, &mut bits);
+        }
+        Some(bits.count_ones() as u64)
+    }
+
+    /// O(1) exact posting-bitmap cardinality lookup for indexed `StringList` membership (`col CONTAINS tag`).
+    pub fn exact_bitmap_contains_count(&self, field: &str, tag: &str) -> Option<u64> {
+        let &col_idx = self.col_by_name.get(field)?;
+        let meta = &self.footer.columns[col_idx];
+        if meta.kind != ColKind::StringList || !meta.has_bitmap_index {
+            return None;
+        }
+        let col = self.col_slice(meta);
+        let view = StringListColView::parse(col, self.num_docs, true).ok()?;
+        let mut bits = RowBitset::empty(self.num_docs);
+        if let Some(cid) = view.find_dict_id(tag) {
+            view.or_posting_into(cid, &mut bits);
+        }
+        Some(bits.count_ones() as u64)
+    }
+
+    /// Zero-data-IO upper bound on rows inside `256`-row numeric ZoneMap blocks overlapping `[lo, hi]`.
+    pub fn zonemap_surviving_rows(
+        &self,
+        field: &str,
+        lo: Option<(f64, bool)>,
+        hi: Option<(f64, bool)>,
+    ) -> Option<u64> {
+        let &col_idx = self.col_by_name.get(field)?;
+        let meta = &self.footer.columns[col_idx];
+        let block_sz = (self.footer.block_size as usize).max(1);
+        let n = self.num_docs;
+        match meta.kind {
+            ColKind::I64 if !meta.zone_i64.is_empty() => {
+                let mut rows = 0u64;
+                for (b, z) in meta.zone_i64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    let zmin = z.min as f64;
+                    let zmax = z.max as f64;
+                    let ok_lo = match lo {
+                        Some((v, true)) => zmax >= v,
+                        Some((v, false)) => zmax > v,
+                        None => true,
+                    };
+                    let ok_hi = match hi {
+                        Some((v, true)) => zmin <= v,
+                        Some((v, false)) => zmin < v,
+                        None => true,
+                    };
+                    if ok_lo && ok_hi {
+                        let start = b * block_sz;
+                        let end = (start + block_sz).min(n);
+                        rows += (end.saturating_sub(start)) as u64;
+                    }
+                }
+                Some(rows)
+            }
+            ColKind::F64 if !meta.zone_f64.is_empty() => {
+                let mut rows = 0u64;
+                for (b, z) in meta.zone_f64.iter().enumerate() {
+                    if !z.has_any {
+                        continue;
+                    }
+                    let ok_lo = match lo {
+                        Some((v, true)) => z.max >= v,
+                        Some((v, false)) => z.max > v,
+                        None => true,
+                    };
+                    let ok_hi = match hi {
+                        Some((v, true)) => z.min <= v,
+                        Some((v, false)) => z.min < v,
+                        None => true,
+                    };
+                    if ok_lo && ok_hi {
+                        let start = b * block_sz;
+                        let end = (start + block_sz).min(n);
+                        rows += (end.saturating_sub(start)) as u64;
+                    }
+                }
+                Some(rows)
+            }
+            _ => None,
+        }
     }
 
     /// Evaluates TTL liveness (`expires_at_ms.is_none() || expires_at_ms > now_ms`) into a `RowBitset`.
