@@ -9,6 +9,9 @@ repository.workspace = true
 name = "_kallima"
 crate-type = ["cdylib", "rlib"]
 
+[lints]
+workspace = true
+
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]

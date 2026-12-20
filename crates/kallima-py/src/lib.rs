@@ -9,7 +9,7 @@ use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
-    EngineConfig, Filter, FullTextOptions, KallimaEngine, KallimaError, NamespaceQuota,
+    EngineConfig, ErrorKind, Filter, FullTextOptions, KallimaEngine, KallimaError, NamespaceQuota,
     NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryRequest, QueryResponse, ScanRequest,
     ScanResponse, ScoredDoc, TextMatchMode, UpsertDoc, VerifyOptions, WriteResult,
 };
@@ -21,20 +21,71 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 create_exception!(
     _kallima,
-    QuotaExceededError,
+    KallimaBaseError,
     PyRuntimeError,
+    "Base class of every Kallima runtime error. Carries `.code` (stable `KLM-Exxxx`) and `.retryable`."
+);
+create_exception!(
+    _kallima,
+    QuotaExceededError,
+    KallimaBaseError,
     "Raised when a namespace exceeds a configured multi-tenant quota."
 );
+create_exception!(
+    _kallima,
+    NamespaceNotFoundError,
+    KallimaBaseError,
+    "Raised when the namespace does not exist or has been deleted."
+);
+create_exception!(
+    _kallima,
+    ConflictError,
+    KallimaBaseError,
+    "Optimistic-concurrency conflict (CAS / conditional-put); `.retryable` tells whether retrying can help."
+);
+create_exception!(
+    _kallima,
+    CorruptArtifactError,
+    KallimaBaseError,
+    "Persistent data failed validation (checksum, bounds, version)."
+);
+create_exception!(
+    _kallima,
+    EngineClosedError,
+    KallimaBaseError,
+    "The engine was shut down."
+);
+create_exception!(
+    _kallima,
+    StorageError,
+    KallimaBaseError,
+    "Object-store, filesystem or index-backend failure."
+);
 
+/// Maps a core error onto the Python exception hierarchy and attaches the stable machine-readable
+/// `.code` (e.g. `KLM-E4001`) and `.retryable` attributes (see `docs/STABILITY.md`).
+/// `InvalidArgument` / `DimensionMismatch` stay plain `ValueError` for backward compatibility.
 fn to_py_err(err: KallimaError) -> PyErr {
-    match err {
-        KallimaError::InvalidArgument(msg) => PyValueError::new_err(msg),
-        KallimaError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
-            "vector dimension mismatch: expected {expected}, got {actual}"
-        )),
-        KallimaError::QuotaExceeded { .. } => QuotaExceededError::new_err(err.to_string()),
-        other => PyRuntimeError::new_err(other.to_string()),
-    }
+    let code = err.code();
+    let retryable = err.is_retryable();
+    let msg = err.to_string();
+    let py_err = match err.kind() {
+        ErrorKind::InvalidInput => PyValueError::new_err(msg),
+        ErrorKind::QuotaExceeded => QuotaExceededError::new_err(msg),
+        ErrorKind::NotFound => NamespaceNotFoundError::new_err(msg),
+        ErrorKind::Conflict => ConflictError::new_err(msg),
+        ErrorKind::Corrupt => CorruptArtifactError::new_err(msg),
+        ErrorKind::Closed => EngineClosedError::new_err(msg),
+        ErrorKind::Storage => StorageError::new_err(msg),
+    };
+    Python::with_gil(|py| {
+        let value = py_err.value(py);
+        // Best effort: attribute assignment on a fresh exception instance cannot realistically
+        // fail, and the message already carries the full diagnosis.
+        let _ = value.setattr("code", code);
+        let _ = value.setattr("retryable", retryable);
+    });
+    py_err
 }
 
 fn parse_consistency(consistency: &str) -> PyResult<ConsistencyLevel> {
@@ -1097,11 +1148,7 @@ impl NativeEngine {
         let mut ttls_iter = ttl_secs.map(Vec::into_iter);
         let mut created_iter = created_at_ms.map(Vec::into_iter);
 
-        for ((id, vec_opt), attrs) in ids
-            .into_iter()
-            .zip(extracted_vecs.into_iter())
-            .zip(row_attrs.into_iter())
-        {
+        for ((id, vec_opt), attrs) in ids.into_iter().zip(extracted_vecs).zip(row_attrs) {
             parsed_docs.push(UpsertDoc {
                 id,
                 text: texts_iter.as_mut().and_then(|it| it.next().flatten()),
@@ -1132,6 +1179,9 @@ impl NativeEngine {
         ttl_col = None,
         created_at_col = None,
     ))]
+    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
+    // mirrors the documented Python API rather than an internal design smell.
+    #[allow(clippy::too_many_arguments)]
     fn upsert_arrow(
         &self,
         py: Python<'_>,
@@ -1238,6 +1288,9 @@ impl NativeEngine {
         limit = 100,
         consistency = "strong",
     ))]
+    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
+    // mirrors the documented Python API rather than an internal design smell.
+    #[allow(clippy::too_many_arguments)]
     fn aggregate(
         &self,
         py: Python<'_>,
@@ -1611,6 +1664,9 @@ impl NativeEngine {
         max_qps = None,
         max_egress_bytes_per_min = None,
     ))]
+    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
+    // mirrors the documented Python API rather than an internal design smell.
+    #[allow(clippy::too_many_arguments)]
     fn set_namespace_quota(
         &self,
         py: Python<'_>,
@@ -1690,6 +1746,27 @@ impl NativeEngine {
         Ok(list)
     }
 
+    /// Read-only layout snapshot (Manifest, segments, pending WAL/GC). 1 LIST + 1 GET; returns
+    /// `None` for an unknown namespace.
+    fn inspect_namespace<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.inspect_namespace(&ns)))
+            .map_err(to_py_err)?;
+        let Some(rep) = rep else {
+            return Ok(None);
+        };
+        let json =
+            serde_json::to_string(&rep).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Some(py.import("json")?.call_method1("loads", (json,))?))
+    }
+
     #[pyo3(signature = (namespace, verify_checksums = true, detect_orphans = true))]
     fn verify_namespace<'py>(
         &self,
@@ -1745,6 +1822,18 @@ fn usage_to_py_dict<'py>(
 
 #[pymodule]
 fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("KallimaError", m.py().get_type::<KallimaBaseError>())?;
+    m.add(
+        "NamespaceNotFoundError",
+        m.py().get_type::<NamespaceNotFoundError>(),
+    )?;
+    m.add("ConflictError", m.py().get_type::<ConflictError>())?;
+    m.add(
+        "CorruptArtifactError",
+        m.py().get_type::<CorruptArtifactError>(),
+    )?;
+    m.add("EngineClosedError", m.py().get_type::<EngineClosedError>())?;
+    m.add("StorageError", m.py().get_type::<StorageError>())?;
     m.add(
         "QuotaExceededError",
         m.py().get_type::<QuotaExceededError>(),

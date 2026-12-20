@@ -16,8 +16,8 @@ pip install maturin pytest         # 仅在改动 kallima-py 时需要
 
 | # | 命令 | 保护的契约 |
 | --- | --- | --- |
-| 1 | `scripts/policy.sh` | AGENTS.md 机械化红线：后端类型不泄漏出 `index/`、Layer 0 纯净、禁止 `thread::sleep` 测试、库代码 `unwrap/expect` 只减不增、Rust/Python 版本一致 |
-| 2 | `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` | 风格与静态检查（**现状**：`cargo fmt` 已是 CI 硬闸门；clippy 基线约 58 处既有告警（主要是 needless_borrow），清零前在 CI 中暂为非阻断） |
+| 1 | `scripts/policy.sh` | AGENTS.md 机械化红线：后端类型不泄漏出 `index/`、Layer 0 纯净、禁止 `thread::sleep` 测试、库代码 `unwrap/expect` 只减不增且 `lib.rs` 保留 `deny(unwrap_used, expect_used)`、Rust/Python 版本一致 |
+| 2 | `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` | 风格与静态检查（二者均为 CI 硬闸门。`kallima-core` 库代码另由 `#![deny(clippy::unwrap_used, clippy::expect_used)]` 强制"正常路径不 panic"，测试代码豁免；工作区共享 lint 集中在根 `Cargo.toml` 的 `[workspace.lints]`，新增 `allow` 必须写明理由） |
 | 3 | `CARGO_BUILD_JOBS=2 cargo test --workspace` | 单测 / Oracle / 故障注入 / 并发冲突 |
 | 4 | `CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite` | 全后端 `Recall@10`、P99 不回退 |
 | 5 | `CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --namespaces 500` | Scale-to-Zero：沉睡租户 0 常驻内存（快速冒烟，约 30 秒；完整 10k 见 BENCHMARKS.md。注意：沉睡后进程 RSS 含分配器残留，约 0.19 MiB/租户，“0 常驻”指无活跃句柄与稳定的 FD 数） |

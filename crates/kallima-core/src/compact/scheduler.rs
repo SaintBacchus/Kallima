@@ -318,7 +318,6 @@ impl MaintenanceScheduler {
             .map(|(ns, s)| (ns.clone(), self.urgency(&s.snapshot)))
             .filter(|(_, u)| *u >= URGENCY_THRESHOLD)
             .max_by(|(a_ns, a_u), (b_ns, b_u)| a_u.total_cmp(b_u).then_with(|| b_ns.cmp(a_ns)))
-            .map(|(ns, u)| (ns, u))
     }
 
     /// Refreshes tracked entries from the bounded Hot set (active namespaces only — never a

@@ -18,8 +18,8 @@ use crate::compact::{
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::governance::{
-    render_prometheus_text, verify_namespace_storage, NamespaceQuota, NamespaceUsageSnapshot,
-    UsageLedger, UsageSink, VerifyOptions, VerifyReport,
+    inspect_namespace_storage, render_prometheus_text, verify_namespace_storage, NamespaceInspect,
+    NamespaceQuota, NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
 };
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
@@ -31,7 +31,8 @@ use crate::storage::manifest::{
 };
 use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use crate::storage::{
-    validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
+    validate_namespace_id, with_io_priority, EgressObserver, IoPriority, StorageClient,
+    StorageMetrics,
 };
 use crate::types::{
     validate_tokenizer_id, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc,
@@ -416,7 +417,7 @@ struct EngineInner {
     flushers_idle: Notify,
     queued_writes: AtomicUsize,
     usage: Arc<UsageLedger>,
-    _egress_observer: Arc<dyn Fn(&str, u64) + Send + Sync>,
+    _egress_observer: Arc<EgressObserver>,
 }
 
 struct BackgroundTasks {
@@ -481,7 +482,7 @@ impl KallimaEngine {
             clock.clone(),
         ));
         let usage = Arc::new(UsageLedger::new(cfg.usage_max_tracked_namespaces));
-        let egress_observer: Arc<dyn Fn(&str, u64) + Send + Sync> = {
+        let egress_observer: Arc<EgressObserver> = {
             let usage_weak = Arc::downgrade(&usage);
             let clock_clone = clock.clone();
             Arc::new(move |ns: &str, bytes: u64| {
@@ -762,6 +763,18 @@ impl KallimaEngine {
         with_io_priority(
             IoPriority::Background,
             verify_namespace_storage(&self.inner.storage, ns, opts),
+        )
+        .await
+    }
+
+    /// Read-only layout snapshot of `ns` (Manifest, segments, pending WAL, pending GC) from
+    /// **1 LIST + 1 GET** under Background IO priority. Never hydrates the namespace, downloads
+    /// segment bodies or touches the local cache. `Ok(None)` if `ns` has no Manifest.
+    pub async fn inspect_namespace(&self, ns: &str) -> Result<Option<NamespaceInspect>> {
+        validate_namespace_id(ns)?;
+        with_io_priority(
+            IoPriority::Background,
+            inspect_namespace_storage(&self.inner.storage, ns),
         )
         .await
     }
@@ -2490,7 +2503,7 @@ async fn commit_coalesced_writes(
 
         // If every queued request failed validation (e.g., all DimensionMismatch or QuotaExceeded), skip remote PUT completely!
         if wal_ops.is_empty() {
-            for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
+            for (item, outcome) in requests.into_iter().zip(per_req_outcomes) {
                 let res = match outcome {
                     Ok(affected_count) => Ok(WriteResult {
                         namespace: ns.to_string(),
@@ -2552,7 +2565,7 @@ async fn commit_coalesced_writes(
                     spawn_background_compaction_inner(inner, ns);
                 }
 
-                for (item, outcome) in requests.into_iter().zip(per_req_outcomes.into_iter()) {
+                for (item, outcome) in requests.into_iter().zip(per_req_outcomes) {
                     let res = outcome.map(|affected_count| WriteResult {
                         namespace: ns.to_string(),
                         wal_seq: next_seq,

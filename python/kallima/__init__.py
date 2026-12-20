@@ -47,11 +47,17 @@ from ._kallima import (
     BranchReport,
     CompactionReport,
     Document,
+    KallimaError,
     OrphanSweepReport,
     QueryResponse,
+    ConflictError,
+    CorruptArtifactError,
+    EngineClosedError,
+    NamespaceNotFoundError,
     QuotaExceededError,
     ScanResponse,
     ScoredDoc,
+    StorageError,
     WriteResult,
     _NativeEngine,
 )
@@ -63,6 +69,12 @@ __all__ = [
     "BailianEmbedder",
     "parse_filter",
     "QuotaExceededError",
+    "KallimaError",
+    "NamespaceNotFoundError",
+    "ConflictError",
+    "CorruptArtifactError",
+    "EngineClosedError",
+    "StorageError",
     "Document",
     "ScoredDoc",
     "QueryResponse",
@@ -911,6 +923,17 @@ class KallimaClient:
             verify_checksums=bool(verify_checksums),
             detect_orphans=bool(detect_orphans),
         )
+
+    def inspect_namespace(self, namespace: str) -> dict[str, Any] | None:
+        """Read-only layout snapshot (manifest epoch, segments, pending WAL/GC, quota).
+
+        Costs 1 LIST + 1 GET: never hydrates the namespace or downloads segment bodies.
+        Returns ``None`` if the namespace does not exist.
+        """
+        return self._native.inspect_namespace(namespace)
+
+    async def ainspect_namespace(self, namespace: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.inspect_namespace, namespace)
 
     async def aset_quota(self, namespace: str, **kwargs: Any) -> int:
         return await asyncio.to_thread(self.set_quota, namespace, **kwargs)

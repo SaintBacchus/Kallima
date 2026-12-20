@@ -123,7 +123,7 @@ fn oracle_top_k(
 ) -> Vec<(String, f32)> {
     let mut scored: Vec<(String, f32)> = records
         .iter()
-        .filter(|r| allow.map_or(true, |s| s.contains(&r.doc_id)))
+        .filter(|r| allow.is_none_or(|s| s.contains(&r.doc_id)))
         .map(|r| (r.doc_id.clone(), exact_score(q, &r.vector, metric)))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -285,9 +285,11 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
 
         let make_engine = |c_dir: &Path| {
-            let mut cfg = EngineConfig::default();
-            cfg.storage = StorageConfig::Local {
-                local_root: store_dir.clone(),
+            let mut cfg = EngineConfig {
+                storage: StorageConfig::Local {
+                    local_root: store_dir.clone(),
+                },
+                ..EngineConfig::default()
             };
             cfg.cache.dir = c_dir.to_path_buf();
             cfg.default_vector_engine = vector_engine.to_string();
@@ -529,9 +531,11 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
 
     for (engine_id, min_rerank_recall) in [("flat-sq8-v1", 0.99), ("ivf-sq8-v1", 0.95)] {
         let root = tempdir().unwrap();
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: root.path().join("store"),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: root.path().join("store"),
+            },
+            ..EngineConfig::default()
         };
         cfg.cache.dir = root.path().join("cache");
         cfg.default_vector_engine = engine_id.to_string();

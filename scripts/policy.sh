@@ -39,6 +39,10 @@ while IFS= read -r line; do
   [ "${n}" -le "${allowed:-0}" ] || err "$file has $n unwrap/expect (baseline ${allowed:-0}); map to KallimaError instead"
 done <<< "$current"
 
+# 4b. The compiler-enforced counterpart of check 4 must not be silently removed from the library.
+grep -q 'deny(clippy::unwrap_used, clippy::expect_used)' "$SRC/lib.rs" \
+  || err "$SRC/lib.rs must keep #![deny(clippy::unwrap_used, clippy::expect_used)]"
+
 # 5. Version agreement between Cargo workspace and Python package (release gate).
 cv=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
 pv=$(grep -m1 '^version' pyproject.toml | sed 's/.*"\(.*\)"/\1/')

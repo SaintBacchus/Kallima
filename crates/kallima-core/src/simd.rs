@@ -318,8 +318,8 @@ pub(crate) mod scalar {
             s3 += q[idx + 3] * le_f32(bytes, b + 12);
         }
         let mut sum = (s0 + s1) + (s2 + s3);
-        for idx in (chunks * 4)..q.len() {
-            sum += q[idx] * le_f32(bytes, idx * 4);
+        for (idx, &qv) in q.iter().enumerate().skip(chunks * 4) {
+            sum += qv * le_f32(bytes, idx * 4);
         }
         sum
     }
@@ -359,9 +359,9 @@ pub(crate) mod scalar {
             s3 += q[idx + 3] * f16::from_le_bytes([bytes[b + 6], bytes[b + 7]]).to_f32();
         }
         let mut sum = (s0 + s1) + (s2 + s3);
-        for idx in (chunks * 4)..q.len() {
+        for (idx, &qv) in q.iter().enumerate().skip(chunks * 4) {
             let b = idx * 2;
-            sum += q[idx] * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
+            sum += qv * f16::from_le_bytes([bytes[b], bytes[b + 1]]).to_f32();
         }
         sum
     }

@@ -7,6 +7,11 @@
 //! - Layer 3 (`cache`): Single-Flight, Hot Handle LRU, Local Disk LRU, zero-copy `MmapDocStore` & `DeltaOverlay`.
 //! - Layer 4 (`query`, `compact`, `engine`): RRF + Time-Decay + TTL hybrid pipeline, bounded `Compactor`, and `KallimaEngine`.
 
+// Library code must never panic on a normal path (AGENTS.md §4): errors are mapped to
+// `KallimaError`. Tests may unwrap freely.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod cache;
 pub mod clock;
 pub mod compact;
@@ -30,9 +35,10 @@ pub use engine::{
     EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
     ScoredDoc, UpsertDoc, WriteResult,
 };
-pub use error::{KallimaError, Result};
+pub use error::{ErrorKind, KallimaError, Result};
 pub use governance::{
-    NamespaceQuota, NamespaceUsageSnapshot, UsageSink, VerifyIssue, VerifyOptions, VerifyReport,
+    NamespaceInspect, NamespaceQuota, NamespaceUsageSnapshot, SegmentInspect, UsageSink,
+    VerifyIssue, VerifyOptions, VerifyReport,
 };
 pub use types::{
     AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,

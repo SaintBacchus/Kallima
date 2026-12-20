@@ -26,6 +26,10 @@ pub use io_scheduler::{
     IoPriority, IoScheduler, RangeFetch,
 };
 
+/// Callback invoked with `(namespace, bytes)` for every successful object-store download,
+/// used for per-namespace egress attribution.
+pub type EgressObserver = dyn Fn(&str, u64) + Send + Sync;
+
 /// Validates a namespace identifier against path traversal and illegal characters.
 /// Allowed: `[a-zA-Z0-9._-]`, length 1..=128, no leading `.` or `..`.
 pub fn validate_namespace_id(ns: &str) -> Result<()> {
@@ -211,7 +215,7 @@ pub struct StorageClient {
     deletes: AtomicU64,
     conflicts: AtomicU64,
     /// Weak per-engine observers notified `(namespace, bytes)` on every download for egress metering.
-    egress_observers: Mutex<Vec<Weak<dyn Fn(&str, u64) + Send + Sync>>>,
+    egress_observers: Mutex<Vec<Weak<EgressObserver>>>,
 }
 
 struct RangeInflightGuard<'a> {
@@ -386,7 +390,7 @@ impl StorageClient {
 
     /// Registers a weak per-namespace download observer `(namespace, bytes)` for metering.
     /// Automatically pruned once the owning engine drops.
-    pub fn add_egress_observer(&self, observer: Weak<dyn Fn(&str, u64) + Send + Sync>) {
+    pub fn add_egress_observer(&self, observer: Weak<EgressObserver>) {
         let mut guard = self
             .egress_observers
             .lock()
@@ -417,7 +421,7 @@ impl StorageClient {
         let Some(ns) = self.extract_namespace_from_path(path) else {
             return;
         };
-        let callbacks: Vec<Arc<dyn Fn(&str, u64) + Send + Sync>> = {
+        let callbacks: Vec<Arc<EgressObserver>> = {
             let mut guard = self
                 .egress_observers
                 .lock()

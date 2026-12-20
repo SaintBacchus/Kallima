@@ -370,10 +370,11 @@ impl NamespaceCacheManager {
             let st = h.state.read().unwrap_or_else(|e| e.into_inner());
             let bytes = st.delta.estimated_heap_bytes;
             total = total.saturating_add(bytes);
-            if st.delta.uncompacted_wal_count > 0 && bytes > 0 {
-                if heaviest.as_ref().is_none_or(|(_, best)| bytes > *best) {
-                    heaviest = Some((ns, bytes));
-                }
+            if st.delta.uncompacted_wal_count > 0
+                && bytes > 0
+                && heaviest.as_ref().is_none_or(|(_, best)| bytes > *best)
+            {
+                heaviest = Some((ns, bytes));
             }
         }
         (total, heaviest)
@@ -902,7 +903,7 @@ impl NamespaceCacheManager {
 
         let mut out = Vec::with_capacity(plans.len());
         let mut all_warm = true;
-        for (plan, (_, res)) in plans.iter().zip(hydrated.into_iter()) {
+        for (plan, (_, res)) in plans.iter().zip(hydrated) {
             let seg = res?;
             if !seg.seg_warm || !seg.del_warm {
                 all_warm = false;

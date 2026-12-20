@@ -12,6 +12,13 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/SaintBacchus/Kallima"
 
+# Lints shared by every crate (`[lints] workspace = true`). Keep this list short and justified;
+# anything else must be fixed at the source (see CONTRIBUTING.md pillar 7).
+[workspace.lints.clippy]
+# Test/bench setup code mutates a few fields of `EngineConfig::default()`; rewriting each of the
+# hundreds of such sites into struct-update syntax hurts readability for no safety gain.
+field_reassign_with_default = "allow"
+
 [workspace.dependencies]
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }

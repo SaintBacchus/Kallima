@@ -485,7 +485,7 @@ pub(crate) fn exact_ground_truth(
         .map(|q| {
             let mut scored: Vec<(f32, &str)> = records
                 .iter()
-                .filter(|r| allow.map_or(true, |set| set.contains(&r.doc_id)))
+                .filter(|r| allow.is_none_or(|set| set.contains(&r.doc_id)))
                 .map(|r| {
                     let dot: f32 = q.iter().zip(r.vector.iter()).map(|(a, b)| a * b).sum();
                     (dot, r.doc_id.as_str())

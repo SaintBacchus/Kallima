@@ -76,7 +76,7 @@ impl Document {
     /// Returns true if the document is still alive (not expired) at `now_ms`.
     #[inline]
     pub fn is_alive(&self, now_ms: i64) -> bool {
-        self.expires_at_ms.map_or(true, |exp| exp > now_ms)
+        self.expires_at_ms.is_none_or(|exp| exp > now_ms)
     }
 }
 
@@ -582,9 +582,7 @@ pub fn stem_en_ascii(word: &str) -> String {
         dedup_trailing_consonant(&mut s);
     } else if s.len() > 4 && s.ends_with("ly") {
         s.truncate(s.len() - 2);
-    } else if s.len() > 6 && s.ends_with("ment") {
-        s.truncate(s.len() - 4);
-    } else if s.len() > 6 && s.ends_with("ness") {
+    } else if s.len() > 6 && (s.ends_with("ment") || s.ends_with("ness")) {
         s.truncate(s.len() - 4);
     }
     s

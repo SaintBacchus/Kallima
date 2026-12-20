@@ -1033,10 +1033,10 @@ async fn run_live_oss_scale_bench(
     // 3. 4-Instance Concurrent Multi-Writer OCC Contention (40 WAL commits) on live OSS
     let t_occ = Instant::now();
     let mut occ_tasks = Vec::new();
-    for w in 0..4usize {
+    for (w, v) in fixture.doc_vectors.iter().enumerate().take(4) {
         let eng = KallimaEngine::open(make_cfg(&format!("occ_w{w}")))?;
         let ns_c = ns_occ.clone();
-        let v_ref = fixture.doc_vectors[w].clone();
+        let v_ref = v.clone();
         occ_tasks.push(tokio::spawn(async move {
             for i in 0..10usize {
                 eng.upsert(
@@ -1725,8 +1725,8 @@ fn build_bilingual_agent_corpus() -> (Vec<CorpusDocSpec>, Vec<EvalQuerySpec>) {
             category: cat.into(),
             user_bucket: (bg_idx % 100) as i64,
             importance: ((bg_idx % 5) + 1) as i64,
-            verified: bg_idx % 3 != 0,
-            ttl_secs: if bg_idx % 15 == 0 {
+            verified: !bg_idx.is_multiple_of(3),
+            ttl_secs: if bg_idx.is_multiple_of(15) {
                 Some(30 * 86_400)
             } else {
                 None

@@ -102,7 +102,7 @@ fn make_agent_memory_docs(
             *v = rng.next_f32() * 2.0 - 1.0;
         }
         normalize(&mut vec);
-        let cat = if (ns_idx + d) % 2 == 0 {
+        let cat = if (ns_idx + d).is_multiple_of(2) {
             "preference"
         } else {
             "episodic"

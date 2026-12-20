@@ -27,6 +27,7 @@
 | `governance_and_fsck.rs` | 配额 / 计量 / `fsck`，限流使用 `ManualClock` |
 | `chaos_and_oss.rs` | 冲突重试零丢数据、冷启动恢复、OSS 协议差异 |
 | `stateful_oracle.rs` | 随机操作序列下引擎与内存 Oracle 逐步一致（`KALLIMA_TEST_SEED` 可重放） |
+| `inspect_and_error_codes.rs` | `inspect_namespace` 仅用 1 LIST + 1 GET（断言下载字节 < 段大小）、WAL-only 命名空间可检视；`KallimaError` 的 `code()` / `kind()` / `is_retryable()` 契约 |
 | `corrupt_formats.rs` | WAL / KDEL / `.kseg v2` / `docs.kcol` 的截断、位翻转、恶意长度、解压炸弹：绝不 panic、绝不无界分配 |
 
 ## 2. 模式矩阵（同一语义必须结果一致）

@@ -219,7 +219,7 @@ fn score_single_field<'a>(
             }
             let idf = (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln()
                 * (q_tokens.len() as f32);
-            for ((doc_id, _, dlen), tf) in field_docs.iter().zip(doc_phrase_tfs.into_iter()) {
+            for ((doc_id, _, dlen), tf) in field_docs.iter().zip(doc_phrase_tfs) {
                 if tf == 0 {
                     continue;
                 }
@@ -258,7 +258,7 @@ fn score_single_field<'a>(
                     continue;
                 }
                 let idf = (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln();
-                for ((doc_id, _, dlen), tf) in field_docs.iter().zip(tfs.into_iter()) {
+                for ((doc_id, _, dlen), tf) in field_docs.iter().zip(tfs) {
                     if tf == 0 {
                         continue;
                     }
@@ -305,7 +305,7 @@ fn score_single_field<'a>(
                     continue;
                 }
                 let idf = (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln();
-                for ((doc_id, _, dlen), wtf) in field_docs.iter().zip(wtfs.into_iter()) {
+                for ((doc_id, _, dlen), wtf) in field_docs.iter().zip(wtfs) {
                     if wtf <= 0.0 {
                         continue;
                     }

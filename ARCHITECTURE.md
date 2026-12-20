@@ -710,6 +710,21 @@ tombstone_trigger_ratio = 0.25    # 墓碑率触发主动合并的阈值
 | **Slice 9** | **Time Travel 历史回溯 + 命名快照 + 细粒度 OCC / 可选 Schema** | 复用不可变编号 Manifest 支持 `retention_ms` 与 `pinned_snapshots`（纳入 GC 可达集）；支持 `as_of(Epoch / Timestamp / Tag)` 历史只读查询与 O(1) 零重建 `restore_namespace`；新增可选乐观条件写（`IfDocUpdatedAtEq` / `IfManifestEpochEq`）与默认 Schemaless、可选零重写演进的 `NamespaceSchema`。 |
 | **Slice 10** | **百万～千万级单租户 `ivf-rabitq-v1` + 分区级 `Range` 冷查 + 流式外排构建** | 基于确定性快速 Walsh-Hadamard 旋转的 **IVF-RaBitQ（1-bit 32× / 4-bit 8× FastScan `PSHUFB` SIMD）**：零子空间码本训练、零分布漂移、带理论距离误差界；大段冷查仅 `Range` 拉取粗质心 + `nprobe` 命中分区 + Top 候选 `docs_vec.bin` 随机行（`4.5 GiB` 百万向量段冷唤醒下载 **`< 6 MiB` / `0.13%`**）；`VectorBackend::build_streaming` 实现 2C2G `< 256 MiB` 峰值内存流式外排构建。 |
 
+### 11.2.1 借鉴 Databend 的后续切片（已交付 vs. 设计草案）
+
+> 来源：对 Databend（Rust / 对象存储原生 / 存算分离）架构与工程实践的对照。**只借鉴与"嵌入式、无服务端"红线兼容的部分**；其 Raft Meta 服务与 MPP 多节点执行器不在范围内。
+
+**已交付**
+
+- **布局可检视（对标 `FUSE_SNAPSHOT` / `FUSE_SEGMENT`）**：`KallimaEngine::inspect_namespace`——1 LIST + 1 Manifest GET，输出 epoch、各段统计、待回放 WAL、待 GC 对象、配额；不水合、不下载段体（有测试断言下载字节 < 段大小）。
+- **稳定错误契约**：`KLM-Exxxx` 错误码 + `ErrorKind` + `is_retryable()`，Python 异常层级与之对应（见 [STABILITY.md](docs/STABILITY.md) §4）。
+- **机械化红线**：库代码 `deny(unwrap_used, expect_used)`、clippy / fmt 双硬闸门。
+
+**设计草案（尚未实现；动手前须先补 Harness，且涉及磁盘格式，须遵守 STABILITY §3）**
+
+1. **段级统计裁剪（对标 min/max + bloom 索引裁剪）**：在 `SegmentRef`（Manifest，`#[serde(default)]` 追加、旧读者忽略）记录 advisory 统计——`created_at_ms` / `expires_at_ms` 的 min/max、数值属性 min/max、低基数字符串 tag 的小型 bloom。目标是让带时间窗 / TTL / 等值过滤的查询在**水合前**就跳过不可能命中的整段（冷读下载量下降）。约束与风险：(a) 当前热句柄一次性持有 namespace 的全部段，裁剪会引入"部分水合"状态，需先把水合粒度细化到段；(b) 统计必须是 *advisory*——缺失或不确定时回退全扫，且需 Oracle 测试证明"开启裁剪与关闭裁剪结果完全一致"；(c) 删除位图只会让统计变宽松（安全方向）。
+2. **查询级内存预算（对标 per-query memory tracker + spill）**：`QueryRequest` 增加可选 `memory_budget_bytes`，由查询路径上的有界结构（候选堆、Top-K、RRF 融合表、过滤位图）显式记账；超限返回 `QuotaExceeded`（`resource = "query_memory"`）而非 OOM。**不**引入全局分配器钩子（避免侵入 2C2G 构建与 `jemalloc` 等依赖），仅对已知的大块分配记账。
+
 ### 11.3 Phase 3–4（生态封装与开源发布）
 
 - **Phase 3（v0.3）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与成本/Egress 对比看板、OpenAI 兼容 Agent 记忆抽取插件。

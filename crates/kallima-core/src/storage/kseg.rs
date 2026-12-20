@@ -552,10 +552,9 @@ pub fn extract_kseg_v2_entry_atomic(
         }
     })();
 
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_dir_all(&tmp_path);
-    } else if tmp_path.exists() {
+    // Failure leaves a half-written temp; success may still leave one if the builder did not
+    // consume it. Either way the temp path must not outlive this call.
+    if res.is_err() || tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_dir_all(&tmp_path);
     }

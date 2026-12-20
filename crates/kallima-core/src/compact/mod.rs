@@ -706,8 +706,8 @@ impl Compactor {
             }
 
             // Schedule merged suffix segments (`split_idx..k`) and their old `.del` sidecars for GC.
-            for m in split_idx..k {
-                let old_seg = &working_segs[m].seg_ref;
+            for old in working_segs.iter().take(k).skip(split_idx) {
+                let old_seg = &old.seg_ref;
                 schedule_gc(StorageClient::segment_rel_key(ns, &old_seg.seg_id));
                 if old_seg.del_gen > 0 {
                     schedule_gc(StorageClient::del_bitmap_rel_key(

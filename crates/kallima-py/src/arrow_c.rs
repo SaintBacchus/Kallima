@@ -646,8 +646,8 @@ where
     inferred.into_iter().collect()
 }
 
-fn encode_attr_column<'a>(
-    maps: &[&'a BTreeMap<String, AttrValue>],
+fn encode_attr_column(
+    maps: &[&BTreeMap<String, AttrValue>],
     key: &str,
     kind: ExportAttrKind,
 ) -> ArrowArray {
@@ -789,11 +789,10 @@ impl StreamSource {
                 }
                 *emitted = true;
                 let len = docs.len();
-                let mut cols = Vec::new();
-                cols.push(encode_utf8_col(
+                let mut cols = vec![encode_utf8_col(
                     docs.iter().map(|d| Some(d.id.as_str())),
                     len,
-                ));
+                )];
                 cols.push(encode_f32_col(docs.iter().map(|d| Some(d.score)), len));
                 cols.push(encode_f32_col(docs.iter().map(|d| d.bm25_score), len));
                 cols.push(encode_f32_col(docs.iter().map(|d| d.vector_score), len));

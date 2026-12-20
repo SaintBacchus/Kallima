@@ -9,7 +9,13 @@
 ### Added
 - 工程治理：`CONTRIBUTING.md`（验证闸门 / 评审清单 / 工程宪章）、`docs/STABILITY.md`（稳定性分级与磁盘格式演进规则）、`docs/TESTING.md`（Oracle 与模式矩阵）、`scripts/policy.sh`（AGENTS.md 红线机械化检查）、`scripts/demo-30s.sh`、`tests/corrupt_formats.rs`、`deny.toml`、GitHub CI / PR / Issue 模板。
 
+- `KallimaEngine::inspect_namespace`（Python：`db.inspect_namespace(ns)`）：只读布局快照（Manifest epoch、各段文档数/删除数/大小/引擎、待回放 WAL、待 GC 对象、配额），**1 次 LIST + 1 次 GET**，不水合命名空间、不下载段体；WAL-only 命名空间同样可检视。
+- 稳定错误契约：`KallimaError::code()`（`KLM-Exxxx`）、`kind()`（`ErrorKind`）、`is_retryable()`；Python 异常层级 `KallimaError` → `QuotaExceededError` / `NamespaceNotFoundError` / `ConflictError` / `CorruptArtifactError` / `EngineClosedError` / `StorageError`，均带 `.code` 与 `.retryable`。
+- 机械化 lint：`kallima-core` 库代码 `#![deny(clippy::unwrap_used, clippy::expect_used)]`（测试豁免）；根 `Cargo.toml` 新增 `[workspace.lints]`。
+
 ### Fixed
+- clippy 基线清零（58 处既有告警：`needless_borrow`、`type_complexity`、`needless_range_loop`、`if_same_then_else` 等），`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --check` 成为 CI 硬闸门；纯格式化提交独立于逻辑改动。
+- 去抖：`test_usage_ledger_tracks_per_ns_egress_and_bounded_lru` 的严格 `>` 断言在 12 文档的微型段上约 40% 概率失败（基线同样如此），改为带容差的下界断言。
 - `docs.kcol` 读取路径在损坏/恶意输入下的稳健性（由新增的 `corrupt_formats` 对抗式测试发现）：未被校验和覆盖的 chunk 与列区域中，损坏的偏移曾导致越界切片 panic，损坏的 `StringList` 行偏移曾导致近 40 亿次空转循环与数 GB 分配。现在所有读取与切片均为 total 操作，行范围被限制在已校验的 `total_tags` 内，倒排 posting 的 `count` 不再被信任。
 - WAL：带 zstd 标志的帧在 CRC 通过后原先会无上限解压；现在解压后大小上限为 128 MiB，超限返回 `CorruptArtifact`。
 
