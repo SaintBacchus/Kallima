@@ -166,6 +166,8 @@ flowchart TD
 +---------------------------------------------------------------+
 ```
 
+读取侧防护：CRC 校验通过后，zstd 帧的**解压后大小上限为 128 MiB**（`MAX_WAL_DECODED_BYTES`），超限返回 `CorruptArtifact`，防止解压炸弹；`Payload Len` 等长度字段在分配前均与实际缓冲区长度核对。
+
 `WalBatch` 语义结构：
 
 - `seq: u64`：单调递增序号（与文件名一致）。
@@ -744,5 +746,21 @@ heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 �
 
 - **Phase 3A–3C 后续切片（Slices 12–21）**：Vortex 式可扩展存储与统一查询 IR（Slice 12）、单查询熔断器与 `__sys_*` 虚表（Slice 13）、HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
+
+### 11.3 借鉴 Databend 的后续切片（已交付 vs. 设计草案）
+
+> 来源：对 Databend（Rust / 对象存储原生 / 存算分离）架构与工程实践的对照。**只借鉴与"嵌入式、无服务端"红线兼容的部分**；其 Raft Meta 服务与 MPP 多节点执行器不在范围内。
+
+**已交付**
+
+- **布局可检视（对标 `FUSE_SNAPSHOT` / `FUSE_SEGMENT`）**：`KallimaEngine::inspect_namespace`——1 LIST + 1 Manifest GET，输出 epoch、各段统计、待回放 WAL、待 GC 对象、配额；不水合、不下载段体（有测试断言下载字节 < 段大小）。
+- **稳定错误契约**：`KLM-Exxxx` 错误码 + `ErrorKind` + `is_retryable()`，Python 异常层级与之对应（见 [STABILITY.md](docs/STABILITY.md) §4）。
+- **机械化红线**：库代码 `deny(unwrap_used, expect_used)`、clippy / fmt 双硬闸门。
+
+**设计草案（尚未实现；动手前须先补 Harness，且涉及磁盘格式，须遵守 STABILITY §3）**
+
+1. **段级统计裁剪（对标 min/max + bloom 索引裁剪）**：在 `SegmentRef`（Manifest，`#[serde(default)]` 追加、旧读者忽略）记录 advisory 统计——`created_at_ms` / `expires_at_ms` 的 min/max、数值属性 min/max、低基数字符串 tag 的小型 bloom。目标是让带时间窗 / TTL / 等值过滤的查询在**水合前**就跳过不可能命中的整段（冷读下载量下降）。约束与风险：(a) 当前热句柄一次性持有 namespace 的全部段，裁剪会引入"部分水合"状态，需先把水合粒度细化到段；(b) 统计必须是 *advisory*——缺失或不确定时回退全扫，且需 Oracle 测试证明"开启裁剪与关闭裁剪结果完全一致"；(c) 删除位图只会让统计变宽松（安全方向）。
+2. **查询级内存预算（对标 per-query memory tracker + spill）**：`QueryRequest` 增加可选 `memory_budget_bytes`，由查询路径上的有界结构（候选堆、Top-K、RRF 融合表、过滤位图）显式记账；超限返回 `QuotaExceeded`（`resource = "query_memory"`）而非 OOM。**不**引入全局分配器钩子（避免侵入 2C2G 构建与 `jemalloc` 等依赖），仅对已知的大块分配记账。
+
 
 

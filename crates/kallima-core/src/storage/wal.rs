@@ -9,6 +9,9 @@ const WAL_MAGIC: &[u8; 4] = b"KWAL";
 const WAL_VERSION: u16 = 1;
 const FLAG_ZSTD: u16 = 1;
 const HEADER_LEN: usize = 16;
+/// Upper bound on a decompressed WAL payload. A CRC-valid frame may still be hostile (or a buggy
+/// writer), so decompression is bounded instead of trusting the compressed stream.
+const MAX_WAL_DECODED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Associative & commutative checksum (inspired by Chroma wal3 `Setsum`).
 /// Allows order-independent verification that compaction & GC never drop an uncompacted WAL.
@@ -112,7 +115,17 @@ pub fn decode_wal_batch(bytes: &[u8]) -> Result<(WalBatch, u32)> {
     }
 
     let raw = if (flags & FLAG_ZSTD) != 0 {
-        zstd::stream::decode_all(payload)?
+        use std::io::Read;
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(payload)?
+            .take(MAX_WAL_DECODED_BYTES + 1)
+            .read_to_end(&mut out)?;
+        if out.len() as u64 > MAX_WAL_DECODED_BYTES {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "KWAL decompressed payload exceeds {MAX_WAL_DECODED_BYTES} bytes"
+            )));
+        }
+        out
     } else {
         payload.to_vec()
     };

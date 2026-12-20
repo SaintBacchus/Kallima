@@ -19,8 +19,9 @@ use crate::compact::{
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::governance::{
-    render_prometheus_text_full, verify_namespace_storage_at, NamespaceQuota,
-    NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
+    inspect_namespace_storage, render_prometheus_text_full, verify_namespace_storage_at,
+    NamespaceInspect, NamespaceQuota, NamespaceUsageSnapshot, UsageLedger, UsageSink,
+    VerifyOptions, VerifyReport,
 };
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
@@ -1546,6 +1547,18 @@ impl KallimaEngine {
             ),
         )
         .instrument(span)
+        .await
+    }
+
+    /// Read-only layout snapshot of `ns` (Manifest, segments, pending WAL, pending GC) from
+    /// **1 LIST + 1 GET** under Background IO priority. Never hydrates the namespace, downloads
+    /// segment bodies or touches the local cache. `Ok(None)` if `ns` has no Manifest.
+    pub async fn inspect_namespace(&self, ns: &str) -> Result<Option<NamespaceInspect>> {
+        validate_namespace_id(ns)?;
+        with_io_priority(
+            IoPriority::Background,
+            inspect_namespace_storage(&self.inner.storage, ns),
+        )
         .await
     }
 

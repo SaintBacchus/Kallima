@@ -182,6 +182,8 @@ async fn main() -> kallima_core::Result<()> {
 - [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Phase 2 kernel deepening design spec (Slices 6–10, all delivered).
 - [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) — Phase 3 master architecture spec (Slices 11–21: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & Query IR, Guardrails & `__sys_*`, HLL Stats & `EXPLAIN`, `ColumnId`, Streaming Compaction, Bi-Temporal & Graph Memory, 10M Cold Search, `kallima-cli`, and ClickHouse-style Regression Fortress).
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Phase 3 Slices 11–21, P1 `cluster_by`/Release/Nightly CI & Phase 4 ecosystem).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Verification gates, review checklist, engineering charter, commit & release conventions.
+- [docs/STABILITY.md](docs/STABILITY.md) — Stability tiers, on-disk format evolution rules and stable `KLM-Exxxx` error codes. [docs/TESTING.md](docs/TESTING.md) — Oracle-first test strategy and mode matrix. [CHANGELOG.md](CHANGELOG.md).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
@@ -191,8 +193,9 @@ async fn main() -> kallima_core::Result<()> {
 Every PR / push to `main` is gated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`scripts/check_invariants.py`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and Python `maturin` + `pytest`).
 
 ```bash
-# 1. Run AGENTS.md architecture & safety guardrails + all 68 Rust unit & integration tests
+# 1. Run AGENTS.md architecture & safety guardrails + all Rust unit & integration tests
 python3 scripts/check_invariants.py
+scripts/policy.sh   # mechanical red lines: index-type leaks, thread::sleep, unwrap/expect ratchet, version sync
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
 # 2. Build & test the in-process Python SDK (15 pytest tests incl. Arrow / Polars / DuckDB / Slices 1-10)

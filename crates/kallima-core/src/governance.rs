@@ -21,7 +21,7 @@ use crate::engine::EngineMetrics;
 use crate::error::{KallimaError, Result};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{parse_kseg_v2_footer, parse_kseg_v2_trailer, KSEG_V2_TRAILER_LEN};
-use crate::storage::manifest::Manifest;
+use crate::storage::manifest::{load_latest_manifest, Manifest};
 use crate::storage::wal::decode_wal_batch;
 use crate::storage::StorageClient;
 
@@ -473,6 +473,107 @@ pub struct VerifyReport {
     pub checked_del_bitmaps: usize,
     pub orphan_objects: Vec<String>,
     pub issues: Vec<VerifyIssue>,
+}
+
+/// One LSM segment as recorded in the Manifest (no segment body is read to produce this).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentInspect {
+    pub seg_id: String,
+    pub level: u8,
+    pub doc_count: usize,
+    pub deleted_count: usize,
+    pub size_bytes: u64,
+    pub fulltext_engine: String,
+    pub vector_engine: String,
+    pub tokenizer_id: String,
+    pub del_gen: u64,
+}
+
+/// Layout snapshot of a namespace in object storage (Databend `FUSE_SNAPSHOT`/`FUSE_SEGMENT`
+/// analogue). Produced from **1 LIST + 1 Manifest GET**: no `.kseg` / `.wal` body is
+/// downloaded, no cache is populated and no engine handle is hydrated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceInspect {
+    pub namespace: String,
+    /// `None` while the namespace is WAL-only (no compaction / quota write has created a
+    /// Manifest yet); the layout is then derived from the pending WAL objects alone.
+    pub manifest_epoch: Option<u64>,
+    pub manifest_schema_version: u32,
+    pub vector_dim: Option<usize>,
+    pub distance_metric: String,
+    pub compacted_wal_seq: u64,
+    /// WAL objects newer than `compacted_wal_seq` (replayed on cold start).
+    pub pending_wal_count: usize,
+    pub pending_wal_bytes: u64,
+    pub segments: Vec<SegmentInspect>,
+    pub live_docs: usize,
+    pub total_segment_bytes: u64,
+    /// Superseded objects awaiting delayed GC.
+    pub pending_gc_count: usize,
+    pub quota: Option<NamespaceQuota>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Read-only layout inspection of `ns`; `Ok(None)` if the namespace has neither a Manifest nor
+/// pending WAL objects.
+pub async fn inspect_namespace_storage(
+    storage: &StorageClient,
+    ns: &str,
+) -> Result<Option<NamespaceInspect>> {
+    let loaded = load_latest_manifest(storage, ns).await?;
+    let has_manifest = loaded.is_some();
+    let m = loaded.unwrap_or_else(|| Manifest::new_empty(ns, 0));
+    let wal_prefix = format!("ns/{ns}/wal/");
+    let mut pending_wal_count = 0usize;
+    let mut pending_wal_bytes = 0u64;
+    for meta in storage.list_ns_object_metas(ns).await? {
+        let Some(fname) = meta.rel_key.strip_prefix(&wal_prefix) else {
+            continue;
+        };
+        let seq = fname
+            .strip_suffix(".wal")
+            .and_then(|stem| stem.parse::<u64>().ok());
+        if matches!(seq, Some(sq) if sq > m.compacted_wal_seq) {
+            pending_wal_count += 1;
+            pending_wal_bytes = pending_wal_bytes.saturating_add(meta.size_bytes);
+        }
+    }
+    if !has_manifest && pending_wal_count == 0 {
+        return Ok(None);
+    }
+    let segments: Vec<SegmentInspect> = m
+        .segments
+        .iter()
+        .map(|sref| SegmentInspect {
+            seg_id: sref.seg_id.clone(),
+            level: sref.level,
+            doc_count: sref.doc_count,
+            deleted_count: sref.deleted_count,
+            size_bytes: sref.size_bytes,
+            fulltext_engine: sref.fulltext_engine.clone(),
+            vector_engine: sref.vector_engine.clone(),
+            tokenizer_id: sref.tokenizer_id.clone(),
+            del_gen: sref.del_gen,
+        })
+        .collect();
+    Ok(Some(NamespaceInspect {
+        namespace: ns.to_string(),
+        manifest_epoch: has_manifest.then_some(m.epoch),
+        manifest_schema_version: m.schema_version,
+        vector_dim: m.vector_dim,
+        distance_metric: format!("{:?}", m.distance_metric).to_ascii_lowercase(),
+        compacted_wal_seq: m.compacted_wal_seq,
+        pending_wal_count,
+        pending_wal_bytes,
+        live_docs: m.segments.iter().map(|sg| sg.live_docs()).sum(),
+        total_segment_bytes: m.total_segment_bytes(),
+        segments,
+        pending_gc_count: m.pending_gc.len(),
+        quota: m.quota.clone(),
+        created_at_ms: m.created_at_ms,
+        updated_at_ms: m.updated_at_ms,
+    }))
 }
 
 /// Performs read-only integrity verification (`fsck`) against object storage for `ns`.

@@ -257,42 +257,46 @@ fn get_bit(buf: &[u8], idx: usize) -> bool {
     b < buf.len() && (buf[b] & (1u8 << (idx & 7))) != 0
 }
 
+/// Reads `N` little-endian bytes at `off`, or zeros when the range is out of bounds.
+///
+/// These readers are *total* by design: a corrupt chunk must surface as a `CorruptArtifact`
+/// (footer/chunk validation, `.kseg` entry CRC32) or as a wrong-but-bounded value, never as a
+/// panic in the query hot path. Callers that need to distinguish corruption validate lengths
+/// first (see `read_all_docs`).
+#[inline]
+fn read_array<const N: usize>(buf: &[u8], off: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    if let Some(src) = off.checked_add(N).and_then(|end| buf.get(off..end)) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+/// Total sub-slice: returns an empty slice when `r` is out of bounds instead of panicking.
+/// See [`read_array`] for why the read path is total.
+#[inline]
+fn sub<R: std::slice::SliceIndex<[u8], Output = [u8]>>(buf: &[u8], r: R) -> &[u8] {
+    buf.get(r).unwrap_or(&[])
+}
+
 #[inline]
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    u32::from_le_bytes(read_array(buf, off))
 }
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+    u16::from_le_bytes(read_array(buf, off))
 }
 
 #[inline]
 fn read_i64_le(buf: &[u8], off: usize) -> i64 {
-    i64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+    i64::from_le_bytes(read_array(buf, off))
 }
 
 #[inline]
 fn read_f64_le(buf: &[u8], off: usize) -> f64 {
-    f64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+    f64::from_le_bytes(read_array(buf, off))
 }
 
 /// Writes `docs` into a self-contained retrieval-native mini-columnar `docs.kcol` file
@@ -883,7 +887,7 @@ impl KcolReader {
         }
         // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
-        if &mmap[0..4] != KCOL_MAGIC {
+        if sub(&mmap, 0..4) != KCOL_MAGIC {
             return Err(KallimaError::CorruptArtifact(
                 "invalid docs.kcol magic".into(),
             ));
@@ -906,7 +910,7 @@ impl KcolReader {
                 "docs.kcol footer out of bounds".into(),
             ));
         }
-        let footer_slice = &mmap[footer_offset..footer_end];
+        let footer_slice = sub(&mmap, footer_offset..footer_end);
         if crc32fast::hash(footer_slice) != footer_crc {
             return Err(KallimaError::CorruptArtifact(
                 "docs.kcol footer CRC32 mismatch".into(),
@@ -918,8 +922,11 @@ impl KcolReader {
         let num_docs = footer.num_docs as usize;
 
         // Validate ids & timestamps spans eagerly so hot reads never panic on bounds.
-        let ids_end = (footer.ids.offset + footer.ids.len) as usize;
-        let ts_end = (footer.timestamps.offset + footer.timestamps.len) as usize;
+        let ids_end = footer.ids.offset.saturating_add(footer.ids.len as u64) as usize;
+        let ts_end = footer
+            .timestamps
+            .offset
+            .saturating_add(footer.timestamps.len as u64) as usize;
         if ids_end > mmap.len() || ts_end > mmap.len() {
             return Err(KallimaError::CorruptArtifact(
                 "docs.kcol system columns out of bounds".into(),
@@ -937,7 +944,7 @@ impl KcolReader {
             ));
         }
         for col in &footer.columns {
-            let ce = (col.span.offset + col.span.len) as usize;
+            let ce = col.span.offset.saturating_add(col.span.len) as usize;
             if ce > mmap.len() {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "docs.kcol column '{}' out of bounds",
@@ -955,7 +962,7 @@ impl KcolReader {
 
         // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!).
         let mut id_to_idx = HashMap::with_capacity(num_docs);
-        let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
+        let ids_slice = sub(&mmap, footer.ids.offset as usize..ids_end);
         let str_base = (num_docs + 1) * 4;
         for i in 0..num_docs {
             let s = read_u32_le(ids_slice, i * 4) as usize;
@@ -965,7 +972,7 @@ impl KcolReader {
                     "docs.kcol id slice out of bounds".into(),
                 ));
             }
-            let id_str = std::str::from_utf8(&ids_slice[str_base + s..str_base + e])
+            let id_str = std::str::from_utf8(sub(ids_slice, str_base + s..str_base + e))
                 .map_err(|err| KallimaError::CorruptArtifact(format!("invalid id utf8: {err}")))?;
             id_to_idx.insert(id_str.to_string(), i as u32);
         }
@@ -1001,11 +1008,11 @@ impl KcolReader {
             return "";
         }
         let base = self.footer.ids.offset as usize;
-        let ids_slice = &self.mmap[base..base + self.footer.ids.len as usize];
+        let ids_slice = sub(&self.mmap, base..base + self.footer.ids.len as usize);
         let str_base = (self.num_docs + 1) * 4;
         let s = read_u32_le(ids_slice, i * 4) as usize;
         let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
-        std::str::from_utf8(&ids_slice[str_base + s..str_base + e]).unwrap_or("")
+        std::str::from_utf8(sub(ids_slice, str_base + s..str_base + e)).unwrap_or("")
     }
 
     #[inline]
@@ -1016,12 +1023,12 @@ impl KcolReader {
         }
         let n = self.num_docs;
         let base = self.footer.timestamps.offset as usize;
-        let ts = &self.mmap[base..base + self.footer.timestamps.len as usize];
+        let ts = sub(&self.mmap, base..base + self.footer.timestamps.len as usize);
         let created = read_i64_le(ts, i * 8);
         let updated = read_i64_le(ts, n * 8 + i * 8);
         let has_exp_off = n * 16;
         let has_exp_len = bit_bytes(n);
-        let exp = if get_bit(&ts[has_exp_off..has_exp_off + has_exp_len], i) {
+        let exp = if get_bit(sub(ts, has_exp_off..has_exp_off + has_exp_len), i) {
             Some(read_i64_le(ts, has_exp_off + has_exp_len + i * 8))
         } else {
             None
@@ -1041,10 +1048,10 @@ impl KcolReader {
             return RowBitset::all(n);
         }
         let base = self.footer.timestamps.offset as usize;
-        let ts = &self.mmap[base..base + self.footer.timestamps.len as usize];
+        let ts = sub(&self.mmap, base..base + self.footer.timestamps.len as usize);
         let has_exp_off = n * 16;
         let has_exp_len = bit_bytes(n);
-        let has_exp = &ts[has_exp_off..has_exp_off + has_exp_len];
+        let has_exp = sub(ts, has_exp_off..has_exp_off + has_exp_len);
         let exp_vals_off = has_exp_off + has_exp_len;
 
         let mut out = RowBitset::all(n);
@@ -1138,11 +1145,11 @@ impl KcolReader {
 
         match meta.kind {
             ColKind::Bool => {
-                let present = RowBitset::from_raw_bytes(&col[..p_len], n);
+                let present = RowBitset::from_raw_bytes(sub(col, ..p_len), n);
                 let AttrValue::Bool(target) = value else {
                     return Ok(if negate { present } else { RowBitset::empty(n) });
                 };
-                let mut vals = RowBitset::from_raw_bytes(&col[p_len..p_len * 2], n);
+                let mut vals = RowBitset::from_raw_bytes(sub(col, p_len..p_len * 2), n);
                 if !*target {
                     vals.invert();
                 }
@@ -1155,7 +1162,7 @@ impl KcolReader {
             ColKind::I64 => {
                 let Some(target_f) = value.as_f64() else {
                     return Ok(if negate {
-                        RowBitset::from_raw_bytes(&col[..p_len], n)
+                        RowBitset::from_raw_bytes(sub(col, ..p_len), n)
                     } else {
                         RowBitset::empty(n)
                     });
@@ -1172,7 +1179,7 @@ impl KcolReader {
                     _ => None,
                 };
                 let mut eq_bits = RowBitset::empty(n);
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let block_sz = self.footer.block_size as usize;
                 for (b, z) in meta.zone_i64.iter().enumerate() {
                     if !z.has_any {
@@ -1211,13 +1218,13 @@ impl KcolReader {
             ColKind::F64 => {
                 let Some(target) = value.as_f64() else {
                     return Ok(if negate {
-                        RowBitset::from_raw_bytes(&col[..p_len], n)
+                        RowBitset::from_raw_bytes(sub(col, ..p_len), n)
                     } else {
                         RowBitset::empty(n)
                     });
                 };
                 let mut eq_bits = RowBitset::empty(n);
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let block_sz = self.footer.block_size as usize;
                 for (b, z) in meta.zone_f64.iter().enumerate() {
                     if !z.has_any {
@@ -1248,7 +1255,7 @@ impl KcolReader {
                 }
             }
             ColKind::String => {
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let AttrValue::String(target) = value else {
                     return Ok(if negate {
                         RowBitset::from_raw_bytes(present_bytes, n)
@@ -1270,7 +1277,7 @@ impl KcolReader {
                 }
             }
             ColKind::StringList => {
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let AttrValue::StringList(target_list) = value else {
                     return Ok(if negate {
                         RowBitset::from_raw_bytes(present_bytes, n)
@@ -1372,7 +1379,7 @@ impl KcolReader {
                     AttrValue::I64(v) => Some(*v),
                     _ => None,
                 };
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let mut out = RowBitset::empty(n);
                 for (b, z) in meta.zone_i64.iter().enumerate() {
                     if !z.has_any {
@@ -1419,7 +1426,7 @@ impl KcolReader {
                 if target.is_nan() {
                     return Ok(RowBitset::empty(n));
                 }
-                let present_bytes = &col[..p_len];
+                let present_bytes = sub(col, ..p_len);
                 let mut out = RowBitset::empty(n);
                 for (b, z) in meta.zone_f64.iter().enumerate() {
                     if !z.has_any {
@@ -1469,7 +1476,7 @@ impl KcolReader {
                         view.or_posting_into(cid as u32, &mut out);
                     }
                 } else {
-                    let present_bytes = &col[..p_len];
+                    let present_bytes = sub(col, ..p_len);
                     for i in 0..n {
                         if get_bit(present_bytes, i) {
                             let c = view.code_at(i) as usize;
@@ -1597,7 +1604,7 @@ impl KcolReader {
                 "truncated column presence bitset".into(),
             ));
         }
-        Ok(RowBitset::from_raw_bytes(&col[..p_len], n))
+        Ok(RowBitset::from_raw_bytes(sub(col, ..p_len), n))
     }
 
     fn eval_prefix(&self, field: &str, prefix: &str) -> Result<RowBitset> {
@@ -1612,7 +1619,7 @@ impl KcolReader {
         match meta.kind {
             ColKind::String => {
                 if prefix.is_empty() {
-                    return Ok(RowBitset::from_raw_bytes(&col[..p_len], n));
+                    return Ok(RowBitset::from_raw_bytes(sub(col, ..p_len), n));
                 }
                 let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
                 let (lo, hi) = view.dict_prefix_range(prefix);
@@ -1625,7 +1632,7 @@ impl KcolReader {
                         view.or_posting_into(cid as u32, &mut out);
                     }
                 } else {
-                    let present = &col[..p_len];
+                    let present = sub(col, ..p_len);
                     for i in 0..n {
                         if get_bit(present, i) {
                             let c = view.code_at(i) as usize;
@@ -1649,7 +1656,7 @@ impl KcolReader {
                         view.or_posting_into(cid as u32, &mut out);
                     }
                 } else {
-                    let present = &col[..p_len];
+                    let present = sub(col, ..p_len);
                     for i in 0..n {
                         if get_bit(present, i)
                             && view.row_has_code_in_range(i, lo as u32, hi as u32)
@@ -1703,7 +1710,7 @@ impl KcolReader {
                     for cid in matched_cids {
                         dict_hit[cid as usize] = true;
                     }
-                    let present = &col[..p_len];
+                    let present = sub(col, ..p_len);
                     for i in 0..n {
                         if get_bit(present, i) && dict_hit[view.code_at(i) as usize] {
                             out.set(i);
@@ -1733,7 +1740,7 @@ impl KcolReader {
                     for cid in matched_cids {
                         dict_hit[cid as usize] = true;
                     }
-                    let present = &col[..p_len];
+                    let present = sub(col, ..p_len);
                     for i in 0..n {
                         if get_bit(present, i) && view.row_matches_dict_mask(i, &dict_hit) {
                             out.set(i);
@@ -1777,7 +1784,7 @@ impl KcolReader {
     fn col_slice(&self, meta: &AttrColumnMeta) -> &[u8] {
         let s = meta.span.offset as usize;
         let e = s + meta.span.len as usize;
-        &self.mmap[s..e]
+        sub(&self.mmap, s..e)
     }
 
     fn decode_chunk_bytes(&self, span: ChunkSpan) -> Result<Vec<u8>> {
@@ -1788,7 +1795,7 @@ impl KcolReader {
                 "docs.kcol chunk out of bounds".into(),
             ));
         }
-        let raw = &self.mmap[s..e];
+        let raw = sub(&self.mmap, s..e);
         if span.compressed {
             zstd::stream::decode_all(raw).map_err(|err| {
                 KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}"))
@@ -1823,7 +1830,7 @@ impl KcolReader {
                 "truncated text chunk header".into(),
             ));
         }
-        if !get_bit(&buf[..p_len], local) {
+        if !get_bit(sub(&buf, ..p_len), local) {
             return Ok(None);
         }
         let off_base = p_len;
@@ -1835,7 +1842,7 @@ impl KcolReader {
                 "corrupt text chunk offsets".into(),
             ));
         }
-        let txt = std::str::from_utf8(&buf[str_base + s..str_base + e])
+        let txt = std::str::from_utf8(sub(&buf, str_base + s..str_base + e))
             .map_err(|err| KallimaError::CorruptArtifact(format!("invalid text utf8: {err}")))?;
         Ok(Some(txt.to_string()))
     }
@@ -1852,25 +1859,28 @@ impl KcolReader {
 
         match meta.kind {
             ColKind::Bool => {
-                if !get_bit(&col[..p_len], i) {
+                if !get_bit(sub(col, ..p_len), i) {
                     return Ok(None);
                 }
-                Ok(Some(AttrValue::Bool(get_bit(&col[p_len..p_len * 2], i))))
+                Ok(Some(AttrValue::Bool(get_bit(
+                    sub(col, p_len..p_len * 2),
+                    i,
+                ))))
             }
             ColKind::I64 => {
-                if !get_bit(&col[..p_len], i) {
+                if !get_bit(sub(col, ..p_len), i) {
                     return Ok(None);
                 }
                 Ok(Some(AttrValue::I64(read_i64_le(col, p_len + i * 8))))
             }
             ColKind::F64 => {
-                if !get_bit(&col[..p_len], i) {
+                if !get_bit(sub(col, ..p_len), i) {
                     return Ok(None);
                 }
                 Ok(Some(AttrValue::F64(read_f64_le(col, p_len + i * 8))))
             }
             ColKind::String => {
-                if !get_bit(&col[..p_len], i) {
+                if !get_bit(sub(col, ..p_len), i) {
                     return Ok(None);
                 }
                 let view = StringColView::parse(col, n, meta.has_bitmap_index)?;
@@ -1878,7 +1888,7 @@ impl KcolReader {
                 Ok(Some(AttrValue::String(view.dict_str(cid).to_string())))
             }
             ColKind::StringList => {
-                if !get_bit(&col[..p_len], i) {
+                if !get_bit(sub(col, ..p_len), i) {
                     return Ok(None);
                 }
                 let view = StringListColView::parse(col, n, meta.has_bitmap_index)?;
@@ -1984,7 +1994,7 @@ impl KcolReader {
         let meta = &self.footer.columns[col_idx];
         let col = self.col_slice(meta);
         let p_len = bit_bytes(n);
-        let present_bytes = &col[..p_len];
+        let present_bytes = sub(col, ..p_len);
 
         match meta.kind {
             ColKind::String => {
@@ -2055,7 +2065,7 @@ impl KcolReader {
                 let mut c_true = 0usize;
                 let mut c_false = 0usize;
                 let mut c_none = 0usize;
-                let val_bytes = &col[p_len..p_len * 2];
+                let val_bytes = sub(col, p_len..p_len * 2);
                 for idx in visible_bits.iter_ones() {
                     let i = idx as usize;
                     if get_bit(present_bytes, i) {
@@ -2134,14 +2144,25 @@ impl KcolReader {
             let buf = self.decode_chunk_bytes(span)?;
             let p_len = bit_bytes(rows_in_chunk);
             let str_base = p_len + (rows_in_chunk + 1) * 4;
+            if buf.len() < str_base {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "docs.kcol text chunk {b} shorter than its offset table ({} < {str_base})",
+                    buf.len()
+                )));
+            }
+            let str_len = buf.len() - str_base;
             for local in 0..rows_in_chunk {
-                if get_bit(&buf[..p_len], local) {
+                if get_bit(sub(&buf, ..p_len), local) {
                     let s = read_u32_le(&buf, p_len + local * 4) as usize;
                     let e = read_u32_le(&buf, p_len + (local + 1) * 4) as usize;
-                    let txt =
-                        std::str::from_utf8(&buf[str_base + s..str_base + e]).map_err(|err| {
-                            KallimaError::CorruptArtifact(format!("invalid text utf8: {err}"))
-                        })?;
+                    if s > e || e > str_len {
+                        return Err(KallimaError::CorruptArtifact(format!(
+                            "docs.kcol text chunk {b} row {local} has invalid range {s}..{e} (payload {str_len})"
+                        )));
+                    }
+                    let txt = std::str::from_utf8(sub(&buf, str_base + s..str_base + e)).map_err(
+                        |err| KallimaError::CorruptArtifact(format!("invalid text utf8: {err}")),
+                    )?;
                     docs[base + local].text = Some(txt.to_string());
                 }
             }
@@ -2283,8 +2304,11 @@ impl<'a> StringColView<'a> {
         let i = cid as usize;
         let s = read_u32_le(self.col, self.dict_offsets_pos + i * 4) as usize;
         let e = read_u32_le(self.col, self.dict_offsets_pos + (i + 1) * 4) as usize;
-        std::str::from_utf8(&self.col[self.dict_bytes_pos + s..self.dict_bytes_pos + e])
-            .unwrap_or("")
+        std::str::from_utf8(sub(
+            self.col,
+            self.dict_bytes_pos + s..self.dict_bytes_pos + e,
+        ))
+        .unwrap_or("")
     }
 
     fn find_dict_id(&self, target: &str) -> Option<u32> {
@@ -2370,12 +2394,12 @@ impl<'a> StringColView<'a> {
             let e =
                 read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
             or_encoded_posting(
-                &self.col[self.postings_base + s..self.postings_base + e],
+                sub(self.col, self.postings_base + s..self.postings_base + e),
                 out,
             );
         } else {
             let p_len = bit_bytes(self.num_docs);
-            let present = &self.col[..p_len];
+            let present = sub(self.col, ..p_len);
             for i in 0..self.num_docs {
                 if get_bit(present, i) && self.code_at(i) == cid {
                     out.set(i);
@@ -2393,6 +2417,8 @@ struct StringListColView<'a> {
     dict_bytes_pos: usize,
     row_offsets_pos: usize,
     tag_codes_pos: usize,
+    /// Number of tag codes physically present (validated against the column length in `parse`).
+    total_tags: usize,
     has_bitmap_index: bool,
     posting_offsets_pos: usize,
     postings_base: usize,
@@ -2442,6 +2468,7 @@ impl<'a> StringListColView<'a> {
             dict_bytes_pos,
             row_offsets_pos,
             tag_codes_pos,
+            total_tags,
             has_bitmap_index,
             posting_offsets_pos,
             postings_base,
@@ -2453,8 +2480,11 @@ impl<'a> StringListColView<'a> {
         let i = cid as usize;
         let s = read_u32_le(self.col, self.dict_offsets_pos + i * 4) as usize;
         let e = read_u32_le(self.col, self.dict_offsets_pos + (i + 1) * 4) as usize;
-        std::str::from_utf8(&self.col[self.dict_bytes_pos + s..self.dict_bytes_pos + e])
-            .unwrap_or("")
+        std::str::from_utf8(sub(
+            self.col,
+            self.dict_bytes_pos + s..self.dict_bytes_pos + e,
+        ))
+        .unwrap_or("")
     }
 
     fn find_dict_id(&self, target: &str) -> Option<u32> {
@@ -2500,8 +2530,7 @@ impl<'a> StringListColView<'a> {
     }
 
     fn row_has_code_in_range(&self, row: usize, lo: u32, hi: u32) -> bool {
-        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
-        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        let (s, e) = self.row_range(row);
         for k in s..e {
             let c = read_u32_le(self.col, self.tag_codes_pos + k * 4);
             if c >= lo && c < hi {
@@ -2511,9 +2540,18 @@ impl<'a> StringListColView<'a> {
         false
     }
 
-    fn row_matches_dict_mask(&self, row: usize, mask: &[bool]) -> bool {
+    /// Row `row`'s `[s, e)` range into the tag-code array, clamped to the validated `total_tags`
+    /// so a corrupt row-offset table can neither over-read nor trigger unbounded loops/allocations.
+    #[inline]
+    fn row_range(&self, row: usize) -> (usize, usize) {
         let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
         let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        let e = e.min(self.total_tags);
+        (s.min(e), e)
+    }
+
+    fn row_matches_dict_mask(&self, row: usize, mask: &[bool]) -> bool {
+        let (s, e) = self.row_range(row);
         for k in s..e {
             let c = read_u32_le(self.col, self.tag_codes_pos + k * 4) as usize;
             if mask.get(c).copied().unwrap_or(false) {
@@ -2524,8 +2562,7 @@ impl<'a> StringListColView<'a> {
     }
 
     fn row_codes(&self, row: usize) -> Vec<u32> {
-        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
-        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        let (s, e) = self.row_range(row);
         let mut out = Vec::with_capacity(e.saturating_sub(s));
         for k in s..e {
             out.push(read_u32_le(self.col, self.tag_codes_pos + k * 4));
@@ -2534,8 +2571,7 @@ impl<'a> StringListColView<'a> {
     }
 
     fn row_equals_codes(&self, row: usize, target: &[u32]) -> bool {
-        let s = read_u32_le(self.col, self.row_offsets_pos + row * 4) as usize;
-        let e = read_u32_le(self.col, self.row_offsets_pos + (row + 1) * 4) as usize;
+        let (s, e) = self.row_range(row);
         if e.saturating_sub(s) != target.len() {
             return false;
         }
@@ -2553,12 +2589,12 @@ impl<'a> StringListColView<'a> {
             let e =
                 read_u32_le(self.col, self.posting_offsets_pos + (cid as usize + 1) * 4) as usize;
             or_encoded_posting(
-                &self.col[self.postings_base + s..self.postings_base + e],
+                sub(self.col, self.postings_base + s..self.postings_base + e),
                 out,
             );
         } else {
             let p_len = bit_bytes(self.num_docs);
-            let present = &self.col[..p_len];
+            let present = sub(self.col, ..p_len);
             for i in 0..self.num_docs {
                 if get_bit(present, i) {
                     let s = read_u32_le(self.col, self.row_offsets_pos + i * 4) as usize;
@@ -2584,7 +2620,8 @@ fn or_encoded_posting(entry: &[u8], out: &mut RowBitset) {
             if entry.len() < 5 {
                 return;
             }
-            let count = read_u32_le(entry, 1) as usize;
+            // Never trust `count` beyond the bytes actually present (corrupt entry => bounded loop).
+            let count = (read_u32_le(entry, 1) as usize).min((entry.len() - 5) / 4);
             for k in 0..count {
                 let off = 5 + k * 4;
                 if off + 4 <= entry.len() {
@@ -2593,7 +2630,7 @@ fn or_encoded_posting(entry: &[u8], out: &mut RowBitset) {
             }
         }
         1 => {
-            let bs = RowBitset::from_raw_bytes(&entry[1..], out.len());
+            let bs = RowBitset::from_raw_bytes(sub(entry, 1..), out.len());
             out.or_with(&bs);
         }
         _ => {}

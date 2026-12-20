@@ -32,6 +32,9 @@ jobs:
       - name: Check AGENTS.md architecture & safety invariants
         run: python3 scripts/check_invariants.py
 
+      - name: Check mechanical red lines (scripts/policy.sh)
+        run: scripts/policy.sh
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -80,3 +83,40 @@ jobs:
         run: |
           pip install --force-reinstall --no-deps target/wheels/kallima-*.whl
           pytest -v python/tests
+
+  bench-smoke:
+    name: Bench Smoke (Recall@10 lite profile)
+    runs-on: ubuntu-latest
+    needs: invariants-and-rust
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - run: cargo run --release -p kallima-bench -- --profile lite
+      - run: cargo run --release -p kallima-bench -- --suite scale --profile lite --namespaces 500
+
+  deny:
+    name: Supply Chain (licenses, bans, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with: { command: "check licenses bans sources" }
+
+  # Advisories depend on a moving external database: report, but do not block merges on
+  # vulnerabilities that appear in unrelated dependencies overnight.
+  deny-advisories:
+    name: Supply Chain (advisories, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with: { command: "check advisories" }

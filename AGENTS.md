@@ -1,7 +1,7 @@
 # Kallima Engineering Rules & AI Collaboration Guide (`AGENTS.md`)
 
 > 本文件是 Kallima 仓库的机器可读工程宪法，约束单人开发者与 AI 协作过程中的架构分层、资源红线、验证护栏与迭代节奏。
-> 详细架构与指标基线分别见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。
+> 详细架构与指标基线分别见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [BENCHMARKS.md](BENCHMARKS.md)；贡献流程、评审清单与工程宪章见 [CONTRIBUTING.md](CONTRIBUTING.md)，兼容性承诺见 [docs/STABILITY.md](docs/STABILITY.md)，测试体系见 [docs/TESTING.md](docs/TESTING.md)。
 
 ---
 
@@ -49,8 +49,11 @@
 - **错误处理**：库代码（`kallima-core`）禁止在正常路径上使用 `.unwrap()` / `.expect()`；第三方错误统一映射为 `KallimaError::Backend { engine, message }`。
 - **零拷贝优先**：只读热路径优先使用 `mmap` / 切片引用，避免在查询热路径上全量反序列化或克隆向量矩阵。
 - **注释与文档**：保持已有注释与文档完整性；变更架构契约或默认组件选型时，同步更新 `ARCHITECTURE.md` / `BENCHMARKS.md`。
+- **机械化红线闸门**：每次提交前先运行 `scripts/policy.sh`（后端类型不泄漏出 `index/`、Layer 0 纯净、禁止 `thread::sleep`、库代码 `unwrap/expect` 只减不增、版本一致）。新增红线应优先落地为该脚本中的检查。
+- **磁盘格式契约**：任何 Manifest / WAL / `.kseg` / `.del` / `docs.kcol` 变更必须遵守 [docs/STABILITY.md](docs/STABILITY.md) §3（向后可读、未知版本拒绝、附加索引为 advisory、损坏输入测试）。
 - **每次关键里程碑必跑命令**：
   ```bash
+  scripts/policy.sh
   CARGO_BUILD_JOBS=2 cargo test --workspace
   CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
   ```

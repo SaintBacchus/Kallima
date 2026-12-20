@@ -46,8 +46,14 @@ from ._kallima import (
     ArrowStream,
     BranchReport,
     CompactionReport,
+    ConflictError,
+    CorruptArtifactError,
     DeadlineExceededError,
     Document,
+    EngineClosedError,
+    KallimaError,
+    NamespaceNotFoundError,
+    StorageError,
     OrphanSweepReport,
     PreconditionFailedError,
     QueryResponse,
@@ -67,6 +73,12 @@ __all__ = [
     "parse_filter",
     "QuotaExceededError",
     "PreconditionFailedError",
+    "KallimaError",
+    "NamespaceNotFoundError",
+    "ConflictError",
+    "CorruptArtifactError",
+    "EngineClosedError",
+    "StorageError",
     "ResourceExhaustedError",
     "DeadlineExceededError",
     "Document",
@@ -1065,6 +1077,17 @@ class KallimaClient:
 
     async def aset_quota(self, namespace: str, **kwargs: Any) -> int:
         return await asyncio.to_thread(self.set_quota, namespace, **kwargs)
+
+    def inspect_namespace(self, namespace: str) -> dict[str, Any] | None:
+        """Read-only layout snapshot (manifest epoch, segments, pending WAL/GC, quota).
+
+        Costs 1 LIST + 1 GET: never hydrates the namespace or downloads segment bodies.
+        Returns ``None`` if the namespace does not exist.
+        """
+        return self._native.inspect_namespace(namespace)
+
+    async def ainspect_namespace(self, namespace: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.inspect_namespace, namespace)
 
     async def averify_namespace(self, namespace: str, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self.verify_namespace, namespace, **kwargs)
