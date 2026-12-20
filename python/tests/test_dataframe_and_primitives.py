@@ -926,3 +926,143 @@ def test_slice10_ivf_rabitq_and_partition_range_python_sdk(tmp_path):
         assert dl < seg_size * 0.45, f"expected cold Range savings, got {dl} / {seg_size}"
         assert db_c.verify_namespace("rabitq_py")["healthy"] is True
 
+
+def test_slice11_runtime_memory_profile_and_heatmap_python_sdk(tmp_path):
+    """End-to-end Slice 11 Python SDK test: Query/Fetch profile, unified memory pools,
+    isolated executor pools, block cache stats, slow query ring, heatmaps (JSON/ASCII/HTML),
+    and Prometheus histogram buckets."""
+    store = tmp_path / "store_s11"
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "cache_s11"),
+        vector_engine="ivf-rabitq-v1",
+        memory_budget_bytes=128 * 1024 * 1024,
+        block_cache_bytes=16 * 1024 * 1024,
+        slow_query_threshold_ms=0,
+        gc_grace_period_secs=0,
+    ) as db:
+        docs = [
+            {
+                "id": f"s11_{i:03d}",
+                "text": f"kernel runtime heatmap observability memory pool doc {i}",
+                "vector": [1.0 if j == (i % 16) else 0.05 for j in range(16)],
+                "attributes": {"tier": "hot" if i % 2 == 0 else "cold", "rank": i},
+            }
+            for i in range(48)
+        ]
+        db.upsert("obs_ns", docs)
+        db.compact("obs_ns", force_full=True)
+
+        # Query with profile=True (ES-style Query Phase vs Fetch Phase breakdown)
+        qvec = [1.0 if j == 0 else 0.05 for j in range(16)]
+        resp = db.query(
+            "obs_ns",
+            text="heatmap memory pool",
+            vector=qvec,
+            top_k=5,
+            include_snippets=True,
+            profile=True,
+            timeout_ms=5000,
+        )
+        assert len(resp) == 5
+        prof = resp.profile
+        assert prof is not None
+        assert prof["namespace"] == "obs_ns"
+        assert isinstance(prof["trace_id"], str) and len(prof["trace_id"]) >= 16
+        assert prof["result_count"] == 5
+        assert prof["total_us"] >= prof["query_phase_us"] + prof["fetch_phase_us"]
+        for key in (
+            "manifest_us",
+            "wal_replay_us",
+            "filter_us",
+            "bm25_us",
+            "vec_coarse_us",
+            "vec_part_io_us",
+            "vec_fastscan_us",
+            "rrf_decay_us",
+            "rerank_io_us",
+            "rerank_cpu_us",
+            "doc_hydrate_us",
+            "snippet_us",
+            "io_queue_wait_us",
+            "cpu_queue_wait_us",
+        ):
+            assert key in prof
+
+        # Query without profile=True keeps profile as None
+        resp_plain = db.query("obs_ns", text="heatmap", top_k=3)
+        assert resp_plain.profile is None
+
+        # Unified MemoryManager stats (5 pools + budget)
+        mem = db.memory_stats()
+        assert mem["budget_bytes"] == 128 * 1024 * 1024
+        assert len(mem["pools"]) == 5
+        pool_names = {p["pool"] for p in mem["pools"]}
+        assert pool_names == {
+            "delta_overlay",
+            "hot_readers",
+            "block_and_partition_cache",
+            "compaction_spill",
+            "inflight_io",
+        }
+
+        # Isolated Query/Background CPU executor stats
+        ex = db.executor_stats()
+        assert ex["query_threads"] >= 1
+        assert ex["bg_threads"] >= 1
+        assert ex["query_completed"] >= 2
+        assert ex["bg_completed"] >= 1
+
+        # Scan-resistant SegmentedBlockCache stats
+        bc = db.block_cache_stats()
+        assert bc["capacity_bytes"] == 16 * 1024 * 1024
+
+        # Slow query ring (threshold = 0 ms records all executed queries)
+        slow = db.slow_queries()
+        assert len(slow) >= 2
+        assert any(s["namespace"] == "obs_ns" for s in slow)
+
+        # Rolling Latency Heatmaps: 9 standard series + JSON / ASCII / HTML export
+        series = db.heatmap_metrics()
+        for expected in (
+            "query_e2e_hot",
+            "query_e2e_warm",
+            "query_e2e_cold",
+            "query_phase",
+            "fetch_phase",
+            "storage_fg",
+            "storage_bg",
+            "io_queue_wait",
+            "cpu_queue_wait",
+        ):
+            assert expected in series
+
+        hm_json = db.latency_heatmap("query_e2e_hot", format="json")
+        assert isinstance(hm_json, dict)
+        assert hm_json["metric"] == "query_e2e_hot"
+        assert hm_json["total_count"] >= 1
+        assert len(hm_json["bounds_us"]) == 64
+
+        hm_ascii = db.latency_heatmap("query_e2e_hot", format="ascii")
+        assert isinstance(hm_ascii, str)
+        assert "query_e2e_hot" in hm_ascii and "p99=" in hm_ascii
+
+        hm_html = db.latency_heatmap("query_e2e_hot", format="html")
+        assert isinstance(hm_html, str)
+        assert "<!doctype html>" in hm_html.lower() and "<canvas" in hm_html
+
+        with pytest.raises(ValueError):
+            db.latency_heatmap("does_not_exist", format="json")
+
+        # Prometheus text includes unified memory pool gauges and monotonic histogram buckets
+        prom = db.prometheus_metrics()
+        assert "kallima_memory_budget_bytes" in prom
+        assert 'kallima_memory_pool_bytes{pool="hot_readers"}' in prom
+        assert 'kallima_query_e2e_us_bucket{tier="hot"' in prom
+        assert 'le="+Inf"' in prom
+
+        # Error classes are exported on kallima top-level module
+        assert issubclass(kallima.ResourceExhaustedError, RuntimeError)
+        assert issubclass(kallima.DeadlineExceededError, RuntimeError)
+
+

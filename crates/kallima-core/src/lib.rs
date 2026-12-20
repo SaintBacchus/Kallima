@@ -15,7 +15,9 @@ pub mod engine;
 pub mod error;
 pub mod governance;
 pub mod index;
+pub mod observability;
 pub mod query;
+pub mod runtime;
 pub mod schema;
 pub mod simd;
 pub mod storage;
@@ -23,8 +25,8 @@ pub mod types;
 
 pub use compact::{CompactionReport, MaintenanceScheduler, OrphanSweepReport, SchedulerStats};
 pub use config::{
-    CacheConfig, CompactionConfig, EngineConfig, IoConfig, SchedulerConfig, StorageConfig,
-    WriteConfig,
+    CacheConfig, CompactionConfig, EngineConfig, IoConfig, ObservabilityConfig, RuntimeConfig,
+    SchedulerConfig, StorageConfig, WriteConfig,
 };
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
@@ -34,6 +36,11 @@ pub use engine::{
 pub use error::{KallimaError, Result};
 pub use governance::{
     NamespaceQuota, NamespaceUsageSnapshot, UsageSink, VerifyIssue, VerifyOptions, VerifyReport,
+};
+pub use observability::{HeatmapSnapshot, LogHistogram, QueryProfile, RollingHeatmap};
+pub use runtime::{
+    CancellationToken, ContainerLimits, ExecutionContext, ExecutorStats, MemoryManager,
+    MemoryPoolKind, MemoryPoolStats, MemoryReservation, MemoryStats, RuntimeExecutor,
 };
 pub use schema::{
     FieldSpec, FieldType, NamespaceSchema, PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef,

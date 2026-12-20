@@ -170,6 +170,15 @@ pub struct StorageMetrics {
     /// Peak number of concurrent `get_range` requests observed (LSM Range fan-out depth).
     #[serde(default)]
     pub peak_parallel_ranges: u64,
+    /// Concurrent identical Range GETs collapsed into a single upstream request.
+    #[serde(default)]
+    pub range_dedup_hits: u64,
+    /// Hedged replica Range GETs issued to shave tail latency.
+    #[serde(default)]
+    pub hedged_reads: u64,
+    /// Cumulative microseconds spent throttling background IO bandwidth.
+    #[serde(default)]
+    pub bg_throttled_us: u64,
 }
 
 /// Summary of all remote objects under `ns/{ns}/` discovered in a single `LIST` call.
@@ -466,6 +475,16 @@ impl StorageClient {
         &self.io
     }
 
+    /// Attaches unified [`crate::runtime::MemoryManager`] (`InflightIo`) and
+    /// [`crate::observability::ObservabilityHub`] to this storage client's IO scheduler.
+    pub fn attach_runtime(
+        &self,
+        memory: Arc<crate::runtime::MemoryManager>,
+        observability: Arc<crate::observability::ObservabilityHub>,
+    ) {
+        self.io.attach_runtime(memory, observability);
+    }
+
     /// Acquires one permit of `priority`'s pool (held until dropped) so tests can saturate the
     /// background pool and prove foreground reads are never blocked by it.
     pub async fn acquire_io_permit(&self, priority: IoPriority) -> Result<IoPermit> {
@@ -484,6 +503,9 @@ impl StorageClient {
             retries: self.io.retries(),
             bg_io_ops: self.io.bg_io_ops(),
             peak_parallel_ranges: self.peak_parallel_ranges.load(Ordering::Relaxed),
+            range_dedup_hits: self.io.range_dedup_hits(),
+            hedged_reads: self.io.hedged_reads(),
+            bg_throttled_us: self.io.bg_throttled_us(),
         }
     }
 
@@ -580,29 +602,50 @@ impl StorageClient {
     }
 
     pub async fn get_bytes(&self, path: &ObjPath) -> Result<Option<Bytes>> {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        let delay = self.simulated_get_delay;
-        self.io
-            .execute(current_io_priority(), || async {
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                }
-                match self.store.get(path).await {
-                    Ok(res) => {
-                        let bytes = res
-                            .bytes()
-                            .await
-                            .map_err(|e| KallimaError::Storage(e.to_string()))?;
-                        let len = bytes.len() as u64;
-                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                        self.record_egress(path, len);
-                        Ok(Some(bytes))
+        use tracing::Instrument;
+        let priority = current_io_priority();
+        let span = tracing::debug_span!(
+            "kallima.storage.get",
+            key = path.as_ref(),
+            prio = priority.as_str()
+        );
+        async move {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            let delay = self.simulated_get_delay;
+            let res = self
+                .io
+                .execute(priority, || async {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
                     }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(e) => Err(KallimaError::Storage(e.to_string())),
-                }
-            })
-            .await
+                    match self.store.get(path).await {
+                        Ok(res) => {
+                            let bytes = res
+                                .bytes()
+                                .await
+                                .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                            let len = bytes.len() as u64;
+                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                            self.record_egress(path, len);
+                            if let Some(prof) = crate::runtime::current_profile() {
+                                prof.add_bytes_downloaded(len);
+                            }
+                            Ok(Some(bytes))
+                        }
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(KallimaError::Storage(e.to_string())),
+                    }
+                })
+                .await?;
+            if let Some(ref b) = res {
+                self.io
+                    .throttle_background_bytes(priority, b.len() as u64)
+                    .await?;
+            }
+            Ok(res)
+        }
+        .instrument(span)
+        .await
     }
 
     /// Bounded HTTP `Range: bytes=start-(end-1)` read universally supported across LocalFS, InMemory,
@@ -622,31 +665,52 @@ impl StorageClient {
         range: std::ops::Range<u64>,
         priority: IoPriority,
     ) -> Result<Option<Bytes>> {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        self.range_gets.fetch_add(1, Ordering::Relaxed);
-        let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
-        self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
-        let _inflight = RangeInflightGuard {
-            inflight: &self.range_inflight,
-        };
-        let delay = self.simulated_get_delay;
-        self.io
-            .execute(priority, || async {
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                }
-                match self.store.get_range(path, range.clone()).await {
-                    Ok(bytes) => {
-                        let len = bytes.len() as u64;
-                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                        self.record_egress(path, len);
-                        Ok(Some(bytes))
+        use tracing::Instrument;
+        let span = tracing::debug_span!(
+            "kallima.storage.get_range",
+            key = path.as_ref(),
+            start = range.start,
+            end = range.end,
+            prio = priority.as_str()
+        );
+        async move {
+            let delay = self.simulated_get_delay;
+            let path_key = path.as_ref().to_string();
+            let out = self
+                .io
+                .execute_range_dedup(path_key, range.clone(), priority, || async {
+                    self.gets.fetch_add(1, Ordering::Relaxed);
+                    self.range_gets.fetch_add(1, Ordering::Relaxed);
+                    let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
+                    let _inflight = RangeInflightGuard {
+                        inflight: &self.range_inflight,
+                    };
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
                     }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                    match self.store.get_range(path, range.clone()).await {
+                        Ok(bytes) => {
+                            let len = bytes.len() as u64;
+                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                            self.record_egress(path, len);
+                            Ok(Some(bytes))
+                        }
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(KallimaError::Storage(e.to_string())),
+                    }
+                })
+                .await?;
+            if let Some(prof) = crate::runtime::current_profile() {
+                prof.add_range_gets(1);
+                if let Some(ref b) = out {
+                    prof.add_bytes_downloaded(b.len() as u64);
                 }
-            })
-            .await
+            }
+            Ok(out)
+        }
+        .instrument(span)
+        .await
     }
 
     /// Coalesces `ranges` whose gap is `<= io.range_coalesce_gap_bytes` into minimal contiguous
@@ -703,38 +767,64 @@ impl StorageClient {
     }
 
     pub async fn put_overwrite(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        self.io
-            .execute(current_io_priority(), || async {
-                self.store
-                    .put(path, PutPayload::from_bytes(data.clone()))
-                    .await
-                    .map_err(|e| KallimaError::Storage(e.to_string()))
-            })
-            .await
+        use tracing::Instrument;
+        let priority = current_io_priority();
+        let len = data.len() as u64;
+        let span = tracing::debug_span!(
+            "kallima.storage.put",
+            key = path.as_ref(),
+            bytes = len,
+            prio = priority.as_str()
+        );
+        async move {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.io
+                .execute_with_bytes(priority, len, || async {
+                    self.store
+                        .put(path, PutPayload::from_bytes(data.clone()))
+                        .await
+                        .map_err(|e| KallimaError::Storage(e.to_string()))
+                })
+                .await
+        }
+        .instrument(span)
+        .await
     }
 
     /// Atomic `If-None-Match: *` create. Maps conflicts to `KallimaError::AlreadyExists`, which the
     /// IO scheduler classifies as permanent (never retried or swallowed).
     pub async fn put_create(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        self.io
-            .execute(current_io_priority(), || async {
-                let opts = PutOptions::from(PutMode::Create);
-                match self
-                    .store
-                    .put_opts(path, PutPayload::from_bytes(data.clone()), opts)
-                    .await
-                {
-                    Ok(res) => Ok(res),
-                    Err(object_store::Error::AlreadyExists { path, .. }) => {
-                        self.conflicts.fetch_add(1, Ordering::Relaxed);
-                        Err(KallimaError::AlreadyExists(path))
+        use tracing::Instrument;
+        let priority = current_io_priority();
+        let len = data.len() as u64;
+        let span = tracing::debug_span!(
+            "kallima.storage.put_create",
+            key = path.as_ref(),
+            bytes = len,
+            prio = priority.as_str()
+        );
+        async move {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.io
+                .execute_with_bytes(priority, len, || async {
+                    let opts = PutOptions::from(PutMode::Create);
+                    match self
+                        .store
+                        .put_opts(path, PutPayload::from_bytes(data.clone()), opts)
+                        .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(object_store::Error::AlreadyExists { path, .. }) => {
+                            self.conflicts.fetch_add(1, Ordering::Relaxed);
+                            Err(KallimaError::AlreadyExists(path))
+                        }
+                        Err(e) => Err(KallimaError::Storage(e.to_string())),
                     }
-                    Err(e) => Err(KallimaError::Storage(e.to_string())),
-                }
-            })
-            .await
+                })
+                .await
+        }
+        .instrument(span)
+        .await
     }
 
     pub async fn list_prefix(&self, prefix: &ObjPath) -> Result<Vec<ObjPath>> {

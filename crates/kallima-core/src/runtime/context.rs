@@ -1,0 +1,298 @@
+//! Unified `ExecutionContext`, cooperative cancellation token, and per-2048-row interrupt checks.
+//!
+//! Modeled after DuckDB's `ClientContext::Interrupt()` and PostgreSQL's `CHECK_FOR_INTERRUPTS()`:
+//! - Propagated automatically across async IO tasks via `tokio::task_local!` AND across synchronous
+//!   CPU worker threads via `thread_local!` (installed by [`crate::runtime::RuntimeExecutor`]).
+//! - Tight scan / scoring / compaction loops call [`check_current_interrupt`] on every iteration;
+//!   the bitmask `(iter & 0x7FF) == 0` amortizes overhead to < 1 ns while guaranteeing < 1 ms abort.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::Notify;
+use ulid::Ulid;
+
+use crate::clock::{Clock, SystemClock};
+use crate::error::{KallimaError, Result};
+use crate::observability::QueryProfileCollector;
+
+/// Polling stride mask for cooperative cancellation in tight loops (every 2,048 items).
+pub const INTERRUPT_CHECK_MASK: usize = 2_048 - 1;
+
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+/// Lightweight, cheaply cloneable cooperative cancellation token.
+#[derive(Clone)]
+pub struct CancellationToken {
+    inner: Arc<CancelState>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelState {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.inner.cancelled.swap(true, Ordering::Release) {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Completes immediately if already cancelled, otherwise awaits [`CancellationToken::cancel`].
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let fut = self.inner.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        fut.await;
+    }
+}
+
+/// Per-request execution context carrying trace correlation, deadline, cancellation,
+/// cache-admission bypass hint, and optional stage-level [`QueryProfileCollector`].
+pub struct ExecutionContext {
+    pub trace_id: String,
+    pub deadline_ms: Option<i64>,
+    pub cancel_token: CancellationToken,
+    /// When `true` (compaction, `fsck`, full sequential scan), blocks are NOT admitted to the
+    /// in-memory `SegmentedBlockCache` so one-shot scans cannot pollute hot query partitions.
+    pub bypass_cache: bool,
+    pub profile: Option<Arc<QueryProfileCollector>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ExecutionContext {
+    pub fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            trace_id: Ulid::new().to_string(),
+            deadline_ms: None,
+            cancel_token: CancellationToken::new(),
+            bypass_cache: false,
+            profile: None,
+            clock,
+        })
+    }
+
+    pub fn background(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            trace_id: Ulid::new().to_string(),
+            deadline_ms: None,
+            cancel_token: CancellationToken::new(),
+            bypass_cache: true,
+            profile: None,
+            clock,
+        })
+    }
+
+    pub fn builder(clock: Arc<dyn Clock>) -> ExecutionContextBuilder {
+        ExecutionContextBuilder {
+            trace_id: None,
+            deadline_ms: None,
+            cancel_token: CancellationToken::new(),
+            bypass_cache: false,
+            profile: None,
+            clock,
+        }
+    }
+
+    pub fn default_system() -> Arc<Self> {
+        Self::new(Arc::new(SystemClock))
+    }
+
+    /// Immediately checks cancellation token and deadline against the injected `Clock`.
+    #[inline]
+    pub fn check_interrupt_now(&self) -> Result<()> {
+        if self.cancel_token.is_cancelled() {
+            return Err(KallimaError::Cancelled(format!(
+                "trace_id={} cancelled",
+                self.trace_id
+            )));
+        }
+        if let Some(dl) = self.deadline_ms {
+            if self.clock.now_ms() >= dl {
+                return Err(KallimaError::DeadlineExceeded { deadline_ms: dl });
+            }
+        }
+        Ok(())
+    }
+
+    /// Amortized cooperative interrupt check intended for tight loops (polls every 2,048 items).
+    #[inline]
+    pub fn check_interrupt_at(&self, iter: usize) -> Result<()> {
+        if (iter & INTERRUPT_CHECK_MASK) == 0 {
+            self.check_interrupt_now()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Remaining duration until `deadline_ms` (`None` if no deadline set; `Some(0)` if expired).
+    pub fn remaining_ms(&self) -> Option<u64> {
+        let dl = self.deadline_ms?;
+        let now = self.clock.now_ms();
+        Some(dl.saturating_sub(now).max(0) as u64)
+    }
+}
+
+pub struct ExecutionContextBuilder {
+    trace_id: Option<String>,
+    deadline_ms: Option<i64>,
+    cancel_token: CancellationToken,
+    bypass_cache: bool,
+    profile: Option<Arc<QueryProfileCollector>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ExecutionContextBuilder {
+    pub fn trace_id(mut self, id: impl Into<String>) -> Self {
+        self.trace_id = Some(id.into());
+        self
+    }
+
+    pub fn deadline_ms(mut self, deadline_ms: Option<i64>) -> Self {
+        self.deadline_ms = deadline_ms;
+        self
+    }
+
+    pub fn timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.deadline_ms = timeout_ms.map(|ms| self.clock.now_ms().saturating_add(ms as i64));
+        self
+    }
+
+    pub fn cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
+    pub fn bypass_cache(mut self, bypass: bool) -> Self {
+        self.bypass_cache = bypass;
+        self
+    }
+
+    pub fn profile(mut self, profile: Option<Arc<QueryProfileCollector>>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub fn build(self) -> Arc<ExecutionContext> {
+        Arc::new(ExecutionContext {
+            trace_id: self.trace_id.unwrap_or_else(|| Ulid::new().to_string()),
+            deadline_ms: self.deadline_ms,
+            cancel_token: self.cancel_token,
+            bypass_cache: self.bypass_cache,
+            profile: self.profile,
+            clock: self.clock,
+        })
+    }
+}
+
+tokio::task_local! {
+    static ASYNC_EXEC_CTX: Arc<ExecutionContext>;
+}
+
+thread_local! {
+    static SYNC_EXEC_CTX: RefCell<Option<Arc<ExecutionContext>>> = const { RefCell::new(None) };
+}
+
+/// Runs an async future with `ctx` bound as the active [`ExecutionContext`].
+pub async fn with_exec_context<F: Future>(ctx: Arc<ExecutionContext>, fut: F) -> F::Output {
+    ASYNC_EXEC_CTX.scope(ctx, fut).await
+}
+
+/// RAII guard binding `ctx` on a synchronous CPU worker thread (restores previous context on drop).
+pub struct SyncExecContextGuard {
+    prev: Option<Arc<ExecutionContext>>,
+}
+
+impl SyncExecContextGuard {
+    pub fn enter(ctx: Option<Arc<ExecutionContext>>) -> Self {
+        let prev = SYNC_EXEC_CTX.with(|cell| cell.borrow_mut().replace_opt(ctx));
+        Self { prev }
+    }
+}
+
+trait ReplaceOpt<T> {
+    fn replace_opt(&mut self, val: Option<T>) -> Option<T>;
+}
+
+impl<T> ReplaceOpt<T> for Option<T> {
+    fn replace_opt(&mut self, val: Option<T>) -> Option<T> {
+        std::mem::replace(self, val)
+    }
+}
+
+impl Drop for SyncExecContextGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = SYNC_EXEC_CTX.try_with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Returns the active [`ExecutionContext`] from either Tokio task-local or sync worker thread-local.
+#[inline]
+pub fn current_exec_context() -> Option<Arc<ExecutionContext>> {
+    if let Ok(ctx) = ASYNC_EXEC_CTX.try_with(Arc::clone) {
+        return Some(ctx);
+    }
+    SYNC_EXEC_CTX
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// Returns whether the current execution context requests cache-admission bypass.
+#[inline]
+pub fn current_bypass_cache() -> bool {
+    current_exec_context().is_some_and(|c| c.bypass_cache)
+}
+
+/// Returns the active [`QueryProfileCollector`], if profiling is attached to the current task/thread.
+#[inline]
+pub fn current_profile() -> Option<Arc<QueryProfileCollector>> {
+    current_exec_context().and_then(|c| c.profile.clone())
+}
+
+/// Cooperative interrupt poll for tight loops (checks every 2,048 items).
+#[inline]
+pub fn check_current_interrupt(iter: usize) -> Result<()> {
+    if (iter & INTERRUPT_CHECK_MASK) != 0 {
+        return Ok(());
+    }
+    check_current_interrupt_now()
+}
+
+/// Immediate cooperative interrupt check for async boundaries and loop entry points.
+#[inline]
+pub fn check_current_interrupt_now() -> Result<()> {
+    if let Some(ctx) = current_exec_context() {
+        ctx.check_interrupt_now()
+    } else {
+        Ok(())
+    }
+}

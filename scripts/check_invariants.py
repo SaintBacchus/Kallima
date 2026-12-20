@@ -125,6 +125,24 @@ def check_embedded_cargo_deps(errors: list[str]) -> None:
                 )
 
 
+def check_no_adhoc_spawns(errors: list[str]) -> None:
+    """Ensure all CPU-bound thread creation & offload routes through `runtime/executor.rs`."""
+    thread_pat = re.compile(r"\bstd::thread::(spawn|Builder)\b")
+    blocking_pat = re.compile(r"\bspawn_blocking\s*\(")
+    for path in sorted(CORE_SRC.rglob("*.rs")):
+        rel_str = path.relative_to(CORE_SRC).as_posix()
+        for lineno, line in strip_cfg_test_sections(path.read_text(encoding="utf-8")):
+            code = line.split("//", 1)[0]
+            if rel_str != "runtime/executor.rs" and thread_pat.search(code):
+                errors.append(
+                    f"[Executor Isolation] {path.relative_to(ROOT)}:{lineno}: route threads through RuntimeExecutor: {line.strip()}"
+                )
+            if blocking_pat.search(code):
+                errors.append(
+                    f"[Executor Isolation] {path.relative_to(ROOT)}:{lineno}: use RuntimeExecutor::spawn_query_cpu/spawn_bg_cpu instead of spawn_blocking: {line.strip()}"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_layer0_purity(errors)
@@ -132,6 +150,7 @@ def main() -> int:
     check_no_prod_unwrap(errors)
     check_no_thread_sleep_in_tests(errors)
     check_embedded_cargo_deps(errors)
+    check_no_adhoc_spawns(errors)
 
     if errors:
         print("Kallima invariant check FAILED:\n", file=sys.stderr)

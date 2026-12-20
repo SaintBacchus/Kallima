@@ -590,17 +590,19 @@ Kallima/
     │   ├── src/
     │   │   ├── lib.rs
     │   │   ├── clock.rs        # Clock trait (SystemClock / ManualClock)
-    │   │   ├── config.rs       # EngineConfig / StorageConfig / CacheConfig / CompactionConfig
-    │   │   ├── error.rs        # 统一 KallimaError
+    │   │   ├── config.rs       # EngineConfig (含 cgroup v1/v2 auto_detect)、RuntimeConfig / ObservabilityConfig / IoConfig v2
+    │   │   ├── error.rs        # 统一 KallimaError（含 ResourceExhausted / Cancelled / DeadlineExceeded）
     │   │   ├── simd.rs         # Layer 0 运行时硬件 SIMD 内核 (AVX2+FMA+F16C / NEON / 标量回退)
     │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
-    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + Manifest CAS + WAL + .kseg v2 (docs.kcol + docs_vec.bin + Range) + KDEL
+    │   │   ├── runtime/        # 统一 5 池 MemoryManager (RAII+协作驱逐)、ExecutionContext 取消/截止、Query/Bg 隔离线程池、cgroup 检测
+    │   │   ├── observability/  # 64 桶 LogHistogram 滚动延迟热力图 (JSON/ASCII/HTML/Prometheus)、Query/Fetch QueryProfile、SlowQueryRing
+    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + IoScheduler v2 (4级优先级/令牌桶/Range去重/对冲读) + Manifest CAS + WAL + .kseg v2 + KDEL
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry
-    │   │   ├── cache/          # Single-Flight + Hot Handle LRU + Local Disk LRU + DeltaOverlay
+    │   │   ├── cache/          # Single-Flight + Hot Handle LRU + 分段防污染 SegmentedBlockCache + 块级 Disk LRU (Metadata高优保留) + DeltaOverlay
     │   │   ├── query/          # Score-Calibrated RRF 融合 + Time-Decay 打分
     │   │   ├── compact/        # 受控并发 WAL/Segment 合并、Setsum 校验与纯 GC 零放大快路径
-    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 + Weak 后台空闲收割协程
-    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos 与损坏防护测试
+    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 + 渐进式写背压 + Weak 后台空闲收割协程
+    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos 与运行时韧性测试
     ├── kallima-py/             # PyO3 原生进程内扩展模块 (kallima._kallima)
     └── kallima-bench/          # Suite 1 组件微基准、Suite 3 万租户压测与 Suite 4 百炼+OSS 真云评测
 ```
@@ -612,13 +614,13 @@ default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
 
 [storage]
-# 支持 "local"、"s3" 或 "memory"
+# 支持 "local"、"oss"、"cos"、"s3" 或 "memory"
 backend = "local"
 local_root = "./data/object_store"
 
 [cache]
 dir = "./data/cache"
-max_disk_bytes = 2147483648    # 2 GiB（2C2G 默认值；生产可调至 NVMe 容量）
+max_disk_bytes = 2147483648    # 2 GiB（2C2G 默认值；块级 Disk LRU + 15% 元数据高优保留区）
 max_hot_namespaces = 64        # 2C2G 默认 64；大内存机器可调至 256–1024
 idle_unload_secs = 45          # 空闲 45s 释放内存句柄回到 Warm 态
 eventual_window_ms = 5000      # Eventual 一致性免 RTT 窗口
@@ -631,13 +633,17 @@ wal_bytes_threshold = 4194304  # 或累积 4 MiB WAL 触发 Compaction
 gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟清理宽限期
 
 [io]
-# Layer 1 异步 IO 调度器：前台（查询 / WAL 写 / 冷唤醒）与后台（Compaction 上传 / GC 删除 / 孤儿扫描）独立信号量池
+# Layer 1 IoScheduler v2：4 级优先级（Critical/Foreground/Prewarm/Background）、在途字节背压、后台令牌桶、Range 去重与对冲读
 max_foreground_concurrency = 16   # 前台并发读 / 元数据调用上限
+max_prewarm_concurrency = 4       # 预热 / 预取并发上限
 max_background_concurrency = 2    # 后台并发 IO 上限（2C2G 安全档位，后台重 IO 永不饿死前台 P99）
 max_parallel_ranges = 4           # 多段 LSM 冷唤醒并发 Range GET 扇出上限（`buffer_unordered`）
 range_coalesce_gap_bytes = 8192   # `.kseg v2` 相邻 Range 条目间隔 <= 8 KiB 时合并为单次请求
-max_retries = 3                   # 瞬时 429/5xx/网络错误指数退避重试次数（0 关闭；绝不重试 AlreadyExists/PreconditionFailed/NotFound）
+max_retries = 3                   # 瞬时 429/5xx/网络错误指数退避重试次数（0 关闭；绝不重试 OCC 冲突）
 retry_base_ms = 25                # 退避基数（带抖动）
+max_inflight_bytes = 67108864     # 在途对象存储载荷总字节上限（64 MiB）
+max_bg_bytes_per_sec = 33554432   # 后台 Compaction/GC 带宽令牌桶上限（32 MiB/s；0 = 不限）
+hedged_read_delay_ms = 0          # 可选对冲读延迟（毫秒；仅小包 <256 KiB Foreground Range GET 且配额 <=5%，0 = 关闭）
 
 [scheduler]
 # Layer 4 自治维护调度器：事件驱动脏租户集合（硬上限 4096，沉睡租户 0 扫描），默认关闭以保证确定性测试
@@ -647,17 +653,39 @@ auto_orphan_sweep = false         # 仅对本地触碰过的 Namespace 做预算
 orphan_sweep_interval_secs = 3600 # 同一 Namespace 两次孤儿扫描的最小间隔
 max_orphan_list_per_min = 30      # 孤儿扫描每分钟 LIST 调用硬上限
 tombstone_trigger_ratio = 0.25    # 墓碑率触发主动合并的阈值
+jitter_max_ms = 250               # 后台维护随机抖动上限（防 Compaction 风暴）
+
+[runtime]
+# Slice 11 内核运行时底座：5 池统一内存预算、Query/Bg 物理隔离 CPU 线程池、防扫描污染缓存
+memory_budget_bytes = 536870912      # 5 池全局堆内存上限（2C2G 默认 512 MiB；EngineConfig::auto_detect() 可按 cgroup 自动推导）
+query_cpu_threads = 2                # 前台查询专用 OS 线程池
+bg_cpu_threads = 1                   # 后台 Compaction/构建专用隔离 OS 线程池
+max_query_cpu_queue = 256            # 前台查询 CPU 队列硬上限（过载快速拒绝）
+block_cache_bytes = 67108864         # 分段防污染 SLRU（25% Probation / 75% Protected）块缓存预算（64 MiB）
+delta_soft_ratio = 0.75              # DeltaOverlay 渐进式软背压阈值（75% 唤醒异步合并 + 温和节流，100% 同步硬背压）
+metadata_disk_reserve_ratio = 0.15   # 本地磁盘缓存中为高优 Metadata（footer/header/kcol）预留的保护比例
+
+[observability]
+slow_query_threshold_ms = 250        # 慢查询环记录阈值（ms）
+max_slow_queries = 64                # 慢查询有界环形缓冲容量
+heatmap_slot_secs = 10               # 延迟热力图每个时间列宽度（秒）
+heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 列 = 最近 10 分钟）
 ```
 
 ---
 
 ## 10. 可观测性、性能目标与工程风险应对
 
-### 10.1 核心可观测指标（`EngineMetrics` 快照）
+### 10.1 核心可观测指标、延迟热力图与 Query/Fetch 剖析（Slice 8 & Slice 11）
 
 - **冷热与成本指标**：`hot_namespaces`、`warm_namespaces`、`disk_cache_bytes`、`cache_hits_{hot,warm,cold}`、`evictions_total`。
 - **存储与一致性指标**：`storage_gets`、`storage_puts`、`storage_lists`、`conditional_conflicts`、`compactions_completed`、`ttl_purged_docs`。
-- **IO 调度与自治维护指标（Slice 6）**：`storage.retries`（瞬时错误重试次数）、`storage.bg_io_ops`（后台优先级 IO 次数）、`storage.peak_parallel_ranges`（多段 Range 扇出峰值并发）、`auto_compactions_triggered`、`auto_orphan_sweeps`、`io_retries`、`pending_group_commit_writes`；`KallimaEngine::scheduler_stats()` 另暴露脏租户数、CAS 冲突投降数、瞬时退避次数与最近一分钟孤儿扫描 LIST 用量。
+- **IO 调度与自治维护指标（Slice 6 & Slice 11）**：`storage.retries`、`storage.bg_io_ops`、`storage.peak_parallel_ranges`、`storage.range_dedup_hits`（并发重复 Range 请求合并命中）、`storage.hedged_reads`（对冲读触发数）、`storage.bg_throttled_us`（后台令牌桶限速耗时）、`auto_compactions_triggered`、`auto_orphan_sweeps`、`pending_group_commit_writes`。
+- **统一内存、隔离线程池与防污染缓存（Slice 11）**：`memory_stats()` 暴露 5 池（`delta_overlay` / `hot_readers` / `block_and_partition_cache` / `compaction_spill` / `inflight_io`）实时占用、峰值、驱逐与拒绝计数；`executor_stats()` 暴露 Query/Bg 两套隔离 OS 线程池的在途数、队列深度、完成数与队列内取消数；`block_cache_stats()` 暴露 Probation/Protected 命中、晋升、驱逐与 `bypass_cache` 旁路次数。
+- **全链路 64 桶 `LogHistogram` 滚动延迟热力图与 ES 式 Query/Fetch `QueryProfile`（Slice 11）**：
+  - 引擎零外部依赖内置 9 条 `10 µs .. 60 s` 对数分桶 60 列滚动延迟热力图（`query_e2e_{hot,warm,cold}`、`query_phase`、`fetch_phase`、`storage_{fg,bg}`、`io_queue_wait`、`cpu_queue_wait`）；
+  - 通过 `latency_heatmap(metric, format="json"|"ascii"|"html")` 零部署直接导出终端 Unicode 字符热力图或独立交互式深色 HTML 热力图；`render_prometheus_text()` 自动输出单调递增 `_bucket`/`_sum`/`_count`（直连 Grafana Heatmap 面板）及 5 池内存 Gauge；
+  - `QueryRequest.profile = true` 返回拆分 **Query Phase**（`manifest_us`/`wal_replay_us`/`filter_us`/`bm25_us`/`vec_coarse_us`/`vec_part_io_us`/`vec_fastscan_us`/`rrf_decay_us`）与 **Fetch Phase**（`rerank_io_us`/`rerank_cpu_us`/`doc_hydrate_us`/`snippet_us`）以及 `io_queue_wait_us`/`cpu_queue_wait_us`、分区裁剪与 IO 账单的完整 `QueryProfile`，超过 `slow_query_threshold_ms` 的慢查询自动归档至有界 `SlowQueryRing`（`slow_queries()`），全链路绑定 `tracing` Span 与 `trace_id`。
 
 ### 10.2 阶段性压测目标
 
@@ -703,10 +731,18 @@ tombstone_trigger_ratio = 0.25    # 墓碑率触发主动合并的阈值
     - Layer 0 新增零依赖确定性 2 轮 FWHT 正交旋转（`fwht_rotate_f32`，0 字节旋转矩阵）、AVX2 `vpshufb` / NEON `vqtbl1q_u8` 16 向量并行 FastScan LUT 内核（`rabitq4_lut_scan_block16`）与 1-bit `u64` `POPCNT` 内核（`rabitq1_dot_u64`）；
     - Layer 2 新增自描述分区可寻址 `KRBQ v1` 格式的 **`ivf-rabitq-v1`**（4-bit FastScan，100k×768d 无过滤 P99 **`2.03 ms`**、10% 过滤 **`3.15 ms`**，较 `ivf-sq8-v1` 快 **2.7×–3.6×**，体积减小 **29%**）与 **`ivf-rabitq-1bit-v1`**（32× 极简压缩，100k×768d 仅 `16.45 MiB`），并通过 `VectorBackend::build_streaming` 实现 3 遍有界内存流式外排构建（`512 KiB` 严格内存预算与全内存构建 **100% 逐字节等价**）；
     - Layer 3 新增 `cache::lazy_rabitq::LazyRabitqHandle`：大段 `.kseg v2` 中 `ivf-rabitq*` 的 `vec.idx` 与 `docs_vec.bin` 以 `EntryEncoding::Raw` 流式落盘，冷查询仅 Range 拉取 `[Header + f16 质心 + 分区目录]` + `nprobe` 命中分区（缓存在 `partitions/p_*.bin`）+ 经 RaBitQ 误差界裁剪（跳过 **98.4%–98.7%** 候选）后的 Top 随机行 `docs_vec.bin`（`10k × 512d` `22.77 MiB` 段冷查仅下载 **`0.86 MiB` / `3.78%`** 即达 **`Recall@10 = 1.0000`**；阿里云新加坡 `oss://kallima-sg` `1.5k × 1024d` `6.93 MiB` 段冷查仅下载 **`0.75 MiB` / `10.83%`**、耗时 `188.9 ms`、`Recall@10 = 1.000`）。
+- **Phase 3 工业级通用数据内核深化（Slices 11–21，设计见 [`docs/SLICE_11_TO_21_DESIGN.md`](docs/SLICE_11_TO_21_DESIGN.md)）**：
+  - **Slice 11（内核运行时底座 + 非功能韧性 + 延迟热力图，已交付）**：
+    - `runtime::env` 纯 std Linux `cgroup v1/v2` 与 `/proc/meminfo` 容器资源自适应（`EngineConfig::auto_detect()`）；
+    - `runtime::memory` 统一 5 池 `MemoryManager`（`DeltaOverlay` / `HotReaders` / `BlockAndPartitionCache` / `CompactionSpill` / `InflightIo`）+ RAII `MemoryReservation` + 协作驱逐阶梯（`BlockAndPartitionCache -> HotReaders -> ResourceExhausted`）+ 确定性 OOM 故障注入；
+    - `cache::block_cache` 25% Probation / 75% Protected 分段防扫描污染 `SegmentedBlockCache`（支持 `scan`/`compact`/`fsck` `bypass_cache = true`）+ 块级本地 Disk LRU 与 15% 高优 Metadata 保留区（可独立驱逐 `partitions/p_*.bin` 而不误伤 `vec_header.bin`/`docs.kcol`）；
+    - `storage::io_scheduler` v2：4 级优先级（`Critical`/`Foreground`/`Prewarm`/`Background`）、在途字节背压、后台带宽令牌桶（`max_bg_bytes_per_sec`）、取消安全 Range 级 Single-Flight 去重与可选小包对冲读（`<= 5%` 配额）；
+    - `runtime::executor` 物理隔离 Query CPU Pool + Background CPU Pool（队列上限与队列内取消快速退出）+ `ExecutionContext` 截止时间/取消令牌（每 `2048` 项摊还零开销中断检查）+ `DeltaOverlay` 75% 软背压 / 100% 硬背压 + Compaction 抖动防风暴；
+    - `observability` 零依赖 64 桶 `LogHistogram` 9 条滚动延迟热力图（Grafana Prometheus `_bucket` + 内置 JSON/ASCII/HTML）、ES 式 Query Phase / Fetch Phase `QueryProfile`、有界 `SlowQueryRing`、全链路 `tracing` Span 与 Python SDK 完整暴露。
 
-### 11.2 后续演进（Phase 3–4：生态封装与开源发布）
+### 11.2 后续演进（Phase 3 其余切片与 Phase 4 生态）
 
-- **Phase 3（v0.3）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与成本/Egress 对比看板、OpenAI 兼容 Agent 记忆抽取插件。
-- **Phase 4（v1.0-rc）**：单租户百万级 + 十万休眠多租户完整 Benchmark 对比报告、PyPI / crates.io 自动化发布流水线。
+- **Phase 3A–3C 后续切片（Slices 12–21）**：Vortex 式可扩展存储与统一查询 IR（Slice 12）、单查询熔断器与 `__sys_*` 虚表（Slice 13）、HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

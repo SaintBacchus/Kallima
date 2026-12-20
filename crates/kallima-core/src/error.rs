@@ -39,6 +39,19 @@ pub enum KallimaError {
         limit: u64,
     },
 
+    #[error("resource exhausted in pool '{pool}': requested={requested}B, available={available}B")]
+    ResourceExhausted {
+        pool: &'static str,
+        requested: u64,
+        available: u64,
+    },
+
+    #[error("operation cancelled: {0}")]
+    Cancelled(String),
+
+    #[error("operation deadline exceeded (deadline_ms={deadline_ms})")]
+    DeadlineExceeded { deadline_ms: i64 },
+
     #[error("unsupported engine id: {0}")]
     UnsupportedEngine(String),
 

@@ -114,6 +114,7 @@ fn engine_cfg(obj_root: PathBuf, cache_dir: PathBuf) -> EngineConfig {
         default_tokenizer: kallima_core::DEFAULT_TOKENIZER_ID.into(),
         default_quota: None,
         usage_max_tracked_namespaces: 4096,
+        ..EngineConfig::default()
     }
 }
 
@@ -238,6 +239,7 @@ async fn test_io_scheduler_priority_isolation_and_parallel_range() {
         range_coalesce_gap_bytes: 8 * 1024,
         max_retries: 0,
         retry_base_ms: 1,
+        ..IoConfig::default()
     };
     let store = Arc::new(
         StorageClient::from_config_with_io(&local_store(tmp.path().join("prio_obj")), io.clone())
@@ -887,6 +889,7 @@ async fn test_autonomous_orphan_sweeper_respects_list_budget() {
         orphan_sweep_interval_secs: 3600,
         max_orphan_list_per_min: 4,
         tombstone_trigger_ratio: 0.25,
+        ..SchedulerConfig::default()
     };
     let engine = KallimaEngine::open_with(
         cfg,

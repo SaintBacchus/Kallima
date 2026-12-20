@@ -740,6 +740,7 @@ async fn run_retrieval_relevance_bench(
                             rerank_exact: true,
                             fulltext_options: Default::default(),
                             as_of: None,
+                            ..QueryRequest::default()
                         },
                     )
                     .await?;

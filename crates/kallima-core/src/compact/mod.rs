@@ -11,9 +11,12 @@ use ulid::Ulid;
 use crate::cache::doc_store::MmapDocStore;
 use crate::cache::{NamespaceCacheManager, SegmentNeeds};
 use crate::clock::{Clock, SystemClock};
-use crate::config::CompactionConfig;
+use crate::config::{CompactionConfig, RuntimeConfig};
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{BuildBudget, EngineRegistry};
+use crate::runtime::{
+    with_exec_context, ExecutionContext, MemoryManager, MemoryPoolKind, RuntimeExecutor,
+};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{pack_kseg, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION};
 use crate::storage::manifest::{
@@ -71,11 +74,12 @@ struct WorkingSegment {
 
 /// Layer 4 Bounded Tiered-LSM Compactor & Crash-Orphan Sweeper:
 /// - Strictly caps concurrent index builds via `Semaphore` (`concurrency = 1` on 2C2G)
+/// - Runs all heavy CPU index/segment builds on the isolated `RuntimeExecutor` Background CPU Pool
+/// - Sets `ExecutionContext::bypass_cache = true` so compaction reads never pollute hot caches
 /// - Maintains an ordered multi-segment LSM stack (`Manifest.segments`, oldest -> newest)
 ///   with geometric suffix selection (`max_segments`, `tier_size_ratio`, `< 25%` tombstone threshold)
 /// - Emits Roaring-style per-segment deletion bitmaps (`{seg_id}.{del_gen:06}.del`, `KDEL` + CRC32)
 ///   so small updates, patches, and deletes never rewrite large untouched base `.kseg` files
-/// - Never deserializes `docs.jsonl` or `docs_vec.bin` of untouched prefix segments
 /// - Commits numbered immutable Manifest (`epoch + 1`) via `PutMode::Create` CAS + commutative `Setsum`
 /// - Provides `sweep_namespace_orphans` to reclaim crash-orphaned `.kseg`/`.del` objects safely
 pub struct Compactor {
@@ -87,6 +91,8 @@ pub struct Compactor {
     registry: Arc<EngineRegistry>,
     cache: Arc<NamespaceCacheManager>,
     clock: Arc<dyn Clock>,
+    memory: Arc<MemoryManager>,
+    executor: Arc<RuntimeExecutor>,
     semaphore: Arc<Semaphore>,
 
     compactions_completed: AtomicU64,
@@ -106,6 +112,51 @@ impl Compactor {
         cache: Arc<NamespaceCacheManager>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let memory = MemoryManager::new(512 * 1024 * 1024);
+        let rt_cfg = RuntimeConfig {
+            query_cpu_threads: 1,
+            bg_cpu_threads: cfg.concurrency.max(1),
+            ..RuntimeConfig::default()
+        };
+        let executor = Arc::new(RuntimeExecutor::new(&rt_cfg, None).unwrap_or_else(|_| {
+            RuntimeExecutor::new(
+                &RuntimeConfig {
+                    query_cpu_threads: 1,
+                    bg_cpu_threads: 1,
+                    ..RuntimeConfig::default()
+                },
+                None,
+            )
+            .ok()
+            .unwrap_or_else(|| unreachable!("failed to create fallback executor"))
+        }));
+        Self::new_with_runtime(
+            cfg,
+            ft_engine_id,
+            vec_engine_id,
+            tokenizer_id,
+            storage,
+            registry,
+            cache,
+            clock,
+            memory,
+            executor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_runtime(
+        cfg: CompactionConfig,
+        ft_engine_id: String,
+        vec_engine_id: String,
+        tokenizer_id: String,
+        storage: Arc<StorageClient>,
+        registry: Arc<EngineRegistry>,
+        cache: Arc<NamespaceCacheManager>,
+        clock: Arc<dyn Clock>,
+        memory: Arc<MemoryManager>,
+        executor: Arc<RuntimeExecutor>,
+    ) -> Self {
         let permits = cfg.concurrency.max(1);
         Self {
             cfg,
@@ -116,6 +167,8 @@ impl Compactor {
             registry,
             cache,
             clock,
+            memory,
+            executor,
             semaphore: Arc::new(Semaphore::new(permits)),
             compactions_completed: AtomicU64::new(0),
             compaction_conflicts: AtomicU64::new(0),
@@ -133,21 +186,35 @@ impl Compactor {
 
     /// Runs a single bounded tiered-LSM compaction cycle for `ns`.
     /// Every storage operation issued by the compactor (segment reads, `.kseg`/`.del` uploads,
-    /// GC deletes) runs under `IoPriority::Background` so it can never starve foreground queries.
+    /// GC deletes) runs under `IoPriority::Background` and `bypass_cache = true`.
     pub async fn compact_namespace(&self, ns: &str) -> Result<CompactionReport> {
-        with_io_priority(
-            IoPriority::Background,
-            self.compact_namespace_opts(ns, false),
+        use tracing::Instrument;
+        let span = tracing::info_span!("kallima.compact", ns, force_full = false);
+        let ctx = ExecutionContext::background(self.clock.clone());
+        with_exec_context(
+            ctx,
+            with_io_priority(
+                IoPriority::Background,
+                self.compact_namespace_opts(ns, false),
+            ),
         )
+        .instrument(span)
         .await
     }
 
     /// Forces a major compaction collapsing all LSM segments and deletion bitmaps into a single `.kseg`.
     pub async fn compact_namespace_full(&self, ns: &str) -> Result<CompactionReport> {
-        with_io_priority(
-            IoPriority::Background,
-            self.compact_namespace_opts(ns, true),
+        use tracing::Instrument;
+        let span = tracing::info_span!("kallima.compact", ns, force_full = true);
+        let ctx = ExecutionContext::background(self.clock.clone());
+        with_exec_context(
+            ctx,
+            with_io_priority(
+                IoPriority::Background,
+                self.compact_namespace_opts(ns, true),
+            ),
         )
+        .instrument(span)
         .await
     }
 
@@ -615,77 +682,90 @@ impl Compactor {
             let tok_id = self.tokenizer_id.clone();
             let seg_id_clone = new_seg_id.clone();
             let scratch_path = self.cache.tmp_build_dir(&format!("compact_{}", new_seg_id));
+            let spill_est = (self.cfg.writer_memory_bytes as u64)
+                .min(self.memory.budget_bytes() / 2)
+                .max(1024);
+            let _spill_res = self
+                .memory
+                .try_reserve(MemoryPoolKind::CompactionSpill, spill_est)
+                .ok();
 
-            let built = tokio::task::spawn_blocking(move || -> Result<(Bytes, u64, usize)> {
-                let tmp = ScopedBuildDir::create(scratch_path)?;
-                let ft_out = tmp.path.join("ft_build.idx");
-                let vec_out = tmp.path.join("vec_build.idx");
-                let kseg_out = tmp.path.join("bundle.kseg");
+            let built = self
+                .executor
+                .spawn_bg_cpu(move || -> Result<(Bytes, u64, usize)> {
+                    let tmp = ScopedBuildDir::create(scratch_path)?;
+                    let ft_out = tmp.path.join("ft_build.idx");
+                    let vec_out = tmp.path.join("vec_build.idx");
+                    let kseg_out = tmp.path.join("bundle.kseg");
 
-                ft_backend.build_with_tokenizer(&suffix_live_docs, &ft_out, &budget, &tok_id)?;
-
-                let vector_count = suffix_live_docs
-                    .iter()
-                    .filter(|d| d.vector.is_some())
-                    .count();
-
-                let vec_path_opt = if vector_count > 0 {
-                    let dim = inferred_dim.unwrap_or_else(|| {
-                        suffix_live_docs
-                            .iter()
-                            .find_map(|d| d.vector.as_ref().map(Vec::len))
-                            .unwrap_or(0)
-                    });
-                    let stream_factory =
-                        || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
-                            Ok(Box::new(suffix_live_docs.iter().filter_map(|d| {
-                                d.vector.as_ref().map(|v| {
-                                    Ok(VectorRecord {
-                                        doc_id: d.id.clone(),
-                                        vector: v.clone(),
-                                    })
-                                })
-                            })))
-                        };
-                    vec_backend.build_streaming(
-                        vector_count,
-                        dim,
-                        metric,
-                        &vec_out,
+                    ft_backend.build_with_tokenizer(
+                        &suffix_live_docs,
+                        &ft_out,
                         &budget,
-                        &stream_factory,
+                        &tok_id,
                     )?;
-                    Some(vec_out.as_path())
-                } else {
-                    None
-                };
 
-                let meta = SegmentMeta {
-                    schema_version: KSEG_SCHEMA_VERSION,
-                    seg_id: seg_id_clone,
-                    fulltext_engine: ft_id,
-                    vector_engine: vec_id,
-                    tokenizer_id: tok_id,
-                    doc_count: suffix_live_docs.len(),
-                    vector_count,
-                    vector_dim: inferred_dim,
-                    distance_metric: metric,
-                    wal_seq: target_wal_seq,
-                    built_at_ms: now_ms,
-                };
+                    let vector_count = suffix_live_docs
+                        .iter()
+                        .filter(|d| d.vector.is_some())
+                        .count();
 
-                let sz = pack_kseg(
-                    &meta,
-                    &suffix_live_docs,
-                    Some(&ft_out),
-                    vec_path_opt,
-                    &kseg_out,
-                )?;
-                let raw = fs::read(&kseg_out)?;
-                Ok((Bytes::from(raw), sz, suffix_live_docs.len()))
-            })
-            .await
-            .map_err(|e| KallimaError::Storage(format!("compaction worker join error: {e}")))??;
+                    let vec_path_opt = if vector_count > 0 {
+                        let dim = inferred_dim.unwrap_or_else(|| {
+                            suffix_live_docs
+                                .iter()
+                                .find_map(|d| d.vector.as_ref().map(Vec::len))
+                                .unwrap_or(0)
+                        });
+                        let stream_factory =
+                            || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
+                                Ok(Box::new(suffix_live_docs.iter().filter_map(|d| {
+                                    d.vector.as_ref().map(|v| {
+                                        Ok(VectorRecord {
+                                            doc_id: d.id.clone(),
+                                            vector: v.clone(),
+                                        })
+                                    })
+                                })))
+                            };
+                        vec_backend.build_streaming(
+                            vector_count,
+                            dim,
+                            metric,
+                            &vec_out,
+                            &budget,
+                            &stream_factory,
+                        )?;
+                        Some(vec_out.as_path())
+                    } else {
+                        None
+                    };
+
+                    let meta = SegmentMeta {
+                        schema_version: KSEG_SCHEMA_VERSION,
+                        seg_id: seg_id_clone,
+                        fulltext_engine: ft_id,
+                        vector_engine: vec_id,
+                        tokenizer_id: tok_id,
+                        doc_count: suffix_live_docs.len(),
+                        vector_count,
+                        vector_dim: inferred_dim,
+                        distance_metric: metric,
+                        wal_seq: target_wal_seq,
+                        built_at_ms: now_ms,
+                    };
+
+                    let sz = pack_kseg(
+                        &meta,
+                        &suffix_live_docs,
+                        Some(&ft_out),
+                        vec_path_opt,
+                        &kseg_out,
+                    )?;
+                    let raw = fs::read(&kseg_out)?;
+                    Ok((Bytes::from(raw), sz, suffix_live_docs.len()))
+                })
+                .await?;
             Some(built)
         };
 

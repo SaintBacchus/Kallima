@@ -58,14 +58,18 @@ max_delta_bytes_per_ns = 16777216 # 16 MiB per-namespace DeltaOverlay backpressu
 max_total_delta_bytes = 67108864  # 64 MiB global DeltaOverlay backpressure cap across all hot namespaces
 
 [io]
-# Layer 1 async IO scheduler: foreground (queries, WAL writes, cold hydration) and background
-# (compaction uploads, GC deletes, orphan sweeps) draw from separate permit pools.
+# Layer 1 async IO scheduler v2: 4-tier priority (Critical/Foreground/Prewarm/Background),
+# inflight byte backpressure, background token-bucket throttling, Range dedup & optional hedged reads.
 max_foreground_concurrency = 16   # Max concurrent foreground reads/metadata calls
+max_prewarm_concurrency = 4       # Max concurrent prewarm/prefetch IO calls
 max_background_concurrency = 2    # Max concurrent background IO calls (2C2G-safe)
 max_parallel_ranges = 4           # Max concurrent Range GETs fanned out across LSM segments
 range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB
 max_retries = 3                   # Retries for transient 429/5xx/network errors (0 disables; never retries OCC conflicts)
 retry_base_ms = 25                # Exponential backoff base (with jitter)
+max_inflight_bytes = 67108864     # Hard cap on total in-flight object-store payload bytes (64 MiB)
+max_bg_bytes_per_sec = 33554432   # Background compaction/GC bandwidth token bucket in bytes/s (32 MiB/s; 0 = unlimited)
+hedged_read_delay_ms = 0          # Optional hedged-read delay in ms for small (<256 KiB) Foreground Range GETs (0 = disabled)
 
 [scheduler]
 # Layer 4 autonomous maintenance (event-driven dirty set, zero dormant scanning).
@@ -75,3 +79,21 @@ auto_orphan_sweep = false         # Budgeted background orphan sweep over locall
 orphan_sweep_interval_secs = 3600 # Minimum interval between sweeps of the same namespace
 max_orphan_list_per_min = 30      # Hard cap on LIST calls per minute spent by the sweeper
 tombstone_trigger_ratio = 0.25    # Tombstone ratio triggering proactive compaction
+jitter_max_ms = 250               # Bounded random jitter added to maintenance ticks to avoid compaction storms
+
+[runtime]
+# Slice 11 unified memory manager (5 pools), physically isolated CPU thread pools, and scan-resistant cache.
+memory_budget_bytes = 536870912      # Global 5-pool heap budget (2C2G default: 512 MiB; EngineConfig::auto_detect() reads cgroup limits)
+query_cpu_threads = 2                # Dedicated foreground Query CPU OS thread pool
+bg_cpu_threads = 1                   # Dedicated background Compaction/Build CPU OS thread pool
+max_query_cpu_queue = 256            # Bounded queue depth for foreground Query CPU tasks
+block_cache_bytes = 67108864         # In-memory scan-resistant SLRU (25% Probation / 75% Protected) block cache (64 MiB)
+delta_soft_ratio = 0.75              # Graduated DeltaOverlay soft backpressure ratio (wakes async compaction + gentle pacing)
+metadata_disk_reserve_ratio = 0.15   # Fraction of local disk cache reserved for high-priority metadata artifacts
+
+[observability]
+# Slice 11 rolling 64-bucket LogHistogram latency heatmaps and bounded slow-query ring.
+slow_query_threshold_ms = 250        # Queries exceeding this wall-clock duration are archived in slow_queries()
+max_slow_queries = 64                # Maximum slow queries retained in memory
+heatmap_slot_secs = 10               # Width of each rolling latency heatmap column in seconds
+heatmap_slots = 60                   # Number of rolling columns retained (default: 60 slots = 10 min)

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -8,8 +8,8 @@ use tokio::sync::{oneshot, watch, Notify};
 
 use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
 use crate::cache::{
-    ActiveSegment, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager, SegmentNeeds,
-    SnapshotHandle,
+    ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
+    SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
@@ -19,13 +19,20 @@ use crate::compact::{
 use crate::config::EngineConfig;
 use crate::error::{KallimaError, Result};
 use crate::governance::{
-    render_prometheus_text, verify_namespace_storage_at, NamespaceQuota, NamespaceUsageSnapshot,
-    UsageLedger, UsageSink, VerifyOptions, VerifyReport,
+    render_prometheus_text_full, verify_namespace_storage_at, NamespaceQuota,
+    NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
 };
 use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
+use crate::observability::{
+    HeatmapSnapshot, ObservabilityHub, QueryProfile, QueryProfileCollector,
+};
 use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
+use crate::runtime::{
+    check_current_interrupt, check_current_interrupt_now, with_exec_context, ExecutionContext,
+    ExecutorStats, MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryStats, RuntimeExecutor,
+};
 use crate::schema::{
     validate_snapshot_name, NamespaceSchema, PinnedSnapshot, SnapshotInfo, SnapshotRef,
     WriteCondition,
@@ -112,6 +119,12 @@ pub struct QueryRequest {
     /// Optional point-in-time snapshot target for read-only time-travel queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// When `true`, attaches ES-style Query Phase vs Fetch Phase [`QueryProfile`] to [`QueryResponse`].
+    #[serde(default)]
+    pub profile: bool,
+    /// Optional cooperative execution deadline in milliseconds (aborts with `DeadlineExceeded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -141,6 +154,8 @@ impl Default for QueryRequest {
             rerank_exact: true,
             fulltext_options: FullTextOptions::default(),
             as_of: None,
+            profile: false,
+            timeout_ms: None,
         }
     }
 }
@@ -167,6 +182,8 @@ pub struct QueryResponse {
     pub took_ms: f64,
     pub cache_status: CacheStatus,
     pub results: Vec<ScoredDoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<QueryProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +320,22 @@ pub struct EngineMetrics {
     pub quota_rejections: u64,
     /// Number of namespaces currently tracked in the bounded UsageLedger LRU.
     pub usage_tracked_namespaces: usize,
+    /// Concurrent identical Range GETs collapsed via Range-level Single-Flight dedup.
+    pub io_range_dedup_hits: u64,
+    /// Hedged replica Range GETs issued to cut tail latency.
+    pub io_hedged_reads: u64,
+    /// Current reserved bytes across all unified MemoryManager pools.
+    pub memory_used_bytes: u64,
+    /// Global MemoryManager budget in bytes.
+    pub memory_budget_bytes: u64,
+    /// Cooperative memory eviction passes triggered.
+    pub memory_evictions: u64,
+    /// In-memory SegmentedBlockCache hits.
+    pub block_cache_hits: u64,
+    /// In-memory SegmentedBlockCache misses.
+    pub block_cache_misses: u64,
+    /// Individual local disk block evictions.
+    pub disk_block_evictions: u64,
 }
 
 enum WriteReqKind {
@@ -422,6 +455,10 @@ struct EngineInner {
     cache: Arc<NamespaceCacheManager>,
     compactor: Arc<Compactor>,
     clock: Arc<dyn Clock>,
+    memory: Arc<MemoryManager>,
+    block_cache: Arc<SegmentedBlockCache>,
+    executor: Arc<RuntimeExecutor>,
+    observability: Arc<ObservabilityHub>,
     bg_compacting: Mutex<HashSet<String>>,
     write_queues: Mutex<HashMap<String, Arc<NamespaceWriteQueue>>>,
     group_commit_batches: AtomicU64,
@@ -476,14 +513,31 @@ impl KallimaEngine {
         let _ = registry.get_vector(&cfg.default_vector_engine)?;
         validate_tokenizer_id(&cfg.default_tokenizer)?;
 
+        let memory = MemoryManager::new(cfg.runtime.memory_budget_bytes);
+        let observability = ObservabilityHub::new(&cfg.observability, clock.clone());
+        let block_cache = SegmentedBlockCache::new(cfg.runtime.block_cache_bytes, memory.clone());
+        let executor = Arc::new(RuntimeExecutor::new(
+            &cfg.runtime,
+            Some(observability.clone()),
+        )?);
+
+        storage.attach_runtime(memory.clone(), observability.clone());
+
         let registry = Arc::new(registry);
-        let cache = Arc::new(NamespaceCacheManager::new(
+        let cache = Arc::new(NamespaceCacheManager::new_with_runtime(
             cfg.cache.clone(),
             storage.clone(),
             registry.clone(),
             clock.clone(),
+            memory.clone(),
+            block_cache.clone(),
+            cfg.runtime.metadata_disk_reserve_ratio,
         )?);
-        let compactor = Arc::new(Compactor::new(
+        // Register cooperative eviction ladder: BlockAndPartitionCache (0) -> HotReaders (1).
+        memory.register_evictor(Arc::downgrade(&block_cache) as Weak<dyn MemoryEvictor>);
+        memory.register_evictor(Arc::downgrade(&cache) as Weak<dyn MemoryEvictor>);
+
+        let compactor = Arc::new(Compactor::new_with_runtime(
             cfg.compaction.clone(),
             cfg.default_fulltext_engine.clone(),
             cfg.default_vector_engine.clone(),
@@ -492,6 +546,8 @@ impl KallimaEngine {
             registry,
             cache.clone(),
             clock.clone(),
+            memory.clone(),
+            executor.clone(),
         ));
 
         let idle_unload_secs = cfg.cache.idle_unload_secs;
@@ -519,6 +575,10 @@ impl KallimaEngine {
             cache,
             compactor,
             clock,
+            memory,
+            block_cache,
+            executor,
+            observability,
             bg_compacting: Mutex::new(HashSet::new()),
             write_queues: Mutex::new(HashMap::new()),
             group_commit_batches: AtomicU64::new(0),
@@ -563,11 +623,13 @@ impl KallimaEngine {
             if inner.scheduler.enabled() {
                 let weak = Arc::downgrade(&inner);
                 let mut shutdown = inner.shutdown_rx.clone();
-                let tick = Duration::from_millis(inner.scheduler.tick_interval_ms());
                 tasks.maintenance = Some(tokio::spawn(async move {
                     loop {
+                        let sleep_ms = weak
+                            .upgrade()
+                            .map_or(500, |s| s.scheduler.next_tick_sleep_ms());
                         tokio::select! {
-                            _ = tokio::time::sleep(tick) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                             _ = shutdown.changed() => break,
                         }
                         let Some(strong) = weak.upgrade() else {
@@ -651,9 +713,15 @@ impl KallimaEngine {
             self.inner.compactor.stats();
         let stats = self.inner.scheduler.stats();
         let storage = self.inner.storage.metrics();
+        let cache = self.inner.cache.metrics();
+        let mem = self.inner.memory.stats();
+        let bc = self.inner.block_cache.stats();
         let io_retries = storage.retries;
+        let io_range_dedup_hits = storage.range_dedup_hits;
+        let io_hedged_reads = storage.hedged_reads;
+        let disk_block_evictions = cache.disk_block_evictions;
         EngineMetrics {
-            cache: self.inner.cache.metrics(),
+            cache,
             storage,
             compactions_completed,
             compaction_conflicts,
@@ -670,13 +738,79 @@ impl KallimaEngine {
             pending_group_commit_writes: self.inner.queued_writes.load(Ordering::Relaxed),
             quota_rejections: self.inner.usage.quota_rejections(),
             usage_tracked_namespaces: self.inner.usage.tracked_len(),
+            io_range_dedup_hits,
+            io_hedged_reads,
+            memory_used_bytes: mem.used_bytes,
+            memory_budget_bytes: mem.budget_bytes,
+            memory_evictions: mem.total_evictions,
+            block_cache_hits: bc.hits,
+            block_cache_misses: bc.misses,
+            disk_block_evictions,
         }
     }
 
-    /// Renders live engine metrics in standard Prometheus text exposition format (0.0.4).
-    /// Pure embedded formatting — zero HTTP daemon or external crate required.
+    /// Renders live engine metrics, memory pools, and Prometheus Histograms (`_bucket`/`_sum`/`_count`)
+    /// in standard Prometheus text exposition format (0.0.4). Zero HTTP daemon required.
     pub fn render_prometheus_text(&self) -> String {
-        render_prometheus_text(&self.metrics())
+        render_prometheus_text_full(
+            &self.metrics(),
+            &self.memory_stats(),
+            &self.inner.observability,
+        )
+    }
+
+    /// Direct reference to the unified [`MemoryManager`] (for inspection or deterministic OOM fault testing).
+    pub fn memory_manager(&self) -> &Arc<MemoryManager> {
+        &self.inner.memory
+    }
+
+    /// Per-pool and global unified memory accounting snapshot.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let (delta_total, _) = self.inner.cache.delta_memory_snapshot();
+        self.inner
+            .memory
+            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
+        self.inner.memory.stats()
+    }
+
+    /// Direct reference to the isolated Query/Background [`RuntimeExecutor`].
+    pub fn executor(&self) -> &Arc<RuntimeExecutor> {
+        &self.inner.executor
+    }
+
+    /// Snapshot of Query CPU and Background CPU thread-pool telemetry.
+    pub fn executor_stats(&self) -> ExecutorStats {
+        self.inner.executor.stats()
+    }
+
+    /// Snapshot of the scan-resistant [`SegmentedBlockCache`] (Probation / Protected LRU).
+    pub fn block_cache_stats(&self) -> BlockCacheStats {
+        self.inner.block_cache.stats()
+    }
+
+    /// Returns recent slow queries exceeding `observability.slow_query_threshold_ms`.
+    pub fn slow_queries(&self) -> Vec<QueryProfile> {
+        self.inner.observability.slow_queries()
+    }
+
+    /// Lists all rolling latency heatmap metric names tracked by the engine.
+    pub fn heatmap_metrics(&self) -> Vec<&'static str> {
+        self.inner.observability.available_metrics()
+    }
+
+    /// Exports a structured JSON-serializable rolling latency heatmap snapshot for `metric`.
+    pub fn latency_heatmap(&self, metric: &str) -> Option<HeatmapSnapshot> {
+        self.inner.observability.heatmap(metric)
+    }
+
+    /// Renders a compact ANSI/ASCII terminal latency heatmap for `metric`.
+    pub fn latency_heatmap_ascii(&self, metric: &str) -> Option<String> {
+        self.inner.observability.heatmap_ascii(metric)
+    }
+
+    /// Renders a self-contained dark-mode interactive HTML latency heatmap for `metric`.
+    pub fn latency_heatmap_html(&self, metric: &str) -> Option<String> {
+        self.inner.observability.heatmap_html(metric)
     }
 
     /// Registers an optional sink invoked whenever a namespace usage entry is evicted or drained.
@@ -1399,12 +1533,19 @@ impl KallimaEngine {
     /// Runs an integrity check (`fsck`) over `ns` in object storage under Background IO priority.
     /// Read-only: never modifies or deletes any object.
     pub async fn verify_namespace(&self, ns: &str, opts: VerifyOptions) -> Result<VerifyReport> {
+        use tracing::Instrument;
         validate_namespace_id(ns)?;
+        let span = tracing::info_span!("kallima.verify", ns);
         let now_ms = self.inner.clock.now_ms();
-        with_io_priority(
-            IoPriority::Background,
-            verify_namespace_storage_at(&self.inner.storage, ns, opts, now_ms),
+        let ctx = ExecutionContext::background(self.inner.clock.clone());
+        with_exec_context(
+            ctx,
+            with_io_priority(
+                IoPriority::Background,
+                verify_namespace_storage_at(&self.inner.storage, ns, opts, now_ms),
+            ),
         )
+        .instrument(span)
         .await
     }
 
@@ -1743,19 +1884,75 @@ impl KallimaEngine {
     }
 
     /// Executes Hybrid Search (BM25 + Vector + Scalar Filter + RRF + Time-Decay + mandatory TTL gate).
-    /// Supports read-only point-in-time queries when `req.as_of` is set.
+    /// Supports read-only point-in-time queries when `req.as_of` is set, stage-level Query/Fetch
+    /// profiling when `req.profile` is true, and cooperative deadlines when `req.timeout_ms` is set.
     pub async fn query(&self, ns: &str, req: QueryRequest) -> Result<QueryResponse> {
+        let now_ms = self.inner.clock.now_ms();
+        let trace_id = ulid::Ulid::new().to_string();
+        let collector = Arc::new(QueryProfileCollector::new(
+            trace_id.clone(),
+            ns.to_string(),
+            now_ms,
+        ));
+        let ctx = ExecutionContext::builder(self.inner.clock.clone())
+            .trace_id(trace_id)
+            .timeout_ms(req.timeout_ms)
+            .profile(Some(collector))
+            .build();
+        self.query_with_context(ns, req, ctx).await
+    }
+
+    /// Executes Hybrid Search bound to a caller-supplied [`ExecutionContext`] (enabling external
+    /// [`CancellationToken`] aborts, custom trace IDs, and explicit deadlines).
+    pub async fn query_with_context(
+        &self,
+        ns: &str,
+        req: QueryRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<QueryResponse> {
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            "kallima.query",
+            trace_id = %ctx.trace_id,
+            ns,
+            top_k = req.top_k
+        );
+        let ctx_clone = ctx.clone();
+        with_exec_context(ctx, self.query_inner(ns, req, ctx_clone))
+            .instrument(span)
+            .await
+    }
+
+    async fn query_inner(
+        &self,
+        ns: &str,
+        req: QueryRequest,
+        ctx: Arc<ExecutionContext>,
+    ) -> Result<QueryResponse> {
         validate_namespace_id(ns)?;
         if let Some(ref f) = req.filter {
             f.validate()?;
         }
+        ctx.check_interrupt_now()?;
         let t0 = Instant::now();
+        let collector = ctx.profile.clone().unwrap_or_else(|| {
+            Arc::new(QueryProfileCollector::new(
+                ctx.trace_id.clone(),
+                ns.to_string(),
+                self.inner.clock.now_ms(),
+            ))
+        });
+
         if req.top_k == 0 {
+            let total_us = t0.elapsed().as_micros() as u64;
+            let prof = collector.finalize(CacheStatus::Hot, total_us, 0, 0, 0);
+            self.inner.observability.record_query_profile(&prof);
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
-                took_ms: 0.0,
+                took_ms: total_us as f64 / 1000.0,
                 cache_status: CacheStatus::Hot,
                 results: Vec::new(),
+                profile: if req.profile { Some(prof) } else { None },
             });
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
@@ -1782,16 +1979,17 @@ impl KallimaEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
-            let results = self
+            let (results, query_phase_us, fetch_phase_us) = self
                 .execute_query_on_view(
                     ns,
                     snap_handle.manifest.vector_dim,
                     snap_handle.manifest.distance_metric,
-                    snap_handle.manifest.schema.as_ref(),
-                    &segments,
-                    &empty_delta,
-                    &req,
+                    snap_handle.manifest.schema.clone(),
+                    segments,
+                    empty_delta,
+                    req.clone(),
                     eval_now_ms,
+                    collector.clone(),
                 )
                 .await?;
             self.inner.usage.record_read(
@@ -1800,29 +1998,46 @@ impl KallimaEngine {
                 cache_status,
                 Some(storage_bytes),
             );
+            let total_us = t0.elapsed().as_micros() as u64;
+            collector.observe_peak_mem(self.inner.memory.used_bytes());
+            let prof = collector.finalize(
+                cache_status,
+                total_us,
+                results.len(),
+                query_phase_us,
+                fetch_phase_us,
+            );
+            self.inner.observability.record_query_profile(&prof);
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
-                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                took_ms: total_us as f64 / 1000.0,
                 cache_status,
                 results,
+                profile: if req.profile { Some(prof) } else { None },
             });
         }
 
         let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
+            let total_us = t0.elapsed().as_micros() as u64;
+            let prof = collector.finalize(CacheStatus::Cold, total_us, 0, total_us, 0);
+            self.inner.observability.record_query_profile(&prof);
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
-                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                took_ms: total_us as f64 / 1000.0,
                 cache_status: CacheStatus::Cold,
                 results: Vec::new(),
+                profile: if req.profile { Some(prof) } else { None },
             });
         };
 
         // If already Hot in RAM, honor Strong vs Eventual consistency sync policy.
         if cache_status == CacheStatus::Hot {
+            let t_sync = Instant::now();
             self.inner
                 .cache
                 .refresh_if_needed_with(&handle, req.consistency == ConsistencyLevel::Strong, needs)
                 .await?;
+            collector.add_manifest_us(t_sync.elapsed().as_micros() as u64);
         }
 
         let now_ms = self.inner.clock.now_ms();
@@ -1837,27 +2052,40 @@ impl KallimaEngine {
                 st.delta.clone(),
             )
         };
-        let results = self
+        let (results, query_phase_us, fetch_phase_us) = self
             .execute_query_on_view(
                 ns,
                 manifest_dim,
                 metric,
-                schema.as_ref(),
-                &segments,
-                &delta,
-                &req,
+                schema,
+                segments,
+                delta,
+                req.clone(),
                 now_ms,
+                collector.clone(),
             )
             .await?;
         self.inner
             .usage
             .record_read(ns, results.len() as u64, cache_status, Some(storage_bytes));
 
+        let total_us = t0.elapsed().as_micros() as u64;
+        collector.observe_peak_mem(self.inner.memory.used_bytes());
+        let prof = collector.finalize(
+            cache_status,
+            total_us,
+            results.len(),
+            query_phase_us,
+            fetch_phase_us,
+        );
+        self.inner.observability.record_query_profile(&prof);
+
         Ok(QueryResponse {
             namespace: ns.to_string(),
-            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            took_ms: total_us as f64 / 1000.0,
             cache_status,
             results,
+            profile: if req.profile { Some(prof) } else { None },
         })
     }
 
@@ -1867,12 +2095,14 @@ impl KallimaEngine {
         ns: &str,
         manifest_dim: Option<usize>,
         metric: DistanceMetric,
-        schema: Option<&NamespaceSchema>,
-        segments: &[ActiveSegment],
-        delta: &DeltaOverlay,
-        req: &QueryRequest,
+        schema: Option<NamespaceSchema>,
+        segments: Vec<ActiveSegment>,
+        delta: DeltaOverlay,
+        req: QueryRequest,
         now_ms: i64,
-    ) -> Result<Vec<ScoredDoc>> {
+        collector: Arc<QueryProfileCollector>,
+    ) -> Result<(Vec<ScoredDoc>, u64, u64)> {
+        check_current_interrupt_now()?;
         if let (Some(q_vec), Some(exp_dim)) = (&req.vector, manifest_dim) {
             if q_vec.len() != exp_dim {
                 return Err(KallimaError::DimensionMismatch {
@@ -1883,238 +2113,358 @@ impl KallimaEngine {
         }
 
         let candidate_k = (req.top_k.saturating_mul(4)).max(64);
-        let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
 
-        // 1. Optional BM25 branch across LSM segments (newest -> oldest) + DeltaOverlay
-        let bm25_hits: Vec<TextHit> = if let Some(ref q_text) = req.text {
-            let mut merged: HashMap<String, f32> = HashMap::new();
-            for (idx, seg) in segments.iter().enumerate().rev() {
-                if let Some(ref ft) = seg.reader.ft_reader {
-                    let newer_segs = &segments[idx + 1..];
-                    let seg_fetch_k = candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
-                    for h in ft.search_bm25_with_options(
-                        q_text,
-                        &req.fulltext_options,
-                        req.filter.as_ref(),
-                        now_ms,
-                        seg_fetch_k,
-                    )? {
-                        if delta.is_shadowed(&h.doc_id)
-                            || seg.is_doc_deleted(&h.doc_id)
-                            || newer_segs
-                                .iter()
-                                .any(|ns| ns.has_live_id_unexpired_unchecked(&h.doc_id))
-                        {
-                            continue;
-                        }
-                        merged.entry(h.doc_id).or_insert(h.score);
+        // Async Stage: Execute any partition-level HTTP Range `LazyRabitqHandle` vector searches
+        // on the async IO runtime first (with cooperative cancellation & profile recording).
+        let mut lazy_vec_hits: Vec<VectorHit> = Vec::new();
+        let t_lazy_start = Instant::now();
+        if let Some(ref q_vec) = req.vector {
+            let has_lazy = segments
+                .iter()
+                .any(|s| s.reader.vec_reader.is_none() && s.reader.lazy_rabitq.is_some());
+            if has_lazy {
+                let mut q_unit_buf = Vec::new();
+                let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
+                    let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
+                    if norm > 0.0 {
+                        let inv = 1.0 / norm;
+                        q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
+                        &q_unit_buf
+                    } else {
+                        q_vec
                     }
-                }
-            }
-            for h in delta.search_bm25_with_options(
-                q_text,
-                &req.fulltext_options,
-                &self.inner.cfg.default_tokenizer,
-                req.filter.as_ref(),
-                now_ms,
-                candidate_k,
-            )? {
-                merged.insert(h.doc_id, h.score);
-            }
-            let mut list: Vec<TextHit> = merged
-                .into_iter()
-                .map(|(doc_id, score)| TextHit { doc_id, score })
-                .collect();
-            list.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            list.truncate(candidate_k);
-            list
-        } else {
-            Vec::new()
-        };
-
-        // 2. Optional Vector branch across LSM segments (newest -> oldest) + DeltaOverlay.
-        //    - Large `ivf-rabitq*` `.kseg v2` segments execute partition-level HTTP `Range` search
-        //      + error-bound-pruned random-row `docs_vec.bin` Range reranking via `LazyRabitqHandle`.
-        //    - Local mmap indices (`flat-sq8-v1`, `flat-f16-v1`, `ivf-sq8-v1`, unpacked `ivf-rabitq*`)
-        //      oversample Stage-1 candidates and rescore losslessly over `docs_vec.bin` mmap via SIMD.
-        let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
-            let mut q_unit_buf = Vec::new();
-            let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
-                let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
-                if norm > 0.0 {
-                    let inv = 1.0 / norm;
-                    q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
-                    &q_unit_buf
                 } else {
                     q_vec
+                };
+                for (idx, seg) in segments.iter().enumerate().rev() {
+                    if seg.reader.vec_reader.is_none() {
+                        if let Some(ref lazy) = seg.reader.lazy_rabitq {
+                            check_current_interrupt_now()?;
+                            let newer_segs = &segments[idx + 1..];
+                            let t_f = Instant::now();
+                            let base_allow =
+                                evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
+                            collector.add_filter_us(t_f.elapsed().as_micros() as u64);
+                            let pred = SegmentPlusDeltaPredicate::new(
+                                &base_allow,
+                                seg,
+                                newer_segs,
+                                &delta,
+                            );
+                            let (hits, wrote_cache) = lazy
+                                .search_async(
+                                    q_vec,
+                                    q_prepared,
+                                    metric,
+                                    candidate_k,
+                                    req.top_k,
+                                    req.rerank_exact,
+                                    &seg.reader.docs,
+                                    &pred,
+                                )
+                                .await?;
+                            if wrote_cache {
+                                self.inner.cache.record_disk_usage(ns);
+                            }
+                            lazy_vec_hits.extend(hits);
+                        }
+                    }
                 }
-            } else {
-                q_vec
-            };
+            }
+        }
+        let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
 
-            let mut merged: HashMap<String, f32> = HashMap::new();
-            for (idx, seg) in segments.iter().enumerate().rev() {
-                if let Some(ref vr) = seg.reader.vec_reader {
-                    let newer_segs = &segments[idx + 1..];
-                    let base_allow = evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
-                    let pred = SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, delta);
-                    let should_rerank = req.rerank_exact
-                        && seg.reader.docs.has_lossless_vectors()
-                        && vr.engine_id() != "flat-f32-v1";
-                    let stage1_k = if should_rerank {
-                        (candidate_k.saturating_mul(2)).max(128)
-                    } else {
-                        candidate_k
-                    };
-                    for h in vr.search(q_vec, stage1_k, Some(&pred))? {
-                        let score = if should_rerank {
-                            seg.reader
-                                .docs
-                                .score_doc_exact(&h.doc_id, q_prepared, metric)
-                                .unwrap_or(h.score)
+        // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, exact rerank, RRF,
+        // Time-Decay, Top-K document hydration, and snippet generation onto the isolated Query CPU Pool!
+        let default_tokenizer = self.inner.cfg.default_tokenizer.clone();
+        let collector_cpu = collector.clone();
+        let (out, cpu_query_phase_us, cpu_fetch_phase_us) = self
+            .inner
+            .executor
+            .spawn_query_cpu(move || -> Result<(Vec<ScoredDoc>, u64, u64)> {
+                let t_qphase = Instant::now();
+                let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
+                let mut local_rerank_cpu_us = 0u64;
+
+                // 1. Optional BM25 branch across LSM segments (newest -> oldest) + DeltaOverlay
+                let bm25_hits: Vec<TextHit> = if let Some(ref q_text) = req.text {
+                    let t_bm25 = Instant::now();
+                    let mut merged: HashMap<String, f32> = HashMap::new();
+                    for (idx, seg) in segments.iter().enumerate().rev() {
+                        check_current_interrupt_now()?;
+                        if let Some(ref ft) = seg.reader.ft_reader {
+                            let newer_segs = &segments[idx + 1..];
+                            let seg_fetch_k =
+                                candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
+                            for (i, h) in ft
+                                .search_bm25_with_options(
+                                    q_text,
+                                    &req.fulltext_options,
+                                    req.filter.as_ref(),
+                                    now_ms,
+                                    seg_fetch_k,
+                                )?
+                                .into_iter()
+                                .enumerate()
+                            {
+                                check_current_interrupt(i)?;
+                                if delta.is_shadowed(&h.doc_id)
+                                    || seg.is_doc_deleted(&h.doc_id)
+                                    || newer_segs
+                                        .iter()
+                                        .any(|ns| ns.has_live_id_unexpired_unchecked(&h.doc_id))
+                                {
+                                    continue;
+                                }
+                                merged.entry(h.doc_id).or_insert(h.score);
+                            }
+                        }
+                    }
+                    for h in delta.search_bm25_with_options(
+                        q_text,
+                        &req.fulltext_options,
+                        &default_tokenizer,
+                        req.filter.as_ref(),
+                        now_ms,
+                        candidate_k,
+                    )? {
+                        merged.insert(h.doc_id, h.score);
+                    }
+                    let mut list: Vec<TextHit> = merged
+                        .into_iter()
+                        .map(|(doc_id, score)| TextHit { doc_id, score })
+                        .collect();
+                    list.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.doc_id.cmp(&b.doc_id))
+                    });
+                    list.truncate(candidate_k);
+                    collector_cpu.add_bm25_us(t_bm25.elapsed().as_micros() as u64);
+                    list
+                } else {
+                    Vec::new()
+                };
+
+                // 2. Optional Vector branch across local mmap `VectorReader`s + `lazy_vec_hits` + `DeltaOverlay`
+                let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
+                    let mut q_unit_buf = Vec::new();
+                    let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
+                        let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
+                        if norm > 0.0 {
+                            let inv = 1.0 / norm;
+                            q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
+                            &q_unit_buf
                         } else {
-                            h.score
-                        };
-                        merged.entry(h.doc_id).or_insert(score);
-                    }
-                } else if let Some(ref lazy) = seg.reader.lazy_rabitq {
-                    let newer_segs = &segments[idx + 1..];
-                    let base_allow = evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
-                    let pred = SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, delta);
-                    let (hits, wrote_cache) = lazy
-                        .search_async(
-                            q_vec,
-                            q_prepared,
-                            metric,
-                            candidate_k,
-                            req.top_k,
-                            req.rerank_exact,
-                            &seg.reader.docs,
-                            &pred,
-                        )
-                        .await?;
-                    if wrote_cache {
-                        self.inner.cache.record_disk_usage(ns);
-                    }
-                    for h in hits {
+                            q_vec
+                        }
+                    } else {
+                        q_vec
+                    };
+
+                    let mut merged: HashMap<String, f32> = HashMap::new();
+                    for h in lazy_vec_hits {
                         merged.entry(h.doc_id).or_insert(h.score);
                     }
+                    for (idx, seg) in segments.iter().enumerate().rev() {
+                        check_current_interrupt_now()?;
+                        if let Some(ref vr) = seg.reader.vec_reader {
+                            let newer_segs = &segments[idx + 1..];
+                            let t_f = Instant::now();
+                            let base_allow =
+                                evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
+                            collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
+                            let pred = SegmentPlusDeltaPredicate::new(
+                                &base_allow,
+                                seg,
+                                newer_segs,
+                                &delta,
+                            );
+                            let should_rerank = req.rerank_exact
+                                && seg.reader.docs.has_lossless_vectors()
+                                && vr.engine_id() != "flat-f32-v1";
+                            let stage1_k = if should_rerank {
+                                (candidate_k.saturating_mul(2)).max(128)
+                            } else {
+                                candidate_k
+                            };
+                            let t_s1 = Instant::now();
+                            let stage1 = vr.search(q_vec, stage1_k, Some(&pred))?;
+                            collector_cpu.add_vec_fastscan_us(t_s1.elapsed().as_micros() as u64);
+                            collector_cpu.add_candidates_stage1(stage1.len() as u64);
+
+                            let t_rr = Instant::now();
+                            let mut reranked = 0u64;
+                            for (i, h) in stage1.into_iter().enumerate() {
+                                check_current_interrupt(i)?;
+                                let score = if should_rerank {
+                                    reranked += 1;
+                                    seg.reader
+                                        .docs
+                                        .score_doc_exact(&h.doc_id, q_prepared, metric)
+                                        .unwrap_or(h.score)
+                                } else {
+                                    h.score
+                                };
+                                merged.entry(h.doc_id).or_insert(score);
+                            }
+                            if should_rerank {
+                                let rr_us = t_rr.elapsed().as_micros() as u64;
+                                local_rerank_cpu_us = local_rerank_cpu_us.saturating_add(rr_us);
+                                collector_cpu.add_rerank_cpu_us(rr_us);
+                                collector_cpu.add_reranked_exact(reranked);
+                            }
+                        }
+                    }
+                    let t_dvec = Instant::now();
+                    for h in
+                        delta.search_vector(q_vec, metric, req.filter.as_ref(), now_ms, candidate_k)
+                    {
+                        merged.insert(h.doc_id, h.score);
+                    }
+                    collector_cpu.add_vec_fastscan_us(t_dvec.elapsed().as_micros() as u64);
+                    let mut list: Vec<VectorHit> = merged
+                        .into_iter()
+                        .map(|(doc_id, score)| VectorHit { doc_id, score })
+                        .collect();
+                    list.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.doc_id.cmp(&b.doc_id))
+                    });
+                    list.truncate(candidate_k);
+                    list
+                } else {
+                    Vec::new()
+                };
+
+                // 3. Fuse or degrade cleanly across 4 modes
+                let t_rrf = Instant::now();
+                let mut candidates: Vec<FusedHit> = match (&req.text, &req.vector) {
+                    (Some(_), Some(_)) => rrf_fuse(&bm25_hits, &vec_hits, req.rrf, candidate_k),
+                    (Some(_), None) => bm25_hits
+                        .into_iter()
+                        .map(|h| FusedHit {
+                            doc_id: h.doc_id,
+                            score: h.score,
+                            bm25_score: Some(h.score),
+                            vector_score: None,
+                        })
+                        .collect(),
+                    (None, Some(_)) => vec_hits
+                        .into_iter()
+                        .map(|h| FusedHit {
+                            doc_id: h.doc_id,
+                            score: h.score,
+                            bm25_score: None,
+                            vector_score: Some(h.score),
+                        })
+                        .collect(),
+                    (None, None) => {
+                        let t_f = Instant::now();
+                        let res = collect_pure_filter_candidates(
+                            &segments,
+                            &delta,
+                            req.filter.as_ref(),
+                            now_ms,
+                        )?;
+                        collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
+                        res
+                    }
+                };
+
+                // 4. Mandatory TTL double-check + optional Time-Decay rescoring
+                candidates.retain(|c| is_candidate_alive(&c.doc_id, &segments, &delta, now_ms));
+
+                if let Some(td) = req.time_decay {
+                    for c in &mut candidates {
+                        if let Some(updated_ms) = lookup_updated_at(&c.doc_id, &segments, &delta) {
+                            c.score = apply_time_decay(c.score, updated_ms, now_ms, td);
+                        }
+                    }
+                    candidates.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.doc_id.cmp(&b.doc_id))
+                    });
                 }
-            }
-            for h in delta.search_vector(q_vec, metric, req.filter.as_ref(), now_ms, candidate_k) {
-                merged.insert(h.doc_id, h.score);
-            }
-            let mut list: Vec<VectorHit> = merged
-                .into_iter()
-                .map(|(doc_id, score)| VectorHit { doc_id, score })
-                .collect();
-            list.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            list.truncate(candidate_k);
-            list
-        } else {
-            Vec::new()
-        };
 
-        // 3. Fuse or degrade cleanly across 4 modes
-        let mut candidates: Vec<FusedHit> = match (&req.text, &req.vector) {
-            (Some(_), Some(_)) => rrf_fuse(&bm25_hits, &vec_hits, req.rrf, candidate_k),
-            (Some(_), None) => bm25_hits
-                .into_iter()
-                .map(|h| FusedHit {
-                    doc_id: h.doc_id,
-                    score: h.score,
-                    bm25_score: Some(h.score),
-                    vector_score: None,
-                })
-                .collect(),
-            (None, Some(_)) => vec_hits
-                .into_iter()
-                .map(|h| FusedHit {
-                    doc_id: h.doc_id,
-                    score: h.score,
-                    bm25_score: None,
-                    vector_score: Some(h.score),
-                })
-                .collect(),
-            (None, None) => {
-                collect_pure_filter_candidates(segments, delta, req.filter.as_ref(), now_ms)?
-            }
-        };
+                candidates.truncate(req.top_k);
+                collector_cpu.add_rrf_decay_us(t_rrf.elapsed().as_micros() as u64);
+                let query_phase_us = t_qphase
+                    .elapsed()
+                    .as_micros()
+                    .saturating_sub(local_rerank_cpu_us as u128)
+                    as u64;
 
-        // 4. Mandatory TTL double-check + optional Time-Decay rescoring (using O(1) timestamp metadata)
-        candidates.retain(|c| is_candidate_alive(&c.doc_id, segments, delta, now_ms));
-
-        if let Some(td) = req.time_decay {
-            for c in &mut candidates {
-                if let Some(updated_ms) = lookup_updated_at(&c.doc_id, segments, delta) {
-                    c.score = apply_time_decay(c.score, updated_ms, now_ms, td);
-                }
-            }
-            candidates.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-        }
-
-        candidates.truncate(req.top_k);
-
-        // 5. Hydrate full Document ONLY for final Top-K winners!
-        let mut out = Vec::with_capacity(candidates.len());
-        for c in candidates {
-            if let Some(mut doc) =
-                load_effective_live_doc(&c.doc_id, segments, delta, req.include_vectors, now_ms)?
-            {
-                if req.include_attributes {
-                    if let Some(s) = schema {
-                        s.apply_read_defaults(&mut doc.attributes, None);
+                // 5. Fetch Phase: Hydrate full Document & optional snippets ONLY for final Top-K winners!
+                let t_fetch = Instant::now();
+                let mut out = Vec::with_capacity(candidates.len());
+                for (i, c) in candidates.into_iter().enumerate() {
+                    check_current_interrupt(i)?;
+                    let t_hyd = Instant::now();
+                    let doc_opt = load_effective_live_doc(
+                        &c.doc_id,
+                        &segments,
+                        &delta,
+                        req.include_vectors,
+                        now_ms,
+                    )?;
+                    collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
+                    if let Some(mut doc) = doc_opt {
+                        if req.include_attributes {
+                            if let Some(ref s) = schema {
+                                s.apply_read_defaults(&mut doc.attributes, None);
+                            }
+                        }
+                        let snippet = if req.fulltext_options.include_snippets {
+                            let t_snip = Instant::now();
+                            let s = req.text.as_deref().and_then(|q_text| {
+                                generate_snippet(
+                                    &doc,
+                                    q_text,
+                                    &req.fulltext_options,
+                                    &default_tokenizer,
+                                )
+                            });
+                            collector_cpu.add_snippet_us(t_snip.elapsed().as_micros() as u64);
+                            s
+                        } else {
+                            None
+                        };
+                        out.push(ScoredDoc {
+                            id: doc.id,
+                            score: c.score,
+                            bm25_score: c.bm25_score,
+                            vector_score: c.vector_score,
+                            text: doc.text,
+                            vector: if req.include_vectors {
+                                doc.vector
+                            } else {
+                                None
+                            },
+                            attributes: if req.include_attributes {
+                                doc.attributes
+                            } else {
+                                BTreeMap::new()
+                            },
+                            created_at_ms: doc.created_at_ms,
+                            updated_at_ms: doc.updated_at_ms,
+                            expires_at_ms: doc.expires_at_ms,
+                            snippet,
+                        });
                     }
                 }
-                let snippet = if req.fulltext_options.include_snippets {
-                    req.text.as_deref().and_then(|q_text| {
-                        generate_snippet(
-                            &doc,
-                            q_text,
-                            &req.fulltext_options,
-                            &self.inner.cfg.default_tokenizer,
-                        )
-                    })
-                } else {
-                    None
-                };
-                out.push(ScoredDoc {
-                    id: doc.id,
-                    score: c.score,
-                    bm25_score: c.bm25_score,
-                    vector_score: c.vector_score,
-                    text: doc.text,
-                    vector: if req.include_vectors {
-                        doc.vector
-                    } else {
-                        None
-                    },
-                    attributes: if req.include_attributes {
-                        doc.attributes
-                    } else {
-                        BTreeMap::new()
-                    },
-                    created_at_ms: doc.created_at_ms,
-                    updated_at_ms: doc.updated_at_ms,
-                    expires_at_ms: doc.expires_at_ms,
-                    snippet,
-                });
-            }
-        }
+                let fetch_phase_us =
+                    (t_fetch.elapsed().as_micros() as u64).saturating_add(local_rerank_cpu_us);
+                Ok((out, query_phase_us, fetch_phase_us))
+            })
+            .await?;
 
-        Ok(out)
+        // Account any lazy RaBitQ rerank IO/CPU under Fetch Phase and partition IO/FastScan under Query Phase.
+        let total_query_phase_us = cpu_query_phase_us.saturating_add(lazy_elapsed_us);
+        let total_fetch_phase_us = cpu_fetch_phase_us;
+        Ok((out, total_query_phase_us, total_fetch_phase_us))
     }
 
     /// Direct $O(|ids|)$ document lookup by ID (merges `DeltaOverlay` + LSM `MmapDocStore` tiers + optional `docs_vec.bin`).
@@ -2512,8 +2862,17 @@ impl KallimaEngine {
 
     /// Stateless keyset-paginated (`after_id`) & column-projected scan over live matching documents.
     /// Uses `docs.kcol` column pruning (never decompresses `text` or unprojected columns!) and partial
-    /// `.kseg v2` HTTP `Range` hydration! Supports read-only `req.as_of` snapshots.
+    /// `.kseg v2` HTTP `Range` hydration with `bypass_cache = true` so full scans never pollute hot caches.
     pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
+        use tracing::Instrument;
+        let span = tracing::info_span!("kallima.scan", ns, limit = req.limit);
+        let ctx = ExecutionContext::background(self.inner.clock.clone());
+        with_exec_context(ctx, self.scan_inner(ns, req))
+            .instrument(span)
+            .await
+    }
+
+    async fn scan_inner(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
         validate_namespace_id(ns)?;
         if let Some(ref f) = req.filter {
             f.validate()?;
@@ -2613,7 +2972,8 @@ impl KallimaEngine {
             .map(|cols| cols.iter().map(String::as_str).collect());
 
         let mut documents = Vec::with_capacity(matched_ids.len());
-        for id in matched_ids {
+        for (idx, id) in matched_ids.into_iter().enumerate() {
+            check_current_interrupt(idx)?;
             if let Some(mut doc) = load_effective_live_doc_projected(
                 &id,
                 &segments,
@@ -3030,7 +3390,11 @@ async fn run_group_commit_flusher(
     }
 }
 
-/// Enforces per-namespace and global `DeltaOverlay` heap limits via synchronous compaction backpressure.
+/// Enforces graduated soft/hard `DeltaOverlay` heap backpressure (HBase/RocksDB anti-cliff pattern):
+/// - At `runtime.delta_soft_ratio` (default 75%), wakes async background compaction + gentle linear
+///   pacing (`1..=5 ms`) without blocking on synchronous compaction.
+/// - At `100%` hard threshold, triggers synchronous compaction backpressure to bound RAM.
+///
 /// Always called WITHOUT holding `handle.write_lock` so Compactor Step 11 can never deadlock!
 async fn enforce_delta_backpressure(
     inner: &Arc<EngineInner>,
@@ -3043,6 +3407,7 @@ async fn enforce_delta_backpressure(
     if max_per_ns == 0 && max_total == 0 {
         return Ok(());
     }
+    let soft_ratio = inner.cfg.runtime.delta_soft_ratio.clamp(0.1, 0.99);
 
     if max_per_ns > 0 {
         let (cur_bytes, cur_wals) = {
@@ -3052,7 +3417,9 @@ async fn enforce_delta_backpressure(
                 st.delta.uncompacted_wal_count,
             )
         };
-        if cur_wals > 0 && cur_bytes.saturating_add(incoming_bytes) > max_per_ns {
+        let projected = cur_bytes.saturating_add(incoming_bytes);
+        let soft_limit = ((max_per_ns as f64) * soft_ratio) as usize;
+        if cur_wals > 0 && projected > max_per_ns {
             inner.backpressure_stalls.fetch_add(1, Ordering::Relaxed);
             match inner.compactor.compact_namespace(ns).await {
                 Ok(_) => {}
@@ -3061,13 +3428,34 @@ async fn enforce_delta_backpressure(
                 }
                 Err(e) => return Err(e),
             }
+        } else if cur_wals > 0 && projected > soft_limit {
+            // Graduated soft zone (75%..100%): wake background compaction + smooth micro-pacing.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                spawn_background_compaction_inner(inner, ns);
+            }
+            let span = max_per_ns.saturating_sub(soft_limit).max(1);
+            let frac = (projected.saturating_sub(soft_limit) as f64 / span as f64).clamp(0.0, 1.0);
+            let pace_ms = (1.0 + frac * 4.0).round() as u64;
+            tokio::time::sleep(Duration::from_millis(pace_ms)).await;
         }
     }
 
     if max_total > 0 {
+        let soft_total = ((max_total as f64) * soft_ratio) as usize;
         for _ in 0..4 {
             let (total_bytes, heaviest) = inner.cache.delta_memory_snapshot();
-            if total_bytes.saturating_add(incoming_bytes) <= max_total {
+            inner
+                .memory
+                .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, total_bytes as u64);
+            let projected = total_bytes.saturating_add(incoming_bytes);
+            if projected <= max_total {
+                if projected > soft_total {
+                    if let Some((ref victim_ns, victim_bytes)) = heaviest {
+                        if victim_bytes > 0 && tokio::runtime::Handle::try_current().is_ok() {
+                            spawn_background_compaction_inner(inner, victim_ns);
+                        }
+                    }
+                }
                 break;
             }
             let Some((victim_ns, victim_bytes)) = heaviest else {
@@ -3539,7 +3927,12 @@ async fn commit_coalesced_writes(
             ops: wal_ops,
         };
 
-        match append_wal_conditional(&inner.storage, ns, &batch).await {
+        match with_io_priority(
+            IoPriority::Critical,
+            append_wal_conditional(&inner.storage, ns, &batch),
+        )
+        .await
+        {
             Ok((encoded_len, crc)) => {
                 let (should_compact, snapshot, storage_bytes) = {
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
@@ -3561,6 +3954,10 @@ async fn commit_coalesced_writes(
                     )
                 };
                 drop(_wguard);
+                let (delta_total, _) = inner.cache.delta_memory_snapshot();
+                inner
+                    .memory
+                    .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
                 inner.scheduler.note_write(ns, snapshot);
                 inner
                     .usage
