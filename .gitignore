@@ -3,6 +3,8 @@
 Cargo.lock
 *.kseg
 *.wal
+!tests/fixtures/golden/**/*.kseg
+!tests/fixtures/golden/**/*.wal
 *.sqlite
 *.db
 .DS_Store
