@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -17,7 +18,8 @@ use crate::compact::{
     OrphanSweepReport, SchedulerStats,
 };
 use crate::config::EngineConfig;
-use crate::error::{KallimaError, Result};
+use crate::dtype::{ScalarValue, TableId};
+use crate::error::{format_did_you_mean, KallimaError, Result};
 use crate::governance::{
     render_prometheus_text_full, verify_namespace_storage_at, NamespaceQuota,
     NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
@@ -26,6 +28,10 @@ use crate::index::default_registry;
 use crate::index::spi::{DocFilterSet, EngineRegistry};
 use crate::observability::{
     HeatmapSnapshot, ObservabilityHub, QueryProfile, QueryProfileCollector,
+};
+use crate::plan::{
+    eval_doc_predicate_kleene, finalize_metric_accs, lookup_doc_field, sort_documents,
+    AggAccumulator, AggMetric, AggOp, ColumnBatch, Expr, LogicalPlan, ReadSnapshot, SortKey,
 };
 use crate::query::snippet::generate_snippet;
 use crate::query::{apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig};
@@ -42,7 +48,7 @@ use crate::storage::manifest::{
     load_latest_manifest, load_manifest_epoch, write_tombstone, Manifest, PendingGcObject,
     MANIFEST_SCHEMA_VERSION,
 };
-use crate::storage::wal::{append_wal_conditional, WalBatch, WalOp};
+use crate::storage::wal::{append_wal_conditional, read_wal_batch, WalBatch, WalOp};
 use crate::storage::{
     validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
 };
@@ -193,12 +199,18 @@ pub struct WriteResult {
     pub affected_count: usize,
 }
 
-/// Turbopuffer-style grouped count aggregation request (`KallimaEngine::aggregate`).
+/// Turbopuffer-style grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation request (`KallimaEngine::aggregate`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AggregateRequest {
     pub filter: Option<Filter>,
+    /// Optional frontend-agnostic Kleene 3-valued [`Expr`] predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<Expr>,
     #[serde(default)]
     pub group_by: Vec<String>,
+    /// Optional SQL-grade analytical metrics (`Count`, `Sum`, `Avg`, `Min`, `Max`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<AggMetric>,
     /// When true and grouping by a `StringList` tag field, counts each tag element separately.
     #[serde(default)]
     pub unwind_list: bool,
@@ -215,7 +227,9 @@ impl Default for AggregateRequest {
     fn default() -> Self {
         Self {
             filter: None,
+            expr: None,
             group_by: Vec::new(),
+            metrics: Vec::new(),
             unwind_list: false,
             limit: 100,
             consistency: ConsistencyLevel::Strong,
@@ -228,6 +242,9 @@ impl Default for AggregateRequest {
 pub struct AggregateGroup {
     pub key: BTreeMap<String, Option<AttrValue>>,
     pub count: usize,
+    /// Computed values for any requested `AggregateRequest::metrics` (`SUM/AVG/MIN/MAX/COUNT`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, ScalarValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,11 +256,15 @@ pub struct AggregateResponse {
     pub took_ms: f64,
 }
 
-/// Stateless keyset-paginated & column-pruned scan request (`KallimaEngine::scan`).
+/// Stateless keyset-paginated, sortable (`order_by`), snapshot-consistent (`ReadSnapshot`),
+/// and column-pruned scan request (`KallimaEngine::scan`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRequest {
     pub filter: Option<Filter>,
-    /// Keyset cursor (`doc.id > after_id` in ascending lexicographical order).
+    /// Optional frontend-agnostic Kleene 3-valued [`Expr`] predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<Expr>,
+    /// Keyset cursor (`doc.id > after_id` in ascending lexicographical order, or last seen ID when sorted).
     pub after_id: Option<String>,
     #[serde(default = "default_scan_limit")]
     pub limit: usize,
@@ -255,25 +276,34 @@ pub struct ScanRequest {
     pub include_attributes: bool,
     /// Optional attribute column whitelist (when set, keeps only matching keys in `doc.attributes`).
     pub attribute_projection: Option<Vec<String>>,
+    /// Optional multi-key sort specification (`ORDER BY`, canonical NaN / `NULLS LAST`, `doc_id` tie-break).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<SortKey>,
     #[serde(default)]
     pub consistency: ConsistencyLevel,
     /// Optional point-in-time snapshot target for read-only time-travel scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<SnapshotRef>,
+    /// Optional first-class immutable [`ReadSnapshot`] for consistent multi-page pagination under concurrent writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ReadSnapshot>,
 }
 
 impl Default for ScanRequest {
     fn default() -> Self {
         Self {
             filter: None,
+            expr: None,
             after_id: None,
             limit: 1024,
             include_text: true,
             include_vectors: false,
             include_attributes: true,
             attribute_projection: None,
+            order_by: Vec::new(),
             consistency: ConsistencyLevel::Strong,
             as_of: None,
+            snapshot: None,
         }
     }
 }
@@ -283,6 +313,9 @@ pub struct ScanResponse {
     pub namespace: String,
     pub documents: Vec<Document>,
     pub next_cursor: Option<String>,
+    /// Bound immutable [`ReadSnapshot`] returned for consistent subsequent cursor pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ReadSnapshot>,
     pub cache_status: CacheStatus,
     pub took_ms: f64,
 }
@@ -474,6 +507,15 @@ struct EngineInner {
     queued_writes: AtomicUsize,
     usage: Arc<UsageLedger>,
     _egress_observer: Arc<crate::storage::EgressObserver>,
+    ephemeral_cache_dir: Option<PathBuf>,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.ephemeral_cache_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 struct BackgroundTasks {
@@ -489,6 +531,31 @@ pub struct KallimaEngine {
 }
 
 impl KallimaEngine {
+    /// Opens a zero-config ephemeral in-memory `KallimaEngine` (3-second onboarding / tests).
+    /// Automatically cleans up its temporary cache directory when dropped.
+    pub fn open_in_memory() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("kallima_inmem_{}", ulid::Ulid::new()));
+        let cfg = EngineConfig {
+            storage: crate::config::StorageConfig::Memory,
+            cache: crate::config::CacheConfig {
+                dir: dir.clone(),
+                idle_unload_secs: 0,
+                ..crate::config::CacheConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        Self::open_internal(
+            cfg,
+            default_registry(),
+            Arc::new(SystemClock),
+            Arc::new(StorageClient::from_config_with_io(
+                &crate::config::StorageConfig::Memory,
+                crate::config::IoConfig::default(),
+            )?),
+            Some(dir),
+        )
+    }
+
     /// Opens an embedded `KallimaEngine` with default compiled-in backends and `SystemClock`.
     pub fn open(cfg: EngineConfig) -> Result<Self> {
         let storage = Arc::new(StorageClient::from_config_with_io(
@@ -507,6 +574,16 @@ impl KallimaEngine {
         registry: EngineRegistry,
         clock: Arc<dyn Clock>,
         storage: Arc<StorageClient>,
+    ) -> Result<Self> {
+        Self::open_internal(cfg, registry, clock, storage, None)
+    }
+
+    fn open_internal(
+        cfg: EngineConfig,
+        registry: EngineRegistry,
+        clock: Arc<dyn Clock>,
+        storage: Arc<StorageClient>,
+        ephemeral_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
         // Fail fast if configured default engine IDs or tokenizer are not registered.
         let _ = registry.get_fulltext(&cfg.default_fulltext_engine)?;
@@ -593,6 +670,7 @@ impl KallimaEngine {
             queued_writes: AtomicUsize::new(0),
             usage,
             _egress_observer: egress_observer,
+            ephemeral_cache_dir,
         });
 
         // Background loops exist only while running inside a Tokio runtime (zero threads for
@@ -1481,8 +1559,12 @@ impl KallimaEngine {
                     .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
                 let now_ms = self.inner.clock.now_ms();
                 let pin = latest.pinned_snapshots.get(name).ok_or_else(|| {
+                    let hint = format_did_you_mean(
+                        name,
+                        latest.pinned_snapshots.keys().map(String::as_str),
+                    );
                     KallimaError::InvalidArgument(format!(
-                        "pinned snapshot '{name}' not found for namespace '{ns}'"
+                        "pinned snapshot '{name}' not found for namespace '{ns}'{hint}"
                     ))
                 })?;
                 if !pin.is_active(now_ms) {
@@ -2642,25 +2724,146 @@ impl KallimaEngine {
         Ok(cnt)
     }
 
-    /// Turbopuffer-style grouped `Count` aggregation over live filtered documents.
-    /// Uses `docs.kcol` dictionary-accelerated column aggregation (zero JSON parsing, zero `text` read)
-    /// and partial `.kseg v2` HTTP `Range` hydration! Supports read-only `req.as_of` snapshots.
-    pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
+    /// Captures a first-class immutable [`ReadSnapshot`] binding multi-branch hybrid queries
+    /// and multi-page cursor scans to one consistent `(epoch, wal_seq, eval_ts_ms)` state.
+    pub async fn open_read_snapshot(
+        &self,
+        ns: &str,
+        consistency: ConsistencyLevel,
+    ) -> Result<ReadSnapshot> {
         validate_namespace_id(ns)?;
-        if let Some(ref f) = req.filter {
-            f.validate()?;
-        }
         self.enforce_pre_hydrate_read_quota(ns)?;
-        let t0 = Instant::now();
+        let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+            return Ok(ReadSnapshot {
+                namespace: ns.to_string(),
+                epoch: 0,
+                wal_seq: 0,
+                eval_ts_ms: self.inner.clock.now_ms(),
+            });
+        };
+        if cs == CacheStatus::Hot {
+            self.inner
+                .cache
+                .refresh_if_needed_with(
+                    &handle,
+                    consistency == ConsistencyLevel::Strong,
+                    SegmentNeeds::DOCS_ONLY,
+                )
+                .await?;
+        }
+        let eval_ts_ms = self.inner.clock.now_ms();
+        let (epoch, wal_seq) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.manifest.epoch, st.delta.latest_wal_seq)
+        };
+        Ok(ReadSnapshot {
+            namespace: ns.to_string(),
+            epoch,
+            wal_seq,
+            eval_ts_ms,
+        })
+    }
 
-        let (cache_status, storage_bytes, now_ms, segments, delta) = if let Some(ref target) =
-            req.as_of
-        {
-            let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
+    /// Resolves an immutable [`ReadSnapshot`] into `(cache_status, storage_bytes, eval_ts_ms, schema, segments, delta)`.
+    /// Fast-paths O(1) against the Hot handle when `(epoch, wal_seq)` matches, and transparently
+    /// reconstructs the exact historical `(epoch, wal_seq)` state if concurrent writes or compactions advanced HEAD!
+    #[allow(clippy::type_complexity)]
+    async fn resolve_read_snapshot_state(
+        &self,
+        ns: &str,
+        snapshot: &ReadSnapshot,
+        needs: SegmentNeeds,
+    ) -> Result<(
+        CacheStatus,
+        u64,
+        i64,
+        Option<NamespaceSchema>,
+        Vec<ActiveSegment>,
+        DeltaOverlay,
+    )> {
+        if snapshot.namespace != ns {
+            return Err(KallimaError::InvalidArgument(format!(
+                "ReadSnapshot belongs to namespace '{}', cannot read '{ns}'",
+                snapshot.namespace
+            )));
+        }
+        if snapshot.epoch == 0 && snapshot.wal_seq == 0 {
+            return Ok((
+                CacheStatus::Hot,
+                0,
+                snapshot.eval_ts_ms,
+                None,
+                Vec::new(),
+                DeltaOverlay::new(0),
+            ));
+        }
+
+        // Fast-path: Hot handle still at exact `(epoch, wal_seq)` with required components loaded!
+        if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            let hot_hit = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                if st.manifest.epoch == snapshot.epoch
+                    && st.delta.latest_wal_seq == snapshot.wal_seq
+                    && st.segments.iter().all(|s| s.reader.satisfies(needs))
+                {
+                    Some((
+                        st.manifest.schema.clone(),
+                        st.segments.clone(),
+                        st.delta.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((sc, segs, d)) = hot_hit {
+                let live_now = self.inner.clock.now_ms();
+                let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
+                return Ok((CacheStatus::Hot, sb, snapshot.eval_ts_ms, sc, segs, d));
+            }
+        }
+
+        // Isolated historical snapshot reconstruction: open `snapshot.epoch` + replay WALs `<= snapshot.wal_seq`.
+        let snap_manifest = if snapshot.epoch == 0 {
+            Manifest::new_empty(ns, snapshot.eval_ts_ms)
+        } else {
+            load_manifest_epoch(&self.inner.storage, ns, snapshot.epoch)
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::InvalidArgument(format!(
+                        "ReadSnapshot epoch {} not found for namespace '{ns}'",
+                        snapshot.epoch
+                    ))
+                })?
+        };
+
+        let mut pending_wals = Vec::new();
+        let mut has_patch = false;
+        for seq in (snap_manifest.compacted_wal_seq + 1)..=snapshot.wal_seq {
+            if let Some((batch, len, crc)) = read_wal_batch(&self.inner.storage, ns, seq).await? {
+                if batch.ops.iter().any(|op| matches!(op, WalOp::Patch { .. })) {
+                    has_patch = true;
+                }
+                pending_wals.push((batch, len, crc));
+            }
+        }
+        let open_needs = if has_patch {
+            needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+        } else {
+            needs
+        };
+
+        let (cs, sb, segs, schema) = if snap_manifest.segments.is_empty() {
+            (
+                CacheStatus::Warm,
+                snap_manifest.total_segment_bytes(),
+                Vec::new(),
+                snap_manifest.schema.clone(),
+            )
+        } else {
             let (snap_handle, cs) = self
                 .inner
                 .cache
-                .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
+                .get_or_open_snapshot(ns, snap_manifest.clone(), open_needs)
                 .await?;
             let quota_now_ms = self.inner.clock.now_ms();
             let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
@@ -2669,38 +2872,95 @@ impl KallimaEngine {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
-            (cs, sb, eval_ts, segs, empty_delta)
-        } else {
-            let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
-                return Ok(AggregateResponse {
-                    namespace: ns.to_string(),
-                    total_matched: 0,
-                    groups: Vec::new(),
-                    cache_status: CacheStatus::Cold,
-                    took_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                });
-            };
-            if cs == CacheStatus::Hot {
-                self.inner
-                    .cache
-                    .refresh_if_needed_with(
-                        &handle,
-                        req.consistency == ConsistencyLevel::Strong,
-                        SegmentNeeds::DOCS_ONLY,
-                    )
-                    .await?;
-            }
-            let live_now = self.inner.clock.now_ms();
-            let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
-            let (segs, d) = {
-                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                (st.segments.clone(), st.delta.clone())
-            };
-            (cs, sb, live_now, segs, d)
+            (cs, sb, segs, snap_handle.manifest.schema.clone())
         };
 
-        if req.group_by.is_empty() {
+        let mut delta = DeltaOverlay::new(snap_manifest.compacted_wal_seq);
+        for (batch, len, crc) in pending_wals {
+            delta.apply_wal_batch(&batch, len, crc, &segs);
+        }
+        Ok((cs, sb, snapshot.eval_ts_ms, schema, segs, delta))
+    }
+
+    /// Turbopuffer-style grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation over live filtered docs.
+    /// Uses `docs.kcol` dictionary-accelerated column aggregation (zero JSON parsing, zero `text` read)
+    /// when only counting, and Kleene 3-valued [`Expr`] + checked [`AggAccumulator`] for analytical metrics.
+    pub async fn aggregate(&self, ns: &str, req: AggregateRequest) -> Result<AggregateResponse> {
+        validate_namespace_id(ns)?;
+        if let Some(ref f) = req.filter {
+            f.validate()?;
+        }
+        if let Some(ref e) = req.expr {
+            e.validate()?;
+        }
+        for m in &req.metrics {
+            m.validate()?;
+        }
+        self.enforce_pre_hydrate_read_quota(ns)?;
+        let t0 = Instant::now();
+
+        let (cache_status, storage_bytes, now_ms, schema, segments, delta) =
+            if let Some(ref target) = req.as_of {
+                let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
+                let (snap_handle, cs) = self
+                    .inner
+                    .cache
+                    .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
+                    .await?;
+                let quota_now_ms = self.inner.clock.now_ms();
+                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let segs = snap_handle
+                    .segments
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
+                (
+                    cs,
+                    sb,
+                    eval_ts,
+                    snap_handle.manifest.schema.clone(),
+                    segs,
+                    empty_delta,
+                )
+            } else {
+                let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
+                else {
+                    return Ok(AggregateResponse {
+                        namespace: ns.to_string(),
+                        total_matched: 0,
+                        groups: Vec::new(),
+                        cache_status: CacheStatus::Cold,
+                        took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                };
+                if cs == CacheStatus::Hot {
+                    self.inner
+                        .cache
+                        .refresh_if_needed_with(
+                            &handle,
+                            req.consistency == ConsistencyLevel::Strong,
+                            SegmentNeeds::DOCS_ONLY,
+                        )
+                        .await?;
+                }
+                let live_now = self.inner.clock.now_ms();
+                let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
+                let (sc, segs, d) = {
+                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.manifest.schema.clone(),
+                        st.segments.clone(),
+                        st.delta.clone(),
+                    )
+                };
+                (cs, sb, live_now, sc, segs, d)
+            };
+
+        let needs_metrics = !req.metrics.is_empty();
+        let has_expr = req.expr.is_some();
+
+        if req.group_by.is_empty() && !needs_metrics && !has_expr {
             let total_matched =
                 count_matching_live_docs(&segments, &delta, req.filter.as_ref(), now_ms)?;
             self.inner.usage.record_read(
@@ -2718,13 +2978,12 @@ impl KallimaEngine {
             });
         }
 
-        let mut buckets: HashMap<String, (BTreeMap<String, Option<AttrValue>>, usize)> =
-            HashMap::new();
-        let mut total_matched = 0usize;
-
-        // Fast columnar path for single-column `group_by` when all segments have `docs.kcol`!
+        // Fast columnar path for single-column Count-only `group_by` when all segments have `docs.kcol`!
         let all_kcol = segments.iter().all(|s| s.reader.docs.kcol().is_some());
-        if req.group_by.len() == 1 && all_kcol {
+        if !needs_metrics && !has_expr && req.group_by.len() == 1 && all_kcol {
+            let mut buckets: HashMap<String, (BTreeMap<String, Option<AttrValue>>, usize)> =
+                HashMap::new();
+            let mut total_matched = 0usize;
             let g_field = &req.group_by[0];
             for (idx, seg) in segments.iter().enumerate().rev() {
                 if let Some(kcol) = seg.reader.docs.kcol() {
@@ -2784,59 +3043,208 @@ impl KallimaEngine {
                 let kstr = serde_json::to_string(&kmap).unwrap_or_default();
                 buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
             }
+
+            let mut ranked: Vec<(String, AggregateGroup)> = buckets
+                .into_iter()
+                .map(|(kstr, (key, count))| {
+                    (
+                        kstr,
+                        AggregateGroup {
+                            key,
+                            count,
+                            metrics: BTreeMap::new(),
+                        },
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+            if req.limit > 0 && ranked.len() > req.limit {
+                ranked.truncate(req.limit);
+            }
+            let groups = ranked
+                .into_iter()
+                .take(if req.limit == 0 { 0 } else { usize::MAX })
+                .map(|(_, g)| g)
+                .collect();
+
+            self.inner.usage.record_read(
+                ns,
+                total_matched as u64,
+                cache_status,
+                Some(storage_bytes),
+            );
+            return Ok(AggregateResponse {
+                namespace: ns.to_string(),
+                total_matched,
+                groups,
+                cache_status,
+                took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        // General analytical path: Filter + Kleene 3-valued Expr + Count/Sum/Avg/Min/Max metrics.
+        let matched_ids =
+            collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
+        let mut needed_cols: HashSet<String> = req.group_by.iter().cloned().collect();
+        for m in &req.metrics {
+            if let Some(ref f) = m.field {
+                needed_cols.insert(f.clone());
+            }
+        }
+        if let Some(ref e) = req.expr {
+            let mut expr_cols = std::collections::BTreeSet::new();
+            e.referenced_columns(&mut expr_cols);
+            needed_cols.extend(expr_cols);
+        }
+        let proj_refs: HashSet<&str> = needed_cols.iter().map(String::as_str).collect();
+        let proj_opt = if proj_refs.is_empty() {
+            None
         } else {
-            let matched_ids =
-                collect_matching_live_ids(&segments, &delta, req.filter.as_ref(), None, now_ms)?;
-            total_matched = matched_ids.len();
-            let group_cols: HashSet<&str> = req.group_by.iter().map(String::as_str).collect();
+            Some(&proj_refs)
+        };
+        let need_text = proj_refs.contains("_text") || proj_refs.contains("text");
 
-            for id in &matched_ids {
-                let Some(doc) = load_effective_live_doc_projected(
-                    id,
-                    &segments,
-                    &delta,
-                    false,
-                    false,
-                    true,
-                    Some(&group_cols),
-                    now_ms,
-                )?
-                else {
+        let mut total_matched = 0usize;
+        #[allow(clippy::type_complexity)]
+        let mut buckets: HashMap<
+            String,
+            (
+                BTreeMap<String, Option<AttrValue>>,
+                usize,
+                Vec<AggAccumulator>,
+            ),
+        > = HashMap::new();
+
+        for (i, id) in matched_ids.iter().enumerate() {
+            check_current_interrupt(i)?;
+            let Some(mut doc) = load_effective_live_doc_projected(
+                id, &segments, &delta, need_text, false, true, proj_opt, now_ms,
+            )?
+            else {
+                continue;
+            };
+            if let Some(ref s) = schema {
+                s.apply_read_defaults(&mut doc.attributes, proj_opt);
+            }
+            if let Some(ref expr) = req.expr {
+                if !eval_doc_predicate_kleene(expr, &doc)?.is_true() {
                     continue;
-                };
+                }
+            }
+            total_matched += 1;
 
-                if req.unwind_list && req.group_by.len() == 1 {
-                    let g_field = &req.group_by[0];
-                    if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
-                        if items.is_empty() {
-                            let mut kmap = BTreeMap::new();
-                            kmap.insert(g_field.clone(), None);
-                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-                            buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
-                        } else {
-                            for item in items {
-                                let mut kmap = BTreeMap::new();
-                                kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
-                                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-                                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
-                            }
+            let observe_into = |entry: &mut (
+                BTreeMap<String, Option<AttrValue>>,
+                usize,
+                Vec<AggAccumulator>,
+            )| {
+                entry.1 += 1;
+                for (m, acc) in req.metrics.iter().zip(entry.2.iter_mut()) {
+                    match (&m.op, &m.field) {
+                        (AggOp::Count, None) => acc.observe_row_count(),
+                        (_, Some(field)) => {
+                            let val = lookup_doc_field(&doc, field);
+                            acc.observe(&val);
                         }
-                        continue;
+                        _ => {}
                     }
                 }
+            };
 
-                let mut kmap = BTreeMap::new();
-                for gf in &req.group_by {
-                    kmap.insert(gf.clone(), doc.attributes.get(gf).cloned());
+            if req.group_by.is_empty() {
+                if needs_metrics {
+                    let entry = buckets.entry(String::new()).or_insert_with(|| {
+                        let accs = req
+                            .metrics
+                            .iter()
+                            .map(|m| AggAccumulator::new(m.op))
+                            .collect();
+                        (BTreeMap::new(), 0, accs)
+                    });
+                    observe_into(entry);
                 }
-                let kstr = serde_json::to_string(&kmap).unwrap_or_default();
-                buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
+                continue;
             }
+
+            if req.unwind_list && req.group_by.len() == 1 {
+                let g_field = &req.group_by[0];
+                if let Some(AttrValue::StringList(items)) = doc.attributes.get(g_field) {
+                    if items.is_empty() {
+                        let mut kmap = BTreeMap::new();
+                        kmap.insert(g_field.clone(), None);
+                        let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                        let entry = buckets.entry(kstr).or_insert_with(|| {
+                            let accs = req
+                                .metrics
+                                .iter()
+                                .map(|m| AggAccumulator::new(m.op))
+                                .collect();
+                            (kmap, 0, accs)
+                        });
+                        observe_into(entry);
+                    } else {
+                        for item in items {
+                            let mut kmap = BTreeMap::new();
+                            kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
+                            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+                            let entry = buckets.entry(kstr).or_insert_with(|| {
+                                let accs = req
+                                    .metrics
+                                    .iter()
+                                    .map(|m| AggAccumulator::new(m.op))
+                                    .collect();
+                                (kmap, 0, accs)
+                            });
+                            observe_into(entry);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let mut kmap = BTreeMap::new();
+            for gf in &req.group_by {
+                kmap.insert(gf.clone(), doc.attributes.get(gf).cloned());
+            }
+            let kstr = serde_json::to_string(&kmap).unwrap_or_default();
+            let entry = buckets.entry(kstr).or_insert_with(|| {
+                let accs = req
+                    .metrics
+                    .iter()
+                    .map(|m| AggAccumulator::new(m.op))
+                    .collect();
+                (kmap, 0, accs)
+            });
+            observe_into(entry);
+        }
+
+        // Global metrics over 0 matched rows still emit 1 summary group with Count=0 / Sum=Null.
+        if req.group_by.is_empty() && needs_metrics && buckets.is_empty() {
+            let accs = req
+                .metrics
+                .iter()
+                .map(|m| AggAccumulator::new(m.op))
+                .collect();
+            buckets.insert(String::new(), (BTreeMap::new(), 0, accs));
         }
 
         let mut ranked: Vec<(String, AggregateGroup)> = buckets
             .into_iter()
-            .map(|(kstr, (key, count))| (kstr, AggregateGroup { key, count }))
+            .map(|(kstr, (key, count, accs))| {
+                let metrics = if needs_metrics {
+                    finalize_metric_accs(&req.metrics, &accs)
+                } else {
+                    BTreeMap::new()
+                };
+                (
+                    kstr,
+                    AggregateGroup {
+                        key,
+                        count,
+                        metrics,
+                    },
+                )
+            })
             .collect();
         ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
         if req.limit > 0 && ranked.len() > req.limit {
@@ -2860,9 +3268,10 @@ impl KallimaEngine {
         })
     }
 
-    /// Stateless keyset-paginated (`after_id`) & column-projected scan over live matching documents.
-    /// Uses `docs.kcol` column pruning (never decompresses `text` or unprojected columns!) and partial
-    /// `.kseg v2` HTTP `Range` hydration with `bypass_cache = true` so full scans never pollute hot caches.
+    /// Stateless keyset-paginated (`after_id`), snapshot-consistent (`ReadSnapshot`), sortable
+    /// (`order_by`), and column-projected scan over live matching documents.
+    /// Uses `docs.kcol` column pruning and partial `.kseg v2` HTTP `Range` hydration with
+    /// `bypass_cache = true` so full scans never pollute hot caches.
     pub async fn scan(&self, ns: &str, req: ScanRequest) -> Result<ScanResponse> {
         use tracing::Instrument;
         let span = tracing::info_span!("kallima.scan", ns, limit = req.limit);
@@ -2877,12 +3286,16 @@ impl KallimaEngine {
         if let Some(ref f) = req.filter {
             f.validate()?;
         }
+        if let Some(ref e) = req.expr {
+            e.validate()?;
+        }
         let t0 = Instant::now();
         if req.limit == 0 {
             return Ok(ScanResponse {
                 namespace: ns.to_string(),
                 documents: Vec::new(),
                 next_cursor: None,
+                snapshot: req.snapshot.clone(),
                 cache_status: CacheStatus::Hot,
                 took_ms: 0.0,
             });
@@ -2895,9 +3308,19 @@ impl KallimaEngine {
             SegmentNeeds::DOCS_ONLY
         };
 
-        let (cache_status, storage_bytes, now_ms, schema, segments, delta) =
-            if let Some(ref target) = req.as_of {
+        let (cache_status, storage_bytes, now_ms, schema, segments, delta, bound_snapshot) =
+            if let Some(ref snap) = req.snapshot {
+                let (cs, sb, eval_ts, sc, segs, d) =
+                    self.resolve_read_snapshot_state(ns, snap, needs).await?;
+                (cs, sb, eval_ts, sc, segs, d, Some(snap.clone()))
+            } else if let Some(ref target) = req.as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
+                let snap_meta = ReadSnapshot {
+                    namespace: ns.to_string(),
+                    epoch: snap_manifest.epoch,
+                    wal_seq: snap_manifest.compacted_wal_seq,
+                    eval_ts_ms: eval_ts,
+                };
                 let (snap_handle, cs) = self
                     .inner
                     .cache
@@ -2918,6 +3341,7 @@ impl KallimaEngine {
                     snap_handle.manifest.schema.clone(),
                     segs,
                     empty_delta,
+                    Some(snap_meta),
                 )
             } else {
                 let Some((handle, cs)) = self.hydrate(ns, false, needs).await? else {
@@ -2925,6 +3349,7 @@ impl KallimaEngine {
                         namespace: ns.to_string(),
                         documents: Vec::new(),
                         next_cursor: None,
+                        snapshot: None,
                         cache_status: CacheStatus::Cold,
                         took_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
@@ -2941,57 +3366,152 @@ impl KallimaEngine {
                 }
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
-                let (sc, segs, d) = {
+                let (sc, segs, d, snap_meta) = {
                     let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    let snap = ReadSnapshot {
+                        namespace: ns.to_string(),
+                        epoch: st.manifest.epoch,
+                        wal_seq: st.delta.latest_wal_seq,
+                        eval_ts_ms: live_now,
+                    };
                     (
                         st.manifest.schema.clone(),
                         st.segments.clone(),
                         st.delta.clone(),
+                        snap,
                     )
                 };
-                (cs, sb, live_now, sc, segs, d)
+                (cs, sb, live_now, sc, segs, d, Some(snap_meta))
             };
+
+        let needs_custom_sort = !req.order_by.is_empty();
+        let has_expr = req.expr.is_some();
+        let id_cursor_opt = if needs_custom_sort {
+            None
+        } else {
+            req.after_id.as_deref()
+        };
 
         let mut matched_ids = collect_matching_live_ids(
             &segments,
             &delta,
             req.filter.as_ref(),
-            req.after_id.as_deref(),
+            id_cursor_opt,
             now_ms,
         )?;
         matched_ids.sort_unstable();
 
-        let has_more = matched_ids.len() > req.limit;
-        if has_more {
-            matched_ids.truncate(req.limit);
+        // Build effective attribute projection covering requested projection + `expr` + `order_by` fields.
+        let mut extra_cols: HashSet<String> = HashSet::new();
+        if let Some(ref e) = req.expr {
+            let mut ec = std::collections::BTreeSet::new();
+            e.referenced_columns(&mut ec);
+            extra_cols.extend(ec);
+        }
+        for k in &req.order_by {
+            extra_cols.insert(k.field.clone());
         }
 
-        let proj_set: Option<HashSet<&str>> = req
+        let user_proj_set: Option<HashSet<&str>> = req
             .attribute_projection
             .as_ref()
             .map(|cols| cols.iter().map(String::as_str).collect());
 
-        let mut documents = Vec::with_capacity(matched_ids.len());
-        for (idx, id) in matched_ids.into_iter().enumerate() {
-            check_current_interrupt(idx)?;
-            if let Some(mut doc) = load_effective_live_doc_projected(
-                &id,
-                &segments,
-                &delta,
-                req.include_text,
-                req.include_vectors,
-                req.include_attributes,
-                proj_set.as_ref(),
-                now_ms,
-            )? {
-                if req.include_attributes {
-                    if let Some(ref s) = schema {
-                        s.apply_read_defaults(&mut doc.attributes, proj_set.as_ref());
+        let (documents, has_more) = if !needs_custom_sort && !has_expr {
+            let has_more = matched_ids.len() > req.limit;
+            if has_more {
+                matched_ids.truncate(req.limit);
+            }
+            let mut docs = Vec::with_capacity(matched_ids.len());
+            for (idx, id) in matched_ids.into_iter().enumerate() {
+                check_current_interrupt(idx)?;
+                if let Some(mut doc) = load_effective_live_doc_projected(
+                    &id,
+                    &segments,
+                    &delta,
+                    req.include_text,
+                    req.include_vectors,
+                    req.include_attributes,
+                    user_proj_set.as_ref(),
+                    now_ms,
+                )? {
+                    if req.include_attributes {
+                        if let Some(ref s) = schema {
+                            s.apply_read_defaults(&mut doc.attributes, user_proj_set.as_ref());
+                        }
+                    }
+                    docs.push(doc);
+                }
+            }
+            (docs, has_more)
+        } else {
+            let load_attrs = req.include_attributes || !extra_cols.is_empty();
+            let load_text =
+                req.include_text || extra_cols.contains("_text") || extra_cols.contains("text");
+            let combined_proj_owned: Option<Vec<String>> =
+                req.attribute_projection.as_ref().map(|p| {
+                    let mut set: HashSet<String> = p.iter().cloned().collect();
+                    set.extend(extra_cols.iter().cloned());
+                    set.into_iter().collect()
+                });
+            let combined_proj_refs: Option<HashSet<&str>> = combined_proj_owned
+                .as_ref()
+                .map(|cols| cols.iter().map(String::as_str).collect());
+
+            let mut all_docs = Vec::with_capacity(matched_ids.len());
+            for (idx, id) in matched_ids.into_iter().enumerate() {
+                check_current_interrupt(idx)?;
+                if let Some(mut doc) = load_effective_live_doc_projected(
+                    &id,
+                    &segments,
+                    &delta,
+                    load_text,
+                    req.include_vectors,
+                    load_attrs,
+                    combined_proj_refs.as_ref(),
+                    now_ms,
+                )? {
+                    if load_attrs {
+                        if let Some(ref s) = schema {
+                            s.apply_read_defaults(&mut doc.attributes, combined_proj_refs.as_ref());
+                        }
+                    }
+                    if let Some(ref expr) = req.expr {
+                        if !eval_doc_predicate_kleene(expr, &doc)?.is_true() {
+                            continue;
+                        }
+                    }
+                    all_docs.push(doc);
+                }
+            }
+
+            if needs_custom_sort {
+                sort_documents(&mut all_docs, &req.order_by);
+                if let Some(ref cursor_id) = req.after_id {
+                    if let Some(pos) = all_docs.iter().position(|d| &d.id == cursor_id) {
+                        all_docs.drain(..=pos);
                     }
                 }
-                documents.push(doc);
             }
-        }
+
+            let has_more = all_docs.len() > req.limit;
+            if has_more {
+                all_docs.truncate(req.limit);
+            }
+
+            // Trim back to exact requested projection / text inclusion after sorting & filtering!
+            for doc in &mut all_docs {
+                if !req.include_text {
+                    doc.text = None;
+                }
+                if !req.include_attributes {
+                    doc.attributes.clear();
+                } else if let Some(ref user_proj) = user_proj_set {
+                    doc.attributes.retain(|k, _| user_proj.contains(k.as_str()));
+                }
+            }
+            (all_docs, has_more)
+        };
 
         let next_cursor = if has_more {
             documents.last().map(|d| d.id.clone())
@@ -3009,8 +3529,160 @@ impl KallimaEngine {
             namespace: ns.to_string(),
             documents,
             next_cursor,
+            snapshot: bound_snapshot,
             cache_status,
             took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Compiles a hybrid [`QueryRequest`] into a frontend-agnostic [`LogicalPlan`].
+    pub fn compile_query_plan(ns: &str, req: &QueryRequest) -> Result<LogicalPlan> {
+        let table = TableId::parse(ns)?;
+        Ok(LogicalPlan::from_query_request(table, req))
+    }
+
+    /// Compiles a [`ScanRequest`] into a frontend-agnostic [`LogicalPlan`].
+    pub fn compile_scan_plan(ns: &str, req: &ScanRequest) -> Result<LogicalPlan> {
+        let table = TableId::parse(ns)?;
+        Ok(LogicalPlan::from_scan_request(table, req))
+    }
+
+    /// Compiles an [`AggregateRequest`] into a frontend-agnostic [`LogicalPlan`].
+    pub fn compile_aggregate_plan(ns: &str, req: &AggregateRequest) -> Result<LogicalPlan> {
+        let table = TableId::parse(ns)?;
+        Ok(LogicalPlan::from_aggregate_request(table, req))
+    }
+
+    /// Executes a frontend-agnostic [`LogicalPlan`] (`Scan`, `Filter`, `Sort`, `Aggregate`,
+    /// `Project`, `Limit`) directly into a vectorized [`ColumnBatch`].
+    pub fn execute_plan<'a>(
+        &'a self,
+        plan: LogicalPlan,
+    ) -> futures::future::BoxFuture<'a, Result<ColumnBatch>> {
+        Box::pin(async move {
+            match plan {
+                LogicalPlan::Scan {
+                    table,
+                    snapshot,
+                    projection,
+                    filter,
+                    limit,
+                } => {
+                    let ns = table.storage_namespace();
+                    let resp = self
+                        .scan(
+                            &ns,
+                            ScanRequest {
+                                filter: None,
+                                expr: filter,
+                                after_id: None,
+                                limit: limit.unwrap_or(usize::MAX),
+                                include_text: true,
+                                include_vectors: false,
+                                include_attributes: true,
+                                attribute_projection: None,
+                                order_by: Vec::new(),
+                                consistency: ConsistencyLevel::Strong,
+                                as_of: None,
+                                snapshot,
+                            },
+                        )
+                        .await?;
+                    ColumnBatch::from_documents(&resp.documents, projection.as_deref())
+                }
+                LogicalPlan::Filter { input, predicate } => {
+                    let batch = self.execute_plan(*input).await?;
+                    batch.filter_expr(&predicate)
+                }
+                LogicalPlan::Sort { input, keys } => {
+                    let batch = self.execute_plan(*input).await?;
+                    batch.sort_by(&keys)
+                }
+                LogicalPlan::Project { input, columns } => {
+                    let batch = self.execute_plan(*input).await?;
+                    batch.project(&columns)
+                }
+                LogicalPlan::Limit {
+                    input,
+                    offset,
+                    limit,
+                } => {
+                    let batch = self.execute_plan(*input).await?;
+                    Ok(batch.slice(offset, limit))
+                }
+                LogicalPlan::Aggregate {
+                    input,
+                    group_by,
+                    metrics,
+                    unwind_list,
+                } => {
+                    if let LogicalPlan::Scan { table, filter, .. } = *input {
+                        let ns = table.storage_namespace();
+                        let agg = self
+                            .aggregate(
+                                &ns,
+                                AggregateRequest {
+                                    filter: None,
+                                    expr: filter,
+                                    group_by: group_by.clone(),
+                                    metrics: metrics.clone(),
+                                    unwind_list,
+                                    limit: 100_000,
+                                    consistency: ConsistencyLevel::Strong,
+                                    as_of: None,
+                                },
+                            )
+                            .await?;
+                        let mut schema: Vec<(String, crate::dtype::DType)> = Vec::new();
+                        let mut col_data: Vec<Vec<ScalarValue>> = Vec::new();
+                        for g in &group_by {
+                            schema.push((g.clone(), crate::dtype::DType::Null));
+                            col_data.push(Vec::with_capacity(agg.groups.len()));
+                        }
+                        let metric_names: Vec<String> =
+                            metrics.iter().map(AggMetric::output_name).collect();
+                        for mn in &metric_names {
+                            schema.push((mn.clone(), crate::dtype::DType::Null));
+                            col_data.push(Vec::with_capacity(agg.groups.len()));
+                        }
+                        for grp in &agg.groups {
+                            for (i, g) in group_by.iter().enumerate() {
+                                let v = grp
+                                    .key
+                                    .get(g)
+                                    .and_then(|o| o.as_ref())
+                                    .map(ScalarValue::from_attr)
+                                    .unwrap_or(ScalarValue::Null);
+                                col_data[i].push(v);
+                            }
+                            for (j, mn) in metric_names.iter().enumerate() {
+                                let v = grp.metrics.get(mn).cloned().unwrap_or(ScalarValue::Null);
+                                col_data[group_by.len() + j].push(v);
+                            }
+                        }
+                        let mut final_schema = Vec::with_capacity(schema.len());
+                        let mut final_cols = Vec::with_capacity(col_data.len());
+                        for ((name, _), vals) in schema.into_iter().zip(col_data) {
+                            let dt = vals
+                                .iter()
+                                .find(|v| !v.is_null())
+                                .map(ScalarValue::dtype)
+                                .unwrap_or(crate::dtype::DType::Null);
+                            final_cols.push(crate::plan::ColumnVector::from_scalars(&dt, &vals));
+                            final_schema.push((name, dt));
+                        }
+                        ColumnBatch::new(final_schema, final_cols)
+                    } else {
+                        Err(KallimaError::InvalidArgument(
+                            "Aggregate plan execution currently expects a Scan child node".into(),
+                        ))
+                    }
+                }
+                other => Err(KallimaError::InvalidArgument(format!(
+                    "plan operator not supported by direct batch executor: {}",
+                    other.format_tree().trim()
+                ))),
+            }
         })
     }
 
@@ -3407,7 +4079,7 @@ async fn enforce_delta_backpressure(
     if max_per_ns == 0 && max_total == 0 {
         return Ok(());
     }
-    let soft_ratio = inner.cfg.runtime.delta_soft_ratio.clamp(0.1, 0.99);
+    let soft_ratio = inner.cfg.runtime.delta_soft_ratio.clamp(0.1, 1.0);
 
     if max_per_ns > 0 {
         let (cur_bytes, cur_wals) = {

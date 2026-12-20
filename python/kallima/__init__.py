@@ -697,18 +697,28 @@ class KallimaClient:
             as_of=as_of,
         )
 
+    def open_read_snapshot(
+        self,
+        namespace: str,
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> dict[str, Any]:
+        """Captures an immutable ReadSnapshot `(epoch, wal_seq, eval_ts_ms)` for consistent pagination."""
+        return self._native.open_read_snapshot(namespace, consistency=consistency)
+
     def aggregate(
         self,
         namespace: str,
         *,
         filter: Mapping[str, Any] | None = None,
         group_by: str | Sequence[str] | None = None,
+        metrics: Sequence[Mapping[str, Any] | tuple[str, ...]] | None = None,
         unwind_list: bool = False,
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
     ) -> AggregateResponse:
-        """Turbopuffer-style grouped `Count` aggregation over live filtered documents."""
+        """Grouped `Count` + SQL `SUM/AVG/MIN/MAX` aggregation over live filtered documents."""
         compiled = parse_filter(filter)
         filter_json = json.dumps(compiled) if compiled is not None else None
         if group_by is None:
@@ -721,6 +731,7 @@ class KallimaClient:
             namespace,
             filter_json=filter_json,
             group_by=groups,
+            metrics=list(metrics) if metrics is not None else None,
             unwind_list=unwind_list,
             limit=limit,
             consistency=consistency,
@@ -738,10 +749,13 @@ class KallimaClient:
         include_vectors: bool = False,
         include_attributes: bool = True,
         columns: Sequence[str] | None = None,
+        order_by: Sequence[str | tuple[str, str] | Mapping[str, Any]] | None = None,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: int | str | Mapping[str, Any] | None = None,
+        snapshot: Mapping[str, Any] | None = None,
     ) -> ScanResponse:
-        """Keyset-paginated (`after_id`) & column-projected scan over live matching documents."""
+        """Keyset-paginated (`after_id`), sortable (`order_by`), snapshot-consistent (`snapshot`),
+        and column-projected scan over live matching documents."""
         compiled = parse_filter(filter)
         filter_json = json.dumps(compiled) if compiled is not None else None
         cols = [str(c) for c in columns] if columns is not None else None
@@ -754,8 +768,10 @@ class KallimaClient:
             include_vectors=include_vectors,
             include_attributes=include_attributes,
             columns=cols,
+            order_by=list(order_by) if order_by is not None else None,
             consistency=consistency,
             as_of=as_of,
+            snapshot=dict(snapshot) if snapshot is not None else None,
         )
 
     def scan_arrow(
@@ -1227,8 +1243,8 @@ def open(
     """Opens an in-process embedded `KallimaClient`.
 
     Supported `uri` formats:
+    - Ephemeral in-memory store (3-second zero-config onboarding): `":memory:"` or `"memory://"`
     - Local directory: `"./my_db"`, `"/var/lib/kallima"`, or `"local://./my_db"`
-    - Ephemeral in-memory store: `"memory://"`
     - Aliyun OSS (native atomic `x-oss-forbid-overwrite`): `"oss://bucket"` or `"oss://bucket/prefix"`
     - Tencent COS (native atomic `x-cos-forbid-overwrite`): `"cos://bucket"` or `"cos://bucket/prefix"`
     - AWS S3 / Cloudflare R2 / MinIO (`If-None-Match: *`): `"s3://bucket"` or `"s3://bucket/prefix"`
@@ -1240,7 +1256,7 @@ def open(
     uri_str = os.fspath(uri)
     temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
 
-    if uri_str == "memory://":
+    if uri_str in (":memory:", "memory://"):
         storage_cfg: dict[str, Any] = {"backend": "memory"}
         if cache_dir is None:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="kallima_mem_cache_")

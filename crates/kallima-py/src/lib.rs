@@ -8,11 +8,12 @@ use kallima_core::cache::CacheStatus;
 use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
-    AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
-    EngineConfig, FieldSpec, FieldType, Filter, FullTextOptions, KallimaEngine, KallimaError,
-    NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryRequest,
-    QueryResponse, ScanRequest, ScanResponse, SchemaMode, ScoredDoc, SnapshotRef, TextMatchMode,
-    UpsertDoc, VerifyOptions, WriteCondition, WriteResult,
+    AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport,
+    ConsistencyLevel, Document, EngineConfig, FieldSpec, FieldType, Filter, FullTextOptions,
+    KallimaEngine, KallimaError, NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc,
+    PatchTtl, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest, ScanResponse,
+    SchemaMode, ScoredDoc, SnapshotRef, SortKey, TextMatchMode, UpsertDoc, VerifyOptions,
+    WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -49,17 +50,194 @@ create_exception!(
 );
 
 fn to_py_err(err: KallimaError) -> PyErr {
-    match err {
-        KallimaError::InvalidArgument(msg) => PyValueError::new_err(msg),
-        KallimaError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
-            "vector dimension mismatch: expected {expected}, got {actual}"
-        )),
+    match &err {
+        KallimaError::InvalidArgument(_) | KallimaError::DimensionMismatch { .. } => {
+            PyValueError::new_err(err.to_string())
+        }
         KallimaError::QuotaExceeded { .. } => QuotaExceededError::new_err(err.to_string()),
-        KallimaError::PreconditionFailed(msg) => PreconditionFailedError::new_err(msg),
+        KallimaError::PreconditionFailed(_) => PreconditionFailedError::new_err(err.to_string()),
         KallimaError::ResourceExhausted { .. } => ResourceExhaustedError::new_err(err.to_string()),
         KallimaError::DeadlineExceeded { .. } => DeadlineExceededError::new_err(err.to_string()),
-        other => PyRuntimeError::new_err(other.to_string()),
+        _ => PyRuntimeError::new_err(err.to_string()),
     }
+}
+
+fn scalar_to_py_obj(py: Python<'_>, val: &ScalarValue) -> PyResult<PyObject> {
+    match val {
+        ScalarValue::Null => Ok(py.None()),
+        ScalarValue::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
+        ScalarValue::I8(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::I16(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::I32(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::I64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::U8(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::U16(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::U32(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::U64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::F32(v) => Ok(f64::from(*v).into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::F64(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        ScalarValue::Utf8(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
+        other => serde_to_py_obj(py, other),
+    }
+}
+
+fn parse_agg_op(raw: &str) -> PyResult<AggOp> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "count" => Ok(AggOp::Count),
+        "sum" => Ok(AggOp::Sum),
+        "avg" | "mean" => Ok(AggOp::Avg),
+        "min" => Ok(AggOp::Min),
+        "max" => Ok(AggOp::Max),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported aggregate metric op '{other}' (expected count, sum, avg, min, max)"
+        ))),
+    }
+}
+
+fn parse_agg_metrics(metrics: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<AggMetric>> {
+    let Some(val) = metrics else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in val.try_iter()? {
+        let item = item?;
+        if let Ok(d) = item.downcast::<PyDict>() {
+            let op_str: String = d
+                .get_item("op")?
+                .ok_or_else(|| PyValueError::new_err("metric dict requires 'op' key"))?
+                .extract()?;
+            let op = parse_agg_op(&op_str)?;
+            let field: Option<String> = match d.get_item("field")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
+            let alias: Option<String> = match d.get_item("alias")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
+            out.push(AggMetric { op, field, alias });
+        } else if let Ok(tup) = item.extract::<Vec<String>>() {
+            if tup.is_empty() {
+                return Err(PyValueError::new_err("metric tuple cannot be empty"));
+            }
+            let op = parse_agg_op(&tup[0])?;
+            let field = tup.get(1).cloned();
+            let alias = tup.get(2).cloned();
+            out.push(AggMetric { op, field, alias });
+        } else if let Ok(s) = item.extract::<String>() {
+            let op = parse_agg_op(&s)?;
+            out.push(AggMetric {
+                op,
+                field: None,
+                alias: None,
+            });
+        } else {
+            return Err(PyTypeError::new_err(
+                "each metric must be a dict ({'op', 'field', 'alias'}) or tuple (op, field[, alias])",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_order_by(order_by: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<SortKey>> {
+    let Some(val) = order_by else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in val.try_iter()? {
+        let item = item?;
+        if let Ok(s) = item.extract::<String>() {
+            if let Some(rest) = s.strip_prefix('-') {
+                out.push(SortKey::desc(rest));
+            } else {
+                out.push(SortKey::asc(s.trim_start_matches('+')));
+            }
+        } else if let Ok(d) = item.downcast::<PyDict>() {
+            let field: String = d
+                .get_item("field")?
+                .ok_or_else(|| PyValueError::new_err("order_by dict requires 'field'"))?
+                .extract()?;
+            let descending: bool = match d.get_item("descending")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => match d.get_item("dir")? {
+                    Some(v) if !v.is_none() => v.extract::<String>()?.eq_ignore_ascii_case("desc"),
+                    _ => false,
+                },
+            };
+            let nulls_first: bool = match d.get_item("nulls_first")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => false,
+            };
+            out.push(SortKey {
+                field,
+                descending,
+                nulls_first,
+            });
+        } else if let Ok((field, dir)) = item.extract::<(String, String)>() {
+            let desc = match dir.trim().to_ascii_lowercase().as_str() {
+                "asc" => false,
+                "desc" => true,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "order_by direction must be 'asc' or 'desc', got '{other}'"
+                    )));
+                }
+            };
+            out.push(SortKey {
+                field,
+                descending: desc,
+                nulls_first: false,
+            });
+        } else {
+            return Err(PyTypeError::new_err(
+                "order_by items must be str ('col' / '-col'), (field, 'asc'|'desc'), or dict",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_read_snapshot(snapshot: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ReadSnapshot>> {
+    let Some(val) = snapshot else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    let d = val.downcast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(
+            "snapshot must be a dict returned by scan.snapshot or open_read_snapshot",
+        )
+    })?;
+    let namespace: String = d
+        .get_item("namespace")?
+        .ok_or_else(|| PyValueError::new_err("snapshot missing 'namespace'"))?
+        .extract()?;
+    let epoch: u64 = d
+        .get_item("epoch")?
+        .ok_or_else(|| PyValueError::new_err("snapshot missing 'epoch'"))?
+        .extract()?;
+    let wal_seq: u64 = d
+        .get_item("wal_seq")?
+        .ok_or_else(|| PyValueError::new_err("snapshot missing 'wal_seq'"))?
+        .extract()?;
+    let eval_ts_ms: i64 = d
+        .get_item("eval_ts_ms")?
+        .ok_or_else(|| PyValueError::new_err("snapshot missing 'eval_ts_ms'"))?
+        .extract()?;
+    Ok(Some(ReadSnapshot {
+        namespace,
+        epoch,
+        wal_seq,
+        eval_ts_ms,
+    }))
 }
 
 fn parse_snapshot_ref(as_of: Option<&Bound<'_, PyAny>>) -> PyResult<Option<SnapshotRef>> {
@@ -772,6 +950,14 @@ impl PyScanResponse {
     }
 
     #[getter]
+    fn snapshot(&self, py: Python<'_>) -> PyResult<PyObject> {
+        match &self.inner.snapshot {
+            None => Ok(py.None()),
+            Some(snap) => serde_to_py_obj(py, snap),
+        }
+    }
+
+    #[getter]
     fn took_ms(&self) -> f64 {
         self.inner.took_ms
     }
@@ -799,6 +985,7 @@ impl PyScanResponse {
         let d = PyDict::new(py);
         d.set_item("namespace", &self.inner.namespace)?;
         d.set_item("next_cursor", &self.inner.next_cursor)?;
+        d.set_item("snapshot", self.snapshot(py)?)?;
         d.set_item("cache_status", self.cache_status())?;
         d.set_item("took_ms", self.inner.took_ms)?;
         let items = PyList::empty(py);
@@ -862,6 +1049,13 @@ impl PyAggregateResponse {
             }
             gd.set_item("key", kd)?;
             gd.set_item("count", g.count)?;
+            if !g.metrics.is_empty() {
+                let md = PyDict::new(py);
+                for (mk, sv) in &g.metrics {
+                    md.set_item(mk, scalar_to_py_obj(py, sv)?)?;
+                }
+                gd.set_item("metrics", md)?;
+            }
             out.append(gd)?;
         }
         Ok(out)
@@ -1539,11 +1733,29 @@ impl NativeEngine {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (namespace, consistency = "strong"))]
+    fn open_read_snapshot(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        consistency: &str,
+    ) -> PyResult<PyObject> {
+        let cons = parse_consistency(consistency)?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let snap = py
+            .allow_threads(move || rt.block_on(eng.open_read_snapshot(&ns, cons)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &snap)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         namespace,
         filter_json = None,
         group_by = Vec::new(),
+        metrics = None,
         unwind_list = false,
         limit = 100,
         consistency = "strong",
@@ -1555,21 +1767,25 @@ impl NativeEngine {
         namespace: &str,
         filter_json: Option<&str>,
         group_by: Vec<String>,
+        metrics: Option<&Bound<'_, PyAny>>,
         unwind_list: bool,
         limit: usize,
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyAggregateResponse> {
         let filter = parse_filter_json(filter_json)?;
+        let parsed_metrics = parse_agg_metrics(metrics)?;
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
         let req = AggregateRequest {
             filter,
             group_by,
+            metrics: parsed_metrics,
             unwind_list,
             limit,
             consistency: cons,
             as_of: snap,
+            ..AggregateRequest::default()
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -1590,8 +1806,10 @@ impl NativeEngine {
         include_vectors = false,
         include_attributes = true,
         columns = None,
+        order_by = None,
         consistency = "strong",
         as_of = None,
+        snapshot = None,
     ))]
     fn scan(
         &self,
@@ -1604,12 +1822,16 @@ impl NativeEngine {
         include_vectors: bool,
         include_attributes: bool,
         columns: Option<Vec<String>>,
+        order_by: Option<&Bound<'_, PyAny>>,
         consistency: &str,
         as_of: Option<&Bound<'_, PyAny>>,
+        snapshot: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyScanResponse> {
         let filter = parse_filter_json(filter_json)?;
+        let parsed_order = parse_order_by(order_by)?;
         let cons = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
+        let read_snap = parse_read_snapshot(snapshot)?;
         let req = ScanRequest {
             filter,
             after_id,
@@ -1618,8 +1840,11 @@ impl NativeEngine {
             include_vectors,
             include_attributes,
             attribute_projection: columns,
+            order_by: parsed_order,
             consistency: cons,
             as_of: snap,
+            snapshot: read_snap,
+            ..ScanRequest::default()
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();

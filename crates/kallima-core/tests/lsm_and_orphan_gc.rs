@@ -113,6 +113,7 @@ async fn assert_namespaces_equivalent(
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
                     as_of: None,
+                    ..AggregateRequest::default()
                 },
             )
             .await
@@ -127,6 +128,7 @@ async fn assert_namespaces_equivalent(
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
                     as_of: None,
+                    ..AggregateRequest::default()
                 },
             )
             .await

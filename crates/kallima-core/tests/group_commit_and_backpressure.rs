@@ -7,7 +7,7 @@ use kallima_core::index::default_registry;
 use kallima_core::storage::StorageClient;
 use kallima_core::{
     AttrValue, CacheConfig, CompactionConfig, ConsistencyLevel, EngineConfig, KallimaEngine,
-    KallimaError, PatchDoc, PatchTtl, StorageConfig, UpsertDoc, WriteConfig,
+    KallimaError, PatchDoc, PatchTtl, RuntimeConfig, StorageConfig, UpsertDoc, WriteConfig,
 };
 use tokio::sync::Barrier;
 
@@ -414,6 +414,10 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                 max_delta_bytes_per_ns: cap_bytes,
                 max_total_delta_bytes: 0,
             },
+            runtime: RuntimeConfig {
+                delta_soft_ratio: 1.0,
+                ..RuntimeConfig::default()
+            },
             ..EngineConfig::default()
         };
         let store = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
@@ -507,6 +511,10 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                 // Disable per-ns cap so ONLY global multi-namespace backpressure sheds the heaviest tenant!
                 max_delta_bytes_per_ns: 0,
                 max_total_delta_bytes: global_cap,
+            },
+            runtime: RuntimeConfig {
+                delta_soft_ratio: 1.0,
+                ..RuntimeConfig::default()
             },
             ..EngineConfig::default()
         };

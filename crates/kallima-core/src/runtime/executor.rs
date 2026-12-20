@@ -71,8 +71,6 @@ impl WorkerPool {
 
         for idx in 0..threads {
             let q = queue.clone();
-            let infl = inflight.clone();
-            let comp = completed.clone();
             let canc = cancelled_in_queue.clone();
             let obs = observability.clone();
             let thread_name = format!("kallima-{name}-{idx}");
@@ -107,12 +105,9 @@ impl WorkerPool {
                         }
                     }
 
-                    infl.fetch_add(1, Ordering::Relaxed);
                     let _guard = SyncExecContextGuard::enter(task.ctx);
                     (task.job)();
                     drop(_guard);
-                    infl.fetch_sub(1, Ordering::Relaxed);
-                    comp.fetch_add(1, Ordering::Relaxed);
                 })
                 .map_err(KallimaError::Io)?;
             handles.push(handle);
@@ -143,16 +138,48 @@ impl WorkerPool {
             c.check_interrupt_now()?;
         }
 
-        let (tx, rx) = oneshot::channel::<Result<T>>();
-        let ctx_for_job = ctx.clone();
-        let job: BoxedJob = Box::new(move || {
-            if let Some(ref c) = ctx_for_job {
-                if let Err(e) = c.check_interrupt_now() {
-                    let _ = tx.send(Err(e));
-                    return;
+        struct JobCounterGuard {
+            infl: Arc<AtomicUsize>,
+            comp: Arc<AtomicU64>,
+            done: bool,
+        }
+        impl JobCounterGuard {
+            fn finish(mut self) {
+                self.done = true;
+                self.infl.fetch_sub(1, Ordering::AcqRel);
+                self.comp.fetch_add(1, Ordering::Release);
+            }
+        }
+        impl Drop for JobCounterGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.infl.fetch_sub(1, Ordering::AcqRel);
+                    self.comp.fetch_add(1, Ordering::Release);
                 }
             }
-            let res = f();
+        }
+
+        let (tx, rx) = oneshot::channel::<Result<T>>();
+        let ctx_for_job = ctx.clone();
+        let infl = self.inflight.clone();
+        let comp = self.completed.clone();
+        let job: BoxedJob = Box::new(move || {
+            infl.fetch_add(1, Ordering::AcqRel);
+            let counter_guard = JobCounterGuard {
+                infl,
+                comp,
+                done: false,
+            };
+            let res = if let Some(ref c) = ctx_for_job {
+                match c.check_interrupt_now() {
+                    Ok(()) => f(),
+                    Err(e) => Err(e),
+                }
+            } else {
+                f()
+            };
+            // Update counters strictly before waking `rx.await` so callers observe completion immediately.
+            counter_guard.finish();
             let _ = tx.send(res);
         });
 
@@ -286,15 +313,15 @@ impl RuntimeExecutor {
     pub fn stats(&self) -> ExecutorStats {
         ExecutorStats {
             query_threads: self.query_threads,
-            query_inflight: self.query_pool.inflight.load(Ordering::Relaxed),
+            query_inflight: self.query_pool.inflight.load(Ordering::Acquire),
             query_queue_depth: self.query_pool.queue_depth(),
-            query_completed: self.query_pool.completed.load(Ordering::Relaxed),
+            query_completed: self.query_pool.completed.load(Ordering::Acquire),
             query_rejected: self.query_pool.rejected.load(Ordering::Relaxed),
             query_cancelled_in_queue: self.query_pool.cancelled_in_queue.load(Ordering::Relaxed),
             bg_threads: self.bg_threads,
-            bg_inflight: self.bg_pool.inflight.load(Ordering::Relaxed),
+            bg_inflight: self.bg_pool.inflight.load(Ordering::Acquire),
             bg_queue_depth: self.bg_pool.queue_depth(),
-            bg_completed: self.bg_pool.completed.load(Ordering::Relaxed),
+            bg_completed: self.bg_pool.completed.load(Ordering::Acquire),
         }
     }
 

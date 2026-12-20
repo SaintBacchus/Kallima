@@ -443,9 +443,19 @@ pub fn validate_tokenizer_id(tokenizer_id: &str) -> Result<()> {
                 ))
             }
         }
-        other => Err(KallimaError::UnsupportedEngine(format!(
-            "tokenizer '{other}'"
-        ))),
+        other => {
+            let hint = crate::error::format_did_you_mean(
+                other,
+                [
+                    TOKENIZER_BILINGUAL_BIGRAM,
+                    TOKENIZER_EN_STEM,
+                    TOKENIZER_JIEBA,
+                ],
+            );
+            Err(KallimaError::UnsupportedEngine(format!(
+                "tokenizer '{other}'{hint}"
+            )))
+        }
     }
 }
 

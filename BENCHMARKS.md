@@ -441,4 +441,28 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **`IoScheduler v2` 与 CPU 池物理隔离** | 16 路重复 Range 折叠为 `1` 次上游 GET（`15` 次去重命中）；后台令牌桶限速与 `< 5%` 对冲读通过；后台 CPU 100% 饱和时前台查询零排队且取消 `< 50 ms` | 前台 P99 与后台 Compaction / GC 彻底解耦 |
 | **全链路可观测性与跨语言门禁** | Rust **81/81** + Python **16/16** 通过；Query/Fetch `QueryProfile`、慢查询环、9 条 64 桶热力图（JSON/ASCII/HTML）与单调 Prometheus `_bucket` 全绿 | 零外部部署一键定位 IO/CPU/缓存/重排瓶颈 |
 
+---
+
+## 11. Phase 3A（Slice 12）验证基线：自研 `KCOL v2` Layout Tree、前端无关查询 IR 与零外部依赖门禁
+
+> 架构红线确认：**零新增外部 crate 依赖**（未引入 Vortex / Arrow / DataFusion / SQL 解析器等任何三方库，100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 峰值内存（`VmHWM`）** | **`338.6 MiB`**（严守 `< 512 MiB` 红线） | 新增 `DType`、`KCOL v2` Layout Tree、`plan` Query IR 与 `KLM-xxxx` 诊断零常驻内存回退 |
+| **热路径零回退（`50k × 768d`, `avx2+fma+f16c`）** | `ivf-rabitq-v1` All P99 **`1.04 ms`** / 10% Flt P99 **`1.59 ms`** / 1% Flt P99 **`1.45 ms`**（`R@10=0.98`）；`tantivy-split-v1` 50k EN/ZH P99 **`1.82 / 1.46 ms`** | 所有扩展抽象严格解耦于热路径，向量与全文 P99 无回归 |
+| **`KCOL v2` 自描述 Layout Tree 与远端 Late Materialization** | 覆盖全部扩展 `DType`（含 `I8..U64`/`F16`/`Decimal(38,6)`/`Date32`/`Timestamp`/`FixedSizeList`/`Struct`/`Extension`）无损往返；`KCOL v1 -> v2` 自动分发 100% 兼容；远端 Range 查仅拉取过滤后存活块（跳过 >90% 无关 ZoneMap 块），单字节篡改触发块级 CRC32 校验即刻拦截 | 未来演进任意列编码或 SQL 类型无需打破既有段格式，同时防静默位翻转 |
+| **前端无关查询 IR、Kleene 三值 `NULL` 与 `ReadSnapshot`** | 16B `InlineStringView`（`size_of == 16`）+ `2048` 行 `ColumnBatch`；严格 SQL 三值逻辑（`NOT (NULL == 1) == Unknown`）；`ORDER BY`（`NaN` 排末、`NULLS LAST`）+ `SUM/AVG/MIN/MAX` 相对 Oracle 100% 一致；并发写入+Compaction 期间 `ReadSnapshot` 分页零重复、零漏行、零漂移 | 未来按需接入轻量 SQL/DSL 前端无需重构 Layer 1–3 |
+| **结构化 `KLM-xxxx` 错误体系 + `:memory:` DX + 全量门禁** | Rust **93/93** + Python **17/17** 全绿通过；`open(":memory:")` / `KallimaEngine::open_in_memory()` 退出自动清理临时目录；错误码、`is_retriable()` 与 Damerau-Levenshtein `"Did you mean?"` 提示全链路贯通 | DuckDB 级零配置开箱体验与生产级可观测错误诊断 |
+
+
 

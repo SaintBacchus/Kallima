@@ -1066,3 +1066,72 @@ def test_slice11_runtime_memory_profile_and_heatmap_python_sdk(tmp_path):
         assert issubclass(kallima.DeadlineExceededError, RuntimeError)
 
 
+def test_slice12_memory_uri_sort_metrics_snapshot_and_error_codes_python_sdk():
+    """End-to-end Slice 12 Python SDK test: kallima.open(':memory:'), scan(order_by=..., snapshot=...),
+    aggregate(metrics=[Count/Sum/Avg/Min/Max]), and structured KLM-xxxx + 'Did you mean?' errors."""
+    with kallima.open(":memory:") as db:
+        db.upsert(
+            "analytics",
+            [
+                {"id": "a1", "text": "one", "attributes": {"grp": "eng", "amount": 10, "score": 5.0}},
+                {"id": "a2", "text": "two", "attributes": {"grp": "eng", "amount": 30, "score": 5.0}},
+                {"id": "a3", "text": "three", "attributes": {"grp": "eng"}},  # NULL amount & score
+                {"id": "a4", "text": "four", "attributes": {"grp": "ops", "amount": 12.5, "score": 99.0}},
+                {"id": "a5", "text": "five", "attributes": {"grp": "ops", "amount": 7.5, "score": 20.0}},
+            ],
+        )
+        db.compact("analytics")
+
+        # 1. ORDER BY descending + NULLS LAST + deterministic doc_id tie-break (a1 before a2)
+        sorted_scan = db.scan("analytics", order_by=[("score", "desc")])
+        assert [d.id for d in sorted_scan.documents] == ["a4", "a5", "a1", "a2", "a3"]
+        assert sorted_scan.snapshot is not None
+
+        # 2. Consistent multi-page ReadSnapshot pagination across concurrent writes & compaction!
+        p1 = db.scan("analytics", limit=2)
+        snap = p1.snapshot
+        assert snap is not None and p1.next_cursor is not None
+        # Concurrent write + delete + compaction while paginating
+        db.upsert("analytics", [{"id": "a6", "text": "concurrent", "attributes": {"grp": "new", "amount": 999}}])
+        db.delete("analytics", ["a4"])
+        db.compact("analytics")
+
+        seen = [d.id for d in p1.documents]
+        cur = p1.next_cursor
+        while cur is not None:
+            pg = db.scan("analytics", after_id=cur, limit=2, snapshot=snap)
+            seen.extend(d.id for d in pg.documents)
+            cur = pg.next_cursor
+        assert seen == ["a1", "a2", "a3", "a4", "a5"]
+
+        # 3. SQL SUM / AVG / MIN / MAX / COUNT metrics via aggregate()
+        agg = db.aggregate(
+            "analytics",
+            group_by="grp",
+            metrics=[
+                {"op": "count"},
+                {"op": "sum", "field": "amount"},
+                {"op": "avg", "field": "amount"},
+                {"op": "min", "field": "amount"},
+                {"op": "max", "field": "amount"},
+            ],
+        )
+        by_grp = {g["key"]["grp"]: g for g in agg.groups}
+        assert by_grp["eng"]["count"] == 3
+        assert by_grp["eng"]["metrics"]["sum_amount"] == 40
+        assert by_grp["eng"]["metrics"]["avg_amount"] == 20.0
+        assert by_grp["eng"]["metrics"]["min_amount"] == 10
+        assert by_grp["eng"]["metrics"]["max_amount"] == 30
+        assert by_grp["ops"]["metrics"]["sum_amount"] == 7.5
+        assert by_grp["new"]["metrics"]["sum_amount"] == 999
+
+        # 4. Structured KLM-xxxx error code + DuckDB-style 'Did you mean?' on typo!
+        db.pin_snapshot("analytics", "prod_v1")
+        with pytest.raises(ValueError) as exc_info:
+            db.query("analytics", text="one", as_of="prdo_v1")
+        msg = str(exc_info.value)
+        assert "KLM-1001" in msg
+        assert "Did you mean 'prod_v1'?" in msg
+
+
+

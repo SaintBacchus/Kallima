@@ -88,6 +88,8 @@ class ScanResponse:
     @property
     def next_cursor(self) -> str | None: ...
     @property
+    def snapshot(self) -> dict[str, Any] | None: ...
+    @property
     def took_ms(self) -> float: ...
     @property
     def cache_status(self) -> Literal["hot", "warm", "cold"]: ...
@@ -279,12 +281,19 @@ class KallimaClient:
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: SnapshotRefLike | None = None,
     ) -> int: ...
+    def open_read_snapshot(
+        self,
+        namespace: str,
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+    ) -> dict[str, Any]: ...
     def aggregate(
         self,
         namespace: str,
         *,
         filter: Mapping[str, Any] | None = None,
         group_by: str | Sequence[str] | None = None,
+        metrics: Sequence[Mapping[str, Any] | tuple[str, ...]] | None = None,
         unwind_list: bool = False,
         limit: int = 100,
         consistency: Literal["strong", "eventual"] = "strong",
@@ -301,8 +310,10 @@ class KallimaClient:
         include_vectors: bool = False,
         include_attributes: bool = True,
         columns: Sequence[str] | None = None,
+        order_by: Sequence[str | tuple[str, str] | Mapping[str, Any]] | None = None,
         consistency: Literal["strong", "eventual"] = "strong",
         as_of: SnapshotRefLike | None = None,
+        snapshot: Mapping[str, Any] | None = None,
     ) -> ScanResponse: ...
     def scan_arrow(
         self,

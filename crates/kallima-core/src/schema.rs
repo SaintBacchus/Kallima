@@ -245,8 +245,12 @@ impl NamespaceSchema {
             match self.fields.get(&key) {
                 None => {
                     if self.mode == SchemaMode::Strict {
+                        let hint = crate::error::format_did_you_mean(
+                            &key,
+                            self.fields.keys().map(String::as_str),
+                        );
                         return Err(KallimaError::InvalidArgument(format!(
-                            "strict schema violation: unknown attribute field '{key}'"
+                            "strict schema violation: unknown attribute field '{key}'{hint}"
                         )));
                     }
                 }
@@ -294,8 +298,12 @@ impl NamespaceSchema {
             match self.fields.get(&key) {
                 None => {
                     if self.mode == SchemaMode::Strict {
+                        let hint = crate::error::format_did_you_mean(
+                            &key,
+                            self.fields.keys().map(String::as_str),
+                        );
                         return Err(KallimaError::InvalidArgument(format!(
-                            "strict schema violation: unknown attribute field '{key}' in patch"
+                            "strict schema violation: unknown attribute field '{key}' in patch{hint}"
                         )));
                     }
                 }

@@ -2,6 +2,7 @@ pub mod del_bitmap;
 pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
+pub mod layout;
 pub mod manifest;
 pub mod wal;
 

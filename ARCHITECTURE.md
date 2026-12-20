@@ -591,18 +591,20 @@ Kallima/
     │   │   ├── lib.rs
     │   │   ├── clock.rs        # Clock trait (SystemClock / ManualClock)
     │   │   ├── config.rs       # EngineConfig (含 cgroup v1/v2 auto_detect)、RuntimeConfig / ObservabilityConfig / IoConfig v2
-    │   │   ├── error.rs        # 统一 KallimaError（含 ResourceExhausted / Cancelled / DeadlineExceeded）
+    │   │   ├── dtype.rs        # Layer 0 逻辑类型树 DType / ScalarValue / KleeneBool / TableId (零外部依赖)
+    │   │   ├── error.rs        # 统一 KallimaError + 结构化 KLM-xxxx 错误码 / ErrorEnvelope / Did-you-mean 建议
     │   │   ├── simd.rs         # Layer 0 运行时硬件 SIMD 内核 (AVX2+FMA+F16C / NEON / 标量回退)
     │   │   ├── types.rs        # Document / AttrValue / Filter / DistanceMetric / 双语分词
     │   │   ├── runtime/        # 统一 5 池 MemoryManager (RAII+协作驱逐)、ExecutionContext 取消/截止、Query/Bg 隔离线程池、cgroup 检测
     │   │   ├── observability/  # 64 桶 LogHistogram 滚动延迟热力图 (JSON/ASCII/HTML/Prometheus)、Query/Fetch QueryProfile、SlowQueryRing
-    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + IoScheduler v2 (4级优先级/令牌桶/Range去重/对冲读) + Manifest CAS + WAL + .kseg v2 + KDEL
+    │   │   ├── storage/        # object_store + OpenDAL OSS/COS + IoScheduler v2 + Manifest CAS + WAL + .kseg v2 + KDEL + KCOL v1/v2 Layout Tree
     │   │   ├── index/          # FullTextBackend & VectorBackend SPI + EngineRegistry
     │   │   ├── cache/          # Single-Flight + Hot Handle LRU + 分段防污染 SegmentedBlockCache + 块级 Disk LRU (Metadata高优保留) + DeltaOverlay
+    │   │   ├── plan/           # 前端无关查询 IR：Expr (Kleene 三值 NULL) / LogicalPlan / ReadSnapshot / 2048 行 ColumnBatch (16B InlineStringView)
     │   │   ├── query/          # Score-Calibrated RRF 融合 + Time-Decay 打分
     │   │   ├── compact/        # 受控并发 WAL/Segment 合并、Setsum 校验与纯 GC 零放大快路径
-    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 + 渐进式写背压 + Weak 后台空闲收割协程
-    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos 与运行时韧性测试
+    │   │   └── engine.rs       # KallimaEngine 嵌入式门面 (含 open_in_memory / ReadSnapshot / execute_plan) + 渐进式写背压 + 后台空闲收割
+    │   └── tests/              # Suite 2 正确性、OSS 线级协议仿真、并发 CAS Chaos、运行时韧性与 KCOL v2/Query IR 测试
     ├── kallima-py/             # PyO3 原生进程内扩展模块 (kallima._kallima)
     └── kallima-bench/          # Suite 1 组件微基准、Suite 3 万租户压测与 Suite 4 百炼+OSS 真云评测
 ```
@@ -739,10 +741,15 @@ heatmap_slots = 60                   # 延迟热力图滚动列数（默认 60 �
     - `storage::io_scheduler` v2：4 级优先级（`Critical`/`Foreground`/`Prewarm`/`Background`）、在途字节背压、后台带宽令牌桶（`max_bg_bytes_per_sec`）、取消安全 Range 级 Single-Flight 去重与可选小包对冲读（`<= 5%` 配额）；
     - `runtime::executor` 物理隔离 Query CPU Pool + Background CPU Pool（队列上限与队列内取消快速退出）+ `ExecutionContext` 截止时间/取消令牌（每 `2048` 项摊还零开销中断检查）+ `DeltaOverlay` 75% 软背压 / 100% 硬背压 + Compaction 抖动防风暴；
     - `observability` 零依赖 64 桶 `LogHistogram` 9 条滚动延迟热力图（Grafana Prometheus `_bucket` + 内置 JSON/ASCII/HTML）、ES 式 Query Phase / Fetch Phase `QueryProfile`、有界 `SlowQueryRing`、全链路 `tracing` Span 与 Python SDK 完整暴露。
+  - **Slice 12（自研 `KCOL v2` 可扩展存储、前端无关查询 IR 与 DX 体验，已交付，零外部新增 crate 依赖）**：
+    - Layer 0 新增纯 std `dtype.rs`：完整逻辑类型树 `DType`（`Null`/`Bool`/`I8..I64`/`U8..U64`/`F16..F64`/`Decimal{precision,scale}`/`Utf8`/`Binary`/`Date32`/`Timestamp{unit,tz}`/`List`/`FixedSizeList`/`Struct`/`Extension`，带 Arrow C ABI 格式串映射）、`TableId`（`"ns"` 与 `"catalog.ns"` 零破坏兼容）、严格 Kleene 三值逻辑 `KleeneBool` 与 `ScalarValue`（无损双向桥接 `AttrValue`、Checked 算术、规范 `NaN` 排末 / `NULLS LAST` 排序与唯一类型提升真值表 `common_supertype`）；
+    - Layer 0 `error.rs` 升级为结构化 `KLM-1001..KLM-5001` 错误码、`ErrorEnvelope`、`is_retriable()` 分类与 DuckDB 风格 Damerau-Levenshtein `"Did you mean '...'?"` 拼写建议（贯通引擎、分词器、Schema 严格字段、Snapshot Tag 与列名查找）；
+    - Layer 1 新增 100% 纯 Rust 自研 `storage::layout`（`KCOL v2`）：`LayoutRegistry` + `EncodingRegistry`（`plain-v1`/`bitpacked-v1`/`delta-bitpacked-v1`/`zstd-v1`/`raw-v1` 与 1% 采样自适应压缩）、可组合 `LayoutNode` 树（`Struct`/`Chunked`/`ZoneMap`/`Dict`/`InvertedBitmap`/`Flat`）、`min_reader_edition` 前向兼容门禁、临时文件原子 `rename` 写入、强制块级 CRC32 Verify-on-Read、`KcolVersionedReader`（`KCOL v1 -> v2` 100% 无缝兼容）与基于 `IoScheduler v2` 的异步远端 HTTP `Range` ZoneMap 剪枝 + Late Materialization；
+    - Layer 4 新增极薄前端无关 `plan` 模块：`Expr` AST（`Expr::from_filter` 桥接 + Kleene 三值 `NULL` 求值）、`2,048` 行缓存友好 `ColumnBatch`（精确 16 字节 `InlineStringView` + `SelectionVector`）、`LogicalPlan`（`Scan`/`VectorSearch`/`FullTextSearch`/`GraphExpand`/`HybridFuse`/`Filter`/`Sort`/`Aggregate`/`Project`/`Limit` + `format_tree()`）、一等公民 `ReadSnapshot` 跨并发写/Compaction 一致性快照分页、`ORDER BY` 排序与 `SUM/AVG/MIN/MAX` 聚合、`KallimaEngine::open_in_memory()` / Python `kallima.open(":memory:")` 自动清理极简体验。
 
 ### 11.2 后续演进（Phase 3 其余切片与 Phase 4 生态）
 
-- **Phase 3A–3C 后续切片（Slices 12–21）**：Vortex 式可扩展存储与统一查询 IR（Slice 12）、单查询熔断器与 `__sys_*` 虚表（Slice 13）、HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3A–3C 后续切片（Slices 13–21）**：单查询熔断器与 `__sys_*` 虚表（Slice 13）、HLL NDV 代价规划器与 `EXPLAIN [ANALYZE]`（Slice 14）、`ColumnId` 安全 Schema 演进（Slice 15）、全流式 Compaction 与分区 Bloom 剪枝（Slice 16）、Agent 双时间轴与原子 `supersede`（Slice 17）、轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

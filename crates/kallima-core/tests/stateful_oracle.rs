@@ -169,7 +169,16 @@ impl ReferenceOracle {
         }
         let mut ranked: Vec<(String, AggregateGroup)> = buckets
             .into_iter()
-            .map(|(ks, (key, count))| (ks, AggregateGroup { key, count }))
+            .map(|(ks, (key, count))| {
+                (
+                    ks,
+                    AggregateGroup {
+                        key,
+                        count,
+                        metrics: BTreeMap::new(),
+                    },
+                )
+            })
             .collect();
         ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
         if limit > 0 && ranked.len() > limit {
@@ -346,6 +355,7 @@ async fn verify_against_oracle(
                         attribute_projection: None,
                         consistency: ConsistencyLevel::Strong,
                         as_of: None,
+                        ..ScanRequest::default()
                     },
                 )
                 .await
@@ -382,6 +392,7 @@ async fn verify_against_oracle(
                 attribute_projection: Some(vec!["category".into()]),
                 consistency: ConsistencyLevel::Strong,
                 as_of: None,
+                ..ScanRequest::default()
             },
         )
         .await
@@ -407,6 +418,7 @@ async fn verify_against_oracle(
                     limit: 50,
                     consistency: ConsistencyLevel::Strong,
                     as_of: None,
+                    ..AggregateRequest::default()
                 },
             )
             .await

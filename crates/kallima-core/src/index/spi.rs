@@ -228,17 +228,23 @@ impl EngineRegistry {
     }
 
     pub fn get_fulltext(&self, engine_id: &str) -> Result<Arc<dyn FullTextBackend>> {
-        self.fulltext
-            .get(engine_id)
-            .cloned()
-            .ok_or_else(|| KallimaError::UnsupportedEngine(engine_id.to_string()))
+        self.fulltext.get(engine_id).cloned().ok_or_else(|| {
+            let hint = crate::error::format_did_you_mean(
+                engine_id,
+                self.fulltext.keys().map(String::as_str),
+            );
+            KallimaError::UnsupportedEngine(format!("{engine_id}{hint}"))
+        })
     }
 
     pub fn get_vector(&self, engine_id: &str) -> Result<Arc<dyn VectorBackend>> {
-        self.vector
-            .get(engine_id)
-            .cloned()
-            .ok_or_else(|| KallimaError::UnsupportedEngine(engine_id.to_string()))
+        self.vector.get(engine_id).cloned().ok_or_else(|| {
+            let hint = crate::error::format_did_you_mean(
+                engine_id,
+                self.vector.keys().map(String::as_str),
+            );
+            KallimaError::UnsupportedEngine(format!("{engine_id}{hint}"))
+        })
     }
 
     pub fn fulltext_ids(&self) -> Vec<&str> {

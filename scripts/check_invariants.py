@@ -56,7 +56,7 @@ def strip_cfg_test_sections(source: str) -> list[tuple[int, str]]:
 
 
 def check_layer0_purity(errors: list[str]) -> None:
-    layer0_files = ["types.rs", "error.rs", "clock.rs", "config.rs", "simd.rs"]
+    layer0_files = ["types.rs", "dtype.rs", "error.rs", "clock.rs", "config.rs", "simd.rs"]
     forbidden = re.compile(r"\b(tantivy|rusqlite|usearch|object_store|opendal|tokio)::")
     for rel in layer0_files:
         path = CORE_SRC / rel

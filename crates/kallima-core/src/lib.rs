@@ -1,21 +1,23 @@
 //! Kallima Core — Embedded, Object-Storage-Native Hybrid Search & Agent Memory Engine.
 //!
 //! Strict 5-layer embedded architecture (modeled after SlateDB / LanceDB Embedded / Vortex / Chroma `wal3`):
-//! - Layer 0 (`clock`, `config`, `error`, `types`): Pure domain contracts & deterministic clock.
-//! - Layer 1 (`storage`): `object_store` abstraction, numbered immutable Manifest CAS, Conditional Put WAL, `.kseg`.
+//! - Layer 0 (`clock`, `config`, `dtype`, `error`, `types`, `simd`): Pure domain contracts & deterministic clock.
+//! - Layer 1 (`storage`): `object_store` abstraction, numbered immutable Manifest CAS, Conditional Put WAL, `.kseg`, `KCOL v2`.
 //! - Layer 2 (`index`): Pluggable `FullTextBackend` / `VectorBackend` SPI & `EngineRegistry`.
-//! - Layer 3 (`cache`): Single-Flight, Hot Handle LRU, Local Disk LRU, zero-copy `MmapDocStore` & `DeltaOverlay`.
-//! - Layer 4 (`query`, `compact`, `engine`): RRF + Time-Decay + TTL hybrid pipeline, bounded `Compactor`, and `KallimaEngine`.
+//! - Layer 3 (`cache`): Single-Flight, Hot Handle LRU, Segmented Block Cache, Block-Level Disk LRU & `DeltaOverlay`.
+//! - Layer 4 (`plan`, `query`, `compact`, `engine`): Frontend-agnostic Query IR, RRF + Time-Decay + TTL, `Compactor`, and `KallimaEngine`.
 
 pub mod cache;
 pub mod clock;
 pub mod compact;
 pub mod config;
+pub mod dtype;
 pub mod engine;
 pub mod error;
 pub mod governance;
 pub mod index;
 pub mod observability;
+pub mod plan;
 pub mod query;
 pub mod runtime;
 pub mod schema;
@@ -28,16 +30,25 @@ pub use config::{
     CacheConfig, CompactionConfig, EngineConfig, IoConfig, ObservabilityConfig, RuntimeConfig,
     SchedulerConfig, StorageConfig, WriteConfig,
 };
+pub use dtype::{
+    DType, FloatWidth, IntWidth, KleeneBool, ScalarValue, StructField, TableId, TimeUnit, UIntWidth,
+};
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, ConsistencyLevel,
     EngineMetrics, KallimaEngine, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
     ScoredDoc, UpsertDoc, WriteResult,
 };
-pub use error::{KallimaError, Result};
+pub use error::{
+    format_did_you_mean, suggest_did_you_mean, ErrorCode, ErrorEnvelope, KallimaError, Result,
+};
 pub use governance::{
     NamespaceQuota, NamespaceUsageSnapshot, UsageSink, VerifyIssue, VerifyOptions, VerifyReport,
 };
 pub use observability::{HeatmapSnapshot, LogHistogram, QueryProfile, RollingHeatmap};
+pub use plan::{
+    AggMetric, AggOp, BinaryOp, ColumnBatch, ColumnVector, Expr, InlineStringVec, InlineStringView,
+    ListOpKind, LogicalPlan, ReadSnapshot, SelectionVector, SortKey, StringOpKind, UnaryOp,
+};
 pub use runtime::{
     CancellationToken, ContainerLimits, ExecutionContext, ExecutorStats, MemoryManager,
     MemoryPoolKind, MemoryPoolStats, MemoryReservation, MemoryStats, RuntimeExecutor,
