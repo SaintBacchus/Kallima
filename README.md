@@ -179,8 +179,9 @@ async fn main() -> kallima_core::Result<()> {
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, Tiered LSM + `KDEL` deletion bitmaps, `docs.kcol` + `.kseg v2` Range cold search, `ivf-rabitq-v1` FastScan & streaming out-of-core build, Time Travel / Schema / Quotas, and zero-copy Arrow/Python SDK.
 - [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, Suite 1 (`lite` / `large-100k` / **`1m` million-scale streaming**), Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results**.
-- [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Implementation-grade kernel deepening design spec (Slices 6–10, all delivered).
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Release/Nightly CI pipelines & Phase 3–4 ecosystem).
+- [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Phase 2 kernel deepening design spec (Slices 6–10, all delivered).
+- [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) — Phase 3 master architecture spec (Slices 11–21: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & Query IR, Guardrails & `__sys_*`, HLL Stats & `EXPLAIN`, `ColumnId`, Streaming Compaction, Bi-Temporal & Graph Memory, 10M Cold Search, `kallima-cli`, and ClickHouse-style Regression Fortress).
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Phase 3 Slices 11–21, P1 `cluster_by`/Release/Nightly CI & Phase 4 ecosystem).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
@@ -221,11 +222,12 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the full prioritized task tracker:
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) for the full prioritized plan:
 
-- **Completed — Phase 1 (v0.1) + Phase 2 Kernel Deepening (Slices 1–10) + PR Code-Admission CI**: Full embedded 5-layer engine, Tiered LSM + `KDEL`, Group Commit, `docs.kcol` + `.kseg v2` Range, Layer 1/4 IO & Maintenance Schedulers, Advanced Bilingual Full-Text & Filters, Multi-Tenant Quotas / `UsageLedger` / `fsck` / Prometheus, Time Travel / Snapshots / Restore / OCC / Optional Schema, Million-Scale `ivf-rabitq-v1` + Partition-Range Cold Search + 2C2G Out-of-Core Streaming Build, in-process Python SDK, and GitHub Actions code-admission CI.
-- **P1 (Next)**: Automated multi-platform Release Pipeline (PyPI / crates.io / GitHub Release) and Nightly / Dispatch Regression & Live-Cloud Benchmark Pipeline.
-- **P2 (Later — Phase 3–4 Ecosystem)**: Zero-daemon stdio MCP Server, TypeScript (`napi-rs`) SDK, Web Playground & Egress cost dashboard, OpenAI-compatible Agent memory extraction plugin, and v1.0-rc competitive benchmark report.
+- **Completed — Phase 1 (v0.1) + Phase 2 Kernel Deepening (Slices 1–10) + PR Code-Admission CI**: Full embedded 5-layer engine, Tiered LSM + `KDEL`, Group Commit, `docs.kcol` + `.kseg v2` Range, Layer 1/4 IO & Maintenance Schedulers, Advanced Bilingual Full-Text & Filters, Multi-Tenant Quotas / `UsageLedger` / `fsck` / Prometheus, Time Travel / Snapshots / Restore / OCC / Optional Schema, Million-Scale `ivf-rabitq-v1` + Partition-Range Cold Search + 2C2G Out-of-Core Streaming Build (`1M×768d` in `41.8 MiB` build RSS, `0.90%` cold Range download), in-process Python SDK, and GitHub Actions code-admission CI.
+- **P0 — Phase 3 Master Plan (Slices 11–21)**: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & frontend-agnostic Query IR, Query Guardrails & `__sys_*` tables, HLL Stats & `EXPLAIN [ANALYZE]`, immutable `ColumnId`, Streaming Compaction & Partition Bloom Pruning, Bi-Temporal Agent Memory, Embedded Graph & Multi-Vector, 10M `Hotcache`/2-Level `KRBQ v2`/Chunked AEAD BYOK, `kallima-cli`, and ClickHouse-style Declarative Regression Fortress & Public Benchmarks.
+- **P1 (Later)**: Optional `cluster_by` segment clustering, multi-platform Release Pipeline (PyPI / crates.io), Nightly Heavy Regression Pipeline, and optional SQL/DSL frontends.
+- **P2 (Ecosystem — Phase 4)**: Zero-daemon stdio MCP Server, TypeScript (`napi-rs`) SDK, Web Playground & Egress/Heatmap dashboard, and OpenAI-compatible Agent memory extraction plugin.
 
 ## License
 
