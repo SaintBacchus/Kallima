@@ -1,0 +1,7 @@
+# Deterministic slow-tail latency spike completes cleanly without corruption
+@upsert ns [{"id":"d1","text":"slow tail","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"fast peer","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@cold_restart
+@failpoint read_get slow_ms=15 count=1
+@get ns d1
+@assert_failpoint_fired read_get >= 1

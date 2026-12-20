@@ -1,0 +1,4 @@
+# English BM25 TF-IDF ranking
+@upsert ns [{"id":"d1","text":"rust rust rust database kernel"},{"id":"d2","text":"rust overview"},{"id":"d3","text":"python scripting"}]
+@compact ns full
+@query ns {"text":"rust database","top_k":3}

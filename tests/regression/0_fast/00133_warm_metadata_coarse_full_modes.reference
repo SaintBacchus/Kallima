@@ -1,0 +1,4 @@
+COMPACT ns docs=30 epoch=1
+WARM ns segments=1 epoch=1
+WARM ns segments=1 epoch=1
+WARM ns segments=1 epoch=1

@@ -1,0 +1,4 @@
+COMPACT src docs=2 epoch=1
+BRANCH src -> clone segs=1 wals=0
+COUNT clone=2
+FSCK clone healthy=true issues=0 orphans=0

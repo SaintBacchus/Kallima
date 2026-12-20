@@ -1,0 +1,5 @@
+# Renaming column to itself returns KLM-1001
+@upsert ns {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"x":1}}
+@compact ns full
+@expect_error KLM-1001
+@ddl ns rename_column x x

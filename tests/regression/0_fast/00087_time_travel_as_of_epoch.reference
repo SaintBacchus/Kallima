@@ -1,0 +1,4 @@
+COMPACT ns docs=1 epoch=1
+COMPACT ns docs=1 epoch=2
+GET d1(text="epoch2",attrs={v=2})
+GET d1(text="epoch2",attrs={v=2})

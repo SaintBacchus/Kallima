@@ -1,0 +1,5 @@
+# BM25 merges hot DeltaOverlay hits with compacted segment hits
+@upsert ns {"id":"old","text":"kallima storage kernel"}
+@compact ns full
+@upsert ns {"id":"new","text":"kallima storage kernel fast"}
+@query ns {"text":"kallima storage","top_k":5}

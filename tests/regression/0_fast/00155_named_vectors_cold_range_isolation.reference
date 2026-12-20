@@ -1,0 +1,3 @@
+COMPACT ns docs=200 epoch=1
+QUERY [nvdoc_0125,nvdoc_0133,nvdoc_0109]
+EGRESS_OK ns <= 45.0%

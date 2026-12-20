@@ -1,0 +1,3 @@
+COMPACT ns docs=20 epoch=1
+COMPACT ns docs=40 epoch=2
+STATS ns rows=40 cols=[bucket,created_at_ms,seq,updated_at_ms]

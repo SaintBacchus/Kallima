@@ -1,0 +1,5 @@
+COMPACT ns docs=2 epoch=1
+COMPACT ns docs=3 epoch=2
+FSCK ns healthy=true issues=0 orphans=0
+COMPACT ns docs=3 epoch=2
+FSCK ns healthy=true issues=0 orphans=0

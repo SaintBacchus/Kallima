@@ -1,0 +1,4 @@
+# Highlighted snippet generation with <em> tags
+@upsert ns {"id":"s1","text":"Kallima is an embedded serverless memory engine for AI agents."}
+@compact ns full
+@query ns {"text":"serverless memory","top_k":1,"fulltext_options":{"include_snippets":true,"snippet_max_chars":80}}

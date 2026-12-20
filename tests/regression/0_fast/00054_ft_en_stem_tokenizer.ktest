@@ -1,0 +1,5 @@
+# en-stem-v1 English Porter stemmer matches morphological variants
+@config {"tokenizer":"en-stem-v1"}
+@upsert ns [{"id":"d1","text":"running databases efficiently"},{"id":"d2","text":"static files"}]
+@compact ns full
+@query ns {"text":"run database","top_k":2}

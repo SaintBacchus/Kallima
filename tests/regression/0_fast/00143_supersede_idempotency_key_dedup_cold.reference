@@ -1,0 +1,4 @@
+SUPERSEDE v1 -> v2 dedup=false
+COMPACT ns docs=2 epoch=1
+SUPERSEDE v1 -> v2 dedup=true
+SCAN [v2] has_more=false

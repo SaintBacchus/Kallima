@@ -1,0 +1,6 @@
+# table_stats merges HLL sketches across multiple LSM segments
+@upsert_bulk ns 20 8 m1
+@compact ns full
+@upsert_bulk ns 20 8 m2
+@compact ns minor
+@table_stats ns

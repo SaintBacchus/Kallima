@@ -1,0 +1,6 @@
+# Graph expansion filters by relation whitelist and min_weight
+@upsert ns [{"id":"u1","text":"u1"},{"id":"u2","text":"u2"},{"id":"u3","text":"u3"}]
+@edges ns upsert [{"id":"e1","src":"u1","rel":"trusts","dst":"u2","weight":0.9},{"id":"e2","src":"u1","rel":"mentions","dst":"u3","weight":0.2}]
+@compact ns full
+@expand_graph ns {"options":{"seed_entities":["u1"],"relations":["trusts"],"direction":"outgoing","hops":1}}
+@expand_graph ns {"options":{"seed_entities":["u1"],"min_weight":0.5,"direction":"outgoing","hops":1}}

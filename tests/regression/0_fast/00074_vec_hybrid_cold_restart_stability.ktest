@@ -1,0 +1,6 @@
+# Hybrid RRF ordering is identical before and after cold restart
+@upsert ns [{"id":"d1","text":"embedded vector db","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"distributed cloud","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d3","text":"embedded cloud","vector":[0.7071,0.7071,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"text":"embedded","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":3}
+@cold_restart
+@query ns {"text":"embedded","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":3}

@@ -1,0 +1,7 @@
+# Superseding an already superseded fact without matching idempotency key fails
+@clock 1760000010000
+@upsert ns {"id":"v1","text":"old","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@clock 1760000020000
+@supersede ns {"old_id":"v1","new_doc":{"id":"v2","text":"new","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
+@expect_error KLM-2002
+@supersede ns {"old_id":"v1","new_doc":{"id":"v3","text":"conflict","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}

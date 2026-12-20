@@ -1,0 +1,6 @@
+# Exponential Time-Decay boosts fresher identical-score memories
+@upsert ns {"id":"old_mem","text":"agent checkpoint","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@clock +86400000
+@upsert ns {"id":"new_mem","text":"agent checkpoint","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"time_decay":{"half_life_secs":3600,"weight":1.0}}

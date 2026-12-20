@@ -1,0 +1,2 @@
+COMPACT ns docs=1 epoch=1
+QUERY [s1(snip="这是一段关于分布式<em>向量检索</em>与对象存储架构的中文测试文档内容")]

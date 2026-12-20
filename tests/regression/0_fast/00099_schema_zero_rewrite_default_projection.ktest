@@ -1,0 +1,5 @@
+# Schema default_value projects onto historical segments with zero rewrite
+@upsert ns {"id":"d1","text":"legacy doc","attributes":{"name":"a"}}
+@compact ns full
+@ddl ns set_schema {"mode":"flexible","fields":{"tier":{"field_type":"string","nullable":false,"default_value":"free"}}}
+@get ns d1

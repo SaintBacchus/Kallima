@@ -1,0 +1,8 @@
+# 00027_filter_contains_string_list.ktest
+@upsert ns [{"id":"d1","text":"one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"s":"alpha_01","i":10,"f":1.5,"b":true,"tags":["rust","fast"]}},{"id":"d2","text":"two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"s":"alpha_02","i":20,"f":2.5,"b":false,"tags":["python","ml"]}},{"id":"d3","text":"three","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"s":"beta_01","i":30,"f":3.5,"b":true,"tags":["rust","ai"]}},{"id":"d4","text":"four","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],"attributes":{"s":"gamma_99","b":false}}]
+@scan ns {"filter":{"contains":{"field":"tags","value":"rust"}}}
+@scan ns {"filter":{"contains":{"field":"tags","value":"ml"}}}
+@compact ns full
+@cold_restart
+@scan ns {"filter":{"contains":{"field":"tags","value":"rust"}}}
+@scan ns {"filter":{"contains":{"field":"tags","value":"ml"}}}

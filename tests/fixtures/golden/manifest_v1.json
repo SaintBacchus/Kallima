@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "namespace_id": "golden_manifest_v1",
+  "epoch": 1,
+  "compacted_wal_seq": 1,
+  "active_segment": {
+    "seg_id": "seg_000001",
+    "fulltext_engine": "tantivy-split-v1",
+    "vector_engine": "flat-sq8-v1",
+    "size_bytes": 4096,
+    "doc_count": 6
+  },
+  "vector_dim": 8,
+  "distance_metric": "cosine",
+  "created_at_ms": 1760000000000,
+  "updated_at_ms": 1760000001000
+}

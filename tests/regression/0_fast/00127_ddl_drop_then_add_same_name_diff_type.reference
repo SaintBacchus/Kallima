@@ -1,0 +1,3 @@
+COMPACT ns docs=1 epoch=1
+GET old_doc(text="a",attrs={}) | new_doc(text="b",attrs={score="A+"})
+COUNT ns=1

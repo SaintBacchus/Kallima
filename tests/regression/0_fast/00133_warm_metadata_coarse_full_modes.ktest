@@ -1,0 +1,8 @@
+# Explicit warm_namespace across metadata, coarse, and full modes
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert_bulk ns 30 8 wdoc
+@compact ns full
+@cold_restart
+@warm ns metadata
+@warm ns coarse
+@warm ns full

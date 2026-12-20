@@ -1,0 +1,6 @@
+# Exact f32 rerank toggle on ivf-rabitq-v1
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert ns [{"id":"v0","text":"cluster zero","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v1","text":"cluster one","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}},{"id":"v2","text":"cluster two","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v3","text":"cluster three","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}}]
+@compact ns full
+@query ns {"vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"rerank_exact":true}
+@query ns {"vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"rerank_exact":false}

@@ -1,0 +1,4 @@
+# Multi-predicate AND reorders most selective predicate first
+@upsert_bulk ns 60 8 edoc
+@compact ns full
+@explain ns analyze {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"and":[{"gte":{"field":"seq","value":0}},{"eq":{"field":"seq","value":5}}]},"top_k":5}

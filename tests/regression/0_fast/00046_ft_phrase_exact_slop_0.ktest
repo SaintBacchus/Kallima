@@ -1,0 +1,4 @@
+# Phrase match with slop=0 requires exact adjacency
+@upsert ns [{"id":"p1","text":"object storage engine for agents"},{"id":"p2","text":"object fast cloud storage engine"}]
+@compact ns full
+@query ns {"text":"object storage","top_k":5,"fulltext_options":{"mode":{"phrase":{"slop":0}}}}

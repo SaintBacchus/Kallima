@@ -1,0 +1,4 @@
+# Chinese bilingual-bigram-v1 BM25 retrieval
+@upsert ns [{"id":"zh1","text":"分布式对象存储向量检索系统"},{"id":"zh2","text":"前端网页设计指南"},{"id":"zh3","text":"对象存储冷热分层缓存"}]
+@compact ns full
+@query ns {"text":"对象存储","top_k":3}

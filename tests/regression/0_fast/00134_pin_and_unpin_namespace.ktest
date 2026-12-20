@@ -1,0 +1,7 @@
+# Pin and unpin namespace lifecycle
+@upsert ns {"id":"d1","text":"pinned","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@pin ns
+@pin ns
+@unpin ns
+@unpin ns

@@ -1,0 +1,2 @@
+GET d1(text="hello kallima",attrs={k="v1"}) | d2(text="second doc",attrs={k="v2"})
+COUNT ns=2

@@ -1,0 +1,6 @@
+# KRBQ partition Bloom summary achieves exact filtered recall
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert_bulk ns 80 8 kdoc
+@compact ns full
+@cold_restart
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"seq","value":16}},"top_k":3}

@@ -1,0 +1,2 @@
+COMPACT ns docs=2 epoch=1
+QUERY [d2(snip="<em>quasar</em>"),d1(snip="body body <em>quasar</em>")]

@@ -1,0 +1,9 @@
+# Slice 20 strictly read-only inspect, plan_compaction, and plan_restore primitives
+@upsert ns {"id":"d1","text":"v1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@plan_compact ns full
+@compact ns full
+@snapshot ns create v1
+@upsert ns {"id":"d2","text":"v2","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@inspect ns
+@plan_compact ns full
+@plan_restore ns {"tag":"v1"}

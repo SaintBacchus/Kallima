@@ -1,0 +1,5 @@
+COMPACT ns docs=3 epoch=1
+GRAPH [c@h1]
+GRAPH [b@h1,c@h1]
+COMPACT ns docs=3 epoch=2
+GRAPH []

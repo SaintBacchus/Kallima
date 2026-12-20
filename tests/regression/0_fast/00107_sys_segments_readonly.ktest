@@ -1,0 +1,4 @@
+# __sys_segments virtual introspection table
+@upsert alpha {"id":"d1","text":"hi","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact alpha full
+@sys __sys_segments

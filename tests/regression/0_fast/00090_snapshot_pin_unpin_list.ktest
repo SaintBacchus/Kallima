@@ -1,0 +1,7 @@
+# Pin, list, and unpin named snapshots
+@upsert ns {"id":"d1","text":"snap","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@snapshot ns create s1
+@snapshot ns list
+@snapshot ns delete s1
+@snapshot ns list

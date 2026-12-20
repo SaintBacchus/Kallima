@@ -1,0 +1,6 @@
+# __sys_usage and __sys_heatmap introspection tables
+@upsert alpha {"id":"d1","text":"hi","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact alpha full
+@query alpha {"text":"hi","top_k":1}
+@sys __sys_usage
+@sys __sys_heatmap

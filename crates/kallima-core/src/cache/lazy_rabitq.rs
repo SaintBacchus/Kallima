@@ -149,7 +149,7 @@ pub async fn ensure_krbq_coarse_header_for(
     };
 
     let coarse = KrbqCoarseIndex::from_prefix_bytes(&full_prefix)?;
-    write_atomic_file(&header_path, &full_prefix)?;
+    write_atomic_file(storage, &header_path, &full_prefix)?;
     Ok((coarse, false))
 }
 
@@ -327,7 +327,7 @@ impl LazyRabitqHandle {
                                 self.seg_key
                             ))
                         })?;
-                    write_atomic_file(&cache_path, &bytes)?;
+                    write_atomic_file(&self.storage, &cache_path, &bytes)?;
                     *wrote_cache = true;
                     bytes.to_vec()
                 };
@@ -491,7 +491,7 @@ impl LazyRabitqHandle {
                 }
                 let slice = &buf[s..e];
                 let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
-                write_atomic_file(&l2_path, slice)?;
+                write_atomic_file(&self.storage, &l2_path, slice)?;
                 *wrote_cache = true;
                 let shared: Arc<[u8]> = Arc::from(slice);
                 if let Some(ref bc) = self.block_cache {
@@ -1144,7 +1144,7 @@ impl LazyRabitqHandle {
                 }
                 let slice = &buf[s..e];
                 let p_path = partition_cache_path(&parts_dir, pid);
-                write_atomic_file(&p_path, slice)?;
+                write_atomic_file(&self.storage, &p_path, slice)?;
                 *wrote_cache = true;
                 let shared: Arc<[u8]> = Arc::from(slice);
                 if let Some(ref bc) = self.block_cache {
@@ -1253,7 +1253,7 @@ fn partition_cache_path(parts_dir: &Path, pid: usize) -> PathBuf {
     parts_dir.join(format!("p_{pid:05}.bin"))
 }
 
-fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_file(storage: &StorageClient, target: &Path, bytes: &[u8]) -> Result<()> {
     if target.exists() {
         return Ok(());
     }
@@ -1266,6 +1266,10 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or("part");
     let tmp = target.with_file_name(format!(".tmp_{name}_{}", Ulid::new()));
     fs::write(&tmp, bytes)?;
+    if let Err(e) = storage.check_cache_rename(target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     match fs::rename(&tmp, target) {
         Ok(()) => Ok(()),
         Err(e) => {

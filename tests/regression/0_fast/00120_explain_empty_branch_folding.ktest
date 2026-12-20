@@ -1,0 +1,4 @@
+# Contradictory IN [] predicate folds to empty plan
+@upsert_bulk ns 20 8 edoc
+@compact ns full
+@explain ns analyze {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"in":{"field":"bucket","values":[]}},"top_k":5}

@@ -1,0 +1,3 @@
+COMPACT ns docs=600 epoch=1
+QUERY [vdoc_0464,vdoc_0152,vdoc_0144]
+EGRESS_OK ns <= 65.0%

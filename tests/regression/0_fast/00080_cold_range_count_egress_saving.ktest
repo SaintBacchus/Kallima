@@ -1,0 +1,7 @@
+# Cold filtered count downloads only docs.kcol via HTTP Range
+@upsert_bulk ns 250 128 cdoc
+@compact ns full
+@cold_restart
+@reset_egress
+@count ns {"eq":{"field":"bucket","value":"b7"}}
+@assert_egress_pct ns <= 45.0

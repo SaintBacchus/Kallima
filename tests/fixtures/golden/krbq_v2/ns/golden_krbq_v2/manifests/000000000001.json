@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "namespace_id": "golden_krbq_v2",
+  "epoch": 1,
+  "compacted_wal_seq": 1,
+  "segments": [
+    {
+      "seg_id": "01MA9T2958WMH7088ZSMP1ACWG",
+      "fulltext_engine": "tantivy-split-v1",
+      "vector_engine": "ivf-rabitq-v1",
+      "tokenizer_id": "bilingual-bigram-v1",
+      "size_bytes": 18106,
+      "doc_count": 72,
+      "level": 0,
+      "del_gen": 0,
+      "deleted_count": 0
+    }
+  ],
+  "vector_dim": 16,
+  "distance_metric": "cosine",
+  "compacted_setsum": [
+    17942927344426079605,
+    2703821379736344417
+  ],
+  "pending_gc": [],
+  "pinned_snapshots": {},
+  "column_catalog": {
+    "next_column_id": 3,
+    "max_promoted_columns": 256,
+    "columns": {
+      "category": {
+        "id": 1,
+        "dtype": {
+          "type": "utf8"
+        },
+        "dropped": false,
+        "schema_declared": false,
+        "created_epoch": 1
+      },
+      "score": {
+        "id": 2,
+        "dtype": {
+          "type": "int",
+          "width": "i64"
+        },
+        "dropped": false,
+        "schema_declared": false,
+        "created_epoch": 1
+      }
+    }
+  },
+  "created_at_ms": 1760000000000,
+  "updated_at_ms": 1760000000000
+}

@@ -1,0 +1,7 @@
+# Conditional bulk delete_where dry_run vs live commit
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"status":"stale"}},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"status":"fresh"}},{"id":"d3","text":"c","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"status":"stale"}}]
+@compact ns full
+@delete_where ns {"predicate":{"kind":"binary","left":{"kind":"column","name":"status"},"op":"eq","right":{"kind":"literal","value":{"t":"utf8","v":"stale"}}},"dry_run":true}
+@count ns
+@delete_where ns {"predicate":{"kind":"binary","left":{"kind":"column","name":"status"},"op":"eq","right":{"kind":"literal","value":{"t":"utf8","v":"stale"}}},"dry_run":false}
+@scan ns {}

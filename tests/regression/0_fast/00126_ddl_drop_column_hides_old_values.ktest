@@ -1,0 +1,6 @@
+# Online drop_column masks historical physical values immediately
+@upsert ns {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"secret":"gone","keep":"here"}}
+@compact ns full
+@ddl ns drop_column secret
+@get ns d1
+@count ns {"exists":{"field":"secret"}}

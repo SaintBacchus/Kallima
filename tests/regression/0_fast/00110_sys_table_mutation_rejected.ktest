@@ -1,0 +1,5 @@
+# All writes to __sys_* virtual tables are strictly rejected
+@expect_error KLM-1001
+@upsert __sys_namespaces {"id":"bad","text":"x"}
+@expect_error KLM-1001
+@delete __sys_segments x

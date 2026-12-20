@@ -1,0 +1,6 @@
+# max_rows_to_read guardrail halts runaway scan with KLM-3010
+@config {"max_rows_to_read":3}
+@upsert_bulk ns 20 0 gdoc
+@compact ns full
+@expect_error KLM-3010
+@scan ns {"limit":10}

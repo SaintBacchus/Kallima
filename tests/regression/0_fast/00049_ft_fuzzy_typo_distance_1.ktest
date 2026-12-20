@@ -1,0 +1,4 @@
+# Fuzzy edit-distance 1 recovers single-character typo
+@upsert ns [{"id":"d1","text":"kallima serverless vector index"},{"id":"d2","text":"unrelated cooking recipe"}]
+@compact ns full
+@query ns {"text":"servelress","top_k":3,"fulltext_options":{"mode":{"fuzzy":{"distance":2}}}}

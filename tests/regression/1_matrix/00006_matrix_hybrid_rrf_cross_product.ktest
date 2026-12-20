@@ -1,0 +1,4 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2,sqlite-fts5-v1 vector=flat-sq8-v1,ivf-rabitq-v1 cache=hot,cold_range
+@upsert ns [{"id":"hit_both","text":"aurora memory kernel","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"hit_txt","text":"aurora memory kernel","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]},{"id":"hit_vec","text":"unrelated text","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"text":"aurora memory","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":3}

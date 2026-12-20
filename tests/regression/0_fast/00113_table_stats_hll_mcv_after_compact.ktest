@@ -1,0 +1,4 @@
+# KCOL Footer embeds HLL NDV + MCV column stats after compaction
+@upsert_bulk ns 40 8 sdoc
+@compact ns full
+@table_stats ns

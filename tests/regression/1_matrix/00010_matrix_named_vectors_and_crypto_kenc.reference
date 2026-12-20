@@ -1,0 +1,3 @@
+COMPACT ns docs=2 epoch=1
+QUERY [d1,d2]
+FSCK ns healthy=true issues=0 orphans=0

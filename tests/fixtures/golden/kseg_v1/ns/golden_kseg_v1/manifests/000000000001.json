@@ -1,0 +1,17 @@
+{
+  "active_segment": {
+    "doc_count": 8,
+    "fulltext_engine": "tantivy-split-v1",
+    "seg_id": "seg_legacy_v1_0001",
+    "size_bytes": 2737,
+    "vector_engine": "flat-sq8-v1"
+  },
+  "compacted_wal_seq": 1,
+  "created_at_ms": 1760000000000,
+  "distance_metric": "cosine",
+  "epoch": 1,
+  "namespace_id": "golden_kseg_v1",
+  "schema_version": 1,
+  "updated_at_ms": 1760000000000,
+  "vector_dim": 8
+}

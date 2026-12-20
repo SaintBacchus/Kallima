@@ -1,0 +1,8 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2 vector=flat-sq8-v1,ivf-rabitq-v1 cache=hot,cold_range
+@upsert ns [{"id":"d1","text":"keep me","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"delete me","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d3","text":"expire me","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"ttl_secs":5}]
+@compact ns full
+@delete ns d2
+@clock +6000
+@compact ns minor
+@scan ns {}
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":5}

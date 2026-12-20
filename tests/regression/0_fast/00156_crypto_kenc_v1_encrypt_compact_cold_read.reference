@@ -1,0 +1,4 @@
+COMPACT ns docs=2 epoch=1
+GET e1(text="classified secret alpha",attrs={sec="high"})
+QUERY [e1,e2]
+FSCK ns healthy=true issues=0 orphans=0

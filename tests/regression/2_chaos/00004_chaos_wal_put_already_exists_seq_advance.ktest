@@ -1,0 +1,7 @@
+# Conditional-put AlreadyExists race on WAL advances seq without losing data
+@failpoint wal_put already_exists count=1
+@upsert ns {"id":"d1","text":"raced safely","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@assert_failpoint_fired wal_put >= 1
+@get ns d1
+@compact ns full
+@fsck ns deep

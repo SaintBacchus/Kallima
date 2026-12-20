@@ -1,0 +1,4 @@
+# top_k > corpus size returns exact corpus count without error
+@upsert ns [{"id":"a","text":"x","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"b","text":"y","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":25}

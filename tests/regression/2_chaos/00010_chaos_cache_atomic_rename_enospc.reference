@@ -1,0 +1,4 @@
+COMPACT ns docs=2 epoch=1
+ERR KLM-4002
+FAILPOINT_FIRED cache_atomic_rename ok
+GET d1(text="enospc test",attrs={})

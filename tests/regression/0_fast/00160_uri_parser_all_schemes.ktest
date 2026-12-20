@@ -1,0 +1,9 @@
+# Layer 0 StorageConfig::from_uri covers memory, local, oss, s3, cos and rejects bad URIs
+@uri_parse :memory:
+@uri_parse memory://
+@uri_parse local:///tmp/kallima_uri_test
+@uri_parse oss://my-bucket/prefix
+@uri_parse s3://my-bucket/prefix
+@uri_parse cos://my-bucket-1250000000/prefix
+@expect_error KLM-1001
+@uri_parse ftp://unsupported/path

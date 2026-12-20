@@ -732,9 +732,9 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ---
 
-## 11. 演进路线图与 Phase 2–3A 内核深化成果
+## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–20）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–21 全部收官）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -752,7 +752,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 0 新增零依赖确定性 2 轮 FWHT 正交旋转（`fwht_rotate_f32`，0 字节旋转矩阵）、AVX2 `vpshufb` / NEON `vqtbl1q_u8` 16 向量并行 FastScan LUT 内核（`rabitq4_lut_scan_block16`）与 1-bit `u64` `POPCNT` 内核（`rabitq1_dot_u64`）；
     - Layer 2 新增自描述分区可寻址 `KRBQ v1` 格式的 **`ivf-rabitq-v1`**（4-bit FastScan，100k×768d 无过滤 P99 **`2.03 ms`**、10% 过滤 **`3.15 ms`**，较 `ivf-sq8-v1` 快 **2.7×–3.6×**，体积减小 **29%**）与 **`ivf-rabitq-1bit-v1`**（32× 极简压缩，100k×768d 仅 `16.45 MiB`），并通过 `VectorBackend::build_streaming` 实现 3 遍有界内存流式外排构建（`512 KiB` 严格内存预算与全内存构建 **100% 逐字节等价**）；
     - Layer 3 新增 `cache::lazy_rabitq::LazyRabitqHandle`：大段 `.kseg v2` 中 `ivf-rabitq*` 的 `vec.idx` 与 `docs_vec.bin` 以 `EntryEncoding::Raw` 流式落盘，冷查询仅 Range 拉取 `[Header + f16 质心 + 分区目录]` + `nprobe` 命中分区（缓存在 `partitions/p_*.bin`）+ 经 RaBitQ 误差界裁剪（跳过 **98.4%–98.7%** 候选）后的 Top 随机行 `docs_vec.bin`（`10k × 512d` `22.77 MiB` 段冷查仅下载 **`0.86 MiB` / `3.78%`** 即达 **`Recall@10 = 1.0000`**；阿里云新加坡 `oss://kallima-sg` `1.5k × 1024d` `6.93 MiB` 段冷查仅下载 **`0.75 MiB` / `10.83%`**、耗时 `188.9 ms`、`Recall@10 = 1.000`）。
-- **Phase 3 工业级通用数据内核深化（Slices 11–21，设计见 [`docs/SLICE_11_TO_21_DESIGN.md`](docs/SLICE_11_TO_21_DESIGN.md)）**：
+- **Phase 3 工业级通用数据内核深化（Slices 11–21，已全部交付，设计见 [`docs/SLICE_11_TO_21_DESIGN.md`](docs/SLICE_11_TO_21_DESIGN.md)）**：
   - **Slice 11（内核运行时底座 + 非功能韧性 + 延迟热力图，已交付）**：
     - `runtime::env` 纯 std Linux `cgroup v1/v2` 与 `/proc/meminfo` 容器资源自适应（`EngineConfig::auto_detect()`）；
     - `runtime::memory` 统一 5 池 `MemoryManager`（`DeltaOverlay` / `HotReaders` / `BlockAndPartitionCache` / `CompactionSpill` / `InflightIo`）+ RAII `MemoryReservation` + 协作驱逐阶梯（`BlockAndPartitionCache -> HotReaders -> ResourceExhausted`）+ 确定性 OOM 故障注入；
@@ -797,10 +797,17 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 20（零守护进程诊断运维工具 `kallima-cli`，已交付，零外部新增 crate 依赖）**：
     - Layer 0/4 新增纯 std URI 解析器 `StorageConfig::from_uri`（支持 `:memory:`、`local://` / 本地路径并自动识别 Rust `<dir>/ns/` 与 Python SDK `<dir>/objects/ns/` 目录布局、`oss://`、`s3://`、`cos://`）及严格零写入只读规划原语 `inspect_namespace`、`plan_sweep_orphans` / `plan_sweep_all_orphans`（复用精确可达集证明，dry-run 严格 0 次 `delete_key`）、`plan_compaction`、`plan_restore`；
     - 新增单静态二进制 crate [`crates/kallima-cli`](crates/kallima-cli/Cargo.toml)（编译产物 `target/release/kallima` 仅 **`24 MiB`**，仅复用 workspace 已有依赖）：强制覆盖禁用后台自治维护（`auto_compact = false`、`auto_orphan_sweep = false`、`wal_count_threshold = 0`）并自动清理临时缓存，覆盖全部 13 组子命令——运维与 HBase `hbck2` 式 `--dry-run` 安全预演（`namespaces`/`inspect`/`fsck [--deep|--fast] [--repair --dry-run]`/`sweep-orphans [--dry-run]`/`compact [--full] [--dry-run]`/`snapshots`/`restore [--dry-run]`）与实时性能 X 光（`query --profile`/`explain --analyze`/`heatmap --html`/`slow-queries`/`sys __sys_*`/`prometheus`），支持 `--config <toml>`、`KENC v1` BYOK（`--encryption-key-hex`/`--tenant-key`）、`--format table|json` 及确定性退出码（`0=OK`、`1=ERROR`、`2=USAGE`、`3=INTEGRITY_VIOLATION`）。
+  - **Slice 21（ClickHouse 式声明式回归堡垒、SQLancer/OOM Fuzz、确定性 Failpoints、历史 Golden 兼容矩阵与公开标准横评，已交付，Phase 3 全面收官，零外部新增 crate 依赖）**：
+    - Layer 1/3/4 新增编译期隔离的确定性故障注入 [`storage::fault_inject`](crates/kallima-core/src/storage/fault_inject.rs)（`#[cfg(any(test, feature = "failpoints"))]`，零全局锁、按 `StorageClient` 隔离，通过 `dev-dependencies` 仅在测试启用、正式版 `kallima-cli` 与 `kallima-py` 零开销编译消除）：覆盖 `WalPut`/`SegmentMultipartUpload`/`SegmentMultipartComplete`/`DelBitmapPut`/`ManifestCas`/`GcDelete`/`CacheAtomicRename`/`ReadGet`/`ReadRange` 9 大故障点与 `429`/`503`/`ENOSPC`/`AlreadyExists`/1-bit 静默翻转 7 类注入动作；
+    - 新增永久只读历史二进制格式黄金兼容矩阵 [`tests/fixtures/golden/`](tests/fixtures/golden/)（12 套真实冻结二进制样本，总重仅 `328 KiB`：覆盖 `Manifest v1/v2/v3/v4_future`、`kseg v1/v2`、`KCOL v1/v2`、`KEDG v1`、`KRBQ v1/v2`、`KSPL v1/v2`、`KENC v1`）与守护测试 [`golden_compat_matrix.rs`](crates/kallima-core/tests/golden_compat_matrix.rs)，确保未来任何格式演进 100% 向前/向后安全兼容；
+    - 新增 ClickHouse 风格声明式 `.ktest` + `.reference` 回归执行器 [`regression_runner.rs`](crates/kallima-core/tests/regression_runner.rs) 与 **`182`** 条分层回归套件 [`tests/regression/`](tests/regression/README.md)（`0_fast` `160` 条 + `1_matrix` `10` 套多引擎×多缓存档笛卡尔零分歧对比 + `2_chaos` `12` 套确定性故障/OOM 恢复，全量运行仅 **`30.28 s`**）；
+    - 新增无外部依赖确定性 [`sqlancer_fuzz_and_oom.rs`](crates/kallima-core/tests/sqlancer_fuzz_and_oom.rs)：120 轮 SQLancer Kleene 三值逻辑恒等式与 ZoneMap/Bitmap/Bloom 零假阴性差分 Fuzz、写/Compaction/冷查全路径逐分配 `inject_oom_after(n)` OOM 扫荡（同步捕获并修复 `EngineInner::drop` 与 `sync_scheduler_after_compaction` 中 `DeltaOverlay` 外部统计清零缺陷，实证 **0 字节 `MemoryReservation` 泄漏与 0 FD 泄漏**）以及明文/`KENC v1` Multipart 中断零残片 + 1-bit 翻转 100% 捕获验证；
+    - 新增公开标准横评脚本 [`benchmarks/public/`](benchmarks/public/README.md)（`bench_cohere_vector.py` 复现 `cohere-768d` `20k` 冷查下行 **`3.17%`**、`Recall@10 = 1.0000`；`bench_locomo_memory.py` 5 类 60 题 Agent 记忆消融实证 Kallima Full 达 **`Hit@5 = 96.7%`**、`MRR = 0.8603`、过时事实泄漏 **`0.0%`**，远胜纯向量 `56.7%` / `40.0%` 泄漏）。
 
-### 11.2 后续演进（Phase 3C 与 Phase 4 生态）
+### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **Phase 3C 最终切片（Slice 21）**：ClickHouse 级声明式回归矩阵、SQLancer/OOM Fuzz、确定性 Failpoints、历史 Golden 兼容矩阵与 `Cohere-1M`/`LoCoMo` 公开基准横评。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
+- **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
+
 
 

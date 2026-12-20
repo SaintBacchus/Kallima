@@ -1,0 +1,7 @@
+# Cold point get uses .kseg v2 Range fetch (skips heavy vector/FT payload)
+@upsert_bulk ns 250 128 rdoc
+@compact ns full
+@cold_restart
+@reset_egress
+@get ns rdoc_0007
+@assert_egress_pct ns <= 45.0

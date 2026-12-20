@@ -1,0 +1,9 @@
+# O(1) zero-rebuild restore_namespace by named tag
+@upsert ns {"id":"d1","text":"good state","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@snapshot ns create good
+@delete ns d1
+@upsert ns {"id":"bad","text":"corrupted logical write","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@snapshot ns restore {"tag":"good"}
+@scan ns {}

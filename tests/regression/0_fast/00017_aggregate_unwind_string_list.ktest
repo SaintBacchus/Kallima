@@ -1,0 +1,4 @@
+# Aggregate unwind_list counts each StringList tag individually
+@upsert ns [{"id":"d1","text":"a","attributes":{"tags":["rust","db"]}},{"id":"d2","text":"b","attributes":{"tags":["rust","ai"]}}]
+@compact ns full
+@aggregate ns {"group_by":["tags"],"unwind_list":true}

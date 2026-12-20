@@ -1,0 +1,11 @@
+# Bi-temporal edges and Minor L0 edge tombstone masking across cold restart
+@clock 1760000010000
+@upsert ns [{"id":"a","text":"a"},{"id":"b","text":"b"},{"id":"c","text":"c"}]
+@edges ns upsert [{"id":"e1","src":"a","rel":"owns","dst":"b","weight":1.0,"valid_from_ms":1760000000000,"valid_until_ms":1760000005000},{"id":"e2","src":"a","rel":"owns","dst":"c","weight":1.0}]
+@compact ns full
+@expand_graph ns {"options":{"seed_entities":["a"],"direction":"outgoing","hops":1}}
+@expand_graph ns {"options":{"seed_entities":["a"],"direction":"outgoing","hops":1},"validity":{"mode":"at_ms","at_ms":1760000002000}}
+@edges ns delete ["e2"]
+@compact ns minor
+@cold_restart
+@expand_graph ns {"options":{"seed_entities":["a"],"direction":"outgoing","hops":1}}

@@ -1,0 +1,4 @@
+# Grouped count aggregation across delta and compacted segments
+@upsert ns [{"id":"d1","text":"a","attributes":{"env":"prod"}},{"id":"d2","text":"b","attributes":{"env":"dev"}},{"id":"d3","text":"c","attributes":{"env":"prod"}}]
+@compact ns full
+@aggregate ns {"group_by":["env"]}

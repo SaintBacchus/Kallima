@@ -1,0 +1,2 @@
+# __sys_memory_pools exposes all 5 unified memory pools
+@sys __sys_memory_pools

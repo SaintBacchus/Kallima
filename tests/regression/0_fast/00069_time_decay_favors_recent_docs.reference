@@ -1,0 +1,2 @@
+COMPACT ns docs=2 epoch=1
+QUERY [new_mem,old_mem]

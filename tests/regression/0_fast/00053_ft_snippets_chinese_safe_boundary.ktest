@@ -1,0 +1,4 @@
+# Chinese UTF-8 snippet respects multibyte char boundaries
+@upsert ns {"id":"s1","text":"这是一段关于分布式向量检索与对象存储架构的中文测试文档内容"}
+@compact ns full
+@query ns {"text":"向量检索","top_k":1,"fulltext_options":{"include_snippets":true,"snippet_max_chars":40}}

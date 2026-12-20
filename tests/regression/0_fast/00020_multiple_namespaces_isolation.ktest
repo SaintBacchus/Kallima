@@ -1,0 +1,8 @@
+# Multi-tenant isolation across distinct namespaces
+@upsert t1 {"id":"shared_id","text":"tenant one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"owner":"t1"}}
+@upsert t2 {"id":"shared_id","text":"tenant two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"owner":"t2"}}
+@compact t1 full
+@compact t2 full
+@delete t1 shared_id
+@count t1
+@get t2 shared_id

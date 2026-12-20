@@ -1,0 +1,8 @@
+# Cold BM25 on tantivy-split-v2 downloads only Hotcache + needed 16KiB blocks
+@config {"fulltext_engine":"tantivy-split-v2"}
+@upsert_bulk ns 300 128 kspdoc
+@compact ns full
+@cold_restart
+@reset_egress
+@query ns {"text":"quasar_unique_beacon","top_k":3}
+@assert_egress_pct ns <= 45.0

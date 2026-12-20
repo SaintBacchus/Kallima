@@ -1,0 +1,5 @@
+# Online add_column projects default value onto existing rows zero-rewrite
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":1}},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":2}}]
+@compact ns full
+@ddl ns add_column status {"field_type":"string","nullable":false,"default_value":"active"}
+@get ns d1,d2

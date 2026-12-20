@@ -1,0 +1,9 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2 vector=flat-sq8-v1,ivf-rabitq-v1 cache=hot,cold_range
+@upsert ns [{"id":"d1","text":"item one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"old_k":"v1","drop_k":99}},{"id":"d2","text":"item two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"old_k":"v2","drop_k":88}}]
+@compact ns full
+@snapshot ns create before_ddl
+@ddl ns rename_column old_k new_k
+@ddl ns drop_column drop_k
+@get ns d1,d2
+@get ns d1 as_of={"tag":"before_ddl"}
+@count ns {"eq":{"field":"new_k","value":"v1"}}

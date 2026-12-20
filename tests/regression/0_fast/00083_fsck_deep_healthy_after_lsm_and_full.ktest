@@ -1,0 +1,8 @@
+# Deep fsck checksum & reachability verification after minor + full compaction
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@upsert ns {"id":"d3","text":"c","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns minor
+@fsck ns deep
+@compact ns full
+@fsck ns deep

@@ -1,0 +1,3 @@
+COMPACT ns1 docs=2 epoch=1
+COMPACT ns2 docs=1 epoch=1
+MULTI_QUERY [ns1:a1,ns2:b1]

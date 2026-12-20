@@ -1,0 +1,4 @@
+# Multi-field BM25 boosts rank title match above body-only match
+@upsert ns [{"id":"body_only","text":"quasar quasar quasar","attributes":{"title":"general notes"}},{"id":"title_hit","text":"brief text","attributes":{"title":"quasar"}}]
+@compact ns full
+@query ns {"text":"quasar","top_k":2,"fulltext_options":{"field_boosts":{"title":5.0}}}

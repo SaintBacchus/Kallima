@@ -1,0 +1,5 @@
+# Online rename_column reads old segment transparently under new name
+@upsert ns {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"old_score":77}}
+@compact ns full
+@ddl ns rename_column old_score new_score
+@get ns d1

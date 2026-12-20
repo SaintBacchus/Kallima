@@ -1,0 +1,6 @@
+# ValidityScope AtMs and All retrieve historical & future facts
+@clock 1760000010000
+@upsert ns [{"id":"past","text":"fact1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"valid_from_ms":1760000000000,"valid_until_ms":1760000005000},{"id":"now","text":"fact2","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"valid_from_ms":1760000005000}]
+@compact ns full
+@scan ns {"validity":{"mode":"at_ms","at_ms":1760000002000}}
+@scan ns {"validity":{"mode":"all"}}

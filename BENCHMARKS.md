@@ -650,3 +650,31 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **真实修复、时间旅行、X 光剖析与 BYOK / 退出码契约** | 实测 `fsck --repair` 自动清扫孤儿对象使健康度恢复 `healthy = true`（退出码 `0`）、破坏 `.kseg` 字节触发 `unrepairable_issues` 返回退出码 `3`；覆盖 `compact --full`、`snapshots create/delete`、O(1) `restore --tag`、`query --profile`、`explain --analyze`、`heatmap --html`（独立可打开 HTML）、`slow-queries`、`sys __sys_*`、`prometheus`、`KENC v1` BYOK（缺失密钥返回退出码 `3` / `KLM-5001`）、`--config <toml>`、缺参数/未知表返回退出码 `2` 并带 `"Did you mean '__sys_namespaces'?"` 提示 | 覆盖完整线上排障闭环，支持脚本化 CI/告警对接（`0=OK`, `1=ERROR`, `2=USAGE`, `3=INTEGRITY`）与 `--format json` 管道消费 |
 | **2C2G `--profile lite` 基线零回退** | `VmHWM = 338.2 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.30 ms`** / 1% Flt P99 **`1.65 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P50 **`1.34 / 1.20 ms`**；`tantivy-split-v2` `50k` Open **`0.28 ms`**（`3,959.9 KiB`） | `kallima-core` 新增规划原语与 CLI 接入对检索热路径与 2C2G 内存红线零回退 |
 | **跨语言全量门禁** | Rust **142/142**（`56` core lib + `82` core integration + `4` CLI 真实二进制 E2E）+ Python **24/24**（1 项 live OSS 按需跳过）全绿；`clippy --workspace --all-targets -- -D warnings` 0 警告 | Phase 3C Slice 20 完整交付，进入最终切片 Slice 21 |
+
+---
+
+## 20. Phase 3C（Slice 21）验证基线：ClickHouse 级声明式回归堡垒、SQLancer/OOM Fuzz、确定性 Failpoints、历史 Golden 矩阵与公开标准横评
+
+> 架构红线确认：**零新增外部 crate 依赖**（`storage::fault_inject` 编译门控于 `#[cfg(any(test, feature = "failpoints"))]`，Release 产出的 `kallima-cli` 与 `kallima-py` 保持零指令开销）；PR CI（`.github/workflows/ci.yml`）在 `cargo test --workspace` 中自动执行全量声明式回归、历史 Golden 兼容矩阵与 SQLancer/OOM 混沌验证。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo build --release -p kallima-cli
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> python3 benchmarks/public/bench_cohere_vector.py --profile cohere-768d --n 20000 --queries 40 --engine ivf-rabitq-v1
+> python3 benchmarks/public/bench_locomo_memory.py
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **ClickHouse 式声明式回归套件（`tests/regression/`）** | 共 **`182` 条 `.ktest` + `.reference`** 永久锁定在 PR CI 中（`0_fast`: **`160`**、`1_matrix`: **`10`** 组多引擎 × 多缓存层差分矩阵、`2_chaos`: **`12`** 组确定性 Failpoint & OOM 恢复用例），全量执行仅 **`30.28 s`**（`< 60 s` 红线），零矩阵分歧、支持 `KALLIMA_UPDATE_GOLDEN=1` 与“每修 1 Bug 固化 1 条编号 `.ktest`”铁律 | 以零样板数据驱动用例锁定 Slices 1–20 全部语义与跨引擎一致性 |
+| **DuckDB/SQLancer 逻辑重言式 Fuzz + 逐点 OOM 注入扫描** | [`sqlancer_fuzz_and_oom.rs`](crates/kallima-core/tests/sqlancer_fuzz_and_oom.rs)（`3/3` 耗时 **`5.08 s`**）：在 Hot Delta / LSM+`.del`+Delta / Compacted Cold Range (`ivf-rabitq-v1` + KCOL ZoneMap/Bitmap + KRBQ Bloom) 与 `KCOL v2` 上跑满 `120` 轮随机谓词，100% 满足 `count(P)+count(NOT P)+count(P IS NULL)==count(*)`、`query(P AND Q) ⊆ query(P)` 与 `0` 剪枝假阴性；`24` 轮逐点 `MemoryManager::inject_oom_after(n)` 覆盖写/合并/冷查路径实现 **`0` 崩溃、`0` 损坏、`0 B` 内存预留泄漏、`0` FD 泄漏**（顺带抓出并修复 `EngineInner::drop` 与 `sync_scheduler_after_compaction` 的 `DeltaOverlay` 外部内存计数未归零问题） | 用数学重言式与逐点 OOM 扫荡替代手工猜边界，确保极端资源受限下零静默错查与零泄漏 |
+| **确定性 Failpoints 与永久历史二进制 Golden 兼容矩阵** | [`storage::fault_inject`](crates/kallima-core/src/storage/fault_inject.rs) 覆盖 WAL / Multipart `.kseg` (`put_part` + `complete` `abort()` 零残余) / `.del` / Manifest CAS / GC / 本地缓存原子 `rename` `ENOSPC` / `429`·`503` 风暴 / 慢尾尖刺 / 明文与加密 `ReadRange` 1-bit 静默翻转（100% 被 CRC32 & AES-256-GCM 拦截为 `KLM-5001`）；永久冻结 `tests/fixtures/golden/` 全 **`12` 组**历史格式夹具（`manifest_v1..v4`、`kseg_v1`、`kseg_v2_kcol_v1`、`kseg_v2_kcol_v2`、`krbq_v1`、`krbq_v2`、`kspl_v1`、`kspl_v2`、`kenc_v1`，总仅 **`328 KiB`**），[`golden_compat_matrix.rs`](crates/kallima-core/tests/golden_compat_matrix.rs) `5/5`（`1.25 s`）验证无损冷读 + 深度 `fsck` + 零停机升级 | 永久守卫历史格式向后兼容底线，崩溃与静默位翻转 100% 可确定性复现 |
+| **公开标准向量冷查横评（`bench_cohere_vector.py`）** | `cohere-768d (20k × 768d)` `ivf-rabitq-v1` + `tantivy-split-v2`（Python SDK）：构建合并 **`7.68 s`**、段体积 **`70.8 MiB`**、`VmHWM = 282.5 MiB`；冷启动首查 **`20.85 ms`**、HTTP Range 仅下载 **`3.17%`**（省流 `96.83%`）；Warm 无过滤 P50/P99 **`8.53 / 17.90 ms`**（**`Recall@10 = 1.0000`**）、`1%` 过滤 P50/P99 **`13.20 / 24.27 ms`**（**`Recall@10 = 1.0000`**）；脚本同步支持真实 `Cohere-1M`/`DBpedia-1M` Parquet 与 `--compare lancedb,usearch,qdrant` | 端到端通过 Python SDK 复现公开标准高维向量冷热查与 1% 精准过滤优势 |
+| **Agent 长期记忆 5 大类消融评测（`bench_locomo_memory.py`）** | `LoCoMo` 风格 5 大类 `60` 题消融：`Vector-Only` Hit@5 **`56.7%`**（MRR `0.3839`、旧/过期事实泄漏 **`40.0%`**）→ `Hybrid BM25+Vector` Hit@5 **`60.0%`**（MRR `0.5000`、泄漏 **`40.0%`**）→ **`Kallima Full`（Bi-Temporal + Supersede + 2-Hop CSR Graph + 3-Way RRF + ACT-R）Hit@5 `96.7%`（MRR `0.8603`、泄漏 `0.0%`，P50/P99 `2.40 / 7.18 ms`）**，其中多跳图记忆 `0.0% -> 83.3%`、过期事实拒答 `0.0% -> 100.0%`、时态覆盖旧事实泄漏 `100% -> 0%`；同步支持官方 `locomo10.json` | 量化实证双时间轴 + 嵌入式图记忆 + 三路 RRF 在 Agent 长期记忆场景的代际精度优势 |
+| **2C2G `--profile lite` 与全量跨语言门禁** | `target/release/kallima` 保持 **`24 MiB`**；`--profile lite` `VmHWM = 357.0 MiB`（`< 512 MiB`），`ivf-rabitq-v1` `50k × 768d` All P99 **`1.10 ms`** / 1% Flt P99 **`1.50 ms`**（`R@10 = 0.97`）；Rust **`153/153`**（含 `182` 条声明式 `.ktest` + `12` 组 Golden 夹具 + SQLancer/OOM 混沌）+ Python **`24/24`** 全绿，`clippy -D warnings` 0 警告 | **Phase 3（Slices 11–21）全量收官**，具备世界级工业可靠性、性能护城河与长期演进能力 |
+

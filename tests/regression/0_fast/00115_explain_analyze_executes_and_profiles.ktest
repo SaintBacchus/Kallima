@@ -1,0 +1,4 @@
+# EXPLAIN ANALYZE executes query and records actual_rows
+@upsert_bulk ns 40 8 edoc
+@compact ns full
+@explain ns analyze {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"bucket","value":"b1"}},"top_k":5}

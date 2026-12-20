@@ -1,0 +1,4 @@
+COMPACT ns docs=1 epoch=1
+COMPACT ns docs=2 epoch=3
+GET d1(text="a",attrs={c2="val"}) | d2(text="b",attrs={c2="val2"})
+FSCK ns healthy=true issues=0 orphans=0

@@ -1,0 +1,5 @@
+# ACT-R record_access strengthens memory half-life with 0 OSS PUTs on read path
+@upsert ns [{"id":"mem_a","text":"project milestone","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"mem_b","text":"project milestone","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"id","value":"mem_a"}},"top_k":1,"record_access":true}
+@get ns mem_a

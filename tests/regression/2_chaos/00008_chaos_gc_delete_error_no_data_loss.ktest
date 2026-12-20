@@ -1,0 +1,10 @@
+# Failure during deferred GC delete never corrupts reachable data
+@upsert ns {"id":"d1","text":"v1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@upsert ns {"id":"d2","text":"v2","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@failpoint gc_delete error count=1
+@compact ns full
+@cold_restart
+@count ns
+@sweep_orphans ns
+@fsck ns deep

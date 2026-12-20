@@ -1,0 +1,8 @@
+# Embedded CSR edges.kcol 1-hop and 2-hop Outgoing/Incoming expansion
+@upsert ns [{"id":"alice","text":"Alice"},{"id":"bob","text":"Bob"},{"id":"carol","text":"Carol"}]
+@edges ns upsert [{"id":"e1","src":"alice","rel":"knows","dst":"bob","weight":1.0},{"id":"e2","src":"bob","rel":"works_with","dst":"carol","weight":0.8}]
+@compact ns full
+@cold_restart
+@expand_graph ns {"options":{"seed_entities":["alice"],"direction":"outgoing","hops":1}}
+@expand_graph ns {"options":{"seed_entities":["alice"],"direction":"outgoing","hops":2}}
+@expand_graph ns {"options":{"seed_entities":["carol"],"direction":"incoming","hops":2}}

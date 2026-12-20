@@ -1,0 +1,2 @@
+COMPACT ns docs=1 epoch=1
+GET d1(text="a",attrs={new_score=77})

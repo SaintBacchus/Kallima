@@ -1,0 +1,2 @@
+# table_stats works on __sys_* virtual tables
+@table_stats __sys_memory_pools

@@ -1,0 +1,2 @@
+COMPACT ns docs=3 epoch=1
+AGG total=3 (dept="eng":count=2,a=150.00,hi=200,lo=100,s=300) (dept="ops":count=1,a=150.00,hi=150,lo=150,s=150)

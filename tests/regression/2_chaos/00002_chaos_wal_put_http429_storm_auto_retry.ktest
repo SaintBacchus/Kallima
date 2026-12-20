@@ -1,0 +1,5 @@
+# Transient HTTP 429 storm on WAL put is transparently retried by IoScheduler
+@failpoint wal_put http429 count=2
+@upsert ns {"id":"d1","text":"survived 429 storm","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@assert_failpoint_fired wal_put >= 2
+@get ns d1

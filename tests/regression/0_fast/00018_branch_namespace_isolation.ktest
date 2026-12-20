@@ -1,0 +1,8 @@
+# Zero-rebuild branch_namespace isolates post-branch mutations
+@upsert src [{"id":"d1","text":"shared","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"v":1}},{"id":"d2","text":"stay","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"v":2}}]
+@compact src full
+@ddl src branch dst
+@upsert dst {"id":"d3","text":"dst only","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"v":3}}
+@delete dst d1
+@scan src {}
+@scan dst {}

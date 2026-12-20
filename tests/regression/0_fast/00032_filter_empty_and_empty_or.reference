@@ -1,0 +1,5 @@
+COUNT ns=4
+COUNT ns=0
+COMPACT ns docs=4 epoch=1
+COUNT ns=4
+COUNT ns=0

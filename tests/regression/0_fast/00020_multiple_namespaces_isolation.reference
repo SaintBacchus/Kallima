@@ -1,0 +1,4 @@
+COMPACT t1 docs=1 epoch=1
+COMPACT t2 docs=1 epoch=1
+COUNT t1=0
+GET shared_id(text="tenant two",attrs={owner="t2"})

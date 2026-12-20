@@ -1,0 +1,6 @@
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns t1 epoch=1
+SUPERSEDE f1 -> f2 dedup=false
+COMPACT ns docs=2 epoch=3
+SCAN [f1] has_more=false
+SCAN [f2] has_more=false

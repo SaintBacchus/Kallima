@@ -1,0 +1,3 @@
+COMPACT ns docs=250 epoch=1
+COUNT ns=13
+EGRESS_OK ns <= 45.0%

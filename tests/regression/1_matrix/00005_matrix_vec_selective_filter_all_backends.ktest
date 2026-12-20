@@ -1,0 +1,4 @@
+@matrix vector=flat-sq8-v1,ivf-sq8-v1,ivf-rabitq-v1,ivf-rabitq-1bit-v1 cache=hot,cold_range
+@upsert_bulk ns 60 8 mdoc
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"seq","value":17}},"top_k":3,"rerank_exact":true}

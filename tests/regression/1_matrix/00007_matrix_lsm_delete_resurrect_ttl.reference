@@ -1,0 +1,4 @@
+COMPACT ns docs=3 epoch=1
+COMPACT ns docs=1 epoch=2
+SCAN [d1] has_more=false
+QUERY [d1]

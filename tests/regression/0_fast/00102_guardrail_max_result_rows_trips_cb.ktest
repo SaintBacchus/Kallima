@@ -1,0 +1,5 @@
+# Cooperative max_result_rows guardrail trips KLM-3010 on oversized scan
+@config {"max_result_rows":2}
+@upsert ns [{"id":"d1","text":"a"},{"id":"d2","text":"b"},{"id":"d3","text":"c"}]
+@expect_error KLM-3010
+@scan ns {"limit":10}

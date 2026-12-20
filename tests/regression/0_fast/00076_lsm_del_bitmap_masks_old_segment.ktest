@@ -1,0 +1,7 @@
+# Minor compaction emits KDEL sidecar bitmap masking deleted doc in base segment
+@upsert ns [{"id":"d1","text":"one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d3","text":"three","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@delete ns d2
+@compact ns minor
+@scan ns {}
+@get ns d2

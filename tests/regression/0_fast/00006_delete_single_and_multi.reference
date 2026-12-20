@@ -1,0 +1,5 @@
+COUNT ns=3
+COMPACT ns docs=3 epoch=1
+SCAN [d3] has_more=false
+COMPACT ns docs=1 epoch=2
+SCAN [d3] has_more=false

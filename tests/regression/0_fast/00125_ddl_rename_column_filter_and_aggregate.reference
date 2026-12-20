@@ -1,0 +1,3 @@
+COMPACT ns docs=2 epoch=1
+COUNT ns=2
+AGG total=2 (team="ai":count=2)

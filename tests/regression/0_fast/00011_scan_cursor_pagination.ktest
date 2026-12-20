@@ -1,0 +1,6 @@
+# Deterministic keyset cursor pagination with after_id
+@upsert ns [{"id":"d1","text":"1"},{"id":"d2","text":"2"},{"id":"d3","text":"3"},{"id":"d4","text":"4"},{"id":"d5","text":"5"}]
+@compact ns full
+@scan ns {"limit":2}
+@scan ns {"after_id":"d2","limit":2}
+@scan ns {"after_id":"d4","limit":2}

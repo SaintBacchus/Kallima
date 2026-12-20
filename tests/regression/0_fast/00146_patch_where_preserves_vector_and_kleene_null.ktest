@@ -1,0 +1,6 @@
+# patch_where respects Kleene NULL (skips missing score) and preserves vectors
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"score":20}},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"score":5}},{"id":"d3","text":"c","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{}}]
+@compact ns full
+@patch_where ns {"predicate":{"kind":"binary","left":{"kind":"column","name":"score"},"op":"gt","right":{"kind":"literal","value":{"t":"i64","v":10}}},"set_attributes":{"promoted":true}}
+@get ns d1,d2,d3
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":1}

@@ -1,0 +1,8 @@
+# KENC v1 AES-256-GCM encrypted write, compact, cold read, and deep fsck
+@config {"encryption_key_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","encryption_key_id":"k1","fulltext_engine":"tantivy-split-v2"}
+@upsert ns [{"id":"e1","text":"classified secret alpha","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"sec":"high"}},{"id":"e2","text":"classified beta","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"sec":"med"}}]
+@compact ns full
+@cold_restart
+@get ns e1
+@query ns {"text":"classified secret","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2}
+@fsck ns deep

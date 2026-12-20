@@ -33,7 +33,7 @@ pub const FT_HOTCACHE_FILE: &str = "ft_hotcache.bin";
 pub const FT_BLOCKS_CACHE_DIR: &str = "ft_blocks";
 
 #[cfg(feature = "ft-tantivy")]
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_file_atomic(storage: &StorageClient, path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -41,6 +41,10 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(e) = fs::write(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    if let Err(e) = storage.check_cache_rename(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -120,7 +124,7 @@ pub async fn ensure_ksp2_hotcache(
 
     // Validate trailer CRC32 + zstd Hotcache integrity before persisting to local disk.
     let _ = Ksp2HotcacheBundle::from_bundle_bytes(&bundle_bytes)?;
-    write_file_atomic(&hot_path, &bundle_bytes)?;
+    write_file_atomic(storage, &hot_path, &bundle_bytes)?;
     Ok(false)
 }
 
@@ -320,7 +324,7 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                         )));
                     }
                     let blk_bytes = &data[s..e];
-                    let _ = write_file_atomic(&self.block_disk_path(b), blk_bytes);
+                    let _ = write_file_atomic(&self.storage, &self.block_disk_path(b), blk_bytes);
                     let arc: Arc<[u8]> = Arc::from(blk_bytes);
                     self.block_cache
                         .insert(self.block_cache_key(b), arc.clone(), bypass);

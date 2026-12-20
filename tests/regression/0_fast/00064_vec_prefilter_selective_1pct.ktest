@@ -1,0 +1,6 @@
+# Selective 1% scalar pre-filter combined with vector search
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert_bulk ns 100 8 fdoc
+@compact ns full
+@cold_restart
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"seq","value":42}},"top_k":5}

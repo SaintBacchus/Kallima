@@ -1,0 +1,3 @@
+GET d1(text="item",attrs={a=1,c=true})
+COMPACT ns docs=1 epoch=1
+GET d1(text="item",attrs={a=1,c=true})

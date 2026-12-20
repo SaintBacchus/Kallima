@@ -1,0 +1,7 @@
+# multi_query across cold namespaces with shared filter
+@upsert ns1 [{"id":"a1","text":"hello","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":"yes"}},{"id":"a2","text":"hello","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":"no"}}]
+@upsert ns2 {"id":"b1","text":"hello","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":"yes"}}
+@compact ns1 full
+@compact ns2 full
+@cold_restart
+@multi_query {"targets":[{"namespace":"ns1"},{"namespace":"ns2"}],"text":"hello","filter":{"eq":{"field":"k","value":"yes"}},"top_k":5}

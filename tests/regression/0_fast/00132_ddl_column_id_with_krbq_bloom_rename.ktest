@@ -1,0 +1,7 @@
+# KRBQ partition Bloom hashes by immutable ColumnId so rename has 0 false negatives
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert_bulk ns 60 8 rdoc
+@compact ns full
+@ddl ns rename_column bucket shard
+@cold_restart
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"shard","value":"b7"}},"top_k":5}

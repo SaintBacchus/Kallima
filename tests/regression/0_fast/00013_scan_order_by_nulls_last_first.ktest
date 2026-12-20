@@ -1,0 +1,5 @@
+# Scan ORDER BY NULLS LAST (default) vs NULLS FIRST
+@upsert ns [{"id":"a","text":"x","attributes":{"rank":20}},{"id":"b","text":"y","attributes":{}},{"id":"c","text":"z","attributes":{"rank":10}}]
+@compact ns full
+@scan ns {"order_by":[{"field":"rank","descending":false,"nulls_first":false}]}
+@scan ns {"order_by":[{"field":"rank","descending":false,"nulls_first":true}]}

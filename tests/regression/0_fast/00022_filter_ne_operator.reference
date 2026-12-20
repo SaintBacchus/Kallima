@@ -1,0 +1,5 @@
+SCAN [d2,d3,d4] has_more=false
+SCAN [d1,d3] has_more=false
+COMPACT ns docs=4 epoch=1
+SCAN [d2,d3,d4] has_more=false
+SCAN [d1,d3] has_more=false

@@ -1,0 +1,6 @@
+ERR KLM-4001
+FAILPOINT_FIRED segment_multipart_upload ok
+COUNT ns=2
+COMPACT ns docs=2 epoch=1
+COUNT ns=2
+FSCK ns healthy=true issues=0 orphans=0

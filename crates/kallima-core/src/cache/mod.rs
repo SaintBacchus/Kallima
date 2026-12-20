@@ -1657,6 +1657,10 @@ impl NamespaceCacheManager {
         let tmp =
             local_path.with_file_name(format!(".tmp_del_{seg_id}_{del_gen:06}_{}", Ulid::new()));
         fs::write(&tmp, bytes)?;
+        if let Err(e) = self.storage.check_cache_rename(&local_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         let _ = fs::rename(&tmp, &local_path);
         let _ = fs::remove_file(&tmp);
         Ok(())
@@ -1800,6 +1804,7 @@ impl NamespaceCacheManager {
                     key
                 ))
             })?;
+            self.storage.check_cache_rename(&seg_dir)?;
             unpack_kseg_atomic(&bytes, &seg_dir)?;
             self.record_disk_usage(ns);
             return Ok(false);
@@ -1821,6 +1826,7 @@ impl NamespaceCacheManager {
                     key
                 ))
             })?;
+            self.storage.check_cache_rename(&seg_dir)?;
             unpack_kseg_atomic(&bytes, &seg_dir)?;
             self.record_disk_usage(ns);
             return Ok(false);
@@ -1846,6 +1852,7 @@ impl NamespaceCacheManager {
                     key
                 ))
             })?;
+            self.storage.check_cache_rename(&seg_dir)?;
             unpack_kseg_atomic(&bytes, &seg_dir)?;
             self.record_disk_usage(ns);
             return Ok(false);
@@ -1976,6 +1983,8 @@ impl NamespaceCacheManager {
                     entry.name
                 )));
             }
+            self.storage
+                .check_cache_rename(&seg_dir.join(&entry.name))?;
             extract_kseg_v2_entry_atomic(entry, &buf[s..e], seg_dir)?;
         }
         Ok(())

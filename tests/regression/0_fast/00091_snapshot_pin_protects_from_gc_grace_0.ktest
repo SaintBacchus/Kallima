@@ -1,0 +1,10 @@
+# Pinned snapshot protects old segment from GC even when gc_grace_period_secs=0
+@upsert ns {"id":"d1","text":"pinned data","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@snapshot ns create keep_me
+@delete ns d1
+@upsert ns {"id":"d2","text":"new data","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@cold_restart
+@get ns d1 as_of={"tag":"keep_me"}
+@fsck ns deep

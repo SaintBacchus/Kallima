@@ -1,0 +1,10 @@
+# Point-in-time query via as_of timestamp_ms
+@ddl ns set_retention_ms 86400000
+@clock 1760000010000
+@upsert ns {"id":"d1","text":"at_10s","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@clock 1760000020000
+@upsert ns {"id":"d2","text":"at_20s","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@scan ns {"as_of":{"timestamp_ms":1760000015000}}
+@scan ns {}

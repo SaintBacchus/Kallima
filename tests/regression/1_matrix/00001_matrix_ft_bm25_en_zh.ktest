@@ -1,0 +1,5 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2,sqlite-fts5-v1 cache=hot,cold_range
+@upsert ns [{"id":"d1","text":"kallima 嵌入式对象存储引擎"},{"id":"d2","text":"serverless vector memory"},{"id":"d3","text":"对象存储冷启动优化"}]
+@compact ns full
+@query ns {"text":"对象存储","top_k":3}
+@query ns {"text":"serverless","top_k":3}

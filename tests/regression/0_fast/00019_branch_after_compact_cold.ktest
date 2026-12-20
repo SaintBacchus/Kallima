@@ -1,0 +1,7 @@
+# Branched namespace survives cold restart and passes fsck
+@upsert src [{"id":"d1","text":"hello","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"world","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact src full
+@ddl src branch clone
+@cold_restart
+@count clone
+@fsck clone deep

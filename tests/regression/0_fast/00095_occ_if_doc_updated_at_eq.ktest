@@ -1,0 +1,7 @@
+# Document-level OCC IfDocUpdatedAtEq pass and stale-write rejection
+@clock 1760000000000
+@upsert ns {"id":"d1","text":"v1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@patch ns {"patches":[{"id":"d1","text":"v2"}],"condition":{"type":"if_doc_updated_at_eq","id":"d1","expected_updated_at_ms":1760000000000}}
+@expect_error KLM-2002
+@patch ns {"patches":[{"id":"d1","text":"stale"}],"condition":{"type":"if_doc_updated_at_eq","id":"d1","expected_updated_at_ms":12345}}
+@get ns d1

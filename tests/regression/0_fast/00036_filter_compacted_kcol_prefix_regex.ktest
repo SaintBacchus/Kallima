@@ -1,0 +1,6 @@
+# KCOL dict accelerated Prefix and Regex on compacted store
+@upsert_bulk ns 60 0 pdoc
+@compact ns full
+@cold_restart
+@count ns {"prefix":{"field":"bucket","prefix":"b1"}}
+@count ns {"regex":{"field":"bucket","pattern":"^b[01]$"}}

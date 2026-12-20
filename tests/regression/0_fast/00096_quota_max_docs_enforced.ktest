@@ -1,0 +1,6 @@
+# Per-namespace max_docs quota blocks overflow writes with KLM-3001
+@ddl ns set_quota {"max_docs":2}
+@upsert ns [{"id":"d1","text":"a"},{"id":"d2","text":"b"}]
+@expect_error KLM-3001
+@upsert ns {"id":"d3","text":"too many"}
+@count ns

@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns s1 epoch=1
+SNAPSHOTS ns: ep1(docs=1,pins=[s1]) ep2(docs=1,pins=[])
+SNAPSHOT_UNPIN s1 removed=true
+SNAPSHOTS ns: ep1(docs=1,pins=[]) ep2(docs=1,pins=[]) ep3(docs=1,pins=[])

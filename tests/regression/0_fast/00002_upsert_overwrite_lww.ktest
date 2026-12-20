@@ -1,0 +1,10 @@
+# Last-Write-Wins overwrite before and after compaction
+@upsert ns {"id":"d1","text":"version one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"rev":1}}
+@compact ns full
+@clock +1000
+@upsert ns {"id":"d1","text":"version two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"rev":2}}
+@get ns d1
+@compact ns full
+@cold_restart
+@get ns d1
+@count ns

@@ -1,0 +1,2 @@
+FAILPOINT_FIRED wal_put ok
+GET d1(text="survived 503 storm",attrs={})

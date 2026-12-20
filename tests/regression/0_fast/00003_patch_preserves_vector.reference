@@ -1,0 +1,5 @@
+COMPACT ns docs=2 epoch=1
+GET d1(text="alpha updated",attrs={tag="new"})
+QUERY [d1]
+COMPACT ns docs=2 epoch=2
+QUERY [d1]

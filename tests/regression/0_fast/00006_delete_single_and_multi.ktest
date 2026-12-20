@@ -1,0 +1,10 @@
+# Delete in delta overlay and compacted segment
+@upsert ns [{"id":"d1","text":"a"},{"id":"d2","text":"b"},{"id":"d3","text":"c"},{"id":"d4","text":"d"}]
+@delete ns d2
+@count ns
+@compact ns full
+@delete ns d1,d4
+@scan ns {}
+@compact ns full
+@cold_restart
+@scan ns {}

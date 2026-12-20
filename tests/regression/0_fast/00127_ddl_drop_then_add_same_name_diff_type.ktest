@@ -1,0 +1,8 @@
+# DROP COLUMN score (I64) + ADD COLUMN score (String) never leaks old I64 into new column
+@upsert ns {"id":"old_doc","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"score":999}}
+@compact ns full
+@ddl ns drop_column score
+@ddl ns add_column score {"field_type":"string","nullable":true}
+@upsert ns {"id":"new_doc","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"score":"A+"}}
+@get ns old_doc,new_doc
+@count ns {"eq":{"field":"score","value":"A+"}}

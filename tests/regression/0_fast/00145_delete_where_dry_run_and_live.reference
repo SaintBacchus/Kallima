@@ -1,0 +1,5 @@
+COMPACT ns docs=3 epoch=1
+DELETE_WHERE matched=2 mutated=0 dry_run=true
+COUNT ns=3
+DELETE_WHERE matched=2 mutated=2 dry_run=false
+SCAN [d2] has_more=false

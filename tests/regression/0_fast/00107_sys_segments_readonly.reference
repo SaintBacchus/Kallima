@@ -1,0 +1,2 @@
+COMPACT alpha docs=1 epoch=1
+SYS __sys_segments cols=[namespace,seg_id,level,fulltext_engine,vector_engine,tokenizer_id,kcol_edition,size_bytes,doc_count,live_docs,del_gen,tombstones,cache_state] rows>0=true

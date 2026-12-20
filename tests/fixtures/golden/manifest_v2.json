@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "namespace_id": "golden_manifest_v2",
+  "epoch": 4,
+  "compacted_wal_seq": 12,
+  "segments": [
+    {
+      "seg_id": "seg_base_l1",
+      "fulltext_engine": "tantivy-split-v1",
+      "vector_engine": "ivf-sq8-v1",
+      "tokenizer_id": "bilingual-bigram-v1",
+      "size_bytes": 16384,
+      "doc_count": 100,
+      "level": 1,
+      "del_gen": 2,
+      "deleted_count": 5
+    }
+  ],
+  "vector_dim": 16,
+  "distance_metric": "cosine",
+  "compacted_setsum": [123456789, 987654321],
+  "pending_gc": [
+    { "rel_key": "ns/golden_manifest_v2/wal/000000000001.wal", "delete_after_ms": 1760000060000 }
+  ],
+  "quota": {
+    "max_docs": 10000,
+    "max_storage_bytes": 104857600
+  },
+  "created_at_ms": 1760000000000,
+  "updated_at_ms": 1760000005000
+}

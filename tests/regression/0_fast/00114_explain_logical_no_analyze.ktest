@@ -1,0 +1,4 @@
+# EXPLAIN (analyze=false) plans without executing query
+@upsert_bulk ns 40 8 edoc
+@compact ns full
+@explain ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"bucket","value":"b1"}},"top_k":5}

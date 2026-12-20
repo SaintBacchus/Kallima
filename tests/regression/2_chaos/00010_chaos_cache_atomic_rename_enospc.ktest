@@ -1,0 +1,9 @@
+# ENOSPC during local cache atomic rename fails cleanly with KLM-4002 & leaves zero corrupt cache
+@upsert ns [{"id":"d1","text":"enospc test","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"peer","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@cold_restart
+@failpoint cache_atomic_rename enospc count=1
+@expect_error KLM-4002
+@get ns d1
+@assert_failpoint_fired cache_atomic_rename >= 1
+@get ns d1

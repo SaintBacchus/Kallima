@@ -1,0 +1,6 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2 vector=flat-sq8-v1,ivf-rabitq-v1 cache=hot,cold_range
+@config {"encryption_key_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","encryption_key_id":"mk"}
+@upsert ns [{"id":"d1","text":"secret encrypted doc","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"a"},"named_vectors":{"t":[1.0,0.0,0.0,0.0]}},{"id":"d2","text":"other encrypted","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"b"},"named_vectors":{"t":[0.0,1.0,0.0,0.0]}}]
+@compact ns full
+@query ns {"multi_vectors":[{"name":"t","vector":[1.0,0.0,0.0,0.0],"weight":1.0}],"top_k":2}
+@fsck ns deep

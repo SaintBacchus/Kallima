@@ -1,0 +1,4 @@
+# Flexible schema permits arbitrary extra attributes while applying declared defaults
+@ddl ns set_schema {"mode":"flexible","fields":{"region":{"field_type":"string","nullable":false,"default_value":"us"}}}
+@upsert ns {"id":"d1","text":"flex","attributes":{"custom":7}}
+@get ns d1

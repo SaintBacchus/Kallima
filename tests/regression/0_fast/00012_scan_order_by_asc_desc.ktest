@@ -1,0 +1,5 @@
+# Scan ORDER BY ASC and DESC on numeric attributes
+@upsert ns [{"id":"a","text":"x","attributes":{"rank":30}},{"id":"b","text":"y","attributes":{"rank":10}},{"id":"c","text":"z","attributes":{"rank":20}}]
+@compact ns full
+@scan ns {"order_by":[{"field":"rank","descending":false}]}
+@scan ns {"order_by":[{"field":"rank","descending":true}]}

@@ -1,0 +1,4 @@
+COMPACT ns docs=2 epoch=1
+COMPACT ns docs=3 epoch=2
+INSPECT ns epoch=Some(2) segs=1 wals=0
+COUNT ns=3

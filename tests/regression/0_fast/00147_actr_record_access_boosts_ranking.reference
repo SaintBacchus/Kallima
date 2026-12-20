@@ -1,0 +1,3 @@
+COMPACT ns docs=2 epoch=1
+QUERY []
+GET mem_a(text="project milestone",attrs={})

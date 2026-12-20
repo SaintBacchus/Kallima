@@ -1,0 +1,11 @@
+# Crash on Manifest CAS leaves orphan .kseg that sweep_orphans safely reclaims
+@upsert ns [{"id":"d1","text":"data","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"more","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@failpoint manifest_cas error count=1
+@expect_error KLM-4001
+@compact ns full
+@assert_failpoint_fired manifest_cas >= 1
+@compact ns full
+@sweep_orphans ns dry_run
+@sweep_orphans ns
+@fsck ns deep
+@count ns

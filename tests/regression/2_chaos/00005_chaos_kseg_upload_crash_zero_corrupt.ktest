@@ -1,0 +1,11 @@
+# Crash during .kseg upload leaves prior state 100% readable; retry succeeds
+@upsert ns [{"id":"d1","text":"safe one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"safe two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@failpoint segment_multipart_upload error count=1
+@expect_error KLM-4001
+@compact ns full
+@assert_failpoint_fired segment_multipart_upload >= 1
+@count ns
+@compact ns full
+@cold_restart
+@count ns
+@fsck ns deep

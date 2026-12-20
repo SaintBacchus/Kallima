@@ -1,0 +1,7 @@
+# multi_query fanout circuit breaker trips KLM-3010
+@config {"multi_query_fanout":2}
+@upsert a {"id":"d1","text":"x"}
+@upsert b {"id":"d1","text":"x"}
+@upsert c {"id":"d1","text":"x"}
+@expect_error KLM-3010
+@multi_query {"targets":[{"namespace":"a"},{"namespace":"b"},{"namespace":"c"}],"text":"x","top_k":5}

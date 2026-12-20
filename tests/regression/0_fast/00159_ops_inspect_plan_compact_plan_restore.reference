@@ -1,0 +1,6 @@
+PLAN_COMPACT ns would=true full=true wals=1
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns v1 epoch=1
+INSPECT ns epoch=Some(2) segs=1 wals=1
+PLAN_COMPACT ns would=true full=true wals=1
+PLAN_RESTORE ns target_epoch=1 next_epoch=3

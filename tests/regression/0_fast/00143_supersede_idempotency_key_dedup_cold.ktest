@@ -1,0 +1,9 @@
+# Durable supersede idempotency_key deduplicates retries across compact & cold restart
+@clock 1760000010000
+@upsert ns {"id":"v1","text":"old","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@clock 1760000020000
+@supersede ns {"old_id":"v1","new_doc":{"id":"v2","text":"new","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},"idempotency_key":"req-42"}
+@compact ns full
+@cold_restart
+@supersede ns {"old_id":"v1","new_doc":{"id":"v2_dup","text":"dup","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},"idempotency_key":"req-42"}
+@scan ns {}

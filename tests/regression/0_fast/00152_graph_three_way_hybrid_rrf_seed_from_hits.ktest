@@ -1,0 +1,6 @@
+# 3-way BM25 + Vector + Graph RRF with seed_from_hits recalls zero-overlap linked memory
+@upsert ns [{"id":"m1","text":"project phoenix kickoff","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"m2","text":"unrelated database migration secret","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0]}]
+@edges ns upsert [{"id":"e1","src":"m1","rel":"blocks","dst":"m2","doc_id":"m2","weight":1.0}]
+@compact ns full
+@cold_restart
+@query ns {"text":"phoenix kickoff","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"graph":{"seed_from_hits":true,"direction":"outgoing","hops":1},"top_k":3}

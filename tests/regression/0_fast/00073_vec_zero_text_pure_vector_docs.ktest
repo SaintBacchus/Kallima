@@ -1,0 +1,5 @@
+# Documents with vectors only (text=None) index and query cleanly
+@upsert ns [{"id":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":1}},{"id":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":2}}]
+@compact ns full
+@cold_restart
+@query ns {"vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2}

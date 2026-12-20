@@ -1,0 +1,4 @@
+COMPACT ns docs=3 epoch=1
+GRAPH [bob@h1]
+GRAPH [bob@h1,carol@h2]
+GRAPH [bob@h1,alice@h2]

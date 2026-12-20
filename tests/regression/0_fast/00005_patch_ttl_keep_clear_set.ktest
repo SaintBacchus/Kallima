@@ -1,0 +1,7 @@
+# PatchTtl Keep, Clear, and SetSecs with ManualClock
+@upsert ns [{"id":"d1","text":"keep","ttl_secs":10},{"id":"d2","text":"clear","ttl_secs":10},{"id":"d3","text":"extend","ttl_secs":10}]
+@patch ns [{"id":"d1","set_attributes":{"m":1},"ttl":{"mode":"keep"}},{"id":"d2","set_attributes":{"m":2},"ttl":{"mode":"clear"}},{"id":"d3","set_attributes":{"m":3},"ttl":{"mode":"set_secs","secs":30}}]
+@clock +15000
+@scan ns {}
+@clock +20000
+@scan ns {}

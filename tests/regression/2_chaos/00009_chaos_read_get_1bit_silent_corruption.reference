@@ -1,0 +1,4 @@
+COMPACT ns docs=2 epoch=1
+ERR KLM-5001
+FAILPOINT_FIRED read_get ok
+GET d1(text="verify crc",attrs={})

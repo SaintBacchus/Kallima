@@ -1,0 +1,3 @@
+COUNT ns=1
+COUNT ns=0
+GET []

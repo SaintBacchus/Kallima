@@ -1,0 +1,2 @@
+COMPACT ns docs=60 epoch=1
+EXPLAIN ns analyze=true strategy=ScalarIndexDirectRowRange has_actual=true

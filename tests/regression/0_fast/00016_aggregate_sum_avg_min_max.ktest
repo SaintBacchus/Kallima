@@ -1,0 +1,4 @@
+# SQL analytical SUM/AVG/MIN/MAX metrics in aggregate
+@upsert ns [{"id":"d1","text":"a","attributes":{"dept":"eng","sal":100}},{"id":"d2","text":"b","attributes":{"dept":"eng","sal":200}},{"id":"d3","text":"c","attributes":{"dept":"ops","sal":150}}]
+@compact ns full
+@aggregate ns {"group_by":["dept"],"metrics":[{"op":"sum","field":"sal","alias":"s"},{"op":"avg","field":"sal","alias":"a"},{"op":"min","field":"sal","alias":"lo"},{"op":"max","field":"sal","alias":"hi"}]}

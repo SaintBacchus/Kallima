@@ -1,0 +1,6 @@
+# Renamed column works across filter, scan, and aggregate
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"dept":"ai","pts":10}},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"dept":"ai","pts":20}}]
+@compact ns full
+@ddl ns rename_column dept team
+@count ns {"eq":{"field":"team","value":"ai"}}
+@aggregate ns {"group_by":["team"]}

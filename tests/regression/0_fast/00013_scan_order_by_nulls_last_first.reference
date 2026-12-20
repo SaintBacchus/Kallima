@@ -1,0 +1,3 @@
+COMPACT ns docs=3 epoch=1
+SCAN [c,a,b] has_more=false
+SCAN [b,c,a] has_more=false

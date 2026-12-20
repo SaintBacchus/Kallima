@@ -1,0 +1,5 @@
+# Broad predicate chooses VectorFastScan or Bloom strategy
+@config {"vector_engine":"ivf-rabitq-v1"}
+@upsert_bulk ns 100 8 edoc
+@compact ns full
+@explain ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"gte":{"field":"seq","value":10}},"top_k":5}

@@ -1,0 +1,7 @@
+COMPACT ns docs=10 epoch=1
+ERR KLM-4001
+FAILPOINT_FIRED del_bitmap_put ok
+COMPACT ns docs=9 epoch=2
+COUNT ns=9
+GET []
+FSCK ns healthy=true issues=0 orphans=0

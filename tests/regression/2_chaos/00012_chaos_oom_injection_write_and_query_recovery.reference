@@ -1,0 +1,6 @@
+COMPACT ns docs=3 epoch=1
+OOM_REJECTIONS >= 2 ok
+GET d1(text="oom resilient",attrs={}) | d2(text="second",attrs={}) | d3(text="graceful under inflight oom",attrs={})
+OOM_REJECTIONS >= 1 ok
+COUNT ns=3
+FSCK ns healthy=true issues=0 orphans=0

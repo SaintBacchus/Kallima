@@ -1,0 +1,5 @@
+# UTF-8 Chinese attribute Eq and Prefix filtering
+@upsert ns [{"id":"d1","text":"a","attributes":{"city":"上海浦东"}},{"id":"d2","text":"b","attributes":{"city":"上海徐汇"}},{"id":"d3","text":"c","attributes":{"city":"北京海淀"}}]
+@compact ns full
+@scan ns {"filter":{"prefix":{"field":"city","prefix":"上海"}}}
+@scan ns {"filter":{"eq":{"field":"city","value":"北京海淀"}}}

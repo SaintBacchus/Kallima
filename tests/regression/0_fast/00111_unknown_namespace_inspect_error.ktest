@@ -1,0 +1,3 @@
+# Inspecting nonexistent namespace yields KLM-1004
+@expect_error KLM-1004
+@inspect no_such_ns

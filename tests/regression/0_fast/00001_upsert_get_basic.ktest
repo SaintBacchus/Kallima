@@ -1,0 +1,4 @@
+# Basic upsert, point get, and missing ID handling
+@upsert ns [{"id":"d1","text":"hello kallima","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":"v1"}},{"id":"d2","text":"second doc","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"k":"v2"}}]
+@get ns d1,d2,missing
+@count ns

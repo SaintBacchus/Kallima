@@ -12,6 +12,7 @@ ft-sqlite = ["dep:rusqlite"]
 storage-oss = ["dep:opendal", "dep:object_store_opendal"]
 ann-usearch = ["dep:usearch"]
 tokenizer-jieba = ["dep:jieba-rs"]
+failpoints = []
 
 [dependencies]
 bytes.workspace = true
@@ -41,4 +42,5 @@ tantivy = { workspace = true, optional = true }
 usearch = { workspace = true, optional = true }
 
 [dev-dependencies]
+kallima-core = { path = ".", features = ["failpoints"] }
 tempfile.workspace = true

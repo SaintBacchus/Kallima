@@ -1,0 +1,3 @@
+COMPACT ns docs=4 epoch=1
+QUERY [v0,v1]
+QUERY [v3]

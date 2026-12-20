@@ -1,0 +1,5 @@
+ENC_SET_KEY ns version=1
+COMPACT ns docs=1 epoch=1
+ENC_SET_KEY ns version=2
+COMPACT ns docs=2 epoch=2
+SCAN [d1,d2] has_more=false

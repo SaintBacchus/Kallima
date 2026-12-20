@@ -1,0 +1,11 @@
+# Atomic WalOp::Supersede chain and root-to-head lineage traversal
+@clock 1760000010000
+@upsert ns {"id":"v1","text":"fact v1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@clock 1760000020000
+@supersede ns {"old_id":"v1","new_doc":{"id":"v2","text":"fact v2","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
+@clock 1760000030000
+@supersede ns {"old_id":"v2","new_doc":{"id":"v3","text":"fact v3","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
+@compact ns full
+@cold_restart
+@lineage ns v3
+@scan ns {}

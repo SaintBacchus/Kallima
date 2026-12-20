@@ -1,0 +1,5 @@
+# Kleene IS NULL and IS NOT NULL complete partition with P and NOT P
+@upsert ns [{"id":"a","text":"1","attributes":{"x":10}},{"id":"b","text":"2","attributes":{"x":20}},{"id":"c","text":"3","attributes":{}}]
+@compact ns full
+@scan ns {"expr":{"kind":"unary","op":"is_null","expr":{"kind":"column","name":"x"}}}
+@scan ns {"expr":{"kind":"unary","op":"is_not_null","expr":{"kind":"column","name":"x"}}}

@@ -1,0 +1,4 @@
+FAILPOINT_FIRED wal_put ok
+GET d1(text="raced safely",attrs={})
+COMPACT ns docs=1 epoch=1
+FSCK ns healthy=true issues=0 orphans=0

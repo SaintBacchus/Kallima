@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns keep_me epoch=1
+COMPACT ns docs=1 epoch=3
+GET d1(text="pinned data",attrs={})
+FSCK ns healthy=true issues=0 orphans=0

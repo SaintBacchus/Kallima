@@ -1,0 +1,6 @@
+# Bounded concurrent multi_query RRF across two namespaces with weights
+@upsert ns1 {"id":"a1","text":"embedded engine","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@upsert ns2 {"id":"b1","text":"embedded engine","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns1 full
+@compact ns2 full
+@multi_query {"targets":[{"namespace":"ns1","weight":2.0},{"namespace":"ns2","weight":1.0}],"text":"embedded engine","top_k":4}

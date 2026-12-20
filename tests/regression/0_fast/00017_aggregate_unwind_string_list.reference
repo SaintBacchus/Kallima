@@ -1,0 +1,2 @@
+COMPACT ns docs=2 epoch=1
+AGG total=2 (tags="rust":count=2) (tags="ai":count=1) (tags="db":count=1)

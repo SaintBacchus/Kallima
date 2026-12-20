@@ -1,0 +1,2 @@
+COMPACT alpha docs=1 epoch=1
+SYS __sys_namespaces cols=[namespace,state,pinned,epoch,live_docs,segment_count,segment_bytes,delta_bytes,uncompacted_wals,disk_cache_bytes,last_access_ms] rows>0=true

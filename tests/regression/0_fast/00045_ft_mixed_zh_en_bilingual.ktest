@@ -1,0 +1,4 @@
+# Mixed Chinese + English technical document recall
+@upsert ns [{"id":"m1","text":"Kallima 嵌入式 Serverless 向量引擎"},{"id":"m2","text":"纯英文 serverless guide"}]
+@compact ns full
+@query ns {"text":"Serverless 向量引擎","top_k":2}

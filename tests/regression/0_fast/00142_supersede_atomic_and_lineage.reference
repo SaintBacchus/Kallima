@@ -1,0 +1,5 @@
+SUPERSEDE v1 -> v2 dedup=false
+SUPERSEDE v2 -> v3 dedup=false
+COMPACT ns docs=3 epoch=1
+LINEAGE [v1->v2->v3]
+SCAN [v3] has_more=false

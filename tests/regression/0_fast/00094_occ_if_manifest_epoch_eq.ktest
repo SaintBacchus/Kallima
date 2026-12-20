@@ -1,0 +1,7 @@
+# Optimistic concurrency WriteCondition IfManifestEpochEq pass and conflict
+@upsert ns {"id":"d1","text":"init","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@upsert ns {"docs":[{"id":"d2","text":"ok","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}],"condition":{"type":"if_manifest_epoch_eq","epoch":1}}
+@expect_error KLM-2002
+@upsert ns {"docs":[{"id":"d3","text":"fail","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}],"condition":{"type":"if_manifest_epoch_eq","epoch":99}}
+@count ns

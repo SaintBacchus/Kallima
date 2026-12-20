@@ -1,0 +1,6 @@
+# Time-Decay with weight=0 preserves pure similarity order
+@upsert ns {"id":"best","text":"mem","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@clock +86400000
+@upsert ns {"id":"second","text":"mem","vector":[0.7071,0.7071,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"time_decay":{"half_life_secs":3600,"weight":0.0}}

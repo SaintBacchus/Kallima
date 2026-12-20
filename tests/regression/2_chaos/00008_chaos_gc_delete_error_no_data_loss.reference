@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+COMPACT ns docs=2 epoch=2
+COUNT ns=2
+SWEEP ns deleted=1
+FSCK ns healthy=true issues=0 orphans=0

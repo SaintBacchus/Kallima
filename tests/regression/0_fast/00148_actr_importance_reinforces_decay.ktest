@@ -1,0 +1,5 @@
+# Higher importance reinforces ACT-R effective half-life over aged memories
+@upsert ns [{"id":"low_imp","text":"meeting note","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"importance":0.0},{"id":"high_imp","text":"meeting note","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"importance":1.0}]
+@compact ns full
+@clock +86400000
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"time_decay":{"half_life_secs":3600,"weight":1.0,"importance_gamma":3.0}}

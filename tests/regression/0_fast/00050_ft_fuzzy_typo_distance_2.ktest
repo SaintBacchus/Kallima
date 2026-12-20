@@ -1,0 +1,4 @@
+# Fuzzy edit-distance 2 handles double typo in delta and compacted
+@upsert ns [{"id":"d1","text":"compaction scheduler"},{"id":"d2","text":"weather report"}]
+@compact ns full
+@query ns {"text":"compction","top_k":3,"fulltext_options":{"mode":{"fuzzy":{"distance":1}}}}

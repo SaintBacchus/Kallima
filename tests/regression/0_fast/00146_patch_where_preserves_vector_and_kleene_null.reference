@@ -1,0 +1,4 @@
+COMPACT ns docs=3 epoch=1
+PATCH_WHERE matched=1 mutated=1 dry_run=false
+GET d1(text="a",attrs={promoted=true,score=20}) | d2(text="b",attrs={score=5}) | d3(text="c",attrs={})
+QUERY [d1]

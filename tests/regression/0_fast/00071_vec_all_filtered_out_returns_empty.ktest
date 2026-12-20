@@ -1,0 +1,4 @@
+# Vector query returns empty list when filter matches 0 docs
+@upsert ns [{"id":"v0","text":"cluster zero","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v1","text":"cluster one","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}},{"id":"v2","text":"cluster two","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v3","text":"cluster three","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}}]
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"g","value":"nonexistent"}},"top_k":5}

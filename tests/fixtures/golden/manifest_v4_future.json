@@ -1,0 +1,70 @@
+{
+  "column_catalog": {
+    "columns": {
+      "category": {
+        "created_epoch": 1,
+        "dtype": {
+          "type": "utf8"
+        },
+        "id": 1
+      },
+      "rank_v2": {
+        "created_epoch": 2,
+        "dtype": {
+          "type": "int",
+          "width": "i64"
+        },
+        "id": 2
+      }
+    },
+    "dropped_columns": {
+      "3": {
+        "created_epoch": 1,
+        "dropped_epoch": 5,
+        "dtype": {
+          "type": "int",
+          "width": "i64"
+        },
+        "id": 3,
+        "last_name": "legacy_col"
+      }
+    },
+    "max_promoted_columns": 256,
+    "next_column_id": 4
+  },
+  "compacted_wal_seq": 30,
+  "created_at_ms": 1760000000000,
+  "distance_metric": "cosine",
+  "epoch": 9,
+  "future_v4_extension": {
+    "unknown_hint": "must_ignore_losslessly",
+    "version": 99
+  },
+  "named_vector_dims": {
+    "body": 16,
+    "title": 8
+  },
+  "namespace_id": "golden_manifest_v4",
+  "recent_idempotency_keys": [
+    [
+      "idem_001",
+      "doc_new_1"
+    ]
+  ],
+  "schema_version": 4,
+  "segments": [
+    {
+      "del_gen": 1,
+      "deleted_count": 3,
+      "doc_count": 1000,
+      "fulltext_engine": "tantivy-split-v2",
+      "level": 2,
+      "seg_id": "seg_v4_l2",
+      "size_bytes": 65536,
+      "tokenizer_id": "bilingual-bigram-v1",
+      "vector_engine": "ivf-rabitq-v1"
+    }
+  ],
+  "updated_at_ms": 1760000009000,
+  "vector_dim": 16
+}

@@ -1,0 +1,6 @@
+# KCOL 256-row ZoneMap pruning over multi-chunk range
+@upsert_bulk ns 300 0 zdoc
+@compact ns full
+@cold_restart
+@count ns {"gte":{"field":"seq","value":295}}
+@count ns {"lt":{"field":"seq","value":5}}

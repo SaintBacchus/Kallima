@@ -1128,6 +1128,8 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        self.memory
+            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, 0);
         if let Some(ref dir) = self.ephemeral_cache_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1466,6 +1468,13 @@ impl KallimaEngine {
     /// Direct reference to the unified [`MemoryManager`] (for inspection or deterministic OOM fault testing).
     pub fn memory_manager(&self) -> &Arc<MemoryManager> {
         &self.inner.memory
+    }
+
+    /// Direct reference to the per-store deterministic [`crate::storage::fault_inject::FaultInjector`]
+    /// (compiled out with zero overhead in release builds without `--features failpoints`).
+    #[cfg(any(test, feature = "failpoints"))]
+    pub fn fault_injector(&self) -> &Arc<crate::storage::fault_inject::FaultInjector> {
+        self.inner.storage.fault_injector()
     }
 
     /// Per-pool and global unified memory accounting snapshot.
@@ -7501,6 +7510,10 @@ impl KallimaEngine {
         if let Some(handle) = self.inner.cache.peek_hot(ns) {
             self.note_ns_activity(ns, &handle, true);
         }
+        let (delta_total, _) = self.inner.cache.delta_memory_snapshot();
+        self.inner
+            .memory
+            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
     }
 
     /// Sweeps unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `ns` older than `min_age_secs`.

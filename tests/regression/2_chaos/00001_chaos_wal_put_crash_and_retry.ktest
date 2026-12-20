@@ -1,0 +1,9 @@
+# Deterministic crash on WAL put leaves store clean; subsequent write succeeds
+@failpoint wal_put error count=1
+@expect_error KLM-4001
+@upsert ns {"id":"d1","text":"first try fails","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@assert_failpoint_fired wal_put >= 1
+@upsert ns {"id":"d1","text":"retry succeeds","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@get ns d1
+@fsck ns deep

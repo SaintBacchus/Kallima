@@ -1,0 +1,10 @@
+# Per-tenant BYOK key rotation preserves historical & new segments seamlessly
+@config {"encryption_key_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","encryption_key_id":"master"}
+@encryption set_key ns tenant-v1 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+@upsert ns {"id":"d1","text":"before rotate","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@encryption set_key ns tenant-v2 ffeeddccbbaa9988776655443322110000112233445566778899aabbccddeeff
+@upsert ns {"id":"d2","text":"after rotate","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@cold_restart
+@scan ns {}

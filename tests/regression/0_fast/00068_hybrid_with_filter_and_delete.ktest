@@ -1,0 +1,5 @@
+# Hybrid query respects filter and deletes across delta+compacted
+@upsert ns [{"id":"d1","text":"neural memory","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"ok":true}},{"id":"d2","text":"neural memory","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"ok":true}},{"id":"d3","text":"neural memory","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"ok":false}}]
+@compact ns full
+@delete ns d1
+@query ns {"text":"neural memory","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"filter":{"eq":{"field":"ok","value":true}},"top_k":5}

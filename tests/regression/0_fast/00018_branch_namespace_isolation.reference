@@ -1,0 +1,4 @@
+COMPACT src docs=2 epoch=1
+BRANCH src -> dst segs=1 wals=0
+SCAN [d1,d2] has_more=false
+SCAN [d2,d3] has_more=false

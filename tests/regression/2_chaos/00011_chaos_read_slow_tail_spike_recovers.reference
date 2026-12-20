@@ -1,0 +1,3 @@
+COMPACT ns docs=2 epoch=1
+GET d1(text="slow tail",attrs={})
+FAILPOINT_FIRED read_get ok

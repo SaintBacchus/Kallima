@@ -1,0 +1,3 @@
+COMPACT ns docs=1 epoch=1
+GET d1(text="a",attrs={keep="here"})
+COUNT ns=0

@@ -1,0 +1,5 @@
+# Full-text BM25 combined with scalar filter and expired TTL exclusion
+@upsert ns [{"id":"d1","text":"rust engine","attributes":{"tier":"gold"}},{"id":"d2","text":"rust engine","attributes":{"tier":"silver"}},{"id":"d3","text":"rust engine","attributes":{"tier":"gold"},"ttl_secs":5}]
+@compact ns full
+@clock +6000
+@query ns {"text":"rust engine","filter":{"eq":{"field":"tier","value":"gold"}},"top_k":5}

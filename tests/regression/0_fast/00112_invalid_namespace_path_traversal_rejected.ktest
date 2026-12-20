@@ -1,0 +1,5 @@
+# Path traversal namespace names are rejected with KLM-1001
+@expect_error KLM-1001
+@upsert ../escape {"id":"d1","text":"bad"}
+@expect_error KLM-1001
+@upsert .hidden {"id":"d1","text":"bad"}

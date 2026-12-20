@@ -1,0 +1,13 @@
+# Crash during .del bitmap put fails minor compact safely; retry succeeds
+@upsert ns [{"id":"d1","text":"doc 1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"doc 2","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d3","text":"doc 3","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d4","text":"doc 4","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d5","text":"doc 5","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d6","text":"doc 6","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d7","text":"doc 7","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d8","text":"doc 8","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d9","text":"doc 9","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d10","text":"doc 10","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@delete ns d1
+@failpoint del_bitmap_put error count=1
+@expect_error KLM-4001
+@compact ns minor
+@assert_failpoint_fired del_bitmap_put >= 1
+@compact ns minor
+@cold_restart
+@count ns
+@get ns d1
+@fsck ns deep

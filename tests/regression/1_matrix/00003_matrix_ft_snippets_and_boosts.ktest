@@ -1,0 +1,4 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2,sqlite-fts5-v1 cache=hot,cold_range
+@upsert ns [{"id":"d1","text":"body body quasar","attributes":{"title":"other"}},{"id":"d2","text":"small body","attributes":{"title":"quasar"}}]
+@compact ns full
+@query ns {"text":"quasar","top_k":2,"fulltext_options":{"field_boosts":{"title":6.0},"include_snippets":true}}

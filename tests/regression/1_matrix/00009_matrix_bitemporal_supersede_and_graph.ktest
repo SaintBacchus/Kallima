@@ -1,0 +1,9 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2 vector=flat-sq8-v1,ivf-rabitq-v1 cache=hot,cold_range
+@clock 1760000010000
+@upsert ns [{"id":"f1","text":"fact one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"linked","text":"secondary context","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0]}]
+@clock 1760000020000
+@supersede ns {"old_id":"f1","new_doc":{"id":"f2","text":"fact two","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
+@edges ns upsert [{"id":"e1","src":"f2","rel":"cites","dst":"linked","doc_id":"linked","weight":1.0}]
+@compact ns full
+@lineage ns f2
+@expand_graph ns {"options":{"seed_entities":["f2"],"direction":"outgoing","hops":1}}

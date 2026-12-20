@@ -1,0 +1,7 @@
+ERR KLM-4001
+FAILPOINT_FIRED manifest_cas ok
+COMPACT ns docs=2 epoch=1
+SWEEP_PLAN ns candidates=0
+SWEEP ns deleted=0
+FSCK ns healthy=true issues=0 orphans=0
+COUNT ns=2

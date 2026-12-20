@@ -1,0 +1,5 @@
+ERR KLM-4001
+FAILPOINT_FIRED wal_put ok
+COMPACT ns docs=1 epoch=1
+GET d1(text="retry succeeds",attrs={})
+FSCK ns healthy=true issues=0 orphans=0

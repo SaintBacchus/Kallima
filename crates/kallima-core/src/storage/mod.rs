@@ -1,6 +1,8 @@
 pub mod crypto;
 pub mod del_bitmap;
 pub mod edges;
+#[cfg(any(test, feature = "failpoints"))]
+pub mod fault_inject;
 pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
@@ -254,6 +256,9 @@ pub struct StorageClient {
     key_provider: Option<Arc<dyn crypto::KeyProvider>>,
     /// Bounded cache of parsed `KENC v1` headers & unwrapped per-object `Aes256Gcm` schedules.
     kenc_headers: Mutex<HashMap<String, CachedKencEntry>>,
+    /// Compile-gated deterministic failpoint injector (zero-cost in release builds).
+    #[cfg(any(test, feature = "failpoints"))]
+    fault_injector: Arc<fault_inject::FaultInjector>,
 }
 
 /// Callback invoked `(namespace, bytes)` whenever `StorageClient` downloads bytes for a namespace.
@@ -429,6 +434,58 @@ impl StorageClient {
             egress_observers: Mutex::new(Vec::new()),
             key_provider: None,
             kenc_headers: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "failpoints"))]
+            fault_injector: fault_inject::FaultInjector::new(),
+        }
+    }
+
+    /// Direct reference to the per-client deterministic [`fault_inject::FaultInjector`].
+    #[cfg(any(test, feature = "failpoints"))]
+    #[inline]
+    pub fn fault_injector(&self) -> &Arc<fault_inject::FaultInjector> {
+        &self.fault_injector
+    }
+
+    /// Synchronous local-cache atomic-rename failpoint hook (no-op in release without `failpoints`).
+    #[inline]
+    pub(crate) fn check_cache_rename(&self, target: &std::path::Path) -> Result<()> {
+        #[cfg(any(test, feature = "failpoints"))]
+        {
+            self.fault_injector.check_cache_rename(target)
+        }
+        #[cfg(not(any(test, feature = "failpoints")))]
+        {
+            let _ = target;
+            Ok(())
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    #[inline]
+    async fn check_io_fault(
+        &self,
+        point: fault_inject::FailpointKind,
+        path: &ObjPath,
+    ) -> Result<()> {
+        self.fault_injector.check_io(point, path.as_ref()).await
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    #[inline]
+    fn maybe_corrupt_read_bytes(
+        &self,
+        point: fault_inject::FailpointKind,
+        path: &ObjPath,
+        bytes: Bytes,
+    ) -> Bytes {
+        let mut vec = bytes.to_vec();
+        if self
+            .fault_injector
+            .maybe_corrupt_read(point, path.as_ref(), &mut vec)
+        {
+            Bytes::from(vec)
+        } else {
+            bytes
         }
     }
 
@@ -807,6 +864,9 @@ impl StorageClient {
             let res = self
                 .io
                 .execute(priority, || async {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    self.check_io_fault(fault_inject::FailpointKind::ReadGet, path)
+                        .await?;
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
                     }
@@ -816,6 +876,12 @@ impl StorageClient {
                                 .bytes()
                                 .await
                                 .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                            #[cfg(any(test, feature = "failpoints"))]
+                            let bytes = self.maybe_corrupt_read_bytes(
+                                fault_inject::FailpointKind::ReadGet,
+                                path,
+                                bytes,
+                            );
                             let len = bytes.len() as u64;
                             self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
                             self.record_egress(path, len);
@@ -895,6 +961,9 @@ impl StorageClient {
                     let phys_opt = self
                         .io
                         .execute_range_dedup(path_key, phys_range.clone(), priority, || async {
+                            #[cfg(any(test, feature = "failpoints"))]
+                            self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
+                                .await?;
                             self.gets.fetch_add(1, Ordering::Relaxed);
                             self.range_gets.fetch_add(1, Ordering::Relaxed);
                             let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -907,6 +976,12 @@ impl StorageClient {
                             }
                             match self.store.get_range(path, phys_range.clone()).await {
                                 Ok(bytes) => {
+                                    #[cfg(any(test, feature = "failpoints"))]
+                                    let bytes = self.maybe_corrupt_read_bytes(
+                                        fault_inject::FailpointKind::ReadRange,
+                                        path,
+                                        bytes,
+                                    );
                                     let len = bytes.len() as u64;
                                     self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
                                     self.record_egress(path, len);
@@ -945,6 +1020,9 @@ impl StorageClient {
             let out = self
                 .io
                 .execute_range_dedup(path_key, range.clone(), priority, || async {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
+                        .await?;
                     self.gets.fetch_add(1, Ordering::Relaxed);
                     self.range_gets.fetch_add(1, Ordering::Relaxed);
                     let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -957,6 +1035,12 @@ impl StorageClient {
                     }
                     match self.store.get_range(path, range.clone()).await {
                         Ok(bytes) => {
+                            #[cfg(any(test, feature = "failpoints"))]
+                            let bytes = self.maybe_corrupt_read_bytes(
+                                fault_inject::FailpointKind::ReadRange,
+                                path,
+                                bytes,
+                            );
                             let len = bytes.len() as u64;
                             self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
                             self.record_egress(path, len);
@@ -1072,6 +1156,10 @@ impl StorageClient {
             let res = self
                 .io
                 .execute_with_bytes(priority, len, || async {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if let Some(pt) = fault_inject::FaultInjector::classify_put_key(path.as_ref()) {
+                        self.check_io_fault(pt, path).await?;
+                    }
                     self.store
                         .put(path, PutPayload::from_bytes(payload.clone()))
                         .await
@@ -1113,6 +1201,10 @@ impl StorageClient {
             let res = self
                 .io
                 .execute_with_bytes(priority, len, || async {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if let Some(pt) = fault_inject::FaultInjector::classify_put_key(path.as_ref()) {
+                        self.check_io_fault(pt, path).await?;
+                    }
                     let opts = PutOptions::from(PutMode::Create);
                     match self
                         .store
@@ -1236,6 +1328,12 @@ impl StorageClient {
                             self.io
                                 .throttle_background_bytes(priority, chunk_len)
                                 .await?;
+                            #[cfg(any(test, feature = "failpoints"))]
+                            self.check_io_fault(
+                                fault_inject::FailpointKind::SegmentMultipartUpload,
+                                path,
+                            )
+                            .await?;
                             upload
                                 .put_part(PutPayload::from_bytes(Bytes::from(chunk)))
                                 .await
@@ -1254,6 +1352,12 @@ impl StorageClient {
                         self.io
                             .throttle_background_bytes(priority, chunk_len)
                             .await?;
+                        #[cfg(any(test, feature = "failpoints"))]
+                        self.check_io_fault(
+                            fault_inject::FailpointKind::SegmentMultipartUpload,
+                            path,
+                        )
+                        .await?;
                         upload
                             .put_part(PutPayload::from_bytes(Bytes::from(part_buf)))
                             .await
@@ -1289,6 +1393,12 @@ impl StorageClient {
                         self.io
                             .throttle_background_bytes(priority, chunk_len)
                             .await?;
+                        #[cfg(any(test, feature = "failpoints"))]
+                        self.check_io_fault(
+                            fault_inject::FailpointKind::SegmentMultipartUpload,
+                            path,
+                        )
+                        .await?;
                         upload
                             .put_part(PutPayload::from_bytes(Bytes::from(buf)))
                             .await
@@ -1301,6 +1411,9 @@ impl StorageClient {
 
                 crate::runtime::context::check_current_interrupt_now()?;
                 let _permit = self.io.acquire(priority).await?;
+                #[cfg(any(test, feature = "failpoints"))]
+                self.check_io_fault(fault_inject::FailpointKind::SegmentMultipartComplete, path)
+                    .await?;
                 upload.complete().await.map_err(|e| {
                     KallimaError::Storage(format!("multipart complete failed: {e}"))
                 })?;
@@ -1378,6 +1491,9 @@ impl StorageClient {
         let res = self
             .io
             .execute(current_io_priority(), || async {
+                #[cfg(any(test, feature = "failpoints"))]
+                self.check_io_fault(fault_inject::FailpointKind::GcDelete, path)
+                    .await?;
                 match self.store.delete(path).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                     Err(e) => Err(KallimaError::Storage(e.to_string())),

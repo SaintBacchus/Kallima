@@ -1,0 +1,7 @@
+# Vector search with flat-sq8-v1
+@config {"vector_engine":"flat-sq8-v1"}
+@upsert ns [{"id":"v0","text":"cluster zero","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v1","text":"cluster one","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}},{"id":"v2","text":"cluster two","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"g":"even"}},{"id":"v3","text":"cluster three","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],"attributes":{"g":"odd"}}]
+@compact ns full
+@cold_restart
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2}
+@query ns {"vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],"top_k":1}

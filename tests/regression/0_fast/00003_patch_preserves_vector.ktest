@@ -1,0 +1,9 @@
+# Patch updates text & attrs while preserving exact vector
+@upsert ns [{"id":"d1","text":"alpha","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"tag":"old"}},{"id":"d2","text":"beta","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"tag":"other"}}]
+@compact ns full
+@patch ns {"id":"d1","text":"alpha updated","set_attributes":{"tag":"new"}}
+@get ns d1
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":1}
+@compact ns full
+@cold_restart
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":1}

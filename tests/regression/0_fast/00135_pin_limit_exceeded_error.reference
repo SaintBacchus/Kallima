@@ -1,0 +1,4 @@
+COMPACT a docs=1 epoch=1
+COMPACT b docs=1 epoch=1
+PIN a pinned=true
+ERR KLM-3001

@@ -1,0 +1,7 @@
+# Cold query on small 8d named vector skips heavy 128d primary & large named spaces
+@upsert_bulk ns 200 128 nvdoc with_named
+@compact ns full
+@cold_restart
+@reset_egress
+@query ns {"multi_vectors":[{"name":"small","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"weight":1.0}],"top_k":3}
+@assert_egress_pct ns <= 45.0

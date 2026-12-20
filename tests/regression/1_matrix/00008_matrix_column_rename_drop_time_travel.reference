@@ -1,0 +1,5 @@
+COMPACT ns docs=2 epoch=1
+SNAPSHOT_PIN ns before_ddl epoch=1
+GET d1(text="item one",attrs={new_k="v1"}) | d2(text="item two",attrs={new_k="v2"})
+GET d1(text="item one",attrs={drop_k=99,old_k="v1"})
+COUNT ns=1

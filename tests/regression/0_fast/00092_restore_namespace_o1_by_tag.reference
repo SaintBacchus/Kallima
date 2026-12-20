@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns good epoch=1
+COMPACT ns docs=1 epoch=3
+RESTORE ns new_epoch=4
+SCAN [d1] has_more=false

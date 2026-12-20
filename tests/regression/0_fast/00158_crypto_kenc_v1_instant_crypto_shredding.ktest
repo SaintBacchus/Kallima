@@ -1,0 +1,11 @@
+# Revoking tenant key instantly crypto-shreds namespace without affecting peers
+@config {"encryption_key_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","encryption_key_id":"master"}
+@encryption set_key doomed k-doomed ffeeddccbbaa9988776655443322110000112233445566778899aabbccddeeff
+@upsert doomed {"id":"d1","text":"doomed secret","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@upsert survivor {"id":"s1","text":"safe peer","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact doomed full
+@compact survivor full
+@encryption revoke_key doomed
+@expect_error KLM-5001
+@get doomed d1
+@get survivor s1

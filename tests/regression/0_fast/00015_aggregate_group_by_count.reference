@@ -1,0 +1,2 @@
+COMPACT ns docs=3 epoch=1
+AGG total=3 (env="prod":count=2) (env="dev":count=1)

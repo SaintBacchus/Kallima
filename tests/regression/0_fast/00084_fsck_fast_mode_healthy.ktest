@@ -1,0 +1,4 @@
+# Fast metadata-only fsck mode
+@upsert ns [{"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@fsck ns fast

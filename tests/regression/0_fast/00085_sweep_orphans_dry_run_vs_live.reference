@@ -1,0 +1,3 @@
+COMPACT ns docs=1 epoch=1
+SWEEP_PLAN ns candidates=0
+SWEEP ns deleted=0

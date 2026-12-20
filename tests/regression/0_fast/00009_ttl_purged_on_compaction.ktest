@@ -1,0 +1,7 @@
+# Expired TTL documents are physically purged during compact_full
+@upsert ns [{"id":"live","text":"keep me"},{"id":"temp","text":"expire me","ttl_secs":5}]
+@clock +6000
+@compact ns full
+@cold_restart
+@scan ns {}
+@fsck ns deep

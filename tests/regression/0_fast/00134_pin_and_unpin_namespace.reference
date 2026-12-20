@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+PIN ns pinned=true
+PIN ns pinned=false
+UNPIN ns removed=true
+UNPIN ns removed=false

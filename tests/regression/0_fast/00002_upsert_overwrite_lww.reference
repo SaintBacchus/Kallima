@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+GET d1(text="version two",attrs={rev=2})
+COMPACT ns docs=1 epoch=2
+GET d1(text="version two",attrs={rev=2})
+COUNT ns=1

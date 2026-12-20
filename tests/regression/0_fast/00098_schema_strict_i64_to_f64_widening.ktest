@@ -1,0 +1,4 @@
+# Strict NamespaceSchema safely widens I64 into F64 field
+@ddl ns set_schema {"mode":"strict","fields":{"weight":{"field_type":"f64","nullable":false}}}
+@upsert ns {"id":"d1","text":"widen","attributes":{"weight":42}}
+@get ns d1

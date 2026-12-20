@@ -1,0 +1,4 @@
+SUPERSEDE f1 -> f2 dedup=false
+COMPACT ns docs=3 epoch=1
+LINEAGE [f1->f2]
+GRAPH [linked@h1]

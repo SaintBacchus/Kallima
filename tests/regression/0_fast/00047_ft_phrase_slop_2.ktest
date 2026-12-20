@@ -1,0 +1,4 @@
+# Phrase match with slop=2 permits up to two intervening words
+@upsert ns [{"id":"p1","text":"object storage engine"},{"id":"p2","text":"object fast cloud storage engine"},{"id":"p3","text":"object a b c d storage"}]
+@compact ns full
+@query ns {"text":"object storage","top_k":5,"fulltext_options":{"mode":{"phrase":{"slop":2}}}}

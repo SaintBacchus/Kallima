@@ -1,0 +1,5 @@
+# Clean namespace has 0 orphan candidates in dry-run and live sweep
+@upsert ns {"id":"d1","text":"clean","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@sweep_orphans ns dry_run
+@sweep_orphans ns

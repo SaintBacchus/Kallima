@@ -1,0 +1,3 @@
+COMPACT ns docs=1 epoch=1
+SCAN [d1] has_more=false
+GET d1(text="hi",attrs={drop="no",keep="yes"})

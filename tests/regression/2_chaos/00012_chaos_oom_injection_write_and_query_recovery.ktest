@@ -1,0 +1,13 @@
+# Deterministic MemoryManager OOM injection fires cleanly across write/compact/query with 0 panics & 0 corruption
+@upsert ns [{"id":"d1","text":"oom resilient","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"second","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@inject_oom 0
+@upsert ns {"id":"d3","text":"graceful under inflight oom","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}
+@inject_oom 0
+@compact ns full
+@assert_oom_rejections >= 2
+@cold_restart
+@inject_oom 0
+@get ns d1,d2,d3
+@assert_oom_rejections >= 1
+@count ns
+@fsck ns deep

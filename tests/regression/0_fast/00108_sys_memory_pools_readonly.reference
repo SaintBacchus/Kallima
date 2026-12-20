@@ -1,0 +1,1 @@
+SYS __sys_memory_pools cols=[pool,budget_bytes,current_bytes,peak_bytes,reservations,evictions_triggered,bytes_evicted,rejections] rows>0=true

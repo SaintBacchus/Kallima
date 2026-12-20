@@ -1,0 +1,5 @@
+# Scan attribute_projection whitelist
+@upsert ns {"id":"d1","text":"hi","attributes":{"keep":"yes","drop":"no"}}
+@compact ns full
+@scan ns {"attribute_projection":["keep"]}
+@get ns d1

@@ -1,0 +1,5 @@
+# Kleene UNKNOWN OR TRUE == TRUE; UNKNOWN AND FALSE == FALSE
+@upsert ns [{"id":"a","text":"1","attributes":{"x":10}},{"id":"b","text":"2","attributes":{}}]
+@compact ns full
+@scan ns {"expr":{"kind":"binary","left":{"kind":"binary","left":{"kind":"column","name":"x"},"op":"eq","right":{"kind":"literal","value":{"t":"i64","v":10}}},"op":"or","right":{"kind":"literal","value":{"t":"bool","v":true}}}}
+@scan ns {"expr":{"kind":"binary","left":{"kind":"binary","left":{"kind":"column","name":"x"},"op":"eq","right":{"kind":"literal","value":{"t":"i64","v":10}}},"op":"and","right":{"kind":"literal","value":{"t":"bool","v":false}}}}

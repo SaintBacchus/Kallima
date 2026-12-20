@@ -1,0 +1,6 @@
+ENC_SET_KEY doomed version=1
+COMPACT doomed docs=1 epoch=1
+COMPACT survivor docs=1 epoch=1
+ENC_REVOKE_KEY doomed ok=true
+ERR KLM-5001
+GET s1(text="safe peer",attrs={})

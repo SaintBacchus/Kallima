@@ -1,0 +1,45 @@
+{
+  "compacted_wal_seq": 21,
+  "created_at_ms": 1760000000000,
+  "distance_metric": "cosine",
+  "epoch": 7,
+  "namespace_id": "golden_manifest_v3",
+  "pinned_snapshots": {
+    "release_v1": {
+      "created_at_ms": 1760000004000,
+      "epoch": 5,
+      "name": "release_v1"
+    }
+  },
+  "retention_ms": 86400000,
+  "schema": {
+    "fields": {
+      "category": {
+        "default_value": "general",
+        "field_type": "string",
+        "nullable": false
+      },
+      "score": {
+        "field_type": "i64",
+        "nullable": true
+      }
+    },
+    "mode": "strict"
+  },
+  "schema_version": 3,
+  "segments": [
+    {
+      "del_gen": 0,
+      "deleted_count": 0,
+      "doc_count": 500,
+      "fulltext_engine": "tantivy-split-v1",
+      "level": 1,
+      "seg_id": "seg_v3_l1",
+      "size_bytes": 32768,
+      "tokenizer_id": "bilingual-bigram-v1",
+      "vector_engine": "ivf-rabitq-v1"
+    }
+  ],
+  "updated_at_ms": 1760000007000,
+  "vector_dim": 16
+}

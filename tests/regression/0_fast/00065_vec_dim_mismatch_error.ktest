@@ -1,0 +1,4 @@
+# Vector dimension mismatch returns KLM-1002
+@upsert ns {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@expect_error KLM-1002
+@upsert ns {"id":"d2","text":"b","vector":[1.0,0.0,0.0]}

@@ -1,0 +1,7 @@
+# Minor L0 compaction creates layered LSM segments
+@upsert ns [{"id":"d1","text":"base one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"base two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@upsert ns {"id":"d3","text":"l0 three","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns minor
+@inspect ns
+@count ns

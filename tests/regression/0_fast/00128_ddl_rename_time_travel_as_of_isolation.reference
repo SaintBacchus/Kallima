@@ -1,0 +1,4 @@
+COMPACT ns docs=1 epoch=1
+SNAPSHOT_PIN ns before_rename epoch=1
+GET d1(text="a",attrs={title="orig"})
+GET d1(text="a",attrs={heading="orig"})

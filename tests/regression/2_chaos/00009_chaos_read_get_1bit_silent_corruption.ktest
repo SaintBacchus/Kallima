@@ -1,0 +1,9 @@
+# Deterministic 1-bit flip on .kseg GET is caught by Verify-on-Read (KLM-5001)
+@upsert ns [{"id":"d1","text":"verify crc","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"verify two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@cold_restart
+@failpoint read_get flip_bit=16:0x01 key=.kseg count=1
+@expect_error KLM-5001
+@get ns d1
+@assert_failpoint_fired read_get >= 1
+@get ns d1

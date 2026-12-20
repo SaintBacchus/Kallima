@@ -1,0 +1,4 @@
+COMPACT alpha docs=1 epoch=1
+QUERY [d1]
+SYS __sys_usage cols=[namespace,read_queries,write_ops,rows_scanned,storage_bytes,oss_egress_bytes,hot_hits,warm_hits,cold_hits,current_qps,egress_last_min_bytes,quota_max_docs,quota_max_storage_bytes,quota_max_qps,quota_max_egress_bytes_per_min,storage_utilization_pct] rows>0=true
+SYS __sys_heatmap cols=[metric,slot_index,slot_start_ms,bucket_index,bucket_le_us,count,slot_total_count,metric_p99_us] rows>0=true

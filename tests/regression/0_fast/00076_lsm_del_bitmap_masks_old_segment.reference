@@ -1,0 +1,4 @@
+COMPACT ns docs=3 epoch=1
+COMPACT ns docs=2 epoch=2
+SCAN [d1,d3] has_more=false
+GET []

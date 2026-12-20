@@ -1,0 +1,6 @@
+# Delta overlay attribute update shadows stale compacted KCOL bitmap
+@upsert ns [{"id":"d1","text":"x","attributes":{"state":"open"}},{"id":"d2","text":"y","attributes":{"state":"open"}}]
+@compact ns full
+@patch ns {"id":"d1","set_attributes":{"state":"closed"}}
+@scan ns {"filter":{"eq":{"field":"state","value":"open"}}}
+@scan ns {"filter":{"eq":{"field":"state","value":"closed"}}}

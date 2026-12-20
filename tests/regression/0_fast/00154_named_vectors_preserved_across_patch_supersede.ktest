@@ -1,0 +1,7 @@
+# Named vector spaces survive patch and compact_full cleanly
+@upsert ns {"id":"d1","text":"init","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"v":1},"named_vectors":{"code":[1.0,0.0,0.0,0.0]}}
+@compact ns full
+@patch ns {"id":"d1","set_attributes":{"v":2}}
+@compact ns full
+@cold_restart
+@query ns {"multi_vectors":[{"name":"code","vector":[1.0,0.0,0.0,0.0],"weight":1.0}],"top_k":1}

@@ -1,0 +1,5 @@
+@matrix vector=flat-sq8-v1,ivf-sq8-v1,ivf-rabitq-v1,ivf-rabitq-1bit-v1 cache=hot,cold_range
+@upsert ns [{"id":"v0","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"v1","text":"b","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"v2","text":"c","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]},{"id":"v3","text":"d","vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":2,"rerank_exact":true}
+@query ns {"vector":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],"top_k":1,"rerank_exact":true}

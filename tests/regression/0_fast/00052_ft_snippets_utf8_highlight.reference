@@ -1,0 +1,2 @@
+COMPACT ns docs=1 epoch=1
+QUERY [s1(snip="Kallima is an embedded <em>serverless</em> <em>memory</em> engine for AI agents.")]

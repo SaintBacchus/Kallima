@@ -1,0 +1,5 @@
+# Heterogeneous named multi-vector spaces (title 4d, body 8d) + weighted RRF
+@upsert ns [{"id":"d1","text":"first","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"named_vectors":{"title":[1.0,0.0,0.0,0.0],"body":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}},{"id":"d2","text":"second","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"named_vectors":{"title":[0.0,1.0,0.0,0.0],"body":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}]
+@compact ns full
+@cold_restart
+@query ns {"multi_vectors":[{"name":"title","vector":[1.0,0.0,0.0,0.0],"weight":2.0},{"name":"body","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0],"weight":1.0}],"top_k":2}

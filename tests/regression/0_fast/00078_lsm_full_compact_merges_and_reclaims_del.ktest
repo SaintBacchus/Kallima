@@ -1,0 +1,9 @@
+# compact_full collapses multi-segment stack and clears .del sidecars
+@upsert ns [{"id":"d1","text":"one","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"d2","text":"two","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@upsert ns {"id":"d3","text":"three","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}
+@delete ns d1
+@compact ns minor
+@compact ns full
+@inspect ns
+@scan ns {}

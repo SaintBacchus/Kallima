@@ -1,0 +1,6 @@
+@matrix fulltext=tantivy-split-v1,tantivy-split-v2 cache=hot,cold_range
+@upsert ns [{"id":"d1","text":"object storage kernel"},{"id":"d2","text":"object cloud fast storage"},{"id":"d3","text":"serverless agents"}]
+@compact ns full
+@query ns {"text":"object storage","top_k":3,"fulltext_options":{"mode":{"phrase":{"slop":0}}}}
+@query ns {"text":"serv","top_k":3,"fulltext_options":{"mode":"prefix"}}
+@query ns {"text":"servelress","top_k":3,"fulltext_options":{"mode":{"fuzzy":{"distance":2}}}}

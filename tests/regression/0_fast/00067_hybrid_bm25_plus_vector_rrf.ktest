@@ -1,0 +1,4 @@
+# Score-calibrated Hybrid RRF boosts doc matching both BM25 and Vector
+@upsert ns [{"id":"both","text":"quantum ledger","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]},{"id":"text_only","text":"quantum ledger","vector":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]},{"id":"vec_only","text":"cooking soup","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}]
+@compact ns full
+@query ns {"text":"quantum ledger","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"top_k":3}

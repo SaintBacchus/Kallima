@@ -1,0 +1,8 @@
+# Named snapshot pin enables as_of tag queries
+@upsert ns {"id":"d1","text":"tagged v1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@snapshot ns create v1
+@upsert ns {"id":"d2","text":"after v1","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@scan ns {"as_of":{"tag":"v1"}}
+@scan ns {}

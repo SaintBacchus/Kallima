@@ -1,0 +1,5 @@
+COMPACT ns docs=1 epoch=1
+COUNT ns=0
+GET d1(text="resurrected",attrs={gen=2})
+COMPACT ns docs=1 epoch=2
+GET d1(text="resurrected",attrs={gen=2})

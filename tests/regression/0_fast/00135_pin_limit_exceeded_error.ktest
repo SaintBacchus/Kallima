@@ -1,0 +1,9 @@
+# Pinning beyond max_pinned_namespaces returns KLM-3001 QuotaExceeded
+@config {"max_pinned_namespaces":1}
+@upsert a {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@upsert b {"id":"d1","text":"b","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact a full
+@compact b full
+@pin a
+@expect_error KLM-3001
+@pin b

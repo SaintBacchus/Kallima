@@ -1,0 +1,6 @@
+# Count with and without filter before and after compact
+@upsert ns [{"id":"a","text":"x","attributes":{"g":"A"}},{"id":"b","text":"y","attributes":{"g":"B"}},{"id":"c","text":"z","attributes":{"g":"A"}}]
+@count ns
+@count ns {"eq":{"field":"g","value":"A"}}
+@compact ns full
+@count ns {"eq":{"field":"g","value":"A"}}

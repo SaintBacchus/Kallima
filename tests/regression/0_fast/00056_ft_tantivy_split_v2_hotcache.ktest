@@ -1,0 +1,6 @@
+# tantivy-split-v2 KSP2 Hotcache cold query end-to-end
+@config {"fulltext_engine":"tantivy-split-v2"}
+@upsert ns [{"id":"d1","text":"quickwit hotcache range query"},{"id":"d2","text":"local mmap index"}]
+@compact ns full
+@cold_restart
+@query ns {"text":"hotcache range","top_k":2}

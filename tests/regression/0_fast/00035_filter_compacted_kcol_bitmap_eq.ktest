@@ -1,0 +1,6 @@
+# KCOL inverted bitmap exact equality acceleration
+@upsert_bulk ns 120 0 bdoc
+@compact ns full
+@cold_restart
+@count ns {"eq":{"field":"bucket","value":"b7"}}
+@count ns {"in":{"field":"bucket","values":["b1","b2"]}}

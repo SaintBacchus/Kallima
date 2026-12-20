@@ -1,0 +1,7 @@
+# Historical as_of snapshot still sees pre-rename column name
+@upsert ns {"id":"d1","text":"a","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"attributes":{"title":"orig"}}
+@compact ns full
+@snapshot ns create before_rename
+@ddl ns rename_column title heading
+@get ns d1 as_of={"tag":"before_rename"}
+@get ns d1

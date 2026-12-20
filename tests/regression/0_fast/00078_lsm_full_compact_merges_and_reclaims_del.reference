@@ -1,0 +1,5 @@
+COMPACT ns docs=2 epoch=1
+COMPACT ns docs=2 epoch=2
+COMPACT ns docs=2 epoch=2
+INSPECT ns epoch=Some(2) segs=1 wals=0
+SCAN [d2,d3] has_more=false

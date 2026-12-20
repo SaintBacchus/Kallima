@@ -1,0 +1,8 @@
+# Repeated write -> compact -> cold_restart rounds remain 100% lossless
+@upsert ns {"id":"r1","text":"round 1","vector":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@cold_restart
+@upsert ns {"id":"r2","text":"round 2","vector":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+@compact ns full
+@cold_restart
+@scan ns {}
