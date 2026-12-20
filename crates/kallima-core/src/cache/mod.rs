@@ -3,7 +3,7 @@ pub mod delta;
 pub mod doc_store;
 pub mod lazy_rabitq;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -18,7 +18,8 @@ pub use crate::cache::block_cache::{BlockCacheKey, BlockCacheStats, SegmentedBlo
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 use crate::cache::lazy_rabitq::{
-    ensure_krbq_coarse_header, LazyRabitqHandle, VEC_HEADER_CACHE_FILE,
+    ensure_krbq_coarse_header_for, vec_header_cache_file_for, LazyRabitqHandle,
+    VEC_HEADER_CACHE_FILE,
 };
 use crate::clock::Clock;
 use crate::config::CacheConfig;
@@ -27,11 +28,14 @@ use crate::index::spi::{EngineRegistry, FullTextReader, VectorReader};
 use crate::runtime::context::current_profile;
 use crate::runtime::{MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryReservation};
 use crate::storage::del_bitmap::DeletionBitmap;
+use crate::storage::edges::EdgesKcolReader;
 use crate::storage::kseg::{
-    extract_kseg_v2_entry_atomic, ft_artifact_path, parse_kseg_v2_footer, parse_kseg_v2_trailer,
+    edges_kcol_path, extract_kseg_v2_entry_atomic, ft_artifact_path, named_docs_vec_file,
+    named_vec_artifact_file, named_vec_artifact_path, parse_kseg_v2_footer, parse_kseg_v2_trailer,
     read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
     write_cached_kseg_v2_footer_atomic, EntryEncoding, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE,
-    DOCS_VEC_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE, VEC_ARTIFACT_FILE,
+    DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE,
+    VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
 use crate::storage::wal::read_wal_batch;
@@ -39,9 +43,10 @@ use crate::storage::{current_io_priority, StorageClient};
 use crate::types::Document;
 
 /// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
-/// Allows cold `get` / `count` / `aggregate` / `scan` / pure-filter / pure-BM25 / quantized-vector
-/// and `ivf-rabitq-v1` partition-level cold queries to download ONLY the exact bytes they need!
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Allows cold `get` / `count` / `aggregate` / `scan` / pure-filter / pure-BM25 / quantized-vector,
+/// `ivf-rabitq-v1` partition-level cold queries, optional `edges.kcol` graph expansion, and
+/// independent named multi-vector space queries to download ONLY the exact bytes they need!
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SegmentNeeds {
     pub fulltext: bool,
     pub vector: bool,
@@ -50,6 +55,14 @@ pub struct SegmentNeeds {
     /// via partition-level HTTP `Range` (`vec_header.bin` + `partitions/` + random-row
     /// `docs_vec.bin` Range rerank) without downloading full `vec.idx` or `docs_vec.bin`.
     pub lazy_vec_ok: bool,
+    /// Named multi-vector spaces whose `vec.{space}.idx` (and `docs_vec.{space}.bin` if
+    /// `lossless_vec`) must be hydrated via independent HTTP `Range` requests.
+    pub named_vectors: BTreeSet<String>,
+    /// When true, hydrates every `docs_vec.{space}.bin` sidecar present in the segment
+    /// (used by `get`/`scan(include_vectors=true)`, `patch`/`supersede` WAL replay, and compaction).
+    pub all_named_lossless: bool,
+    /// When true, hydrates optional `edges.kcol` (`KEDG v1`) via HTTP `Range`.
+    pub graph: bool,
 }
 
 impl SegmentNeeds {
@@ -58,51 +71,87 @@ impl SegmentNeeds {
         vector: false,
         lossless_vec: false,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: false,
     };
     pub const BM25: Self = Self {
         fulltext: true,
         vector: false,
         lossless_vec: false,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: false,
     };
     pub const VECTOR_QUANTIZED: Self = Self {
         fulltext: false,
         vector: true,
         lossless_vec: false,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: false,
     };
     pub const VECTOR_EXACT: Self = Self {
         fulltext: false,
         vector: true,
         lossless_vec: true,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: false,
     };
     pub const HYBRID_QUANTIZED: Self = Self {
         fulltext: true,
         vector: true,
         lossless_vec: false,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: false,
     };
     pub const DOCS_AND_LOSSLESS_VEC: Self = Self {
         fulltext: false,
         vector: false,
         lossless_vec: true,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: true,
+        graph: false,
+    };
+    pub const DOCS_AND_GRAPH: Self = Self {
+        fulltext: false,
+        vector: false,
+        lossless_vec: false,
+        lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: false,
+        graph: true,
     };
     pub const ALL: Self = Self {
         fulltext: true,
         vector: true,
         lossless_vec: true,
         lazy_vec_ok: false,
+        named_vectors: BTreeSet::new(),
+        all_named_lossless: true,
+        graph: true,
     };
 
     #[inline]
-    pub fn is_all(self) -> bool {
-        self.fulltext && self.vector && self.lossless_vec && !self.lazy_vec_ok
+    pub fn is_all(&self) -> bool {
+        self.fulltext
+            && self.vector
+            && self.lossless_vec
+            && !self.lazy_vec_ok
+            && self.all_named_lossless
+            && self.graph
     }
 
-    #[inline]
-    pub fn union(self, other: Self) -> Self {
+    pub fn union(&self, other: &Self) -> Self {
+        let mut named_vectors = self.named_vectors.clone();
+        named_vectors.extend(other.named_vectors.iter().cloned());
         Self {
             fulltext: self.fulltext || other.fulltext,
             vector: self.vector || other.vector,
@@ -110,6 +159,9 @@ impl SegmentNeeds {
             lazy_vec_ok: (self.lazy_vec_ok || !self.lossless_vec)
                 && (other.lazy_vec_ok || !other.lossless_vec)
                 && (self.lazy_vec_ok || other.lazy_vec_ok),
+            named_vectors,
+            all_named_lossless: self.all_named_lossless || other.all_named_lossless,
+            graph: self.graph || other.graph,
         }
     }
 }
@@ -135,15 +187,23 @@ pub struct OpenedSegment {
     pub vec_reader: Option<Box<dyn VectorReader>>,
     /// Lazy partition-addressable `ivf-rabitq-*` handle for large `.kseg v2` segments (zero full `vec.idx` / `docs_vec.bin` download).
     pub lazy_rabitq: Option<Arc<LazyRabitqHandle>>,
+    /// Independently hydrated per-space vector index readers (`space -> VectorReader`).
+    pub named_vec_readers: BTreeMap<String, Box<dyn VectorReader>>,
+    /// Independently hydrated per-space lazy `ivf-rabitq-*` handles (`space -> LazyRabitqHandle`).
+    pub named_lazy_rabitq: BTreeMap<String, Arc<LazyRabitqHandle>>,
+    /// Optional mmap'd `edges.kcol` (`KEDG v1`) CSR graph reader (`None` when segment has no edges or graph not yet hydrated).
+    pub edges: Option<Arc<EdgesKcolReader>>,
     pub has_remote_ft: bool,
     pub has_remote_vec: bool,
     pub has_remote_lossless_vec: bool,
+    pub has_remote_edges: bool,
+    pub remote_named_vec_spaces: BTreeSet<String>,
+    pub remote_named_lossless_spaces: BTreeSet<String>,
 }
 
 impl OpenedSegment {
     /// Returns true if all components requested by `needs` that exist in this segment are loaded.
-    #[inline]
-    pub fn satisfies(&self, needs: SegmentNeeds) -> bool {
+    pub fn satisfies(&self, needs: &SegmentNeeds) -> bool {
         if needs.fulltext && self.has_remote_ft && self.ft_reader.is_none() {
             return false;
         }
@@ -153,9 +213,13 @@ impl OpenedSegment {
                 return false;
             }
         }
-        if needs.lossless_vec && self.has_remote_lossless_vec {
+        if needs.lossless_vec
+            && self.has_remote_lossless_vec
+            && (needs.vector || needs.all_named_lossless || needs.named_vectors.is_empty())
+        {
             let ok = self.docs.has_lossless_vectors()
                 || (needs.lazy_vec_ok
+                    && !needs.all_named_lossless
                     && self
                         .lazy_rabitq
                         .as_ref()
@@ -164,16 +228,72 @@ impl OpenedSegment {
                 return false;
             }
         }
+        if needs.graph && self.has_remote_edges && self.edges.is_none() {
+            return false;
+        }
+        for space in &needs.named_vectors {
+            if self.remote_named_vec_spaces.contains(space) {
+                let ok = self.named_vec_readers.contains_key(space)
+                    || (needs.lazy_vec_ok && self.named_lazy_rabitq.contains_key(space));
+                if !ok {
+                    return false;
+                }
+            }
+            if needs.lossless_vec && self.remote_named_lossless_spaces.contains(space) {
+                let ok = self.docs.has_named_lossless_vectors(space)
+                    || (needs.lazy_vec_ok
+                        && !needs.all_named_lossless
+                        && self
+                            .named_lazy_rabitq
+                            .get(space)
+                            .is_some_and(|l| l.can_range_rerank()));
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        if needs.is_all() {
+            for space in &self.remote_named_vec_spaces {
+                if !self.named_vec_readers.contains_key(space) {
+                    return false;
+                }
+            }
+        }
+        if needs.all_named_lossless {
+            for space in &self.remote_named_lossless_spaces {
+                if !self.docs.has_named_lossless_vectors(space) {
+                    return false;
+                }
+            }
+        }
         true
     }
 
-    #[inline]
     pub fn loaded_needs(&self) -> SegmentNeeds {
+        let mut named_vectors: BTreeSet<String> = self.named_vec_readers.keys().cloned().collect();
+        named_vectors.extend(self.named_lazy_rabitq.keys().cloned());
+        let all_named_lossless = !self.remote_named_lossless_spaces.is_empty()
+            && self
+                .remote_named_lossless_spaces
+                .iter()
+                .all(|s| self.docs.has_named_lossless_vectors(s));
+        let any_lazy = (self.vec_reader.is_none() && self.lazy_rabitq.is_some())
+            || self
+                .named_lazy_rabitq
+                .keys()
+                .any(|s| !self.named_vec_readers.contains_key(s));
         SegmentNeeds {
             fulltext: self.ft_reader.is_some(),
             vector: self.vec_reader.is_some() || self.lazy_rabitq.is_some(),
-            lossless_vec: self.docs.has_lossless_vectors(),
-            lazy_vec_ok: self.vec_reader.is_none() && self.lazy_rabitq.is_some(),
+            lossless_vec: self.docs.has_lossless_vectors()
+                || self
+                    .remote_named_lossless_spaces
+                    .iter()
+                    .any(|s| self.docs.has_named_lossless_vectors(s)),
+            lazy_vec_ok: any_lazy,
+            named_vectors,
+            all_named_lossless,
+            graph: self.edges.is_some(),
         }
     }
 }
@@ -877,7 +997,7 @@ impl NamespaceCacheManager {
         if let Some(handle) = self.peek_hot(ns) {
             let satisfied = {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                st.segments.iter().all(|s| s.reader.satisfies(needs))
+                st.segments.iter().all(|s| s.reader.satisfies(&needs))
             };
             if satisfied {
                 handle.touch(now);
@@ -907,7 +1027,7 @@ impl NamespaceCacheManager {
         if let Some(handle) = self.peek_hot(ns) {
             let satisfied = {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                st.segments.iter().all(|s| s.reader.satisfies(needs))
+                st.segments.iter().all(|s| s.reader.satisfies(&needs))
             };
             if satisfied {
                 handle.touch(now);
@@ -915,7 +1035,7 @@ impl NamespaceCacheManager {
                 self.hits_hot.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some((handle, CacheStatus::Hot)));
             }
-            let all_warm = self.upgrade_handle_segments(&handle, needs).await?;
+            let all_warm = self.upgrade_handle_segments(&handle, &needs).await?;
             handle.touch(now);
             self.touch_disk_lru(ns, now);
             let tier = if all_warm {
@@ -996,7 +1116,7 @@ impl NamespaceCacheManager {
             }
         }
         let open_needs = if has_patch {
-            needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+            needs.union(&SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
         } else {
             needs
         };
@@ -1029,6 +1149,12 @@ impl NamespaceCacheManager {
                 .upserts
                 .values()
                 .find_map(|d| d.vector.as_ref().map(Vec::len));
+        }
+        for (space, &dim) in &delta.named_vector_dims {
+            manifest
+                .named_vector_dims
+                .entry(space.clone())
+                .or_insert(dim);
         }
 
         match tier {
@@ -1071,7 +1197,7 @@ impl NamespaceCacheManager {
     async fn upgrade_handle_segments(
         &self,
         handle: &HotNamespace,
-        needs: SegmentNeeds,
+        needs: &SegmentNeeds,
     ) -> Result<bool> {
         let ns = &handle.namespace_id;
         let (seg_refs, cur_segs) = {
@@ -1087,7 +1213,7 @@ impl NamespaceCacheManager {
             let combined_needs = match existing {
                 Some(a) if a.reader.satisfies(needs) => continue,
                 Some(a) => a.reader.loaded_needs().union(needs),
-                None => needs,
+                None => needs.clone(),
             };
             let (opened, w) = self
                 .load_or_open_segment_with(ns, seg_ref, combined_needs)
@@ -1265,7 +1391,7 @@ impl NamespaceCacheManager {
                         }
                     }
                     let open_needs = if has_patch {
-                        needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+                        needs.union(&SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
                     } else {
                         needs
                     };
@@ -1288,6 +1414,13 @@ impl NamespaceCacheManager {
                             &new_segments,
                             Some(&new_manifest.column_catalog),
                         );
+                    }
+                    let mut new_manifest = new_manifest;
+                    for (space, &dim) in &new_delta.named_vector_dims {
+                        new_manifest
+                            .named_vector_dims
+                            .entry(space.clone())
+                            .or_insert(dim);
                     }
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     st.manifest = new_manifest;
@@ -1319,7 +1452,7 @@ impl NamespaceCacheManager {
         }
         if has_patch {
             let _ = self
-                .upgrade_handle_segments(handle, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+                .upgrade_handle_segments(handle, &SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
                 .await?;
         }
         {
@@ -1334,6 +1467,10 @@ impl NamespaceCacheManager {
                     &segs_clone,
                     Some(&cat_clone),
                 );
+            }
+            let delta_dims = st.delta.named_vector_dims.clone();
+            for (space, dim) in delta_dims {
+                st.manifest.named_vector_dims.entry(space).or_insert(dim);
             }
             st.last_sync_ms = now;
         }
@@ -1370,9 +1507,11 @@ impl NamespaceCacheManager {
                     .iter()
                     .find(|a| a.reader.seg_id == seg_ref.seg_id);
                 let source = match prev {
-                    Some(a) if a.reader.satisfies(needs) => SegmentSource::Reused(a.reader.clone()),
-                    Some(a) => SegmentSource::Fetch(a.reader.loaded_needs().union(needs)),
-                    None => SegmentSource::Fetch(needs),
+                    Some(a) if a.reader.satisfies(&needs) => {
+                        SegmentSource::Reused(a.reader.clone())
+                    }
+                    Some(a) => SegmentSource::Fetch(a.reader.loaded_needs().union(&needs)),
+                    None => SegmentSource::Fetch(needs.clone()),
                 };
                 let reuse_del = prev
                     .filter(|a| a.del_gen == seg_ref.del_gen)
@@ -1425,7 +1564,7 @@ impl NamespaceCacheManager {
             SegmentSource::Reused(reader) => (reader.clone(), true),
             SegmentSource::Fetch(fetch_needs) => {
                 let (opened, warm) = self
-                    .load_or_open_segment_with(ns, plan.seg_ref, *fetch_needs)
+                    .load_or_open_segment_with(ns, plan.seg_ref, fetch_needs.clone())
                     .await?;
                 (Arc::new(opened), warm)
             }
@@ -1511,25 +1650,73 @@ impl NamespaceCacheManager {
     ) -> Result<bool> {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let key = self.storage.segment_key(ns, &seg_ref.seg_id);
-        let wants_lazy_rabitq = needs.lazy_vec_ok
+        let is_rabitq = seg_ref.vector_engine.starts_with("ivf-rabitq");
+        let wants_lazy_primary = needs.lazy_vec_ok
             && needs.vector
-            && seg_ref.vector_engine.starts_with("ivf-rabitq")
+            && is_rabitq
             && !seg_dir.join(VEC_ARTIFACT_FILE).exists();
+        let wants_lazy_named = |footer: &KsegV2Footer| -> BTreeSet<String> {
+            let mut set = BTreeSet::new();
+            if needs.lazy_vec_ok && is_rabitq {
+                for space in &needs.named_vectors {
+                    if !named_vec_artifact_path(&seg_dir, space).exists()
+                        && can_footer_use_lazy_rabitq_for_space(
+                            footer,
+                            Some(space),
+                            true,
+                            needs.lossless_vec && !needs.all_named_lossless,
+                        )
+                    {
+                        set.insert(space.clone());
+                    }
+                }
+            }
+            set
+        };
 
         // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
         if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
-            let use_lazy = can_footer_use_lazy_rabitq(&footer, wants_lazy_rabitq, needs);
-            let missing = missing_entries_for_needs(&footer, &seg_dir, needs, use_lazy);
+            let use_lazy_primary = can_footer_use_lazy_rabitq_for_space(
+                &footer,
+                None,
+                wants_lazy_primary,
+                needs.lossless_vec && !needs.all_named_lossless,
+            );
+            let lazy_named = wants_lazy_named(&footer);
+            let missing =
+                missing_entries_for_needs(&footer, &seg_dir, &needs, use_lazy_primary, &lazy_named);
             let mut all_warm = true;
             if !missing.is_empty() {
                 self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
                     .await?;
                 all_warm = false;
             }
-            if use_lazy {
+            if use_lazy_primary {
                 if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
-                    let (_, hdr_warm) =
-                        ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
+                    let (_, hdr_warm) = ensure_krbq_coarse_header_for(
+                        &self.storage,
+                        &key,
+                        vec_entry,
+                        &seg_dir,
+                        None,
+                    )
+                    .await?;
+                    if !hdr_warm {
+                        all_warm = false;
+                    }
+                }
+            }
+            for space in &lazy_named {
+                let vec_name = named_vec_artifact_file(space);
+                if let Some(vec_entry) = footer.entry(&vec_name) {
+                    let (_, hdr_warm) = ensure_krbq_coarse_header_for(
+                        &self.storage,
+                        &key,
+                        vec_entry,
+                        &seg_dir,
+                        Some(space),
+                    )
+                    .await?;
                     if !hdr_warm {
                         all_warm = false;
                     }
@@ -1546,8 +1733,16 @@ impl NamespaceCacheManager {
             return Ok(true);
         }
 
-        // Case C: Pure Cold segment — full GET when caller needs ALL entries and is NOT using lazy RaBitQ!
-        if needs.fulltext && needs.vector && needs.lossless_vec && !wants_lazy_rabitq {
+        let wants_any_lazy = wants_lazy_primary
+            || (needs.lazy_vec_ok
+                && is_rabitq
+                && needs
+                    .named_vectors
+                    .iter()
+                    .any(|s| !named_vec_artifact_path(&seg_dir, s).exists()));
+
+        // Case C: Pure Cold segment — full GET ONLY when caller needs ALL entries and is NOT using lazy RaBitQ!
+        if needs.is_all() && !wants_any_lazy {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
                     "missing segment object {} for namespace {ns}",
@@ -1624,11 +1819,18 @@ impl NamespaceCacheManager {
             parse_kseg_v2_footer(&f_bytes, footer_crc)?
         };
 
-        let use_lazy = can_footer_use_lazy_rabitq(&footer, wants_lazy_rabitq, needs);
+        let use_lazy_primary = can_footer_use_lazy_rabitq_for_space(
+            &footer,
+            None,
+            wants_lazy_primary,
+            needs.lossless_vec && !needs.all_named_lossless,
+        );
+        let lazy_named = wants_lazy_named(&footer);
 
         // Extract requested entries directly from `tail` if they fit inside the 4 KiB tail,
         // otherwise fetch ONLY the requested entries via coalesced HTTP Range GETs!
-        let wanted = missing_entries_for_needs(&footer, &seg_dir, needs, use_lazy);
+        let wanted =
+            missing_entries_for_needs(&footer, &seg_dir, &needs, use_lazy_primary, &lazy_named);
         let mut remote_needed = Vec::new();
         for entry in wanted {
             if entry.offset >= tail_start && entry.end() <= total_size {
@@ -1643,9 +1845,24 @@ impl NamespaceCacheManager {
             self.fetch_kseg_v2_entries_coalesced(&key, &remote_needed, &seg_dir)
                 .await?;
         }
-        if use_lazy {
+        if use_lazy_primary {
             if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
-                let _ = ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
+                let _ =
+                    ensure_krbq_coarse_header_for(&self.storage, &key, vec_entry, &seg_dir, None)
+                        .await?;
+            }
+        }
+        for space in &lazy_named {
+            let vec_name = named_vec_artifact_file(space);
+            if let Some(vec_entry) = footer.entry(&vec_name) {
+                let _ = ensure_krbq_coarse_header_for(
+                    &self.storage,
+                    &key,
+                    vec_entry,
+                    &seg_dir,
+                    Some(space),
+                )
+                .await?;
             }
         }
         write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
@@ -1717,7 +1934,7 @@ impl NamespaceCacheManager {
         needs: SegmentNeeds,
     ) -> Result<(OpenedSegment, bool)> {
         let is_warm = self
-            .materialize_segment_components(ns, seg_ref, needs)
+            .materialize_segment_components(ns, seg_ref, needs.clone())
             .await?;
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let opened = self.open_local_segment_dir_for_ns(
@@ -1725,7 +1942,7 @@ impl NamespaceCacheManager {
             &seg_ref.seg_id,
             &seg_dir,
             seg_ref,
-            needs,
+            &needs,
         )?;
         self.record_disk_usage(ns);
         Ok((opened, is_warm))
@@ -1737,7 +1954,7 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         seg_ref: &SegmentRef,
     ) -> Result<OpenedSegment> {
-        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, SegmentNeeds::ALL)
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &SegmentNeeds::ALL)
     }
 
     pub fn open_local_segment_dir_with(
@@ -1747,7 +1964,7 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
     ) -> Result<OpenedSegment> {
-        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, needs)
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &needs)
     }
 
     fn open_local_segment_dir_for_ns(
@@ -1756,7 +1973,7 @@ impl NamespaceCacheManager {
         seg_id: &str,
         seg_dir: &Path,
         seg_ref: &SegmentRef,
-        needs: SegmentNeeds,
+        needs: &SegmentNeeds,
     ) -> Result<OpenedSegment> {
         let docs = MmapDocStore::open(seg_dir)?;
 
@@ -1812,20 +2029,124 @@ impl NamespaceCacheManager {
             None
         };
 
-        let (has_remote_ft, has_remote_vec, has_remote_lossless_vec) =
-            if let Some(footer) = cached_footer {
-                (
-                    footer.has_entry(FT_ARTIFACT_FILE),
-                    footer.has_entry(VEC_ARTIFACT_FILE),
-                    footer.has_entry(DOCS_VEC_FILE),
-                )
-            } else {
-                (
-                    ft_path.exists(),
-                    vec_path.exists(),
-                    seg_dir.join(DOCS_VEC_FILE).exists(),
-                )
-            };
+        // Open optional `edges.kcol` (`KEDG v1`) CSR reader only when graph hydration was requested.
+        let edges_path = edges_kcol_path(seg_dir);
+        let edges = if needs.graph && edges_path.exists() {
+            Some(Arc::new(EdgesKcolReader::open(&edges_path)?))
+        } else {
+            None
+        };
+
+        // Open independently requested named multi-vector spaces (regular reader or per-space lazy RaBitQ).
+        let mut target_spaces: BTreeSet<String> = needs.named_vectors.clone();
+        if needs.is_all() {
+            if let Some(footer) = cached_footer.as_ref() {
+                for sp in footer.meta.named_vector_spaces.keys() {
+                    target_spaces.insert(sp.clone());
+                }
+            } else if let Ok(entries) = fs::read_dir(seg_dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if let Some(sp) = parse_named_vec_space_from_file(name) {
+                            target_spaces.insert(sp.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut named_vec_readers: BTreeMap<String, Box<dyn VectorReader>> = BTreeMap::new();
+        let mut named_lazy_rabitq: BTreeMap<String, Arc<LazyRabitqHandle>> = BTreeMap::new();
+        for space in &target_spaces {
+            let sp_path = named_vec_artifact_path(seg_dir, space);
+            if sp_path.exists() {
+                let backend = self.registry.get_vector(&seg_ref.vector_engine)?;
+                named_vec_readers.insert(space.clone(), backend.open(&sp_path)?);
+            } else if seg_ref.vector_engine.starts_with("ivf-rabitq")
+                && seg_dir
+                    .join(vec_header_cache_file_for(Some(space)))
+                    .exists()
+            {
+                if let (Some(ns), Some(footer)) = (ns_opt, cached_footer.as_ref()) {
+                    let vec_name = named_vec_artifact_file(space);
+                    let dv_name = named_docs_vec_file(space);
+                    if let Some(vec_entry) = footer.entry(&vec_name) {
+                        if vec_entry.encoding == EntryEncoding::Raw {
+                            let seg_key = self.storage.segment_key(ns, seg_id);
+                            let (sp_vec_count, sp_vec_dim) = footer
+                                .meta
+                                .named_vector_spaces
+                                .get(space)
+                                .map(|m| (m.vector_count, m.vector_dim))
+                                .unwrap_or((0, 0));
+                            let handle =
+                                LazyRabitqHandle::open_from_cached_header_with_cache_for_space(
+                                    seg_dir.to_path_buf(),
+                                    seg_key,
+                                    Some(space.clone()),
+                                    self.storage.clone(),
+                                    Some(self.block_cache.clone()),
+                                    vec_entry.clone(),
+                                    footer.entry(&dv_name).cloned(),
+                                    footer.meta.doc_count,
+                                    sp_vec_count,
+                                    sp_vec_dim,
+                                )?;
+                            named_lazy_rabitq.insert(space.clone(), Arc::new(handle));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (
+            has_remote_ft,
+            has_remote_vec,
+            has_remote_lossless_vec,
+            has_remote_edges,
+            remote_named_vec_spaces,
+            remote_named_lossless_spaces,
+        ) = if let Some(footer) = cached_footer {
+            let mut vec_spaces = BTreeSet::new();
+            let mut dv_spaces = BTreeSet::new();
+            for e in &footer.entries {
+                if let Some(sp) = parse_named_vec_space_from_file(&e.name) {
+                    vec_spaces.insert(sp.to_string());
+                } else if let Some(sp) = parse_named_docs_vec_space_from_file(&e.name) {
+                    dv_spaces.insert(sp.to_string());
+                }
+            }
+            (
+                footer.has_entry(FT_ARTIFACT_FILE),
+                footer.has_entry(VEC_ARTIFACT_FILE),
+                footer.has_entry(DOCS_VEC_FILE),
+                footer.has_entry(EDGES_KCOL_FILE),
+                vec_spaces,
+                dv_spaces,
+            )
+        } else {
+            let mut vec_spaces = BTreeSet::new();
+            let mut dv_spaces = BTreeSet::new();
+            if let Ok(entries) = fs::read_dir(seg_dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if let Some(sp) = parse_named_vec_space_from_file(name) {
+                            vec_spaces.insert(sp.to_string());
+                        } else if let Some(sp) = parse_named_docs_vec_space_from_file(name) {
+                            dv_spaces.insert(sp.to_string());
+                        }
+                    }
+                }
+            }
+            (
+                ft_path.exists(),
+                vec_path.exists(),
+                seg_dir.join(DOCS_VEC_FILE).exists(),
+                edges_path.exists(),
+                vec_spaces,
+                dv_spaces,
+            )
+        };
 
         Ok(OpenedSegment {
             seg_id: seg_id.to_string(),
@@ -1834,9 +2155,15 @@ impl NamespaceCacheManager {
             ft_reader,
             vec_reader,
             lazy_rabitq,
+            named_vec_readers,
+            named_lazy_rabitq,
+            edges,
             has_remote_ft,
             has_remote_vec,
             has_remote_lossless_vec,
+            has_remote_edges,
+            remote_named_vec_spaces,
+            remote_named_lossless_spaces,
         })
     }
 
@@ -1862,7 +2189,7 @@ impl NamespaceCacheManager {
         if let Some(handle) = fast_hit {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
-                segs.iter().all(|s| s.reader.satisfies(needs))
+                segs.iter().all(|s| s.reader.satisfies(&needs))
             };
             if satisfied {
                 handle.touch(now);
@@ -1900,7 +2227,7 @@ impl NamespaceCacheManager {
         if let Some(handle) = locked_hit {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
-                segs.iter().all(|s| s.reader.satisfies(needs))
+                segs.iter().all(|s| s.reader.satisfies(&needs))
             };
             if satisfied {
                 handle.touch(now);
@@ -1908,7 +2235,7 @@ impl NamespaceCacheManager {
                 self.hits_hot.fetch_add(1, Ordering::Relaxed);
                 return Ok((handle, CacheStatus::Hot));
             }
-            let all_warm = self.upgrade_snapshot_segments(&handle, needs).await?;
+            let all_warm = self.upgrade_snapshot_segments(&handle, &needs).await?;
             handle.touch(now);
             self.touch_disk_lru(ns, now);
             let tier = if all_warm {
@@ -1958,7 +2285,7 @@ impl NamespaceCacheManager {
     async fn upgrade_snapshot_segments(
         &self,
         handle: &SnapshotHandle,
-        needs: SegmentNeeds,
+        needs: &SegmentNeeds,
     ) -> Result<bool> {
         let ns = &handle.namespace_id;
         let cur_segs = handle
@@ -1975,7 +2302,7 @@ impl NamespaceCacheManager {
             let combined_needs = match existing {
                 Some(a) if a.reader.satisfies(needs) => continue,
                 Some(a) => a.reader.loaded_needs().union(needs),
-                None => needs,
+                None => needs.clone(),
             };
             let (opened, w) = self
                 .load_or_open_segment_with(ns, seg_ref, combined_needs)
@@ -2534,12 +2861,33 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
+fn parse_named_vec_space_from_file(name: &str) -> Option<&str> {
+    let sp = name.strip_prefix("vec.")?.strip_suffix(".idx")?;
+    if sp.is_empty() {
+        None
+    } else {
+        Some(sp)
+    }
+}
+
+fn parse_named_docs_vec_space_from_file(name: &str) -> Option<&str> {
+    let sp = name.strip_prefix("docs_vec.")?.strip_suffix(".bin")?;
+    if sp.is_empty() {
+        None
+    } else {
+        Some(sp)
+    }
+}
+
 fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
     let in_partitions_dir = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        == Some(crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR);
+        .is_some_and(|dir_name| {
+            dir_name == crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR
+                || dir_name.starts_with("partitions_")
+        });
     if in_partitions_dir {
         return (DiskBlockTier::Data, true);
     }
@@ -2551,7 +2899,9 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
             | VEC_HEADER_CACHE_FILE
             | DOCS_KCOL_FILE
             | crate::cache::lazy_rabitq::DOCS_VEC_SLOTS_CACHE_FILE
-    ) || fname.starts_with("del_");
+    ) || fname.starts_with("del_")
+        || (fname.starts_with("vec_header.") && fname.ends_with(".bin"))
+        || (fname.starts_with("docs_vec_slots.") && fname.ends_with(".bin"));
     if is_meta {
         (DiskBlockTier::Metadata, false)
     } else {
@@ -2559,22 +2909,31 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
     }
 }
 
-fn can_footer_use_lazy_rabitq(
+fn can_footer_use_lazy_rabitq_for_space(
     footer: &KsegV2Footer,
+    space: Option<&str>,
     wants_lazy_rabitq: bool,
-    needs: SegmentNeeds,
+    needs_lossless: bool,
 ) -> bool {
     if !wants_lazy_rabitq || !footer.has_entry(DOCS_KCOL_FILE) {
         return false;
     }
-    let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) else {
+    let vec_name = match space {
+        Some(sp) => named_vec_artifact_file(sp),
+        None => VEC_ARTIFACT_FILE.to_string(),
+    };
+    let Some(vec_entry) = footer.entry(&vec_name) else {
         return false;
     };
     if vec_entry.encoding != EntryEncoding::Raw {
         return false;
     }
-    if needs.lossless_vec {
-        if let Some(dv_entry) = footer.entry(DOCS_VEC_FILE) {
+    if needs_lossless {
+        let dv_name = match space {
+            Some(sp) => named_docs_vec_file(sp),
+            None => DOCS_VEC_FILE.to_string(),
+        };
+        if let Some(dv_entry) = footer.entry(&dv_name) {
             if dv_entry.encoding != EntryEncoding::Raw {
                 return false;
             }
@@ -2586,27 +2945,62 @@ fn can_footer_use_lazy_rabitq(
 fn missing_entries_for_needs(
     footer: &KsegV2Footer,
     seg_dir: &Path,
-    needs: SegmentNeeds,
-    use_lazy_rabitq: bool,
+    needs: &SegmentNeeds,
+    use_lazy_primary: bool,
+    lazy_named_spaces: &BTreeSet<String>,
 ) -> Vec<KsegEntrySpec> {
     let mut missing = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut check = |name: &str| {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
         if let Some(spec) = footer.entry(name) {
             if !seg_dir.join(name).exists() {
                 missing.push(spec.clone());
             }
         }
     };
+    if needs.is_all() {
+        for spec in &footer.entries {
+            check(&spec.name);
+        }
+        return missing;
+    }
+
     // Always materialize `docs.kcol` (plus `seg_meta.json` is written from footer directly).
     check(DOCS_KCOL_FILE);
     if needs.fulltext {
         check(FT_ARTIFACT_FILE);
     }
-    if needs.vector && !use_lazy_rabitq {
+    if needs.vector && !use_lazy_primary {
         check(VEC_ARTIFACT_FILE);
     }
-    if needs.lossless_vec && !use_lazy_rabitq {
+    let need_primary_lossless = needs.lossless_vec
+        && (needs.vector || needs.all_named_lossless || needs.named_vectors.is_empty());
+    if need_primary_lossless && (!use_lazy_primary || needs.all_named_lossless) {
         check(DOCS_VEC_FILE);
+    }
+    if needs.graph {
+        check(EDGES_KCOL_FILE);
+    }
+    for space in &needs.named_vectors {
+        let lazy_s = lazy_named_spaces.contains(space);
+        if !lazy_s {
+            let v_file = named_vec_artifact_file(space);
+            check(&v_file);
+        }
+        if needs.lossless_vec && !lazy_s {
+            let dv_file = named_docs_vec_file(space);
+            check(&dv_file);
+        }
+    }
+    if needs.all_named_lossless {
+        for spec in &footer.entries {
+            if parse_named_docs_vec_space_from_file(&spec.name).is_some() {
+                check(&spec.name);
+            }
+        }
     }
     missing
 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use ulid::Ulid;
 
 use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
-use crate::types::{DistanceMetric, Document};
+use crate::types::{DistanceMetric, Document, NamedVectorSpaceMeta};
 
 pub const KSEG_SCHEMA_VERSION: u32 = 2;
 pub const KSEG_V2_MAGIC: &[u8; 4] = b"KSG2";
@@ -21,6 +22,37 @@ pub const DOCS_VEC_FILE: &str = "docs_vec.bin";
 pub const DOCS_VEC_MAGIC: &[u8; 4] = b"KDVC";
 pub const FT_ARTIFACT_FILE: &str = "ft.idx";
 pub const VEC_ARTIFACT_FILE: &str = "vec.idx";
+pub const EDGES_KCOL_FILE: &str = "edges.kcol";
+
+#[inline]
+pub fn named_vec_artifact_file(space: &str) -> String {
+    format!("vec.{space}.idx")
+}
+
+#[inline]
+pub fn named_docs_vec_file(space: &str) -> String {
+    format!("docs_vec.{space}.bin")
+}
+
+#[inline]
+pub fn named_vec_artifact_path(seg_dir: &Path, space: &str) -> PathBuf {
+    seg_dir.join(named_vec_artifact_file(space))
+}
+
+#[inline]
+pub fn named_docs_vec_path(seg_dir: &Path, space: &str) -> PathBuf {
+    seg_dir.join(named_docs_vec_file(space))
+}
+
+#[inline]
+pub fn edges_kcol_path(seg_dir: &Path) -> PathBuf {
+    seg_dir.join(EDGES_KCOL_FILE)
+}
+
+#[inline]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
 
 /// Self-describing metadata stored inside every `.kseg` bundle (inspired by Vortex).
 /// Records exact `fulltext_engine` and `vector_engine` IDs so `EngineRegistry` can open
@@ -37,6 +69,12 @@ pub struct SegmentMeta {
     pub doc_count: usize,
     pub vector_count: usize,
     pub vector_dim: Option<usize>,
+    /// Per-space metadata for optional heterogeneous named vector spaces (`0 B` when unused).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_vector_spaces: BTreeMap<String, NamedVectorSpaceMeta>,
+    /// Number of live graph edges stored in optional `edges.kcol` (`0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub edge_count: usize,
     pub distance_metric: DistanceMetric,
     pub wal_seq: u64,
     pub built_at_ms: i64,
@@ -492,6 +530,33 @@ pub fn pack_kseg_from_staged_files(
     docs_vec_path: Option<&Path>,
     output_kseg: &Path,
 ) -> Result<u64> {
+    let empty_spaces: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+    pack_kseg_from_staged_files_extended(
+        meta,
+        kcol_path,
+        None,
+        ft_artifact,
+        vec_artifact,
+        docs_vec_path,
+        &empty_spaces,
+        output_kseg,
+    )
+}
+
+/// Extended streaming `.kseg v2` (`KSG2`) packer supporting optional `edges.kcol` (`KEDG v1`) and
+/// up to `8` independently HTTP-Range-addressable heterogeneous named vector spaces
+/// (`vec.{space}.idx` + `docs_vec.{space}.bin`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_kseg_from_staged_files_extended(
+    meta: &SegmentMeta,
+    kcol_path: &Path,
+    edges_kcol: Option<&Path>,
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    docs_vec_path: Option<&Path>,
+    named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
+    output_kseg: &Path,
+) -> Result<u64> {
     if let Some(parent) = output_kseg.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -503,7 +568,7 @@ pub fn pack_kseg_from_staged_files(
 
     let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_kseg)?);
     let mut cursor = 0u64;
-    let mut entries = Vec::with_capacity(5);
+    let mut entries = Vec::with_capacity(6 + named_vec_artifacts.len() * 2);
     let is_rabitq = v2_meta.vector_engine.starts_with("ivf-rabitq");
 
     append_v2_entry_bytes(
@@ -523,6 +588,18 @@ pub fn pack_kseg_from_staged_files(
         3,
         &mut entries,
     )?;
+    if let Some(edges_path) = edges_kcol {
+        if edges_path.exists() {
+            append_v2_path(
+                &mut out,
+                &mut cursor,
+                EDGES_KCOL_FILE,
+                edges_path,
+                3,
+                &mut entries,
+            )?;
+        }
+    }
     if let Some(ft_path) = ft_artifact {
         append_v2_path(
             &mut out,
@@ -560,6 +637,44 @@ pub fn pack_kseg_from_staged_files(
                 docs_vec_zstd,
                 &mut entries,
             )?;
+        }
+    }
+
+    // Pack each named vector space's `(vec.{space}.idx, docs_vec.{space}.bin)` pair contiguously
+    // so querying space A coalesces A's index + lossless sidecar while downloading 0 bytes of space B!
+    for (space, (idx_opt, bin_opt)) in named_vec_artifacts {
+        if let Some(idx_path) = idx_opt {
+            if idx_path.exists() {
+                let vec_zstd = if is_rabitq { 0 } else { 3 };
+                let entry_name = named_vec_artifact_file(space);
+                append_v2_path(
+                    &mut out,
+                    &mut cursor,
+                    &entry_name,
+                    idx_path,
+                    vec_zstd,
+                    &mut entries,
+                )?;
+            }
+        }
+        if let Some(bin_path) = bin_opt {
+            if bin_path.exists() {
+                let bin_len = fs::metadata(bin_path)?.len();
+                let docs_vec_zstd = if is_rabitq || bin_len > DOCS_VEC_RAW_RANGE_THRESHOLD_BYTES {
+                    0
+                } else {
+                    1
+                };
+                let entry_name = named_docs_vec_file(space);
+                append_v2_path(
+                    &mut out,
+                    &mut cursor,
+                    &entry_name,
+                    bin_path,
+                    docs_vec_zstd,
+                    &mut entries,
+                )?;
+            }
         }
     }
 

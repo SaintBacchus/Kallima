@@ -129,15 +129,43 @@ enum DocStoreBackend {
 /// - **`.kseg v2` `docs.kcol`** (preferred): O(1) mmap open, built-in Bitmap/ZoneMap scalar filtering,
 ///   dictionary-accelerated aggregations, and column-pruned row hydration;
 /// - **Legacy `.kseg v1` `docs.jsonl`** fallback;
-/// - Plus lazy `docs_vec.bin` (`KDVC`) sidecar for lossless `f32` vectors & Stage-2 SIMD reranking.
+/// - Plus lazy `docs_vec.bin` (`KDVC`) & independent `docs_vec.{space}.bin` sidecars for lossless `f32`
+///   vectors and Stage-2 SIMD reranking.
 pub struct MmapDocStore {
     backend: DocStoreBackend,
     vec_sidecar: Option<MmapVecSidecar>,
+    named_vec_sidecars: std::collections::BTreeMap<String, MmapVecSidecar>,
+}
+
+fn open_materialized_named_vec_sidecars(
+    seg_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, MmapVecSidecar>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(seg_dir) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(fname) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = fname.strip_prefix("docs_vec.") {
+            if let Some(space) = rest.strip_suffix(".bin") {
+                if !space.is_empty() && !space.contains('.') {
+                    if let Some(sc) = MmapVecSidecar::open(&entry.path())? {
+                        out.insert(space.to_string(), sc);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl MmapDocStore {
     pub fn open(seg_dir: &Path) -> Result<Self> {
         let vec_sidecar = MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?;
+        let named_vec_sidecars = open_materialized_named_vec_sidecars(seg_dir)?;
 
         let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
         if kcol_path.exists() {
@@ -145,6 +173,7 @@ impl MmapDocStore {
             return Ok(Self {
                 backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
+                named_vec_sidecars,
             });
         }
 
@@ -153,6 +182,7 @@ impl MmapDocStore {
             return Ok(Self {
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
+                named_vec_sidecars,
             });
         }
         let file = File::open(&path)?;
@@ -161,6 +191,7 @@ impl MmapDocStore {
             return Ok(Self {
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
+                named_vec_sidecars,
             });
         }
 
@@ -202,6 +233,7 @@ impl MmapDocStore {
         Ok(Self {
             backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
+            named_vec_sidecars,
         })
     }
 
@@ -233,8 +265,18 @@ impl MmapDocStore {
     }
 
     #[inline]
+    pub fn has_named_lossless_vectors(&self, space: &str) -> bool {
+        self.named_vec_sidecars.contains_key(space)
+    }
+
+    #[inline]
     pub fn vector_dim(&self) -> Option<usize> {
         self.vec_sidecar.as_ref().map(|s| s.dim)
+    }
+
+    #[inline]
+    pub fn named_vector_dim(&self, space: &str) -> Option<usize> {
+        self.named_vec_sidecars.get(space).map(|s| s.dim)
     }
 
     /// Returns `true` if `doc_idx` has a lossless `f32` vector in the mmap'd `docs_vec.bin` sidecar
@@ -252,6 +294,14 @@ impl MmapDocStore {
     pub fn raw_vector_bytes_by_idx(&self, doc_idx: u32) -> Option<&[u8]> {
         self.vec_sidecar
             .as_ref()
+            .and_then(|s| s.raw_vector_bytes(doc_idx as usize))
+    }
+
+    /// Zero-copy slice of raw little-endian `f32` vector bytes for named space `space` at `doc_idx`.
+    #[inline]
+    pub fn raw_named_vector_bytes_by_idx(&self, space: &str, doc_idx: u32) -> Option<&[u8]> {
+        self.named_vec_sidecars
+            .get(space)
             .and_then(|s| s.raw_vector_bytes(doc_idx as usize))
     }
 
@@ -394,6 +444,30 @@ impl MmapDocStore {
         metric: crate::types::DistanceMetric,
     ) -> Option<f32> {
         let vc = self.vec_sidecar.as_ref()?;
+        Self::score_sidecar_exact(self, vc, doc_id, q_prepared, metric)
+    }
+
+    /// Zero-allocation exact lossless `f32` similarity scoring directly over `docs_vec.{space}.bin` mmap bytes.
+    #[inline]
+    pub fn score_doc_exact_named(
+        &self,
+        space: &str,
+        doc_id: &str,
+        q_prepared: &[f32],
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        let vc = self.named_vec_sidecars.get(space)?;
+        Self::score_sidecar_exact(self, vc, doc_id, q_prepared, metric)
+    }
+
+    #[inline]
+    fn score_sidecar_exact(
+        &self,
+        vc: &MmapVecSidecar,
+        doc_id: &str,
+        q_prepared: &[f32],
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
         if vc.dim != q_prepared.len() {
             return None;
         }
@@ -483,6 +557,11 @@ impl MmapDocStore {
                     if let Some(ref vc) = self.vec_sidecar {
                         doc.vector = vc.read_vector(doc_idx as usize);
                     }
+                    for (space, sc) in &self.named_vec_sidecars {
+                        if let Some(v) = sc.read_vector(doc_idx as usize) {
+                            doc.named_vectors.insert(space.clone(), v);
+                        }
+                    }
                 }
                 Ok(Some(doc))
             }
@@ -504,8 +583,16 @@ impl MmapDocStore {
                             doc.vector = vc.read_vector(slot.doc_idx as usize);
                         }
                     }
+                    for (space, sc) in &self.named_vec_sidecars {
+                        if !doc.named_vectors.contains_key(space) {
+                            if let Some(v) = sc.read_vector(slot.doc_idx as usize) {
+                                doc.named_vectors.insert(space.clone(), v);
+                            }
+                        }
+                    }
                 } else {
                     doc.vector = None;
+                    doc.named_vectors.clear();
                 }
                 if !include_attributes {
                     doc.attributes.clear();

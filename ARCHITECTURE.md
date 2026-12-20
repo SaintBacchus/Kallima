@@ -734,7 +734,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–17）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–18）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -786,10 +786,14 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 1/3/4 新增单条原子 `WalOp::Supersede`（单 WAL 原子失效旧事实并插入新事实、保留旧事实无损 `f32` 向量以支持历史 `AtMs` 向量召回）、防重复取代校验、`WriteCondition` 细粒度 OCC、跨 Compaction/冷重启持久化的 `Manifest.recent_idempotency_keys` 幂等去重，以及有序根到头血缘追踪 `lineage(ns, doc_id, consistency)`；
     - Layer 4 新增基于一致性 `ReadSnapshot` 的条件批量操作 `delete_where` / `patch_where`（执行 Slice 12 `Expr` 严格 Kleene 三值 `NULL` 安全求值、支持 `dry_run` / `validity` / `condition` / `limit <= 50,000` 防爆护栏、按 `1,000` 条分块提交 Conditional Put WAL 且 `patch_where` 完整保留向量）；
     - Layer 0/3/4 新增 ACT-R 访问与重要性强化衰减（$H_{\text{eff}} = H \cdot (1 + \beta \ln(1 + \text{access\_count})) \cdot (1 + \gamma \cdot \max(0, \text{importance}))$）：`QueryRequest::record_access` 走有界两阶段 `AccessBuffer`（单热租户上限 `4,096` 条、`pending` + `in_flight` + RAII `AccessFlushGuard` 防并发漏计/双计），**读热路径严格 `0` 次对象存储 PUT**，读后立即对后续查询/`get`/`scan` 可见，并随下次写入顺带 `WalOp::RecordAccess` 或 Compaction 持久化；全量同步/异步 Python SDK 完整暴露。
+  - **Slice 18（零守护进程嵌入式图记忆 `edges.kcol` 与命名多向量空间，已交付，零外部新增 crate 依赖）**：
+    - Layer 0/1 新增 `EdgeRecord`、`WalOp::{UpsertEdges, DeleteEdges}` 与自研列式 CSR 边表 [`storage::edges`](crates/kallima-core/src/storage/edges.rs)（`edges.kcol` / `KEDG v1`：排序实体与关系字典、Forward/Reverse CSR、可选双时间轴与 Minor L0 LSM 边墓碑区、全文件 CRC32 Verify-on-Read、原子 `.tmp`+`rename` 写入）；作为 `.kseg v2` 可选条目（未使用时严格 **`0 B`** 开销），Compaction 保护仅含活边的前缀段免被误删，Minor L0 保留必要边墓碑防旧段复活，`compact_full` 彻底回收墓碑；
+    - Layer 0/1/3/4 新增异构命名多向量空间 `Document.named_vectors`（单 Namespace 最多 `MAX_NAMED_VECTOR_SPACES = 8` 个独立定长 `f32` 空间，持久化记录于 `Manifest.named_vector_dims` 与 `SegmentMeta.named_vector_spaces`，按空间独立打包 `vec.{space}.idx` + `docs_vec.{space}.bin`）：支持加权 `QueryRequest::multi_vectors` RRF 融合、流式离堆外排 Compaction 落盘以及跨 `patch`/`patch_where`/`supersede`/`branch_namespace`/`restore_namespace` 完整保留；冷查单命名空间经 `.kseg v2` HTTP `Range`（兼顾 `flat-sq8-v1` 与按空间懒加载 `ivf-rabitq-v1`）严格 **`0 B`** 下载其他命名空间、主向量、`ft.idx` 与 `edges.kcol`；
+    - Layer 4 门面与 Python SDK 新增 `upsert_edges`/`delete_edges`/`expand_graph`（支持 1–2 跳 `Outgoing`/`Incoming`/`Both`、关系与权重过滤、环路安全、双时间轴 `ValidityScope` 与 `as_of` 快照）、`BM25 + Vector(s) + Graph` 三路/多路 Score-Calibrated RRF（`rrf_fuse_multi`，支持 `seed_from_hits` 自动从首阶段命中提取实体扩展）以及全量同步/异步 Python 绑定（`multi_vectors` 支持 `list[dict]` 与 `dict` 简写）。
 
 ### 11.2 后续演进（Phase 3B–3C 与 Phase 4 生态）
 
-- **Phase 3B–3C 后续切片（Slices 18–21）**：轻量图记忆 `edges.kcol` 与多向量空间（Slice 18）、千万级冷查与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3B–3C 后续切片（Slices 19–21）**：千万级冷查（`tantivy-split-v2` `Hotcache` + 两级 `KRBQ v2`/`AVX-512`）与分块 AEAD BYOK 加密（Slice 19）、零守护进程 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

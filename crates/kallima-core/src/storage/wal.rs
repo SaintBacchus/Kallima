@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{KallimaError, Result};
 use crate::storage::StorageClient;
-use crate::types::{Document, PatchDoc};
+use crate::types::{Document, EdgeRecord, PatchDoc};
 
 const WAL_MAGIC: &[u8; 4] = b"KWAL";
 const WAL_VERSION: u16 = 1;
@@ -67,6 +67,14 @@ pub enum WalOp {
     /// Piggybacked on subsequent writes or compactions; NEVER written on read hot paths.
     RecordAccess {
         entries: Vec<(String, u64, i64)>,
+    },
+    /// Upserts directed bi-temporal knowledge-graph edges into `edges.kcol` (accounted in `DeltaOverlay`).
+    UpsertEdges {
+        edges: Vec<EdgeRecord>,
+    },
+    /// Deletes knowledge-graph edges by edge ID (tombstoned across LSM tiers until `compact_full`).
+    DeleteEdges {
+        edge_ids: Vec<String>,
     },
 }
 

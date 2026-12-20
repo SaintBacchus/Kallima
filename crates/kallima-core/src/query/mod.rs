@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{TextHit, VectorHit};
+use crate::types::{GraphHit, TextHit, VectorHit};
 
 /// Configuration for Reciprocal Rank Fusion (RRF).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -69,6 +69,7 @@ pub struct FusedHit {
     pub score: f32,
     pub bm25_score: Option<f32>,
     pub vector_score: Option<f32>,
+    pub graph_score: Option<f32>,
 }
 
 /// Fuses BM25 and vector hits via Score-Calibrated RRF:
@@ -81,11 +82,43 @@ pub fn rrf_fuse(
     cfg: RrfConfig,
     top_k: usize,
 ) -> Vec<FusedHit> {
+    if vec_hits.is_empty() {
+        rrf_fuse_multi(bm25_hits, &[], &[], 0.0, cfg, top_k)
+    } else {
+        rrf_fuse_multi(
+            bm25_hits,
+            &[(vec_hits, cfg.vector_weight)],
+            &[],
+            0.0,
+            cfg,
+            top_k,
+        )
+    }
+}
+
+/// Tri-Branch Score-Calibrated RRF fusing BM25, one or more weighted Vector branches (primary +
+/// heterogeneous named multi-vector spaces), and 1–2 hop embedded CSR Graph expansion hits.
+pub fn rrf_fuse_multi(
+    bm25_hits: &[TextHit],
+    vec_branches: &[(&[VectorHit], f32)],
+    graph_hits: &[GraphHit],
+    graph_weight: f32,
+    cfg: RrfConfig,
+    top_k: usize,
+) -> Vec<FusedHit> {
     if top_k == 0 {
         return Vec::new();
     }
 
-    let mut acc: HashMap<&str, (f32, Option<f32>, Option<f32>)> = HashMap::new();
+    #[derive(Default)]
+    struct RrfAcc {
+        fused_score: f32,
+        bm25_score: Option<f32>,
+        vector_score: Option<f32>,
+        graph_score: Option<f32>,
+    }
+
+    let mut acc: HashMap<&str, RrfAcc> = HashMap::new();
 
     if let Some(first_bm25) = bm25_hits.first() {
         let max_bm25 = first_bm25.score.max(1e-6);
@@ -97,13 +130,19 @@ pub fn rrf_fuse(
             let rel = s / max_bm25;
             let rel_sq = rel * rel;
             let contrib = cfg.bm25_weight * sat_conf * rel_sq / (cfg.k + rank);
-            let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
-            entry.0 += contrib;
-            entry.1 = Some(h.score);
+            let entry = acc.entry(h.doc_id.as_str()).or_default();
+            entry.fused_score += contrib;
+            entry.bm25_score = Some(h.score);
         }
     }
 
-    if let Some(first_vec) = vec_hits.first() {
+    for &(vec_hits, branch_weight) in vec_branches {
+        if branch_weight <= 0.0 {
+            continue;
+        }
+        let Some(first_vec) = vec_hits.first() else {
+            continue;
+        };
         let max_vec = first_vec.score;
         let min_vec = vec_hits.last().map_or(max_vec, |h| h.score);
         let is_cosine_range = max_vec > 0.0 && max_vec <= 1.05;
@@ -123,20 +162,36 @@ pub fn rrf_fuse(
             let rank = (idx + 1) as f32;
             let rel = ((h.score - floor) / span).clamp(0.0, 1.0);
             let calibrated = branch_conf * (0.20 + 0.80 * rel * rel);
-            let contrib = cfg.vector_weight * calibrated / (cfg.k + rank);
-            let entry = acc.entry(h.doc_id.as_str()).or_insert((0.0, None, None));
-            entry.0 += contrib;
-            entry.2 = Some(h.score);
+            let contrib = branch_weight * calibrated / (cfg.k + rank);
+            let entry = acc.entry(h.doc_id.as_str()).or_default();
+            entry.fused_score += contrib;
+            entry.vector_score = Some(entry.vector_score.map_or(h.score, |prev| prev.max(h.score)));
+        }
+    }
+
+    if graph_weight > 0.0 {
+        if let Some(first_graph) = graph_hits.first() {
+            let max_g = first_graph.score.max(1e-6);
+            for (idx, h) in graph_hits.iter().enumerate() {
+                let rank = (idx + 1) as f32;
+                let rel = (h.score.max(0.0) / max_g).clamp(0.0, 1.0);
+                let calibrated = 0.25 + 0.75 * rel;
+                let contrib = graph_weight * calibrated / (cfg.k + rank);
+                let entry = acc.entry(h.doc_id.as_str()).or_default();
+                entry.fused_score += contrib;
+                entry.graph_score = Some(h.score);
+            }
         }
     }
 
     let mut out: Vec<FusedHit> = acc
         .into_iter()
-        .map(|(id, (score, bm25_score, vector_score))| FusedHit {
+        .map(|(id, a)| FusedHit {
             doc_id: id.to_string(),
-            score,
-            bm25_score,
-            vector_score,
+            score: a.fused_score,
+            bm25_score: a.bm25_score,
+            vector_score: a.vector_score,
+            graph_score: a.graph_score,
         })
         .collect();
 

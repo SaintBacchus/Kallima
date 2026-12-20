@@ -444,6 +444,40 @@ class BailianEmbedder(OpenAIEmbedder):
         )
 
 
+def _normalize_named_vectors(raw: Any) -> dict[str, list[float]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        return raw
+    return {str(k): [float(x) for x in v] for k, v in raw.items()}
+
+
+def _normalize_multi_vectors(raw: Any) -> Any:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in raw.items():
+            if isinstance(v, Mapping):
+                entry = dict(v)
+                if "vector" in entry and entry["vector"] is not None:
+                    entry["vector"] = [float(x) for x in entry["vector"]]
+                out[str(k)] = entry
+            else:
+                out[str(k)] = [float(x) for x in v]
+        return out
+    out_list: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            entry = dict(item)
+            if "vector" in entry and entry["vector"] is not None:
+                entry["vector"] = [float(x) for x in entry["vector"]]
+            out_list.append(entry)
+        else:
+            out_list.append(item)
+    return out_list
+
+
 class KallimaClient:
     """Ergonomic in-process Python handle to an embedded `KallimaEngine`."""
 
@@ -472,10 +506,16 @@ class KallimaClient:
 
         If an `embedder` was provided to `kallima.open(...)`, any document containing `"text"`
         without an explicit `"vector"` is automatically embedded in batch!
+        Documents may also carry `"named_vectors": {"title": [...], "body": [...]}` (up to 8 spaces).
         Optional OCC guards (`if_manifest_epoch`, `if_updated_at_ms`, `if_absent`, `if_doc_id`)
         fail atomically with `PreconditionFailedError` if violated.
         """
         doc_list = [dict(d) for d in docs]
+        for d in doc_list:
+            if d.get("vector") is not None:
+                d["vector"] = [float(x) for x in d["vector"]]
+            if d.get("named_vectors") is not None:
+                d["named_vectors"] = _normalize_named_vectors(d["named_vectors"])
         if self.embedder is not None:
             need_idx: list[int] = []
             need_texts: list[str] = []
@@ -665,6 +705,64 @@ class KallimaClient:
             if_absent=bool(if_absent),
         )
 
+    def upsert_edges(
+        self,
+        namespace: str,
+        edges: Iterable[Mapping[str, Any]],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult:
+        """Upserts bi-temporal entity-relation graph edges (`edges.kcol` / `KEDG v1`) via Conditional Put WAL."""
+        return self._native.upsert_edges(
+            namespace,
+            [dict(e) for e in edges],
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
+
+    def delete_edges(
+        self,
+        namespace: str,
+        edge_ids: Sequence[str],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult:
+        """Deletes graph edges by `edge_id` via WAL/LSM edge tombstones."""
+        return self._native.delete_edges(
+            namespace,
+            [str(eid) for eid in edge_ids],
+            if_manifest_epoch=if_manifest_epoch,
+            if_doc_id=if_doc_id,
+            if_updated_at_ms=if_updated_at_ms,
+            if_absent=bool(if_absent),
+        )
+
+    def expand_graph(
+        self,
+        namespace: str,
+        options: Mapping[str, Any],
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+        as_of: int | str | Mapping[str, Any] | None = None,
+        validity: Literal["current", "all"] | int | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Performs 1-2 hop bi-temporal CSR graph expansion over `edges.kcol` + WAL delta."""
+        return self._native.expand_graph(
+            namespace,
+            dict(options),
+            consistency=consistency,
+            as_of=as_of,
+            validity=validity,
+        )
+
     def get(
         self,
         namespace: str,
@@ -840,6 +938,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         filter: Mapping[str, Any] | None = None,
         top_k: int = 10,
         mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
@@ -867,12 +967,14 @@ class KallimaClient:
         timeout_ms: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
     ) -> QueryResponse:
-        """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + ACT-R Time-Decay + Bi-Temporal Validity + TTL).
+        """Executes Hybrid Search (BM25 + Vector + Named Multi-Vectors + CSR Graph Memory + Scalar Filter + Score-Calibrated RRF + ACT-R Time-Decay + Bi-Temporal Validity + TTL).
 
         - `mode="auto"` (default): if `text` is passed without `vector` and an `embedder` is configured,
           automatically embeds `text` and runs full BM25 + Vector RRF hybrid search!
         - `mode="bm25"`: lexical BM25 + scalar filter only (skips embedder call, 0 tokens).
         - `mode="vector"`: vector search + scalar pre-filter only (embeds `text` if `vector` is None).
+        - `multi_vectors`: optional list of `{"name": "title", "vector": [...], "weight": 1.0}` or dict shorthand `{"title": [...]}`.
+        - `graph`: optional `GraphQueryOptions` dict (`seed_entities`, `relations`, `direction`, `hops`, `hop_decay`, `max_expanded_docs`, `weight`, `min_weight`, `seed_from_hits`, `seed_entity_field`).
         - `fulltext_mode`: `"standard"` | `"phrase"` (with `phrase_slop`) | `"prefix"` | `"fuzzy"` (with `fuzzy_distance`).
         - `field_boosts`: optional per-attribute BM25 weights, e.g. `{"title": 3.0}`.
         - `include_snippets=True`: returns UTF-8 safe `<em>...</em>` snippets in `ScoredDoc.snippet`.
@@ -889,17 +991,20 @@ class KallimaClient:
           `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
         q_text = text
-        q_vec = list(vector) if vector is not None else None
+        q_vec = [float(x) for x in vector] if vector is not None else None
+        q_multi_vecs = _normalize_multi_vectors(multi_vectors)
+        q_graph = dict(graph) if graph is not None else None
 
         if mode == "bm25":
             q_vec = None
+            q_multi_vecs = None
         elif mode == "vector":
-            if q_vec is None and q_text and self.embedder is not None:
+            if q_vec is None and q_multi_vecs is None and q_text and self.embedder is not None:
                 q_vec = list(self.embedder([q_text])[0])
             q_text = None
         else:
             # "auto" or "hybrid"
-            if q_vec is None and q_text and self.embedder is not None:
+            if q_vec is None and q_multi_vecs is None and q_text and self.embedder is not None:
                 q_vec = list(self.embedder([q_text])[0])
 
         compiled_filter = parse_filter(filter)
@@ -939,6 +1044,8 @@ class KallimaClient:
             profile=bool(profile),
             timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
             guardrails=dict(guardrails) if guardrails is not None else None,
+            multi_vectors=q_multi_vecs,
+            graph=q_graph,
         )
 
     def explain(
@@ -947,6 +1054,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         filter: Mapping[str, Any] | None = None,
         top_k: int = 10,
         mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
@@ -982,16 +1091,19 @@ class KallimaClient:
           actual rows, per-stage µs timings, partition pruning, and Range bytes downloaded.
         """
         q_text = text
-        q_vec = list(vector) if vector is not None else None
+        q_vec = [float(x) for x in vector] if vector is not None else None
+        q_multi_vecs = _normalize_multi_vectors(multi_vectors)
+        q_graph = dict(graph) if graph is not None else None
 
         if mode == "bm25":
             q_vec = None
+            q_multi_vecs = None
         elif mode == "vector":
-            if q_vec is None and q_text and self.embedder is not None:
+            if q_vec is None and q_multi_vecs is None and q_text and self.embedder is not None:
                 q_vec = list(self.embedder([q_text])[0])
             q_text = None
         else:
-            if q_vec is None and q_text and self.embedder is not None:
+            if q_vec is None and q_multi_vecs is None and q_text and self.embedder is not None:
                 q_vec = list(self.embedder([q_text])[0])
 
         compiled_filter = parse_filter(filter)
@@ -1031,6 +1143,8 @@ class KallimaClient:
             timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
             guardrails=dict(guardrails) if guardrails is not None else None,
             analyze=bool(analyze),
+            multi_vectors=q_multi_vecs,
+            graph=q_graph,
         )
 
     def table_stats(self, namespace: str) -> dict[str, Any]:
@@ -1389,6 +1503,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         top_k: int = 10,
         filter: Mapping[str, Any] | None = None,
         per_namespace_top_k: int | None = None,
@@ -1432,10 +1548,12 @@ class KallimaClient:
             else:
                 raise TypeError(f"multi_query target must be str or mapping, got {type(t).__name__}")
 
+        q_multi_vecs = _normalize_multi_vectors(multi_vectors)
+        q_graph = dict(graph) if graph is not None else None
         q_vec: list[float] | None = None
         if vector is not None:
             q_vec = [float(x) for x in vector]
-        elif text is not None and self.embedder is not None:
+        elif q_multi_vecs is None and text is not None and self.embedder is not None:
             embs = self.embedder([text])
             if embs:
                 q_vec = [float(x) for x in embs[0]]
@@ -1474,6 +1592,8 @@ class KallimaClient:
             skip_missing=skip_missing,
             timeout_ms=timeout_ms,
             guardrails=dict(guardrails) if guardrails is not None else None,
+            multi_vectors=q_multi_vecs,
+            graph=q_graph,
         )
 
     def supersede(
@@ -1496,6 +1616,10 @@ class KallimaClient:
         and OCC preconditions (`if_manifest_epoch`, `if_updated_at_ms`, `if_doc_id`, `if_absent`).
         """
         doc_dict = dict(new_doc)
+        if doc_dict.get("vector") is not None:
+            doc_dict["vector"] = [float(x) for x in doc_dict["vector"]]
+        if doc_dict.get("named_vectors") is not None:
+            doc_dict["named_vectors"] = _normalize_named_vectors(doc_dict["named_vectors"])
         if self.embedder is not None and doc_dict.get("vector") is None and doc_dict.get("text"):
             vectors = self.embedder([str(doc_dict["text"])])
             if vectors:
@@ -1651,6 +1775,21 @@ class KallimaClient:
 
     async def adelete(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> WriteResult:
         return await asyncio.to_thread(self.delete, namespace, list(ids), **kwargs)
+
+    async def aupsert_edges(
+        self, namespace: str, edges: Iterable[Mapping[str, Any]], **kwargs: Any
+    ) -> WriteResult:
+        return await asyncio.to_thread(self.upsert_edges, namespace, list(edges), **kwargs)
+
+    async def adelete_edges(
+        self, namespace: str, edge_ids: Sequence[str], **kwargs: Any
+    ) -> WriteResult:
+        return await asyncio.to_thread(self.delete_edges, namespace, list(edge_ids), **kwargs)
+
+    async def aexpand_graph(
+        self, namespace: str, options: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.expand_graph, namespace, dict(options), **kwargs)
 
     async def aget(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> list[Document]:
         return await asyncio.to_thread(self.get, namespace, list(ids), **kwargs)

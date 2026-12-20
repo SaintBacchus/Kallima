@@ -36,10 +36,11 @@ pub use dtype::{
 };
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, BulkDmlReport,
-    ConsistencyLevel, DeleteWhereRequest, EngineMetrics, KallimaEngine, LineageChain, LineageEntry,
-    MultiQueryHit, MultiQueryNamespaceTelemetry, MultiQueryRequest, MultiQueryResponse,
-    MultiQueryTarget, PatchWhereRequest, QueryRequest, QueryResponse, ScanRequest, ScanResponse,
-    ScoredDoc, SupersedeRequest, SupersedeResult, UpsertDoc, WarmMode, WarmReport, WriteResult,
+    ConsistencyLevel, DeleteWhereRequest, EngineMetrics, ExpandedEntity, GraphExpandRequest,
+    GraphExpandResponse, KallimaEngine, LineageChain, LineageEntry, MultiQueryHit,
+    MultiQueryNamespaceTelemetry, MultiQueryRequest, MultiQueryResponse, MultiQueryTarget,
+    PatchWhereRequest, QueryRequest, QueryResponse, ScanRequest, ScanResponse, ScoredDoc,
+    SupersedeRequest, SupersedeResult, UpsertDoc, UpsertEdge, WarmMode, WarmReport, WriteResult,
     BULK_DML_WAL_CHUNK_SIZE, MAX_BULK_DML_LIMIT, MAX_MULTI_QUERY_CONCURRENCY,
 };
 pub use error::{
@@ -72,7 +73,9 @@ pub use schema::{
 };
 pub use storage::layout::{ColumnStats, ColumnStatsBuilder, HyperLogLog10, McvEntry, TableStats};
 pub use types::{
-    AttrValue, DistanceMetric, Document, Filter, FullTextOptions, PatchDoc, PatchTtl,
-    TextMatchMode, ValidityScope, DEFAULT_TOKENIZER_ID, TOKENIZER_BILINGUAL_BIGRAM,
+    validate_vector_space_name, AttrValue, DistanceMetric, Document, EdgeRecord, Filter,
+    FullTextOptions, GraphDirection, GraphHit, GraphQueryOptions, NamedVectorQuery,
+    NamedVectorSpaceMeta, PatchDoc, PatchTtl, TextMatchMode, ValidityScope, DEFAULT_TOKENIZER_ID,
+    MAX_GRAPH_EXPANDED_DOCS, MAX_NAMED_VECTOR_SPACES, TOKENIZER_BILINGUAL_BIGRAM,
     TOKENIZER_EN_STEM, TOKENIZER_JIEBA,
 };

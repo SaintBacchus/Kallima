@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cache::ActiveSegment;
 use crate::error::Result;
@@ -6,8 +6,8 @@ use crate::index::fulltext::scorer::{score_docs_bm25_with_options_checked, Field
 use crate::index::spi::DocIdPredicate;
 use crate::storage::wal::{Setsum, WalBatch, WalOp};
 use crate::types::{
-    tokenize_with, AttrValue, DistanceMetric, Document, Filter, FullTextOptions, TextHit,
-    ValidityScope, VectorHit, DEFAULT_TOKENIZER_ID,
+    tokenize_with, AttrValue, DistanceMetric, Document, EdgeRecord, Filter, FullTextOptions,
+    TextHit, ValidityScope, VectorHit, DEFAULT_TOKENIZER_ID,
 };
 
 /// Estimates heap RAM consumed by an attribute value (beyond inline enum storage).
@@ -32,11 +32,28 @@ pub fn estimate_document_heap_bytes(doc: &Document) -> usize {
     if let Some(ref v) = doc.vector {
         bytes += v.len() * std::mem::size_of::<f32>();
     }
+    for (space, v) in &doc.named_vectors {
+        bytes += space.len() + 48 + v.len() * std::mem::size_of::<f32>();
+    }
     if let Some(ref sup) = doc.superseded_by {
         bytes += sup.len();
     }
     for (k, v) in &doc.attributes {
         bytes += k.len() + 48 + estimate_attr_heap_bytes(v);
+    }
+    bytes
+}
+
+/// Estimates heap RAM consumed by a single `EdgeRecord` resident inside `DeltaOverlay::upserted_edges`.
+pub fn estimate_edge_heap_bytes(edge: &EdgeRecord) -> usize {
+    let mut bytes = std::mem::size_of::<EdgeRecord>()
+        + 64
+        + edge.id.len()
+        + edge.src.len()
+        + edge.rel.len()
+        + edge.dst.len();
+    if let Some(ref did) = edge.doc_id {
+        bytes += did.len();
     }
     bytes
 }
@@ -52,6 +69,12 @@ fn estimate_tombstone_heap_bytes(id: &str) -> usize {
 pub struct DeltaOverlay {
     pub upserts: HashMap<String, Document>,
     pub deleted_ids: HashSet<String>,
+    /// Uncompacted graph edges keyed by `edge.id` (accurately metered in `DeltaOverlay` pool).
+    pub upserted_edges: HashMap<String, EdgeRecord>,
+    /// Uncompacted graph edge tombstones keyed by `edge.id`.
+    pub deleted_edge_ids: HashSet<String>,
+    /// Named vector space dimensions observed in uncompacted WAL upserts/supersedes.
+    pub named_vector_dims: BTreeMap<String, usize>,
     /// Lightweight uncompacted ACT-R access reinforcement deltas (`doc_id -> (delta, last_accessed_at_ms)`).
     /// Avoids copying base segment documents/vectors into `upserts` on `WalOp::RecordAccess`.
     pub access_overlays: HashMap<String, (u64, i64)>,
@@ -60,7 +83,7 @@ pub struct DeltaOverlay {
     pub latest_wal_seq: u64,
     pub uncompacted_wal_count: usize,
     pub uncompacted_wal_bytes: usize,
-    /// Exact incrementally maintained heap estimate of `upserts` + `deleted_ids` (for backpressure).
+    /// Exact incrementally maintained heap estimate of `upserts` + `deleted_ids` + edges (for backpressure).
     pub estimated_heap_bytes: usize,
     pub uncompacted_setsum: Setsum,
 }
@@ -84,7 +107,19 @@ impl DeltaOverlay {
             .iter()
             .map(|id| estimate_tombstone_heap_bytes(id))
             .sum();
+        let e_up: usize = self
+            .upserted_edges
+            .values()
+            .map(estimate_edge_heap_bytes)
+            .sum();
+        let e_del: usize = self
+            .deleted_edge_ids
+            .iter()
+            .map(|id| estimate_tombstone_heap_bytes(id))
+            .sum();
         up.saturating_add(del)
+            .saturating_add(e_up)
+            .saturating_add(e_del)
     }
 
     pub fn apply_wal_batch(
@@ -112,6 +147,13 @@ impl DeltaOverlay {
             match op {
                 WalOp::Upsert { document } => {
                     self.access_overlays.remove(&document.id);
+                    for (space, vec) in &document.named_vectors {
+                        if !vec.is_empty() {
+                            self.named_vector_dims
+                                .entry(space.clone())
+                                .or_insert(vec.len());
+                        }
+                    }
                     if self.deleted_ids.remove(&document.id) {
                         self.estimated_heap_bytes = self
                             .estimated_heap_bytes
@@ -198,7 +240,7 @@ impl DeltaOverlay {
                             continue;
                         }
                     }
-                    // 1. Invalidate `old_id` while preserving its lossless vector for `AtMs` historical recall.
+                    // 1. Invalidate `old_id` while preserving its lossless primary & named vectors.
                     if !self.deleted_ids.contains(old_id) {
                         if let Some(old_doc) = self.upserts.get_mut(old_id) {
                             let old_sz = estimate_document_heap_bytes(old_doc);
@@ -247,6 +289,13 @@ impl DeltaOverlay {
                     }
                     // 2. Insert `new_document`.
                     self.access_overlays.remove(&new_document.id);
+                    for (space, vec) in &new_document.named_vectors {
+                        if !vec.is_empty() {
+                            self.named_vector_dims
+                                .entry(space.clone())
+                                .or_insert(vec.len());
+                        }
+                    }
                     if self.deleted_ids.remove(&new_document.id) {
                         self.estimated_heap_bytes = self
                             .estimated_heap_bytes
@@ -288,6 +337,39 @@ impl DeltaOverlay {
                         }
                     }
                 }
+                WalOp::UpsertEdges { edges } => {
+                    for edge in edges {
+                        if self.deleted_edge_ids.remove(&edge.id) {
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_sub(estimate_tombstone_heap_bytes(&edge.id));
+                        }
+                        let new_sz = estimate_edge_heap_bytes(edge);
+                        if let Some(prev) =
+                            self.upserted_edges.insert(edge.id.clone(), edge.clone())
+                        {
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_sub(estimate_edge_heap_bytes(&prev));
+                        }
+                        self.estimated_heap_bytes =
+                            self.estimated_heap_bytes.saturating_add(new_sz);
+                    }
+                }
+                WalOp::DeleteEdges { edge_ids } => {
+                    for id in edge_ids {
+                        if let Some(prev) = self.upserted_edges.remove(id) {
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_sub(estimate_edge_heap_bytes(&prev));
+                        }
+                        if self.deleted_edge_ids.insert(id.clone()) {
+                            self.estimated_heap_bytes = self
+                                .estimated_heap_bytes
+                                .saturating_add(estimate_tombstone_heap_bytes(id));
+                        }
+                    }
+                }
             }
         }
         self.latest_wal_seq = batch.seq;
@@ -305,7 +387,11 @@ impl DeltaOverlay {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.upserts.is_empty() && self.deleted_ids.is_empty() && self.access_overlays.is_empty()
+        self.upserts.is_empty()
+            && self.deleted_ids.is_empty()
+            && self.upserted_edges.is_empty()
+            && self.deleted_edge_ids.is_empty()
+            && self.access_overlays.is_empty()
     }
 
     /// Evaluates standard BM25 (k1 = 1.2, b = 0.75) over alive, filter-matching delta documents.
@@ -422,6 +508,22 @@ impl DeltaOverlay {
         validity: ValidityScope,
         top_k: usize,
     ) -> Vec<VectorHit> {
+        self.search_vector_space_with_validity(None, query, metric, filter, now_ms, validity, top_k)
+    }
+
+    /// Bi-temporal-aware exact vector search over a named multi-vector space (`space = Some("title")`)
+    /// or the primary vector (`space = None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_vector_space_with_validity(
+        &self,
+        space: Option<&str>,
+        query: &[f32],
+        metric: DistanceMetric,
+        filter: Option<&Filter>,
+        now_ms: i64,
+        validity: ValidityScope,
+        top_k: usize,
+    ) -> Vec<VectorHit> {
         if top_k == 0 || self.upserts.is_empty() {
             return Vec::new();
         }
@@ -452,7 +554,11 @@ impl DeltaOverlay {
                     continue;
                 }
             }
-            let Some(ref vec) = doc.vector else {
+            let vec_opt = match space {
+                None => doc.vector.as_ref(),
+                Some(name) => doc.named_vectors.get(name),
+            };
+            let Some(vec) = vec_opt else {
                 continue;
             };
             if vec.len() != q_ref.len() {

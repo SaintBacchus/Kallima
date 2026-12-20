@@ -566,6 +566,8 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
         distance_metric: DistanceMetric::Cosine,
         wal_seq: 1,
         built_at_ms: 1_700_000_000_000,
+        named_vector_spaces: BTreeMap::new(),
+        edge_count: 0,
     };
     let v1_len =
         pack_kseg_v1_legacy(&meta, &docs, Some(&ft_path), Some(&vec_path), &kseg_v1_path).unwrap();

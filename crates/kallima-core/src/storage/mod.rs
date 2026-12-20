@@ -1,4 +1,5 @@
 pub mod del_bitmap;
+pub mod edges;
 pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
@@ -1218,6 +1219,8 @@ mod tests {
             distance_metric: DistanceMetric::Cosine,
             wal_seq: 3,
             built_at_ms: 100,
+            named_vector_spaces: BTreeMap::new(),
+            edge_count: 0,
         };
         let kseg_path = tmp.path().join("seg_001.kseg");
         let sz = pack_kseg(&meta, &docs, None, None, &kseg_path).unwrap();

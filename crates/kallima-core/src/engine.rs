@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch, Notify};
 
-use crate::cache::delta::{estimate_attr_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate};
+use crate::cache::delta::{
+    estimate_attr_heap_bytes, estimate_edge_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate,
+};
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
     NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
@@ -40,7 +42,7 @@ use crate::plan::{
 };
 use crate::query::snippet::generate_snippet;
 use crate::query::{
-    apply_actr_time_decay, apply_time_decay, rrf_fuse, FusedHit, RrfConfig, TimeDecayConfig,
+    apply_actr_time_decay, apply_time_decay, rrf_fuse_multi, FusedHit, RrfConfig, TimeDecayConfig,
 };
 use crate::runtime::{
     check_current_interrupt, check_current_interrupt_now, check_current_result_rows,
@@ -66,8 +68,10 @@ use crate::storage::{
     validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
 };
 use crate::types::{
-    is_valid_at, validate_tokenizer_id, validate_validity_window, AttrValue, DistanceMetric,
-    Document, Filter, FullTextOptions, PatchDoc, PatchTtl, TextHit, ValidityScope, VectorHit,
+    is_valid_at, validate_tokenizer_id, validate_validity_window, validate_vector_space_name,
+    AttrValue, DistanceMetric, Document, EdgeRecord, Filter, FullTextOptions, GraphDirection,
+    GraphHit, GraphQueryOptions, NamedVectorQuery, PatchDoc, PatchTtl, TextHit, ValidityScope,
+    VectorHit, MAX_GRAPH_EXPANDED_DOCS, MAX_NAMED_VECTOR_SPACES,
 };
 
 const MAX_OCC_RETRIES: usize = 32;
@@ -92,6 +96,11 @@ pub struct UpsertDoc {
     pub id: String,
     pub text: Option<String>,
     pub vector: Option<Vec<f32>>,
+    /// Optional named multi-vector spaces (`space_name -> f32 vector`, up to `MAX_NAMED_VECTOR_SPACES = 8`).
+    /// Each space enforces its own fixed dimension independently of the primary `vector` and is
+    /// stored as an independently HTTP-Range-addressable `.kseg v2` entry (`vec.{name}.idx` + `docs_vec.{name}.bin`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_vectors: BTreeMap<String, Vec<f32>>,
     #[serde(default)]
     pub attributes: BTreeMap<String, AttrValue>,
     /// Optional relative TTL in seconds from current clock timestamp.
@@ -107,6 +116,78 @@ pub struct UpsertDoc {
     /// Optional ACT-R intrinsic importance score boosting effective decay half-life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importance: Option<f32>,
+}
+
+fn default_edge_weight() -> f32 {
+    1.0
+}
+
+/// Input edge payload for `KallimaEngine::upsert_edges`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertEdge {
+    pub id: String,
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    /// Optional backing evidence document ID in this namespace.
+    /// If `None`, graph traversal credits reached neighbors directly when they match a live document ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    /// Positive edge weight (`default = 1.0`).
+    #[serde(default = "default_edge_weight")]
+    pub weight: f32,
+    /// Optional inclusive valid-time start in milliseconds (`None` = `-inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// Optional exclusive valid-time end in milliseconds (`None` = `+inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+}
+
+impl Default for UpsertEdge {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            src: String::new(),
+            rel: String::new(),
+            dst: String::new(),
+            doc_id: None,
+            weight: 1.0,
+            valid_from_ms: None,
+            valid_until_ms: None,
+        }
+    }
+}
+
+/// Standalone 1–2 hop bi-temporal graph expansion request for `KallimaEngine::expand_graph`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GraphExpandRequest {
+    pub options: GraphQueryOptions,
+    #[serde(default)]
+    pub consistency: ConsistencyLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<SnapshotRef>,
+    #[serde(default)]
+    pub validity: ValidityScope,
+}
+
+/// Entity node reached during graph expansion along with its best hop depth and score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpandedEntity {
+    pub entity: String,
+    pub score: f32,
+    pub hops: u8,
+}
+
+/// Response returned by `KallimaEngine::expand_graph`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphExpandResponse {
+    pub namespace: String,
+    pub took_ms: f64,
+    pub cache_status: CacheStatus,
+    pub entities: Vec<ExpandedEntity>,
+    pub doc_hits: Vec<GraphHit>,
+    pub edges: Vec<EdgeRecord>,
 }
 
 /// Read consistency mode for read/query/scan/aggregate operations.
@@ -125,6 +206,12 @@ pub enum ConsistencyLevel {
 pub struct QueryRequest {
     pub text: Option<String>,
     pub vector: Option<Vec<f32>>,
+    /// Optional additional named multi-vector space queries fused into weighted RRF.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_vectors: Vec<NamedVectorQuery>,
+    /// Optional embedded CSR graph (`edges.kcol`) 1–2 hop expansion fused into Tri-Branch RRF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<GraphQueryOptions>,
     pub top_k: usize,
     pub filter: Option<Filter>,
     #[serde(default)]
@@ -186,6 +273,8 @@ impl Default for QueryRequest {
         Self {
             text: None,
             vector: None,
+            multi_vectors: Vec::new(),
+            graph: None,
             top_k: 10,
             filter: None,
             rrf: RrfConfig::default(),
@@ -211,8 +300,12 @@ pub struct ScoredDoc {
     pub score: f32,
     pub bm25_score: Option<f32>,
     pub vector_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_score: Option<f32>,
     pub text: Option<String>,
     pub vector: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_vectors: BTreeMap<String, Vec<f32>>,
     pub attributes: BTreeMap<String, AttrValue>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -337,6 +430,10 @@ pub struct MultiQueryRequest {
     pub text: Option<String>,
     #[serde(default)]
     pub vector: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_vectors: Vec<NamedVectorQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<GraphQueryOptions>,
     #[serde(default)]
     pub filter: Option<Filter>,
     #[serde(default = "default_multi_query_top_k")]
@@ -383,6 +480,8 @@ impl Default for MultiQueryRequest {
             targets: Vec::new(),
             text: None,
             vector: None,
+            multi_vectors: Vec::new(),
+            graph: None,
             filter: None,
             top_k: default_multi_query_top_k(),
             per_namespace_top_k: None,
@@ -765,6 +864,8 @@ enum WriteReqKind {
     Patch(Vec<PatchDoc>),
     Delete(Vec<String>),
     Supersede(Box<SupersedeRequest>),
+    UpsertEdges(Vec<UpsertEdge>),
+    DeleteEdges(Vec<String>),
 }
 
 impl WriteReqKind {
@@ -774,6 +875,8 @@ impl WriteReqKind {
             WriteReqKind::Patch(v) => v.len(),
             WriteReqKind::Delete(v) => v.len(),
             WriteReqKind::Supersede(_) => 2,
+            WriteReqKind::UpsertEdges(v) => v.len(),
+            WriteReqKind::DeleteEdges(v) => v.len(),
         }
     }
 
@@ -788,6 +891,9 @@ impl WriteReqKind {
                     }
                     if let Some(ref v) = d.vector {
                         b += v.len() * std::mem::size_of::<f32>();
+                    }
+                    for (sp, v) in &d.named_vectors {
+                        b += sp.len() + 32 + v.len() * std::mem::size_of::<f32>();
                     }
                     for (k, v) in &d.attributes {
                         b += k.len() + 48 + estimate_attr_heap_bytes(v);
@@ -822,11 +928,35 @@ impl WriteReqKind {
                 if let Some(ref v) = d.vector {
                     b += v.len() * std::mem::size_of::<f32>();
                 }
+                for (sp, v) in &d.named_vectors {
+                    b += sp.len() + 32 + v.len() * std::mem::size_of::<f32>();
+                }
                 for (k, v) in &d.attributes {
                     b += k.len() + 48 + estimate_attr_heap_bytes(v);
                 }
                 b
             }
+            WriteReqKind::UpsertEdges(edges) => edges
+                .iter()
+                .map(|e| {
+                    estimate_edge_heap_bytes(&EdgeRecord {
+                        id: e.id.clone(),
+                        src: e.src.clone(),
+                        rel: e.rel.clone(),
+                        dst: e.dst.clone(),
+                        doc_id: e.doc_id.clone(),
+                        weight: e.weight,
+                        valid_from_ms: e.valid_from_ms,
+                        valid_until_ms: e.valid_until_ms,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    })
+                })
+                .sum(),
+            WriteReqKind::DeleteEdges(ids) => ids
+                .iter()
+                .map(|id| std::mem::size_of::<String>() + 32 + id.len())
+                .sum(),
         }
     }
 }
@@ -1321,6 +1451,9 @@ impl KallimaEngine {
                 vector: true,
                 lossless_vec: true,
                 lazy_vec_ok: true,
+                named_vectors: BTreeSet::new(),
+                all_named_lossless: false,
+                graph: false,
             },
             WarmMode::Full => SegmentNeeds::ALL,
         };
@@ -1495,6 +1628,8 @@ impl KallimaEngine {
                     let q_req = QueryRequest {
                         text: shared.text.clone(),
                         vector: shared.vector.clone(),
+                        multi_vectors: shared.multi_vectors.clone(),
+                        graph: shared.graph.clone(),
                         top_k: per_ns_k,
                         filter: target.filter.clone().or_else(|| shared.filter.clone()),
                         rrf: shared.rrf,
@@ -2703,6 +2838,7 @@ impl KallimaEngine {
                 segments: target_manifest.segments.clone(),
                 active_segment: None,
                 vector_dim: target_manifest.vector_dim,
+                named_vector_dims: target_manifest.named_vector_dims.clone(),
                 distance_metric: target_manifest.distance_metric,
                 compacted_setsum: target_manifest.compacted_setsum,
                 pending_gc: next_pending_gc,
@@ -2987,6 +3123,7 @@ impl KallimaEngine {
                     ));
                 }
             }
+            validate_named_vectors_input(&d.id, &d.named_vectors)?;
             validate_validity_window(d.valid_from_ms, d.valid_until_ms)?;
             if let Some(imp) = d.importance {
                 if !imp.is_finite() {
@@ -3010,6 +3147,218 @@ impl KallimaEngine {
             namespace: ns.to_string(),
             wal_seq: out.wal_seq,
             affected_count: out.affected_count,
+        })
+    }
+
+    /// Upserts graph edges (`src --[rel]--> dst`, optional `doc_id` evidence & bi-temporal validity)
+    /// into the namespace's WAL (`DeltaOverlay`) and compacts them into optional `edges.kcol` (`KEDG v1`).
+    pub async fn upsert_edges(&self, ns: &str, edges: Vec<UpsertEdge>) -> Result<WriteResult> {
+        self.upsert_edges_if(ns, edges, WriteCondition::None).await
+    }
+
+    /// Upserts graph edges guarded by an atomic [`WriteCondition`].
+    pub async fn upsert_edges_if(
+        &self,
+        ns: &str,
+        edges: Vec<UpsertEdge>,
+        condition: WriteCondition,
+    ) -> Result<WriteResult> {
+        validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "upsert_edges")?;
+        if edges.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "upsert_edges batch cannot be empty".into(),
+            ));
+        }
+        for e in &edges {
+            if e.id.is_empty() {
+                return Err(KallimaError::InvalidArgument(
+                    "edge id cannot be empty".into(),
+                ));
+            }
+            if e.src.is_empty() {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "edge '{}' src cannot be empty",
+                    e.id
+                )));
+            }
+            if e.rel.is_empty() {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "edge '{}' rel cannot be empty",
+                    e.id
+                )));
+            }
+            if e.dst.is_empty() {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "edge '{}' dst cannot be empty",
+                    e.id
+                )));
+            }
+            if !e.weight.is_finite() || e.weight <= 0.0 {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "edge '{}' weight must be finite and > 0, got {}",
+                    e.id, e.weight
+                )));
+            }
+            if let Some(ref did) = e.doc_id {
+                if did.is_empty() {
+                    return Err(KallimaError::InvalidArgument(format!(
+                        "edge '{}' doc_id cannot be empty when specified",
+                        e.id
+                    )));
+                }
+            }
+            validate_validity_window(e.valid_from_ms, e.valid_until_ms)?;
+        }
+
+        let (handle, _) = self
+            .hydrate(ns, true, SegmentNeeds::DOCS_ONLY)
+            .await?
+            .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
+
+        let out = self
+            .submit_write(ns, handle, WriteReqKind::UpsertEdges(edges), condition)
+            .await?;
+        Ok(WriteResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            affected_count: out.affected_count,
+        })
+    }
+
+    /// Deletes graph edges by `edge_id` via Conditional Put WAL tombstones.
+    pub async fn delete_edges(&self, ns: &str, edge_ids: Vec<String>) -> Result<WriteResult> {
+        self.delete_edges_if(ns, edge_ids, WriteCondition::None)
+            .await
+    }
+
+    /// Deletes graph edges by `edge_id` guarded by an atomic [`WriteCondition`].
+    pub async fn delete_edges_if(
+        &self,
+        ns: &str,
+        edge_ids: Vec<String>,
+        condition: WriteCondition,
+    ) -> Result<WriteResult> {
+        validate_namespace_id(ns)?;
+        reject_sys_table_mutation(ns, "delete_edges")?;
+        if edge_ids.is_empty() {
+            return Err(KallimaError::InvalidArgument(
+                "delete_edges batch cannot be empty".into(),
+            ));
+        }
+        for eid in &edge_ids {
+            if eid.is_empty() {
+                return Err(KallimaError::InvalidArgument(
+                    "edge id cannot be empty".into(),
+                ));
+            }
+        }
+
+        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+
+        let out = self
+            .submit_write(ns, handle, WriteReqKind::DeleteEdges(edge_ids), condition)
+            .await?;
+        Ok(WriteResult {
+            namespace: ns.to_string(),
+            wal_seq: out.wal_seq,
+            affected_count: out.affected_count,
+        })
+    }
+
+    /// Performs standalone 1–2 hop bi-temporal CSR graph expansion over `edges.kcol` + `DeltaOverlay`,
+    /// downloading ONLY `docs.kcol` + `edges.kcol` (0 bytes of `ft.idx` / `vec*.idx` / `docs_vec*.bin`).
+    pub async fn expand_graph(
+        &self,
+        ns: &str,
+        req: GraphExpandRequest,
+    ) -> Result<GraphExpandResponse> {
+        validate_namespace_id(ns)?;
+        if self.is_shutdown() {
+            return Err(KallimaError::EngineClosed);
+        }
+        validate_graph_query_options(&req.options)?;
+        self.enforce_pre_hydrate_read_quota(ns)?;
+        let t0 = Instant::now();
+
+        let (cache_status, segments, delta, eval_now_ms) = if let Some(ref as_of) = req.as_of {
+            let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, as_of).await?;
+            let (snap_handle, cs) = self
+                .inner
+                .cache
+                .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_AND_GRAPH)
+                .await?;
+            let quota_now_ms = self.inner.clock.now_ms();
+            let _ = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+            let segs = snap_handle
+                .segments
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
+            (cs, segs, empty_delta, eval_ts)
+        } else {
+            let Some((handle, cs)) = self
+                .hydrate(ns, false, SegmentNeeds::DOCS_AND_GRAPH)
+                .await?
+            else {
+                return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+            };
+            if cs == CacheStatus::Hot {
+                self.inner
+                    .cache
+                    .refresh_if_needed_with(
+                        &handle,
+                        req.consistency == ConsistencyLevel::Strong,
+                        SegmentNeeds::DOCS_AND_GRAPH,
+                    )
+                    .await?;
+            }
+            let now_ms = self.inner.clock.now_ms();
+            let _ = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
+            let (segs, delta) = {
+                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                (st.segments.clone(), st.delta.clone())
+            };
+            (cs, segs, delta, now_ms)
+        };
+
+        let max_docs = req
+            .options
+            .max_expanded_docs
+            .clamp(1, MAX_GRAPH_EXPANDED_DOCS);
+        let opts = req.options;
+        let validity = req.validity;
+        let (entities, mut doc_hits, edges) = self
+            .inner
+            .executor
+            .spawn_query_cpu(move || {
+                let (ents, mut hits, edges) =
+                    expand_graph_over_state(&segments, &delta, &opts, &[], validity, eval_now_ms);
+                hits.retain(|h| {
+                    is_candidate_alive_and_valid(
+                        &h.doc_id,
+                        &segments,
+                        &delta,
+                        eval_now_ms,
+                        validity,
+                    )
+                });
+                Ok((ents, hits, edges))
+            })
+            .await?;
+
+        doc_hits.truncate(max_docs);
+
+        Ok(GraphExpandResponse {
+            namespace: ns.to_string(),
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            cache_status,
+            entities,
+            doc_hits,
+            edges,
         })
     }
 
@@ -3143,6 +3492,7 @@ impl KallimaEngine {
                 ));
             }
         }
+        validate_named_vectors_input(&req.new_doc.id, &req.new_doc.named_vectors)?;
         validate_validity_window(req.new_doc.valid_from_ms, req.new_doc.valid_until_ms)?;
         if let Some(imp) = req.new_doc.importance {
             if !imp.is_finite() {
@@ -3850,7 +4200,16 @@ impl KallimaEngine {
             self.inner.circuit_breakers.check_filter_regex(&limits, f)?;
             f.validate()?;
         }
-        let est_dim = req.vector.as_ref().map_or(0, Vec::len);
+        validate_multi_vector_queries(&req.multi_vectors)?;
+        if let Some(ref g) = req.graph {
+            validate_graph_query_options(g)?;
+        }
+        let est_dim = req.vector.as_ref().map_or(0, Vec::len)
+            + req
+                .multi_vectors
+                .iter()
+                .map(|m| m.vector.len())
+                .sum::<usize>();
         let est_working_bytes = estimate_query_working_set_bytes(
             req.top_k,
             est_dim,
@@ -3888,11 +4247,17 @@ impl KallimaEngine {
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
 
+        let named_vectors: BTreeSet<String> =
+            req.multi_vectors.iter().map(|nv| nv.name.clone()).collect();
+        let has_any_vec = req.vector.is_some() || !named_vectors.is_empty();
         let needs = SegmentNeeds {
             fulltext: req.text.is_some(),
             vector: req.vector.is_some(),
-            lossless_vec: req.include_vectors || (req.vector.is_some() && req.rerank_exact),
-            lazy_vec_ok: req.vector.is_some() && !req.include_vectors,
+            lossless_vec: req.include_vectors || (has_any_vec && req.rerank_exact),
+            lazy_vec_ok: has_any_vec && !req.include_vectors,
+            named_vectors,
+            all_named_lossless: req.include_vectors,
+            graph: req.graph.is_some(),
         };
 
         if let Some(ref as_of) = req.as_of {
@@ -3914,6 +4279,7 @@ impl KallimaEngine {
                 .execute_query_on_view(
                     ns,
                     snap_handle.manifest.vector_dim,
+                    snap_handle.manifest.named_vector_dims.clone(),
                     snap_handle.manifest.distance_metric,
                     snap_handle.manifest.schema.clone(),
                     snap_handle.manifest.column_catalog.clone(),
@@ -3950,7 +4316,7 @@ impl KallimaEngine {
             });
         }
 
-        let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs.clone()).await? else {
             if require_exists {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             }
@@ -3978,10 +4344,15 @@ impl KallimaEngine {
 
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
-        let (manifest_dim, metric, schema, catalog, segments, delta) = {
+        let (manifest_dim, manifest_named_dims, metric, schema, catalog, segments, delta) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut named_dims = st.manifest.named_vector_dims.clone();
+            for (sp, &d) in &st.delta.named_vector_dims {
+                named_dims.entry(sp.clone()).or_insert(d);
+            }
             (
                 st.manifest.vector_dim,
+                named_dims,
                 st.manifest.distance_metric,
                 st.manifest.schema.clone(),
                 st.manifest.column_catalog.clone(),
@@ -3993,6 +4364,7 @@ impl KallimaEngine {
             .execute_query_on_view(
                 ns,
                 manifest_dim,
+                manifest_named_dims,
                 metric,
                 schema,
                 catalog,
@@ -4033,6 +4405,7 @@ impl KallimaEngine {
         &self,
         ns: &str,
         manifest_dim: Option<usize>,
+        manifest_named_dims: BTreeMap<String, usize>,
         metric: DistanceMetric,
         schema: Option<NamespaceSchema>,
         catalog: ColumnCatalog,
@@ -4052,12 +4425,24 @@ impl KallimaEngine {
                 });
             }
         }
+        for nv in &req.multi_vectors {
+            if let Some(&exp_dim) = manifest_named_dims.get(&nv.name) {
+                if nv.vector.len() != exp_dim {
+                    return Err(KallimaError::DimensionMismatch {
+                        expected: exp_dim,
+                        actual: nv.vector.len(),
+                    });
+                }
+            }
+        }
 
         let candidate_k = (req.top_k.saturating_mul(4)).max(64);
 
         // Async Stage: Execute any partition-level HTTP Range `LazyRabitqHandle` vector searches
-        // on the async IO runtime first (with cooperative cancellation & profile recording).
+        // (both primary vector and per-space named vectors) on the async IO runtime first!
         let mut lazy_vec_hits: Vec<VectorHit> = Vec::new();
+        let mut lazy_named_vec_hits: Vec<Vec<VectorHit>> =
+            vec![Vec::new(); req.multi_vectors.len()];
         let t_lazy_start = Instant::now();
         if let Some(ref q_vec) = req.vector {
             let has_lazy = segments
@@ -4121,10 +4506,71 @@ impl KallimaEngine {
                 }
             }
         }
+        for (b_idx, nv) in req.multi_vectors.iter().enumerate() {
+            let has_lazy_sp = segments.iter().any(|s| {
+                !s.reader.named_vec_readers.contains_key(&nv.name)
+                    && s.reader.named_lazy_rabitq.contains_key(&nv.name)
+            });
+            if !has_lazy_sp {
+                continue;
+            }
+            let q_vec = &nv.vector;
+            let mut q_unit_buf = Vec::new();
+            let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
+                let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
+                if norm > 0.0 {
+                    let inv = 1.0 / norm;
+                    q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
+                    &q_unit_buf
+                } else {
+                    q_vec
+                }
+            } else {
+                q_vec
+            };
+            for (idx, seg) in segments.iter().enumerate().rev() {
+                if !seg.reader.named_vec_readers.contains_key(&nv.name) {
+                    if let Some(lazy) = seg.reader.named_lazy_rabitq.get(&nv.name) {
+                        check_current_interrupt_now()?;
+                        let newer_segs = &segments[idx + 1..];
+                        let t_f = Instant::now();
+                        let base_allow = evaluate_segment_filter(
+                            seg,
+                            req.filter.as_ref(),
+                            now_ms,
+                            req.validity,
+                            Some(&catalog),
+                        )?;
+                        collector.add_filter_us(t_f.elapsed().as_micros() as u64);
+                        let pred =
+                            SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
+                        let (hits, wrote_cache) = lazy
+                            .search_async(
+                                q_vec,
+                                q_prepared,
+                                metric,
+                                candidate_k,
+                                req.top_k,
+                                req.rerank_exact,
+                                &seg.reader.docs,
+                                &pred,
+                                req.filter.as_ref(),
+                                Some(&catalog),
+                                schema.as_ref(),
+                            )
+                            .await?;
+                        if wrote_cache {
+                            self.inner.cache.record_disk_usage(ns);
+                        }
+                        lazy_named_vec_hits[b_idx].extend(hits);
+                    }
+                }
+            }
+        }
         let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
 
-        // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, exact rerank, RRF,
-        // ACT-R Time-Decay, Top-K document hydration, and snippet generation onto the Query CPU Pool!
+        // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, named vector spaces,
+        // exact rerank, 1-2 hop CSR graph expansion, Tri-Branch RRF, ACT-R Time-Decay, and Top-K hydration!
         let default_tokenizer = self.inner.cfg.default_tokenizer.clone();
         let collector_cpu = collector.clone();
         let (out, cpu_query_phase_us, cpu_fetch_phase_us) = self
@@ -4228,7 +4674,7 @@ impl KallimaEngine {
                     Vec::new()
                 };
 
-                // 2. Optional Vector branch across local mmap `VectorReader`s + `lazy_vec_hits` + `DeltaOverlay`
+                // 2a. Optional primary Vector branch across local mmap `VectorReader`s + `lazy_vec_hits` + `DeltaOverlay`
                 let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
                     let mut q_unit_buf = Vec::new();
                     let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
@@ -4330,41 +4776,265 @@ impl KallimaEngine {
                     Vec::new()
                 };
 
-                // 3. Fuse or degrade cleanly across 4 modes
-                let t_rrf = Instant::now();
-                let mut candidates: Vec<FusedHit> = match (&req.text, &req.vector) {
-                    (Some(_), Some(_)) => rrf_fuse(&bm25_hits, &vec_hits, req.rrf, candidate_k),
-                    (Some(_), None) => bm25_hits
+                // 2b. Optional Named Multi-Vector Space branches (`req.multi_vectors`)
+                let mut named_vec_branches: Vec<(Vec<VectorHit>, f32)> =
+                    Vec::with_capacity(req.multi_vectors.len());
+                for (nv, lazy_hits) in req.multi_vectors.iter().zip(lazy_named_vec_hits) {
+                    let q_vec = &nv.vector;
+                    let mut q_unit_buf = Vec::new();
+                    let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
+                        let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
+                        if norm > 0.0 {
+                            let inv = 1.0 / norm;
+                            q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
+                            &q_unit_buf
+                        } else {
+                            q_vec
+                        }
+                    } else {
+                        q_vec
+                    };
+
+                    let mut merged: HashMap<String, f32> = HashMap::new();
+                    for h in lazy_hits {
+                        merged.entry(h.doc_id).or_insert(h.score);
+                    }
+                    for (idx, seg) in segments.iter().enumerate().rev() {
+                        check_current_interrupt_now()?;
+                        if let Some(vr) = seg.reader.named_vec_readers.get(&nv.name) {
+                            let newer_segs = &segments[idx + 1..];
+                            let t_f = Instant::now();
+                            let base_allow = evaluate_segment_filter(
+                                seg,
+                                req.filter.as_ref(),
+                                now_ms,
+                                req.validity,
+                                Some(&catalog),
+                            )?;
+                            collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
+                            let pred = SegmentPlusDeltaPredicate::new(
+                                &base_allow,
+                                seg,
+                                newer_segs,
+                                &delta,
+                            );
+                            let should_rerank = req.rerank_exact
+                                && seg.reader.docs.has_named_lossless_vectors(&nv.name)
+                                && vr.engine_id() != "flat-f32-v1";
+                            let stage1_k = if should_rerank {
+                                (candidate_k.saturating_mul(2)).max(128)
+                            } else {
+                                candidate_k
+                            };
+                            let t_s1 = Instant::now();
+                            let stage1 = vr.search(q_vec, stage1_k, Some(&pred))?;
+                            collector_cpu.add_vec_fastscan_us(t_s1.elapsed().as_micros() as u64);
+                            collector_cpu.add_candidates_stage1(stage1.len() as u64);
+
+                            let t_rr = Instant::now();
+                            let mut reranked = 0u64;
+                            for (i, h) in stage1.into_iter().enumerate() {
+                                check_current_interrupt(i)?;
+                                let score = if should_rerank {
+                                    reranked += 1;
+                                    seg.reader
+                                        .docs
+                                        .score_doc_exact_named(
+                                            &nv.name, &h.doc_id, q_prepared, metric,
+                                        )
+                                        .unwrap_or(h.score)
+                                } else {
+                                    h.score
+                                };
+                                merged.entry(h.doc_id).or_insert(score);
+                            }
+                            if should_rerank {
+                                let rr_us = t_rr.elapsed().as_micros() as u64;
+                                local_rerank_cpu_us = local_rerank_cpu_us.saturating_add(rr_us);
+                                collector_cpu.add_rerank_cpu_us(rr_us);
+                                collector_cpu.add_reranked_exact(reranked);
+                            }
+                        }
+                    }
+                    let t_dvec = Instant::now();
+                    for h in delta.search_vector_space_with_validity(
+                        Some(&nv.name),
+                        q_vec,
+                        metric,
+                        req.filter.as_ref(),
+                        now_ms,
+                        req.validity,
+                        candidate_k,
+                    ) {
+                        merged.insert(h.doc_id, h.score);
+                    }
+                    collector_cpu.add_vec_fastscan_us(t_dvec.elapsed().as_micros() as u64);
+                    let mut list: Vec<VectorHit> = merged
                         .into_iter()
-                        .map(|h| FusedHit {
-                            doc_id: h.doc_id,
-                            score: h.score,
-                            bm25_score: Some(h.score),
-                            vector_score: None,
-                        })
-                        .collect(),
-                    (None, Some(_)) => vec_hits
-                        .into_iter()
-                        .map(|h| FusedHit {
-                            doc_id: h.doc_id,
-                            score: h.score,
-                            bm25_score: None,
-                            vector_score: Some(h.score),
-                        })
-                        .collect(),
-                    (None, None) => {
-                        let t_f = Instant::now();
-                        let res = collect_pure_filter_candidates(
+                        .map(|(doc_id, score)| VectorHit { doc_id, score })
+                        .collect();
+                    list.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.doc_id.cmp(&b.doc_id))
+                    });
+                    list.truncate(candidate_k);
+                    named_vec_branches.push((list, nv.weight));
+                }
+
+                // 2c. Optional Embedded CSR Graph Expansion (`edges.kcol` + `DeltaOverlay`, 1–2 hops, bi-temporal)
+                let graph_hits: Vec<GraphHit> = if let Some(ref g_opts) = req.graph {
+                    let mut extra_seeds: Vec<String> = Vec::new();
+                    if g_opts.seed_from_hits {
+                        let seed_limit = req.top_k.clamp(1, 16);
+                        let mut seed_doc_ids: Vec<String> = Vec::new();
+                        let mut seen_seed_docs: HashSet<String> = HashSet::new();
+                        let mut push_doc = |id: &str| {
+                            if seed_doc_ids.len() < seed_limit
+                                && seen_seed_docs.insert(id.to_string())
+                            {
+                                seed_doc_ids.push(id.to_string());
+                            }
+                        };
+                        for i in 0..seed_limit {
+                            if let Some(h) = bm25_hits.get(i) {
+                                push_doc(&h.doc_id);
+                            }
+                            if let Some(h) = vec_hits.get(i) {
+                                push_doc(&h.doc_id);
+                            }
+                            for (branch, _) in &named_vec_branches {
+                                if let Some(h) = branch.get(i) {
+                                    push_doc(&h.doc_id);
+                                }
+                            }
+                        }
+                        for did in seed_doc_ids {
+                            if let Some(ref field) = g_opts.seed_entity_field {
+                                if let Ok(Some(doc)) = load_effective_live_doc(
+                                    &did,
+                                    &segments,
+                                    &delta,
+                                    false,
+                                    now_ms,
+                                    Some(&catalog),
+                                ) {
+                                    match doc.attributes.get(field) {
+                                        Some(AttrValue::String(s)) if !s.is_empty() => {
+                                            extra_seeds.push(s.clone());
+                                        }
+                                        Some(AttrValue::StringList(list)) => {
+                                            for s in list {
+                                                if !s.is_empty() {
+                                                    extra_seeds.push(s.clone());
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            extra_seeds.push(did);
+                        }
+                    }
+                    let (_, mut hits, _) = expand_graph_over_state(
+                        &segments,
+                        &delta,
+                        g_opts,
+                        &extra_seeds,
+                        req.validity,
+                        now_ms,
+                    );
+                    hits.retain(|h| {
+                        doc_matches_filter_and_validity(
+                            &h.doc_id,
                             &segments,
                             &delta,
                             req.filter.as_ref(),
                             now_ms,
                             req.validity,
                             Some(&catalog),
-                        )?;
-                        collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
-                        res
+                        )
+                    });
+                    hits
+                } else {
+                    Vec::new()
+                };
+
+                // 3. Fuse or degrade cleanly across pure-filter, single-branch, and Tri-Branch/Multi-Vector RRF
+                let t_rrf = Instant::now();
+                let mut all_vec_branches: Vec<(&[VectorHit], f32)> = Vec::with_capacity(
+                    usize::from(req.vector.is_some()) + named_vec_branches.len(),
+                );
+                if req.vector.is_some() {
+                    all_vec_branches.push((vec_hits.as_slice(), req.rrf.vector_weight));
+                }
+                for (hits, w) in &named_vec_branches {
+                    all_vec_branches.push((hits.as_slice(), *w));
+                }
+                let has_text = req.text.is_some();
+                let has_graph = req.graph.is_some();
+                let active_branches =
+                    usize::from(has_text) + all_vec_branches.len() + usize::from(has_graph);
+
+                let mut candidates: Vec<FusedHit> = if active_branches == 0 {
+                    let t_f = Instant::now();
+                    let res = collect_pure_filter_candidates(
+                        &segments,
+                        &delta,
+                        req.filter.as_ref(),
+                        now_ms,
+                        req.validity,
+                        Some(&catalog),
+                    )?;
+                    collector_cpu.add_filter_us(t_f.elapsed().as_micros() as u64);
+                    res
+                } else if active_branches == 1 {
+                    if has_text {
+                        bm25_hits
+                            .into_iter()
+                            .map(|h| FusedHit {
+                                doc_id: h.doc_id,
+                                score: h.score,
+                                bm25_score: Some(h.score),
+                                vector_score: None,
+                                graph_score: None,
+                            })
+                            .collect()
+                    } else if has_graph {
+                        graph_hits
+                            .into_iter()
+                            .map(|h| FusedHit {
+                                doc_id: h.doc_id,
+                                score: h.score,
+                                bm25_score: None,
+                                vector_score: None,
+                                graph_score: Some(h.score),
+                            })
+                            .collect()
+                    } else {
+                        all_vec_branches[0]
+                            .0
+                            .iter()
+                            .map(|h| FusedHit {
+                                doc_id: h.doc_id.clone(),
+                                score: h.score,
+                                bm25_score: None,
+                                vector_score: Some(h.score),
+                                graph_score: None,
+                            })
+                            .collect()
                     }
+                } else {
+                    let graph_weight = req.graph.as_ref().map_or(0.0, |g| g.weight);
+                    rrf_fuse_multi(
+                        &bm25_hits,
+                        &all_vec_branches,
+                        &graph_hits,
+                        graph_weight,
+                        req.rrf,
+                        candidate_k,
+                    )
                 };
 
                 // 4. Mandatory TTL + bi-temporal validity double-check & optional ACT-R Time-Decay rescoring
@@ -4464,11 +5134,17 @@ impl KallimaEngine {
                             score: c.score,
                             bm25_score: c.bm25_score,
                             vector_score: c.vector_score,
+                            graph_score: c.graph_score,
                             text: doc.text,
                             vector: if req.include_vectors {
                                 doc.vector
                             } else {
                                 None
+                            },
+                            named_vectors: if req.include_vectors {
+                                doc.named_vectors
+                            } else {
+                                BTreeMap::new()
                             },
                             attributes: if req.include_attributes {
                                 doc.attributes
@@ -4561,7 +5237,7 @@ impl KallimaEngine {
                     None,
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, needs).await? else {
+                let Some((handle, cs)) = self.hydrate(ns, false, needs.clone()).await? else {
                     return Ok(Vec::new());
                 };
                 if cs == CacheStatus::Hot {
@@ -4784,7 +5460,7 @@ impl KallimaEngine {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                 if st.manifest.epoch == snapshot.epoch
                     && st.delta.latest_wal_seq == snapshot.wal_seq
-                    && st.segments.iter().all(|s| s.reader.satisfies(needs))
+                    && st.segments.iter().all(|s| s.reader.satisfies(&needs))
                 {
                     Some((
                         st.manifest.schema.clone(),
@@ -4832,7 +5508,7 @@ impl KallimaEngine {
             }
         }
         let open_needs = if has_patch {
-            needs.union(SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+            needs.union(&SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
         } else {
             needs
         };
@@ -5635,7 +6311,7 @@ impl KallimaEngine {
                     Some(snap_meta),
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, needs).await? else {
+                let Some((handle, cs)) = self.hydrate(ns, false, needs.clone()).await? else {
                     return Ok(ScanResponse {
                         namespace: ns.to_string(),
                         documents: Vec::new(),
@@ -6699,6 +7375,7 @@ impl KallimaEngine {
             segments: src_manifest.segments.clone(),
             active_segment: None,
             vector_dim: src_manifest.vector_dim,
+            named_vector_dims: src_manifest.named_vector_dims.clone(),
             distance_metric: src_manifest.distance_metric,
             compacted_setsum: src_manifest.compacted_setsum,
             pending_gc: Vec::new(),
@@ -7131,9 +7808,20 @@ async fn commit_coalesced_writes(
 
     for attempt in 0..MAX_OCC_RETRIES {
         let now_ms = inner.clock.now_ms();
-        let (next_seq, expected_dim, batch_written_at_ms, mut wal_ops, per_req_outcomes) = {
+        let (
+            next_seq,
+            expected_dim,
+            expected_named_dims,
+            batch_written_at_ms,
+            mut wal_ops,
+            per_req_outcomes,
+        ) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             let mut dim = st.manifest.vector_dim;
+            let mut named_dims: BTreeMap<String, usize> = st.manifest.named_vector_dims.clone();
+            for (sp, &d) in &st.delta.named_vector_dims {
+                named_dims.entry(sp.clone()).or_insert(d);
+            }
             let mut batch_overlay: HashMap<String, BatchDocState> = HashMap::new();
             let mut batch_idem_keys: HashMap<String, String> = HashMap::new();
             let mut ops: Vec<WalOp> = Vec::new();
@@ -7313,10 +8001,11 @@ async fn commit_coalesced_writes(
 
                 match &item.req {
                     WriteReqKind::Upsert(docs) => {
-                        // Validate all vectors in this caller's request atomically before mutating `dim`/`ops`.
+                        // Validate all primary + named vectors in this caller's request atomically before mutating `dim`/`ops`.
                         let mut req_dim = dim;
+                        let mut req_named_dims = named_dims.clone();
                         let mut dim_err = None;
-                        for ud in docs {
+                        'dim_check: for ud in docs {
                             if let Some(ref v) = ud.vector {
                                 match req_dim {
                                     Some(exp) if exp != v.len() => {
@@ -7327,6 +8016,27 @@ async fn commit_coalesced_writes(
                                         break;
                                     }
                                     None => req_dim = Some(v.len()),
+                                    _ => {}
+                                }
+                            }
+                            for (sp, v) in &ud.named_vectors {
+                                match req_named_dims.get(sp).copied() {
+                                    Some(exp) if exp != v.len() => {
+                                        dim_err = Some(KallimaError::DimensionMismatch {
+                                            expected: exp,
+                                            actual: v.len(),
+                                        });
+                                        break 'dim_check;
+                                    }
+                                    None => {
+                                        if req_named_dims.len() >= MAX_NAMED_VECTOR_SPACES {
+                                            dim_err = Some(KallimaError::InvalidArgument(format!(
+                                                "namespace '{ns}' exceeded maximum {MAX_NAMED_VECTOR_SPACES} named vector spaces when adding '{sp}'"
+                                            )));
+                                            break 'dim_check;
+                                        }
+                                        req_named_dims.insert(sp.clone(), v.len());
+                                    }
                                     _ => {}
                                 }
                             }
@@ -7415,6 +8125,7 @@ async fn commit_coalesced_writes(
                         pending_wal_projected =
                             pending_wal_projected.saturating_add(item.est_bytes as u64);
                         dim = req_dim;
+                        named_dims = req_named_dims;
                         for (ud, attrs) in docs.iter().zip(normalized_attrs) {
                             let existing = lookup_alive(&ud.id, &batch_overlay);
                             let prev_created = ud
@@ -7434,6 +8145,7 @@ async fn commit_coalesced_writes(
                                     id: ud.id.clone(),
                                     text: ud.text.clone(),
                                     vector: ud.vector.clone(),
+                                    named_vectors: ud.named_vectors.clone(),
                                     attributes: attrs,
                                     created_at_ms: prev_created,
                                     updated_at_ms: doc_updated,
@@ -7627,6 +8339,33 @@ async fn commit_coalesced_writes(
                                 _ => {}
                             }
                         }
+                        let mut req_named_dims = named_dims.clone();
+                        let mut named_dim_err = None;
+                        for (sp, v) in &sreq.new_doc.named_vectors {
+                            match req_named_dims.get(sp).copied() {
+                                Some(exp) if exp != v.len() => {
+                                    named_dim_err = Some(KallimaError::DimensionMismatch {
+                                        expected: exp,
+                                        actual: v.len(),
+                                    });
+                                    break;
+                                }
+                                None => {
+                                    if req_named_dims.len() >= MAX_NAMED_VECTOR_SPACES {
+                                        named_dim_err = Some(KallimaError::InvalidArgument(format!(
+                                            "namespace '{ns}' exceeded maximum {MAX_NAMED_VECTOR_SPACES} named vector spaces when adding '{sp}'"
+                                        )));
+                                        break;
+                                    }
+                                    req_named_dims.insert(sp.clone(), v.len());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(e) = named_dim_err {
+                            outcomes.push(Err(e));
+                            continue;
+                        }
 
                         let mut attrs = sreq.new_doc.attributes.clone();
                         if let Some(schema) = active_schema {
@@ -7689,6 +8428,7 @@ async fn commit_coalesced_writes(
                         pending_wal_projected =
                             pending_wal_projected.saturating_add(item.est_bytes as u64);
                         dim = req_dim;
+                        named_dims = req_named_dims;
 
                         let new_id = sreq.new_doc.id.clone();
                         let new_created = sreq.new_doc.created_at_ms.unwrap_or(batch_ts);
@@ -7699,6 +8439,7 @@ async fn commit_coalesced_writes(
                             id: new_id.clone(),
                             text: sreq.new_doc.text.clone(),
                             vector: sreq.new_doc.vector.clone(),
+                            named_vectors: sreq.new_doc.named_vectors.clone(),
                             attributes: attrs,
                             created_at_ms: new_created,
                             updated_at_ms: batch_ts,
@@ -7748,10 +8489,87 @@ async fn commit_coalesced_writes(
                             new_id: Some(new_id),
                         }));
                     }
+                    WriteReqKind::UpsertEdges(edges) => {
+                        if let Some(q) = effective_quota {
+                            let req_bytes = item.est_bytes as u64;
+                            if let Some(max_wal) = q.max_wal_pending_bytes {
+                                let projected_wal = pending_wal_projected.saturating_add(req_bytes);
+                                if projected_wal > max_wal {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_wal_pending_bytes",
+                                        current: projected_wal,
+                                        limit: max_wal,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            if let Some(max_storage) = q.max_storage_bytes {
+                                let projected_storage = base_seg_bytes
+                                    .saturating_add(pending_wal_projected)
+                                    .saturating_add(req_bytes);
+                                if projected_storage > max_storage {
+                                    inner.usage.record_quota_rejection();
+                                    outcomes.push(Err(KallimaError::QuotaExceeded {
+                                        namespace: ns.to_string(),
+                                        resource: "max_storage_bytes",
+                                        current: projected_storage,
+                                        limit: max_storage,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        pending_wal_projected =
+                            pending_wal_projected.saturating_add(item.est_bytes as u64);
+                        let recs: Vec<EdgeRecord> = edges
+                            .iter()
+                            .map(|e| EdgeRecord {
+                                id: e.id.clone(),
+                                src: e.src.clone(),
+                                rel: e.rel.clone(),
+                                dst: e.dst.clone(),
+                                doc_id: e.doc_id.clone(),
+                                weight: e.weight,
+                                valid_from_ms: e.valid_from_ms,
+                                valid_until_ms: e.valid_until_ms,
+                                created_at_ms: batch_ts,
+                                updated_at_ms: batch_ts,
+                            })
+                            .collect();
+                        let count = recs.len();
+                        ops.push(WalOp::UpsertEdges { edges: recs });
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: count,
+                            effective_at_ms: batch_ts,
+                            deduplicated: false,
+                            new_id: None,
+                        }));
+                    }
+                    WriteReqKind::DeleteEdges(edge_ids) => {
+                        let count = edge_ids.len();
+                        ops.push(WalOp::DeleteEdges {
+                            edge_ids: edge_ids.clone(),
+                        });
+                        outcomes.push(Ok(PerReqCommit {
+                            affected_count: count,
+                            effective_at_ms: batch_ts,
+                            deduplicated: false,
+                            new_id: None,
+                        }));
+                    }
                 }
             }
 
-            (st.delta.latest_wal_seq + 1, dim, batch_ts, ops, outcomes)
+            (
+                st.delta.latest_wal_seq + 1,
+                dim,
+                named_dims,
+                batch_ts,
+                ops,
+                outcomes,
+            )
         };
 
         // If every queued request failed validation or was an idempotent duplicate, skip remote PUT!
@@ -7800,6 +8618,9 @@ async fn commit_coalesced_writes(
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     if st.manifest.vector_dim.is_none() {
                         st.manifest.vector_dim = expected_dim;
+                    }
+                    for (sp, d) in expected_named_dims {
+                        st.manifest.named_vector_dims.entry(sp).or_insert(d);
                     }
                     let segs_clone = st.segments.clone();
                     let cat_clone = st.manifest.column_catalog.clone();
@@ -8386,6 +9207,7 @@ fn collect_pure_filter_candidates(
             score: 1.0,
             bm25_score: None,
             vector_score: None,
+            graph_score: None,
         })
         .collect())
 }
@@ -8486,10 +9308,415 @@ fn estimate_doc_mem_bytes(doc: &Document) -> u64 {
     if let Some(ref v) = doc.vector {
         bytes = bytes.saturating_add((v.len() as u64).saturating_mul(4));
     }
+    for (sp, v) in &doc.named_vectors {
+        bytes = bytes.saturating_add(sp.len() as u64 + 32 + (v.len() as u64).saturating_mul(4));
+    }
     for (k, v) in &doc.attributes {
         bytes = bytes.saturating_add(k.len() as u64 + estimate_attr_heap_bytes(v) as u64 + 32);
     }
     bytes
+}
+
+fn validate_named_vectors_input(doc_id: &str, named: &BTreeMap<String, Vec<f32>>) -> Result<()> {
+    if named.len() > MAX_NAMED_VECTOR_SPACES {
+        return Err(KallimaError::InvalidArgument(format!(
+            "document '{doc_id}' defines {} named vector spaces (max {MAX_NAMED_VECTOR_SPACES})",
+            named.len()
+        )));
+    }
+    for (space, vec) in named {
+        validate_vector_space_name(space)?;
+        if vec.is_empty() {
+            return Err(KallimaError::InvalidArgument(format!(
+                "document '{doc_id}' named vector '{space}' cannot be empty"
+            )));
+        }
+        if vec.iter().any(|f| !f.is_finite()) {
+            return Err(KallimaError::InvalidArgument(format!(
+                "document '{doc_id}' named vector '{space}' contains non-finite float values"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_multi_vector_queries(queries: &[NamedVectorQuery]) -> Result<()> {
+    if queries.len() > MAX_NAMED_VECTOR_SPACES {
+        return Err(KallimaError::InvalidArgument(format!(
+            "multi_vectors count {} exceeds maximum {MAX_NAMED_VECTOR_SPACES}",
+            queries.len()
+        )));
+    }
+    for nv in queries {
+        validate_vector_space_name(&nv.name)?;
+        if nv.vector.is_empty() {
+            return Err(KallimaError::InvalidArgument(format!(
+                "multi_vectors query for space '{}' cannot have an empty vector",
+                nv.name
+            )));
+        }
+        if nv.vector.iter().any(|f| !f.is_finite()) {
+            return Err(KallimaError::InvalidArgument(format!(
+                "multi_vectors query for space '{}' contains non-finite float values",
+                nv.name
+            )));
+        }
+        if !nv.weight.is_finite() || nv.weight <= 0.0 {
+            return Err(KallimaError::InvalidArgument(format!(
+                "multi_vectors weight for space '{}' must be finite and > 0, got {}",
+                nv.name, nv.weight
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_graph_query_options(opts: &GraphQueryOptions) -> Result<()> {
+    if opts.hops == 0 || opts.hops > 2 {
+        return Err(KallimaError::InvalidArgument(format!(
+            "graph.hops must be 1 or 2, got {}",
+            opts.hops
+        )));
+    }
+    if !opts.weight.is_finite() || opts.weight <= 0.0 {
+        return Err(KallimaError::InvalidArgument(format!(
+            "graph.weight must be finite and > 0, got {}",
+            opts.weight
+        )));
+    }
+    if !opts.hop_decay.is_finite() || opts.hop_decay <= 0.0 || opts.hop_decay > 1.0 {
+        return Err(KallimaError::InvalidArgument(format!(
+            "graph.hop_decay must be finite in (0, 1], got {}",
+            opts.hop_decay
+        )));
+    }
+    if !opts.min_weight.is_finite() || opts.min_weight < 0.0 {
+        return Err(KallimaError::InvalidArgument(format!(
+            "graph.min_weight must be finite and >= 0, got {}",
+            opts.min_weight
+        )));
+    }
+    if opts.max_expanded_docs == 0 || opts.max_expanded_docs > MAX_GRAPH_EXPANDED_DOCS {
+        return Err(KallimaError::InvalidArgument(format!(
+            "graph.max_expanded_docs must be in 1..={MAX_GRAPH_EXPANDED_DOCS}, got {}",
+            opts.max_expanded_docs
+        )));
+    }
+    Ok(())
+}
+
+fn doc_matches_filter_and_validity(
+    doc_id: &str,
+    segments: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    filter: Option<&Filter>,
+    now_ms: i64,
+    validity: ValidityScope,
+    catalog: Option<&ColumnCatalog>,
+) -> bool {
+    if !is_candidate_alive_and_valid(doc_id, segments, delta, now_ms, validity) {
+        return false;
+    }
+    let Some(f) = filter else {
+        return true;
+    };
+    if let Some(d) = delta.upserts.get(doc_id) {
+        return f.matches_doc(d, now_ms);
+    }
+    for seg in segments.iter().rev() {
+        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+            if seg.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            return seg
+                .reader
+                .docs
+                .load_doc_with_vector_and_catalog(doc_id, false, catalog)
+                .ok()
+                .flatten()
+                .is_some_and(|doc| f.matches_doc(&doc, now_ms));
+        }
+    }
+    false
+}
+
+/// 1–2 hop bi-temporal CSR graph expansion over `[DeltaOverlay, newest_seg..oldest_seg]`.
+/// Enforces exact LWW edge resolution (honoring delta upserts/deletes and minor-compaction
+/// LSM edge tombstones), cycle-safe bounded expansion (`<= MAX_GRAPH_EXPANDED_DOCS`), and
+/// supports both entity-entity evidence edges (`doc_id = Some(...)`) and doc-to-doc links.
+fn expand_graph_over_state(
+    segments: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    opts: &GraphQueryOptions,
+    extra_seeds: &[String],
+    validity: ValidityScope,
+    now_ms: i64,
+) -> (Vec<ExpandedEntity>, Vec<GraphHit>, Vec<EdgeRecord>) {
+    let hops = opts.hops.clamp(1, 2);
+    let hop_decay = if opts.hop_decay.is_finite() && opts.hop_decay > 0.0 {
+        opts.hop_decay.min(1.0)
+    } else {
+        0.5
+    };
+    let min_weight = if opts.min_weight.is_finite() && opts.min_weight > 0.0 {
+        opts.min_weight
+    } else {
+        0.0
+    };
+    let max_docs = opts.max_expanded_docs.clamp(1, MAX_GRAPH_EXPANDED_DOCS);
+    let rel_filter: Option<HashSet<&str>> = if opts.relations.is_empty() {
+        None
+    } else {
+        Some(opts.relations.iter().map(String::as_str).collect())
+    };
+
+    let mut seed_set: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<(String, f32)> = Vec::new();
+    for s in opts.seed_entities.iter().chain(extra_seeds.iter()) {
+        if !s.is_empty() && seed_set.insert(s.clone()) {
+            frontier.push((s.clone(), 1.0));
+        }
+    }
+    if frontier.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // Only build per-segment live edge-ID shadowing sets when >= 2 LSM segments hold `edges.kcol`
+    // so an edge updated with different `(src, dst)` in a newer L0 segment shadows older copies.
+    let segs_with_edges = segments.iter().filter(|s| s.reader.edges.is_some()).count();
+    let seg_live_edge_ids: Vec<Option<HashSet<String>>> = if segs_with_edges > 1 {
+        segments
+            .iter()
+            .map(|s| {
+                s.reader
+                    .edges
+                    .as_ref()
+                    .map(|er| er.all_edges().into_iter().map(|e| e.id).collect())
+            })
+            .collect()
+    } else {
+        vec![None; segments.len()]
+    };
+
+    let mut best_entity: HashMap<String, (f32, u8)> = HashMap::new();
+    for (s, _) in &frontier {
+        best_entity.insert(s.clone(), (1.0, 0));
+    }
+    let mut doc_scores: HashMap<String, (f32, u8)> = HashMap::new();
+    let mut traversed_edges: BTreeMap<String, EdgeRecord> = BTreeMap::new();
+    let max_frontier_nodes = max_docs.saturating_mul(4).max(256);
+
+    for hop in 1..=hops {
+        let decay = if hop == 1 { 1.0 } else { hop_decay };
+        let mut next_frontier_map: HashMap<String, f32> = HashMap::new();
+
+        for (node, node_score) in &frontier {
+            let mut adj: Vec<(EdgeRecord, String)> = Vec::new();
+            let mut seen_eids_for_node: HashSet<String> = HashSet::new();
+
+            // 1. Newest layer: uncompacted DeltaOverlay edges.
+            for edge in delta.upserted_edges.values() {
+                if edge.weight < min_weight {
+                    continue;
+                }
+                if !rel_filter
+                    .as_ref()
+                    .is_none_or(|rf| rf.contains(edge.rel.as_str()))
+                {
+                    continue;
+                }
+                if !edge.is_valid_in(validity, now_ms) {
+                    continue;
+                }
+                let matches_out = matches!(
+                    opts.direction,
+                    GraphDirection::Outgoing | GraphDirection::Both
+                ) && edge.src == *node;
+                let matches_in = matches!(
+                    opts.direction,
+                    GraphDirection::Incoming | GraphDirection::Both
+                ) && edge.dst == *node;
+                if matches_out && seen_eids_for_node.insert(edge.id.clone()) {
+                    adj.push((edge.clone(), edge.dst.clone()));
+                } else if matches_in && seen_eids_for_node.insert(edge.id.clone()) {
+                    adj.push((edge.clone(), edge.src.clone()));
+                }
+            }
+
+            // 2. Persisted LSM segments (newest -> oldest) via O(log V + deg) mmap CSR.
+            for (seg_idx, seg) in segments.iter().enumerate().rev() {
+                let Some(ref er) = seg.reader.edges else {
+                    continue;
+                };
+                let Some(ent_id) = er.entity_id(node) else {
+                    continue;
+                };
+                let is_shadowed = |eid: &str| -> bool {
+                    if delta.deleted_edge_ids.contains(eid)
+                        || delta.upserted_edges.contains_key(eid)
+                    {
+                        return true;
+                    }
+                    for newer_idx in (seg_idx + 1)..segments.len() {
+                        if let Some(ref newer_er) = segments[newer_idx].reader.edges {
+                            if newer_er.is_tombstoned(eid) {
+                                return true;
+                            }
+                            if let Some(ref live_set) = seg_live_edge_ids[newer_idx] {
+                                if live_set.contains(eid) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+
+                if matches!(
+                    opts.direction,
+                    GraphDirection::Outgoing | GraphDirection::Both
+                ) {
+                    for edge_idx in er.outgoing_edges(ent_id) {
+                        let Some(edge) = er.edge_record(edge_idx) else {
+                            continue;
+                        };
+                        if edge.weight < min_weight
+                            || is_shadowed(&edge.id)
+                            || !seen_eids_for_node.insert(edge.id.clone())
+                        {
+                            continue;
+                        }
+                        if !rel_filter
+                            .as_ref()
+                            .is_none_or(|rf| rf.contains(edge.rel.as_str()))
+                        {
+                            continue;
+                        }
+                        if !edge.is_valid_in(validity, now_ms) {
+                            continue;
+                        }
+                        let neighbor = edge.dst.clone();
+                        adj.push((edge, neighbor));
+                    }
+                }
+                if matches!(
+                    opts.direction,
+                    GraphDirection::Incoming | GraphDirection::Both
+                ) {
+                    for edge_idx in er.incoming_edges(ent_id) {
+                        let Some(edge) = er.edge_record(edge_idx) else {
+                            continue;
+                        };
+                        if edge.weight < min_weight
+                            || is_shadowed(&edge.id)
+                            || !seen_eids_for_node.insert(edge.id.clone())
+                        {
+                            continue;
+                        }
+                        if !rel_filter
+                            .as_ref()
+                            .is_none_or(|rf| rf.contains(edge.rel.as_str()))
+                        {
+                            continue;
+                        }
+                        if !edge.is_valid_in(validity, now_ms) {
+                            continue;
+                        }
+                        let neighbor = edge.src.clone();
+                        adj.push((edge, neighbor));
+                    }
+                }
+            }
+
+            for (edge, neighbor) in adj {
+                let edge_score = (*node_score) * edge.weight.max(0.0) * decay;
+                if !edge_score.is_finite() || edge_score <= 0.0 {
+                    continue;
+                }
+                if traversed_edges.len() < 1024 {
+                    traversed_edges
+                        .entry(edge.id.clone())
+                        .or_insert_with(|| edge.clone());
+                }
+                // Update entity best score (skipping overwriting hop-0 seeds' hop depth).
+                if !seed_set.contains(&neighbor) {
+                    best_entity
+                        .entry(neighbor.clone())
+                        .and_modify(|(sc, h)| {
+                            if edge_score > *sc {
+                                *sc = edge_score;
+                                *h = hop;
+                            }
+                        })
+                        .or_insert((edge_score, hop));
+                    if hop < hops {
+                        next_frontier_map
+                            .entry(neighbor.clone())
+                            .and_modify(|sc| {
+                                if edge_score > *sc {
+                                    *sc = edge_score;
+                                }
+                            })
+                            .or_insert(edge_score);
+                    }
+                }
+                // Credit evidence document (or reached neighbor directly in doc-to-doc graph mode).
+                let target_doc_id = edge.doc_id.as_deref().unwrap_or(neighbor.as_str());
+                doc_scores
+                    .entry(target_doc_id.to_string())
+                    .and_modify(|(sc, h)| {
+                        if edge_score > *sc {
+                            *sc = edge_score;
+                            *h = (*h).min(hop);
+                        }
+                    })
+                    .or_insert((edge_score, hop));
+            }
+        }
+
+        let mut next_vec: Vec<(String, f32)> = next_frontier_map.into_iter().collect();
+        next_vec.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        next_vec.truncate(max_frontier_nodes);
+        frontier = next_vec;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    let mut entities: Vec<ExpandedEntity> = best_entity
+        .into_iter()
+        .filter(|(_, (_, h))| *h >= 1)
+        .map(|(entity, (score, hops))| ExpandedEntity {
+            entity,
+            score,
+            hops,
+        })
+        .collect();
+    entities.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.hops.cmp(&b.hops))
+            .then_with(|| a.entity.cmp(&b.entity))
+    });
+    entities.truncate(max_docs);
+
+    let mut doc_hits: Vec<GraphHit> = doc_scores
+        .into_iter()
+        .map(|(doc_id, (score, hops))| GraphHit {
+            doc_id,
+            score,
+            hops,
+        })
+        .collect();
+    doc_hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.hops.cmp(&b.hops))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+    doc_hits.truncate(max_docs);
+
+    (entities, doc_hits, traversed_edges.into_values().collect())
 }
 
 /// Zero-remote-IO index oracle over locally loaded Hot (`Arc<OpenedSegment>`) or Warm (`KcolReader`)

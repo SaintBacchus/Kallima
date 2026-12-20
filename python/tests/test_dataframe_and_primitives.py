@@ -1870,4 +1870,180 @@ def test_slice17_bitemporal_supersede_bulk_dml_and_actr_python_sdk(tmp_path):
         assert old_hot.importance == pytest.approx(1.5)
 
 
+def test_slice18_graph_memory_and_named_multivector_python_sdk(tmp_path):
+    import asyncio
+
+    store = tmp_path / "s18_store"
+    with kallima.open(str(store), gc_grace_period_secs=0, wal_count_threshold=999) as db:
+        # 1. Upsert documents with primary + heterogeneous named_vectors ("title" 4d, "body" 8d)
+        db.upsert(
+            "s18_ns",
+            [
+                {
+                    "id": "m_seed",
+                    "text": "kubernetes cluster autoscaler architecture",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "named_vectors": {
+                        "title": [1.0, 0.0, 0.0, 0.0],
+                        "body": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
+                    "attributes": {"entity": "svc_autoscaler", "tier": "prod"},
+                },
+                {
+                    "id": "m_body_match",
+                    "text": "opaque memo 4421",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                    "named_vectors": {
+                        "title": [0.0, 1.0, 0.0, 0.0],
+                        "body": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
+                    "attributes": {"tier": "prod"},
+                },
+                {
+                    "id": "m_hop2",
+                    "text": "secondary downstream service runbook",
+                    "vector": [0.0, 0.0, 0.0, 1.0],
+                    "named_vectors": {
+                        "title": [0.0, 0.0, 1.0, 0.0],
+                        "body": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
+                    "attributes": {"tier": "prod"},
+                },
+            ],
+        )
+
+        # Verify Document.named_vectors exposed on get(include_vectors=True)
+        got = db.get("s18_ns", ["m_seed"], include_vectors=True)
+        assert len(got) == 1
+        assert got[0].named_vectors["title"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+        assert len(got[0].named_vectors["body"]) == 8
+
+        # 2. Named Multi-Vector queries (both list[dict] and dict shorthand)
+        mv_title = db.query(
+            "s18_ns",
+            multi_vectors=[
+                {"name": "title", "vector": [1.0, 0.0, 0.0, 0.0], "weight": 4.0},
+                {"name": "body", "vector": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "weight": 0.5},
+            ],
+            top_k=2,
+            include_vectors=True,
+        )
+        assert mv_title[0].id == "m_seed"
+        assert len(mv_title[0].named_vectors["body"]) == 8
+
+        mv_body = db.query(
+            "s18_ns",
+            multi_vectors={"body": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            top_k=2,
+        )
+        assert mv_body[0].id == "m_body_match"
+
+        # 3. Embedded CSR Graph Memory: upsert_edges + expand_graph + Tri-Branch RRF
+        w_e = db.upsert_edges(
+            "s18_ns",
+            [
+                {
+                    "id": "edge_1",
+                    "src": "svc_autoscaler",
+                    "rel": "depends_on",
+                    "dst": "svc_memo",
+                    "doc_id": "m_body_match",
+                    "weight": 1.0,
+                },
+                {
+                    "id": "edge_2",
+                    "src": "svc_memo",
+                    "rel": "triggers",
+                    "dst": "svc_runbook",
+                    "doc_id": "m_hop2",
+                    "weight": 0.8,
+                },
+            ],
+        )
+        assert w_e.affected_count == 2
+
+        db.compact("s18_ns", force_full=True)
+
+        exp = db.expand_graph(
+            "s18_ns",
+            {
+                "seed_entities": ["svc_autoscaler"],
+                "direction": "outgoing",
+                "hops": 2,
+                "hop_decay": 0.5,
+            },
+        )
+        assert [h["doc_id"] for h in exp["doc_hits"]] == ["m_body_match", "m_hop2"]
+
+        tri = db.query(
+            "s18_ns",
+            text="kubernetes autoscaler",
+            vector=[1.0, 0.0, 0.0, 0.0],
+            graph={
+                "seed_from_hits": True,
+                "seed_entity_field": "entity",
+                "hops": 2,
+                "weight": 1.5,
+            },
+            top_k=5,
+        )
+        tri_by_id = {h.id: h for h in tri}
+        assert "m_body_match" in tri_by_id
+        assert tri_by_id["m_body_match"].graph_score is not None
+        assert tri_by_id["m_body_match"].graph_score > 0.0
+        assert "m_hop2" in tri_by_id
+
+        # Async wrappers smoke test (aupsert_edges, aexpand_graph, aquery, adelete_edges)
+        async def _run_async():
+            await db.aupsert_edges(
+                "s18_ns",
+                [
+                    {
+                        "id": "edge_tmp",
+                        "src": "svc_autoscaler",
+                        "rel": "tmp_rel",
+                        "dst": "svc_runbook",
+                        "doc_id": "m_hop2",
+                        "weight": 0.9,
+                    }
+                ],
+            )
+            ex = await db.aexpand_graph(
+                "s18_ns",
+                {"seed_entities": ["svc_autoscaler"], "relations": ["tmp_rel"], "hops": 1},
+            )
+            aq = await db.aquery(
+                "s18_ns",
+                multi_vectors={"title": [0.0, 0.0, 1.0, 0.0]},
+                top_k=1,
+            )
+            await db.adelete_edges("s18_ns", ["edge_tmp"])
+            ex_after = await db.aexpand_graph(
+                "s18_ns",
+                {"seed_entities": ["svc_autoscaler"], "relations": ["tmp_rel"], "hops": 1},
+            )
+            return ex, aq, ex_after
+
+        ex, aq, ex_after = asyncio.run(_run_async())
+        assert [h["doc_id"] for h in ex["doc_hits"]] == ["m_hop2"]
+        assert aq[0].id == "m_hop2"
+        assert ex_after["doc_hits"] == []
+
+        db.compact("s18_ns", force_full=True)
+
+    # Cold reopen confirms durable edges.kcol + named_vectors after full compaction
+    with kallima.open(str(store), cache_dir=str(tmp_path / "s18_cold_cache")) as cold_db:
+        c_exp = cold_db.expand_graph(
+            "s18_ns",
+            {"seed_entities": ["svc_autoscaler"], "hops": 2},
+        )
+        assert [h["doc_id"] for h in c_exp["doc_hits"]] == ["m_body_match", "m_hop2"]
+        c_mv = cold_db.query(
+            "s18_ns",
+            multi_vectors={"body": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            top_k=1,
+        )
+        assert c_mv[0].id == "m_body_match"
+
+
 

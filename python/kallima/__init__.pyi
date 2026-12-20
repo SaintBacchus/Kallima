@@ -24,6 +24,8 @@ class Document:
     @property
     def vector(self) -> list[float] | None: ...
     @property
+    def named_vectors(self) -> dict[str, list[float]]: ...
+    @property
     def attributes(self) -> dict[str, AttrVal]: ...
     @property
     def created_at_ms(self) -> int: ...
@@ -55,9 +57,13 @@ class ScoredDoc:
     @property
     def vector_score(self) -> float | None: ...
     @property
+    def graph_score(self) -> float | None: ...
+    @property
     def text(self) -> str | None: ...
     @property
     def vector(self) -> list[float] | None: ...
+    @property
+    def named_vectors(self) -> dict[str, list[float]]: ...
     @property
     def attributes(self) -> dict[str, AttrVal]: ...
     @property
@@ -305,6 +311,35 @@ class KallimaClient:
         if_updated_at_ms: int | None = None,
         if_absent: bool = False,
     ) -> WriteResult: ...
+    def upsert_edges(
+        self,
+        namespace: str,
+        edges: Iterable[Mapping[str, Any]],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult: ...
+    def delete_edges(
+        self,
+        namespace: str,
+        edge_ids: Sequence[str],
+        *,
+        if_manifest_epoch: int | None = None,
+        if_doc_id: str | None = None,
+        if_updated_at_ms: int | None = None,
+        if_absent: bool = False,
+    ) -> WriteResult: ...
+    def expand_graph(
+        self,
+        namespace: str,
+        options: Mapping[str, Any],
+        *,
+        consistency: Literal["strong", "eventual"] = "strong",
+        as_of: SnapshotRefLike | None = None,
+        validity: ValidityScopeLike | None = None,
+    ) -> dict[str, Any]: ...
     def get(
         self,
         namespace: str,
@@ -381,6 +416,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         filter: Mapping[str, Any] | None = None,
         top_k: int = 10,
         mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
@@ -414,6 +451,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         filter: Mapping[str, Any] | None = None,
         top_k: int = 10,
         mode: Literal["auto", "hybrid", "bm25", "vector"] = "auto",
@@ -562,6 +601,8 @@ class KallimaClient:
         *,
         text: str | None = None,
         vector: Sequence[float] | None = None,
+        multi_vectors: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        graph: Mapping[str, Any] | None = None,
         top_k: int = 10,
         filter: Mapping[str, Any] | None = None,
         per_namespace_top_k: int | None = None,
@@ -675,6 +716,9 @@ class KallimaClient:
     async def aupsert_df(self, namespace: str, df: Any, **kwargs: Any) -> WriteResult: ...
     async def apatch(self, namespace: str, patches: Iterable[Mapping[str, Any]], **kwargs: Any) -> WriteResult: ...
     async def adelete(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> WriteResult: ...
+    async def aupsert_edges(self, namespace: str, edges: Iterable[Mapping[str, Any]], **kwargs: Any) -> WriteResult: ...
+    async def adelete_edges(self, namespace: str, edge_ids: Sequence[str], **kwargs: Any) -> WriteResult: ...
+    async def aexpand_graph(self, namespace: str, options: Mapping[str, Any], **kwargs: Any) -> dict[str, Any]: ...
     async def aget(self, namespace: str, ids: Sequence[str], **kwargs: Any) -> list[Document]: ...
     async def acount(self, namespace: str, **kwargs: Any) -> int: ...
     async def aaggregate(self, namespace: str, **kwargs: Any) -> AggregateResponse: ...

@@ -580,5 +580,29 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **条件批量 DML（`delete_where` / `patch_where`）** | 基于一致性 `ReadSnapshot` 求值 Slice 12 `Expr`（严格 Kleene 三值 `NULL` 安全：缺失字段绝不误删/误改）；支持 `dry_run`、`validity`、epoch OCC 守卫、`limit <= 50,000` 防爆护栏、`1,000` 条分块 WAL 提交（`1,250` 文档实测 `wal_batches = 2`），且 `patch_where` 跨 Compaction 100% 保留原有向量 | 安全、可预览、防爆的批量记忆清理与属性订正原语 |
 | **ACT-R 衰减、读路径 `0` OSS PUT 与跨语言门禁** | `query(..., record_access=true)` 连续 5 次访问强化实测对象存储 **`PUT = 0`**；两阶段 `AccessBuffer`（有界 `4,096` 条 + RAII `AccessFlushGuard`）立即对后续查询/`get`/`scan` 可见，经下次写顺带 `WalOp::RecordAccess` 与 `compact_full` 持久化至冷重启且 **0 双计 / 0 丢失**；高访问高重要度旧记忆经有效半衰期 $H_{\text{eff}}$ 稳健反超更新的冷记忆；Rust **123/123** + Python **22/22**（含同步与 `asupersede`/`alineage`/`adelete_where`/`apatch_where`）全绿 | 真正零读放大、支持认知记忆强化排序的 Serverless Agent 长期记忆闭环 |
 
+---
+
+## 17. Phase 3B（Slice 18）验证基线：零守护进程嵌入式图记忆（`edges.kcol` / `KEDG v1`）与命名多向量空间
+
+> 架构红线确认：**零新增外部 crate 依赖**（100% 纯 Rust 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 基线与热路径零回退** | `VmHWM = 338.6 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.21 ms`** / 1% Flt P99 **`1.95 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P50 **`1.35 / 1.30 ms`**、1% Flt P99 **`1.25 ms`** | 图边表与多向量空间接入对既有检索热路径无可见性能或内存回退 |
+| **未使用时严格 `0 B` 零开销证明** | 普通 Namespace 经 `compact_full` 产出的 `.kseg v2` Footer 中 `edge_count == 0`、`named_vector_spaces == []`，且无任何 `edges.kcol` / `vec.*.idx` / `docs_vec.*.bin` 条目，并通过 `verify_namespace`（`fsck`） | 坚持按需付费原则，不给纯单向量或无图租户带来任何存储与冷启动负担 |
+| **嵌入式 CSR 图记忆、双时间轴、L0 边墓碑与三路 RRF** | `edges.kcol`（`KEDG v1`）经 CRC32 篡改校验拦截；覆盖 1–2 跳 `Outgoing`/`Incoming`/`Both`、关系/权重过滤、环路终止与 `ValidityScope::{Current, AtMs, All}`；Minor L0 `delete_edges` 经 LSM 边墓碑准确屏蔽旧基段且在冷重启后仍生效，`as_of` 快照仍可见旧边，`compact_full` 彻底回收墓碑，且仅含活边的前缀段永不被误删；`BM25 + Vector + Graph` 三路 RRF（含 `seed_from_hits` 自动种子扩展）准确召回零词汇/向量重合的关联记忆并严守标量过滤与 TTL | 零外部图数据库守护进程即可在嵌入式对象存储引擎内提供生产级多跳记忆检索 |
+| **命名多向量空间与严格 `0 B` HTTP `Range` 隔离（`flat-sq8-v1` & `ivf-rabitq-v1`）** | 支持单 Namespace 最多 `MAX_NAMED_VECTOR_SPACES = 8` 异构维度空间（第 9 个返回 `InvalidArgument`，维数不匹配返回 `DimensionMismatch`）、加权 `multi_vectors` RRF 以及跨 `patch`/`patch_where`/`supersede`/`compact_full`/`branch_namespace`/`restore_namespace` 完整保留；经 `RecordingObjectStore` 逐字节校验：`> 200 KiB` 含主向量 + `title`(16d) + `body`(256d) + `ft.idx` + `edges.kcol` 的段在冷查仅 `"title"` 空间时，对 **`flat-sq8-v1`** 与 **`ivf-rabitq-v1`** 均严格下载 **`0 B`** `vec.body.idx`/`docs_vec.body.bin`/`vec.idx`/`docs_vec.bin`/`ft.idx`/`edges.kcol`；冷态 `expand_graph` 仅拉取 Footer 尾探针 + `edges.kcol`（节省 **`> 95%`** 下行流量、严格 `0 B` 触碰任何向量与全文索引） | 为多模态/多粒度表征（标题/正文/代码/摘要）实现真正的列式按需冷加载与极低 OSS 出网账单 |
+| **跨语言全量门禁** | Rust **130/130** + Python **23/23**（含同步与 `aupsert_edges`/`adelete_edges`/`aexpand_graph`/`aquery(multi_vectors=..., graph=...)` 与冷重启验证）全绿 | Rust 内核与 Python SDK 功能、异步接口与类型桩全面对齐 |
+
+
 
 

@@ -69,6 +69,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_segment: Option<SegmentRef>,
     pub vector_dim: Option<usize>,
+    /// Per-space fixed dimensions for heterogeneous named multi-vector spaces (`<= 8` spaces/ns,
+    /// 0 bytes in JSON when unused).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_vector_dims: BTreeMap<String, usize>,
     pub distance_metric: DistanceMetric,
     /// Commutative checksum over compacted WALs (inspired by Chroma wal3 Setsum).
     #[serde(default)]
@@ -112,6 +116,7 @@ impl Manifest {
             segments: Vec::new(),
             active_segment: None,
             vector_dim: None,
+            named_vector_dims: BTreeMap::new(),
             distance_metric: DistanceMetric::Cosine,
             compacted_setsum: Setsum::default(),
             pending_gc: Vec::new(),

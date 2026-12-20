@@ -10,11 +10,12 @@ use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggMetric, AggOp, AggregateRequest, AggregateResponse, AttrValue, BranchReport, ColumnBatch,
     ConsistencyLevel, DeleteWhereRequest, Document, EngineConfig, Expr, FieldSpec, FieldType,
-    Filter, FullTextOptions, KallimaEngine, KallimaError, MultiQueryRequest, MultiQueryTarget,
-    NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl, PatchWhereRequest,
-    QueryGuardrailsOverride, QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest,
-    ScanResponse, SchemaMode, ScoredDoc, SnapshotRef, SortKey, SupersedeRequest, TextMatchMode,
-    UpsertDoc, ValidityScope, VerifyOptions, WarmMode, WriteCondition, WriteResult,
+    Filter, FullTextOptions, GraphExpandRequest, GraphQueryOptions, KallimaEngine, KallimaError,
+    MultiQueryRequest, MultiQueryTarget, NamedVectorQuery, NamespaceQuota, NamespaceSchema,
+    NamespaceUsageSnapshot, PatchDoc, PatchTtl, PatchWhereRequest, QueryGuardrailsOverride,
+    QueryRequest, QueryResponse, ReadSnapshot, ScalarValue, ScanRequest, ScanResponse, SchemaMode,
+    ScoredDoc, SnapshotRef, SortKey, SupersedeRequest, TextMatchMode, UpsertDoc, UpsertEdge,
+    ValidityScope, VerifyOptions, WarmMode, WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -92,6 +93,144 @@ fn parse_guardrails_override(
     let ov: QueryGuardrailsOverride = serde_json::from_str(&json_str)
         .map_err(|e| PyValueError::new_err(format!("invalid guardrails override: {e}")))?;
     Ok(Some(ov))
+}
+
+fn parse_multi_vectors(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<NamedVectorQuery>> {
+    let Some(val) = obj else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(d) = val.downcast::<PyDict>() {
+        let mut out = Vec::with_capacity(d.len());
+        for (k_any, v_any) in d.iter() {
+            let name: String = k_any.extract()?;
+            if let Ok(sub) = v_any.downcast::<PyDict>() {
+                let vec_any = sub.get_item("vector")?.ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "multi_vectors['{name}'] dict missing required key 'vector'"
+                    ))
+                })?;
+                let vector: Vec<f32> = vec_any.extract()?;
+                let weight: f32 = match sub.get_item("weight")? {
+                    Some(w) if !w.is_none() => w.extract()?,
+                    _ => 1.0,
+                };
+                out.push(NamedVectorQuery {
+                    name,
+                    vector,
+                    weight,
+                });
+            } else {
+                let vector: Vec<f32> = v_any.extract()?;
+                out.push(NamedVectorQuery::new(name, vector));
+            }
+        }
+        return Ok(out);
+    }
+    let list = val.downcast::<PyList>().map_err(|_| {
+        PyTypeError::new_err(
+            "multi_vectors must be a list of {'name', 'vector', 'weight'?} dicts or a dict[str, list[float]]",
+        )
+    })?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let d = item
+            .downcast::<PyDict>()
+            .map_err(|_| PyTypeError::new_err("each entry in multi_vectors list must be a dict"))?;
+        let name: String = d
+            .get_item("name")?
+            .ok_or_else(|| {
+                PyValueError::new_err("multi_vectors entry missing required key 'name'")
+            })?
+            .extract()?;
+        let vector: Vec<f32> = d
+            .get_item("vector")?
+            .ok_or_else(|| {
+                PyValueError::new_err("multi_vectors entry missing required key 'vector'")
+            })?
+            .extract()?;
+        let weight: f32 = match d.get_item("weight")? {
+            Some(w) if !w.is_none() => w.extract()?,
+            _ => 1.0,
+        };
+        out.push(NamedVectorQuery {
+            name,
+            vector,
+            weight,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_graph_options(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<GraphQueryOptions>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    let json_str: String = if let Ok(s) = val.extract::<String>() {
+        s
+    } else {
+        let json_mod = py.import("json")?;
+        json_mod.call_method1("dumps", (val,))?.extract()?
+    };
+    let opts: GraphQueryOptions = serde_json::from_str(&json_str)
+        .map_err(|e| PyValueError::new_err(format!("invalid graph query options: {e}")))?;
+    Ok(Some(opts))
+}
+
+fn extract_upsert_edge(item: &Bound<'_, PyAny>) -> PyResult<UpsertEdge> {
+    let d = item
+        .downcast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("each edge in upsert_edges() must be a dict"))?;
+    let id: String = d
+        .get_item("id")?
+        .ok_or_else(|| PyValueError::new_err("edge dict missing required key 'id'"))?
+        .extract()?;
+    let src: String = d
+        .get_item("src")?
+        .ok_or_else(|| PyValueError::new_err("edge dict missing required key 'src'"))?
+        .extract()?;
+    let rel: String = d
+        .get_item("rel")?
+        .ok_or_else(|| PyValueError::new_err("edge dict missing required key 'rel'"))?
+        .extract()?;
+    let dst: String = d
+        .get_item("dst")?
+        .ok_or_else(|| PyValueError::new_err("edge dict missing required key 'dst'"))?
+        .extract()?;
+    let doc_id: Option<String> = match d.get_item("doc_id")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    let weight: f32 = match d.get_item("weight")? {
+        Some(v) if !v.is_none() => v.extract()?,
+        _ => 1.0,
+    };
+    let valid_from_ms: Option<i64> = match d.get_item("valid_from_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    let valid_until_ms: Option<i64> = match d.get_item("valid_until_ms")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    Ok(UpsertEdge {
+        id,
+        src,
+        rel,
+        dst,
+        doc_id,
+        weight,
+        valid_from_ms,
+        valid_until_ms,
+    })
 }
 
 fn scalar_to_py_obj(py: Python<'_>, val: &ScalarValue) -> PyResult<PyObject> {
@@ -652,6 +791,22 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         _ => None,
     };
 
+    let named_vectors: BTreeMap<String, Vec<f32>> = match d.get_item("named_vectors")? {
+        Some(nv_any) if !nv_any.is_none() => {
+            let nvd = nv_any.downcast::<PyDict>().map_err(|_| {
+                PyTypeError::new_err("document 'named_vectors' must be a dict[str, list[float]]")
+            })?;
+            let mut map = BTreeMap::new();
+            for (k_any, v_any) in nvd.iter() {
+                let k: String = k_any.extract()?;
+                let v: Vec<f32> = v_any.extract()?;
+                map.insert(k, v);
+            }
+            map
+        }
+        _ => BTreeMap::new(),
+    };
+
     let attributes = match d.get_item("attributes")? {
         Some(attrs_any) if !attrs_any.is_none() => {
             let ad = attrs_any.downcast::<PyDict>().map_err(|_| {
@@ -693,6 +848,7 @@ fn extract_upsert_doc(item: &Bound<'_, PyAny>) -> PyResult<UpsertDoc> {
         id,
         text,
         vector,
+        named_vectors,
         attributes,
         ttl_secs,
         created_at_ms,
@@ -822,6 +978,11 @@ impl PyDocument {
     }
 
     #[getter]
+    fn named_vectors(&self) -> BTreeMap<String, Vec<f32>> {
+        self.inner.named_vectors.clone()
+    }
+
+    #[getter]
     fn attributes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         attrs_to_py_dict(py, &self.inner.attributes)
     }
@@ -880,6 +1041,7 @@ impl PyDocument {
         } else {
             d.set_item("vector", py.None())?;
         }
+        d.set_item("named_vectors", self.inner.named_vectors.clone())?;
         d.set_item("attributes", attrs_to_py_dict(py, &self.inner.attributes)?)?;
         d.set_item("created_at_ms", self.inner.created_at_ms)?;
         d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
@@ -932,6 +1094,11 @@ impl PyScoredDoc {
     }
 
     #[getter]
+    fn graph_score(&self) -> Option<f32> {
+        self.inner.graph_score
+    }
+
+    #[getter]
     fn text(&self) -> Option<&str> {
         self.inner.text.as_deref()
     }
@@ -939,6 +1106,11 @@ impl PyScoredDoc {
     #[getter]
     fn vector(&self) -> Option<Vec<f32>> {
         self.inner.vector.clone()
+    }
+
+    #[getter]
+    fn named_vectors(&self) -> BTreeMap<String, Vec<f32>> {
+        self.inner.named_vectors.clone()
     }
 
     #[getter]
@@ -1002,12 +1174,14 @@ impl PyScoredDoc {
         d.set_item("score", self.inner.score)?;
         d.set_item("bm25_score", self.inner.bm25_score)?;
         d.set_item("vector_score", self.inner.vector_score)?;
+        d.set_item("graph_score", self.inner.graph_score)?;
         d.set_item("text", &self.inner.text)?;
         if let Some(ref v) = self.inner.vector {
             d.set_item("vector", v.clone())?;
         } else {
             d.set_item("vector", py.None())?;
         }
+        d.set_item("named_vectors", self.inner.named_vectors.clone())?;
         d.set_item("attributes", attrs_to_py_dict(py, &self.inner.attributes)?)?;
         d.set_item("created_at_ms", self.inner.created_at_ms)?;
         d.set_item("updated_at_ms", self.inner.updated_at_ms)?;
@@ -2020,6 +2194,108 @@ impl NativeEngine {
         Ok(PyWriteResult { inner: res })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        edges,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
+    fn upsert_edges(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        edges: &Bound<'_, PyList>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+    ) -> PyResult<PyWriteResult> {
+        let mut parsed = Vec::with_capacity(edges.len());
+        for item in edges.iter() {
+            parsed.push(extract_upsert_edge(&item)?);
+        }
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            None,
+        )?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.upsert_edges_if(&ns, parsed, cond)))
+            .map_err(to_py_err)?;
+        Ok(PyWriteResult { inner: res })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        edge_ids,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
+    fn delete_edges(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        edge_ids: Vec<String>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+    ) -> PyResult<PyWriteResult> {
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            None,
+        )?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let res = py
+            .allow_threads(move || rt.block_on(eng.delete_edges_if(&ns, edge_ids, cond)))
+            .map_err(to_py_err)?;
+        Ok(PyWriteResult { inner: res })
+    }
+
+    #[pyo3(signature = (namespace, options, consistency = "strong", as_of = None, validity = None))]
+    fn expand_graph(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        options: &Bound<'_, PyAny>,
+        consistency: &str,
+        as_of: Option<&Bound<'_, PyAny>>,
+        validity: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let graph_opts = parse_graph_options(py, Some(options))?.ok_or_else(|| {
+            PyValueError::new_err("expand_graph requires a non-None options dict")
+        })?;
+        let req = GraphExpandRequest {
+            options: graph_opts,
+            consistency: parse_consistency(consistency)?,
+            as_of: parse_snapshot_ref(as_of)?,
+            validity: parse_validity_scope(validity)?,
+        };
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let resp = py
+            .allow_threads(move || rt.block_on(eng.expand_graph(&ns, req)))
+            .map_err(to_py_err)?;
+        serde_to_py_obj(py, &resp)
+    }
+
     #[pyo3(signature = (namespace, ids, include_vectors = false, consistency = "strong", as_of = None))]
     fn get(
         &self,
@@ -2292,6 +2568,8 @@ impl NativeEngine {
         profile = false,
         timeout_ms = None,
         guardrails = None,
+        multi_vectors = None,
+        graph = None,
     ))]
     fn query(
         &self,
@@ -2324,12 +2602,16 @@ impl NativeEngine {
         profile: bool,
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
+        multi_vectors: Option<&Bound<'_, PyAny>>,
+        graph: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
         let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
+        let parsed_multi_vectors = parse_multi_vectors(multi_vectors)?;
+        let parsed_graph = parse_graph_options(py, graph)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
             "standard" => TextMatchMode::Standard,
@@ -2355,6 +2637,8 @@ impl NativeEngine {
         let req = QueryRequest {
             text,
             vector,
+            multi_vectors: parsed_multi_vectors,
+            graph: parsed_graph,
             top_k,
             filter,
             rrf: RrfConfig {
@@ -3012,6 +3296,8 @@ impl NativeEngine {
         timeout_ms = None,
         guardrails = None,
         analyze = false,
+        multi_vectors = None,
+        graph = None,
     ))]
     fn explain(
         &self,
@@ -3044,12 +3330,16 @@ impl NativeEngine {
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
         analyze: bool,
+        multi_vectors: Option<&Bound<'_, PyAny>>,
+        graph: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyObject> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
         let snap = parse_snapshot_ref(as_of)?;
         let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
+        let parsed_multi_vectors = parse_multi_vectors(multi_vectors)?;
+        let parsed_graph = parse_graph_options(py, graph)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
             "standard" => TextMatchMode::Standard,
@@ -3075,6 +3365,8 @@ impl NativeEngine {
         let req = QueryRequest {
             text,
             vector,
+            multi_vectors: parsed_multi_vectors,
+            graph: parsed_graph,
             top_k,
             filter,
             rrf: RrfConfig {
@@ -3178,6 +3470,8 @@ impl NativeEngine {
         skip_missing = false,
         timeout_ms = None,
         guardrails = None,
+        multi_vectors = None,
+        graph = None,
     ))]
     fn multi_query(
         &self,
@@ -3211,6 +3505,8 @@ impl NativeEngine {
         skip_missing: bool,
         timeout_ms: Option<u64>,
         guardrails: Option<&Bound<'_, PyAny>>,
+        multi_vectors: Option<&Bound<'_, PyAny>>,
+        graph: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyObject> {
         let targets: Vec<MultiQueryTarget> = serde_json::from_str(targets_json)
             .map_err(|e| PyValueError::new_err(format!("invalid multi_query targets JSON: {e}")))?;
@@ -3218,6 +3514,8 @@ impl NativeEngine {
         let consistency_level = parse_consistency(consistency)?;
         let validity_scope = parse_validity_scope(validity)?;
         let gr = parse_guardrails_override(py, guardrails)?;
+        let parsed_multi_vectors = parse_multi_vectors(multi_vectors)?;
+        let parsed_graph = parse_graph_options(py, graph)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
             "standard" => TextMatchMode::Standard,
@@ -3244,6 +3542,8 @@ impl NativeEngine {
             targets,
             text,
             vector,
+            multi_vectors: parsed_multi_vectors,
+            graph: parsed_graph,
             filter,
             top_k,
             per_namespace_top_k,

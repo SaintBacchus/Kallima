@@ -139,12 +139,47 @@ pub fn validate_validity_window(
     Ok(())
 }
 
+/// Maximum number of heterogeneous named vector spaces per namespace (`vec.{name}.idx`).
+pub const MAX_NAMED_VECTOR_SPACES: usize = 8;
+
+/// Hard upper bound on document IDs returned by 1–2 hop graph expansion in a single query.
+pub const MAX_GRAPH_EXPANDED_DOCS: usize = 256;
+
+/// Validates a named vector space identifier so artifact names (`vec.{name}.idx`,
+/// `docs_vec.{name}.bin`) are strictly filesystem- and `.kseg`-safe.
+pub fn validate_vector_space_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(KallimaError::InvalidArgument(format!(
+            "named vector space '{name}' must be 1..=64 ASCII characters"
+        )));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(KallimaError::InvalidArgument(format!(
+            "named vector space '{name}' must start with an ASCII letter or digit"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(KallimaError::InvalidArgument(format!(
+            "named vector space '{name}' may only contain ASCII letters, digits, '_' or '-'"
+        )));
+    }
+    Ok(())
+}
+
 /// Core memory / search document stored in Kallima.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
     pub text: Option<String>,
     pub vector: Option<Vec<f32>>,
+    /// Optional heterogeneous named vector spaces (`space_name -> f32 vector`, max 8 spaces/ns).
+    /// Each space is indexed & HTTP-Range-addressable independently (`vec.{name}.idx` + `docs_vec.{name}.bin`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_vectors: BTreeMap<String, Vec<f32>>,
     #[serde(default)]
     pub attributes: BTreeMap<String, AttrValue>,
     pub created_at_ms: i64,
@@ -205,6 +240,207 @@ impl Document {
     pub fn has_actr_fields(&self) -> bool {
         self.access_count > 0 || self.last_accessed_at_ms.is_some() || self.importance.is_some()
     }
+}
+
+#[inline]
+fn default_edge_weight() -> f32 {
+    1.0
+}
+
+#[inline]
+fn default_graph_hops() -> u8 {
+    1
+}
+
+#[inline]
+fn default_graph_hop_decay() -> f32 {
+    0.6
+}
+
+#[inline]
+fn default_graph_max_expanded_docs() -> usize {
+    64
+}
+
+#[inline]
+fn default_graph_weight() -> f32 {
+    1.0
+}
+
+#[inline]
+fn default_named_vec_weight() -> f32 {
+    1.0
+}
+
+/// Directed, weighted, bi-temporal knowledge-graph edge stored in `edges.kcol` (`KEDG v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeRecord {
+    pub id: String,
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    /// Optional supporting memory document ID linked to this edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    /// Positive edge strength (`default = 1.0`, finite and `>= 0.0`).
+    #[serde(default = "default_edge_weight")]
+    pub weight: f32,
+    /// Inclusive event-time validity start (`None` = `-inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// Exclusive event-time validity end (`None` = `+inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl Default for EdgeRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            src: String::new(),
+            rel: String::new(),
+            dst: String::new(),
+            doc_id: None,
+            weight: 1.0,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+impl EdgeRecord {
+    #[inline]
+    pub fn is_valid_in(&self, scope: ValidityScope, now_ms: i64) -> bool {
+        match scope.eval_at_ms(now_ms) {
+            None => true,
+            Some(at_ms) => is_valid_at(self.valid_from_ms, self.valid_until_ms, at_ms),
+        }
+    }
+
+    #[inline]
+    pub fn has_bitemporal_fields(&self) -> bool {
+        self.valid_from_ms.is_some() || self.valid_until_ms.is_some()
+    }
+}
+
+/// Traversal direction for 1–2 hop embedded CSR graph expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphDirection {
+    Outgoing,
+    Incoming,
+    #[default]
+    Both,
+}
+
+/// Bi-temporal 1–2 hop graph expansion options fused into Tri-Branch Score-Calibrated RRF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphQueryOptions {
+    /// Explicit starting entities for 1–2 hop CSR traversal.
+    #[serde(default)]
+    pub seed_entities: Vec<String>,
+    /// Optional relation whitelist (empty = traverse all relations).
+    #[serde(default)]
+    pub relations: Vec<String>,
+    /// Traversal direction (`outgoing`, `incoming`, `both`; default `both`).
+    #[serde(default)]
+    pub direction: GraphDirection,
+    /// Number of hops (`1` or `2`; clamped to `1..=2`, default `1`).
+    #[serde(default = "default_graph_hops")]
+    pub hops: u8,
+    /// Per-hop multiplicative decay (`0.0..=1.0`, default `0.6`).
+    #[serde(default = "default_graph_hop_decay")]
+    pub hop_decay: f32,
+    /// Max expanded document IDs (`<= MAX_GRAPH_EXPANDED_DOCS = 256`, default `64`).
+    #[serde(default = "default_graph_max_expanded_docs")]
+    pub max_expanded_docs: usize,
+    /// Graph branch weight in Tri-Branch Score-Calibrated RRF (default `1.0`).
+    #[serde(default = "default_graph_weight")]
+    pub weight: f32,
+    /// Minimum edge weight threshold (`default = 0.0`).
+    #[serde(default)]
+    pub min_weight: f32,
+    /// When `true`, also seeds traversal from top BM25/Vector hit `doc_id`s and `seed_entity_field`.
+    #[serde(default)]
+    pub seed_from_hits: bool,
+    /// Optional attribute key on hit docs containing entity names (`String` or `StringList`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_entity_field: Option<String>,
+}
+
+impl Default for GraphQueryOptions {
+    fn default() -> Self {
+        Self {
+            seed_entities: Vec::new(),
+            relations: Vec::new(),
+            direction: GraphDirection::Both,
+            hops: 1,
+            hop_decay: 0.6,
+            max_expanded_docs: 64,
+            weight: 1.0,
+            min_weight: 0.0,
+            seed_from_hits: false,
+            seed_entity_field: None,
+        }
+    }
+}
+
+impl GraphQueryOptions {
+    #[inline]
+    pub fn clamped_hops(&self) -> u8 {
+        self.hops.clamp(1, 2)
+    }
+
+    #[inline]
+    pub fn clamped_max_expanded_docs(&self) -> usize {
+        self.max_expanded_docs.clamp(1, MAX_GRAPH_EXPANDED_DOCS)
+    }
+}
+
+/// Ranked hit produced by 1–2 hop embedded CSR graph expansion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphHit {
+    pub doc_id: String,
+    pub score: f32,
+    #[serde(default)]
+    pub hops: u8,
+}
+
+/// Single named vector space query branch inside `QueryRequest::multi_vectors`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedVectorQuery {
+    pub name: String,
+    pub vector: Vec<f32>,
+    #[serde(default = "default_named_vec_weight")]
+    pub weight: f32,
+}
+
+impl NamedVectorQuery {
+    pub fn new(name: impl Into<String>, vector: Vec<f32>) -> Self {
+        Self {
+            name: name.into(),
+            vector,
+            weight: 1.0,
+        }
+    }
+
+    pub fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+}
+
+/// Per-space vector count and dimension recorded inside `SegmentMeta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedVectorSpaceMeta {
+    pub vector_count: usize,
+    pub vector_dim: usize,
 }
 
 /// TTL mutation policy for partial document patches (`KallimaEngine::patch`).

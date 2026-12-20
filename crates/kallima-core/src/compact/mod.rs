@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,11 +23,13 @@ use crate::runtime::{
     with_exec_context, ExecutionContext, MemoryManager, MemoryPoolKind, RuntimeExecutor,
 };
 use crate::storage::del_bitmap::DeletionBitmap;
+use crate::storage::edges::{write_edges_kcol, EdgesKcolReader};
 use crate::storage::kcol::{write_kcol_with_catalog, KcolReader};
 use crate::storage::kseg::{
-    pack_kseg_from_staged_files, unpack_kseg_file_atomic, write_docs_vec_bin_streaming,
-    SegmentMeta, StreamingDocsVecReader, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
-    KSEG_SCHEMA_VERSION,
+    edges_kcol_path, named_docs_vec_file, named_vec_artifact_file,
+    pack_kseg_from_staged_files_extended, read_cached_kseg_v2_footer, unpack_kseg_file_atomic,
+    write_docs_vec_bin_streaming, SegmentMeta, StreamingDocsVecReader, DOCS_VEC_FILE,
+    DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
 };
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
@@ -37,7 +39,7 @@ use crate::storage::wal::{read_wal_batch, Setsum, WalOp};
 pub mod scheduler;
 
 use crate::storage::{with_io_priority, IoPriority, StorageClient};
-use crate::types::{Document, VectorRecord};
+use crate::types::{Document, EdgeRecord, NamedVectorSpaceMeta, VectorRecord};
 
 pub use scheduler::{
     CompactionOutcome, DirtySnapshot, MaintenanceScheduler, SchedulerStats, TickReport,
@@ -60,15 +62,23 @@ fn maybe_trim_heap() {
     }
 }
 
-/// Applies an in-place index permutation (`order[new_pos] = old_pos`) to two parallel slices
-/// without allocating a second copy of `Vec<Document>`.
-fn apply_permutation_pair<A, B>(a: &mut [A], b: &mut [B], order: &mut [usize]) {
+/// Applies an in-place index permutation (`order[new_pos] = old_pos`) to primary slices
+/// plus all named-vector source columns without allocating extra copies of `Vec<Document>`.
+fn apply_permutation_multi<A, B, C>(
+    a: &mut [A],
+    b: &mut [B],
+    named: &mut BTreeMap<String, Vec<C>>,
+    order: &mut [usize],
+) {
     for i in 0..order.len() {
         let mut cur = i;
         while order[cur] != i {
             let next = order[cur];
             a.swap(cur, next);
             b.swap(cur, next);
+            for col in named.values_mut() {
+                col.swap(cur, next);
+            }
             order[cur] = cur;
             cur = next;
         }
@@ -112,6 +122,7 @@ struct WorkingSegment {
     docs: MmapDocStore,
     orig_del: DeletionBitmap,
     working_del: DeletionBitmap,
+    has_edges: bool,
 }
 
 /// Decouples document metadata merge from heavy `f32` vector payloads during streaming compaction
@@ -159,8 +170,8 @@ impl WalVectorSpill {
     }
 }
 
-/// File-backed `docs_vec.bin` (`KDVC`) reader used during streaming compaction instead of touching
-/// `MmapVecSidecar` data pages, keeping process `RssFile` / `VmHWM` flat on 2C2G hosts.
+/// File-backed `docs_vec.bin` / `docs_vec.{space}.bin` (`KDVC`) reader used during streaming
+/// compaction instead of touching `MmapVecSidecar` data pages, keeping `RssFile` / `VmHWM` flat.
 struct SegmentDocsVecFileReader {
     file: File,
     dim: usize,
@@ -170,11 +181,14 @@ struct SegmentDocsVecFileReader {
 
 impl SegmentDocsVecFileReader {
     fn open_if_exists(seg_dir: &Path) -> Result<Option<Self>> {
-        let path = seg_dir.join(DOCS_VEC_FILE);
+        Self::open_path_if_exists(&seg_dir.join(DOCS_VEC_FILE))
+    }
+
+    fn open_path_if_exists(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
-        let mut file = File::open(&path)?;
+        let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < DOCS_VEC_HEADER_SIZE as u64 {
             return Err(KallimaError::CorruptArtifact(
@@ -443,29 +457,41 @@ impl Compactor {
                 .cache
                 .load_or_fetch_del_bitmap(ns, &seg_ref.seg_id, seg_ref.del_gen)
                 .await?;
+            let has_edges = read_cached_kseg_v2_footer(&seg_dir)?
+                .is_some_and(|f| f.has_entry(EDGES_KCOL_FILE))
+                || edges_kcol_path(&seg_dir).exists();
             let working_del = orig_del.clone();
             working_segs.push(WorkingSegment {
                 seg_ref: seg_ref.clone(),
                 docs,
                 orig_del,
                 working_del,
+                has_edges,
             });
         }
 
         // 2. Replay incremental WALs in strict contiguous sequence order and verify commutative Setsum.
-        //    Vectors from WAL upserts spill immediately to `wal_vecs.bin` inside `scratch_dir` so ZERO
-        //    `Vec<f32>` accumulates in heap RAM during large WAL compactions.
+        //    Vectors from WAL upserts (both primary and named spaces) spill immediately off-heap inside
+        //    `scratch_dir` so ZERO `Vec<f32>` accumulates in heap RAM during large WAL compactions.
         let new_seg_id = Ulid::new().to_string();
         let scratch_dir =
             ScopedBuildDir::create(self.cache.tmp_build_dir(&format!("compact_{new_seg_id}")))?;
         let mut wal_spill: Option<WalVectorSpill> = None;
+        let mut wal_named_spills: BTreeMap<String, WalVectorSpill> = BTreeMap::new();
         let mut target_wal_seq = base_manifest.compacted_wal_seq;
         let mut delta_setsum = Setsum::default();
         let mut inferred_dim = base_manifest.vector_dim;
+        let mut inferred_named_dims: BTreeMap<String, usize> =
+            base_manifest.named_vector_dims.clone();
         let mut wal_upserts: BTreeMap<String, Document> = BTreeMap::new();
         let mut wal_vec_sources: HashMap<String, VectorSource> = HashMap::new();
+        let mut wal_named_vec_sources: HashMap<String, BTreeMap<String, VectorSource>> =
+            HashMap::new();
+        let mut wal_inherited_slot: HashMap<String, (usize, u32)> = HashMap::new();
         let mut wal_deletes: HashSet<String> = HashSet::new();
         let mut wal_access_deltas: HashMap<String, (u64, i64)> = HashMap::new();
+        let mut wal_edge_upserts: BTreeMap<String, EdgeRecord> = BTreeMap::new();
+        let mut wal_edge_deletes: HashSet<String> = HashSet::new();
         let mut next_idempotency_keys: Vec<(String, String)> =
             base_manifest.recent_idempotency_keys.clone();
         let mut seen_idem_keys: HashSet<String> = next_idempotency_keys
@@ -515,6 +541,29 @@ impl Compactor {
                         } else {
                             wal_vec_sources.remove(&document.id);
                         }
+                        let taken_named = std::mem::take(&mut document.named_vectors);
+                        if !taken_named.is_empty() {
+                            let mut sp_srcs = BTreeMap::new();
+                            for (space, vec) in taken_named {
+                                inferred_named_dims
+                                    .entry(space.clone())
+                                    .or_insert(vec.len());
+                                if !wal_named_spills.contains_key(&space) {
+                                    let spill = WalVectorSpill::create(
+                                        scratch_dir.path.join(format!("wal_vecs.{space}.bin")),
+                                    )?;
+                                    wal_named_spills.insert(space.clone(), spill);
+                                }
+                                if let Some(spill) = wal_named_spills.get_mut(&space) {
+                                    let src = spill.append(&vec)?;
+                                    sp_srcs.insert(space, src);
+                                }
+                            }
+                            wal_named_vec_sources.insert(document.id.clone(), sp_srcs);
+                        } else {
+                            wal_named_vec_sources.remove(&document.id);
+                        }
+                        wal_inherited_slot.remove(&document.id);
                         wal_deletes.remove(&document.id);
                         wal_access_deltas.remove(&document.id);
                         wal_upserts.insert(document.id.clone(), document);
@@ -534,7 +583,7 @@ impl Compactor {
                             }
                         } else {
                             // Lookup newest unmasked version in existing segments using `orig_del`
-                            // WITHOUT loading its `f32` vector into heap; preserve vector via `SegmentSlot`.
+                            // WITHOUT loading its `f32` vector into heap; preserve primary + named vectors via `SegmentSlot`.
                             for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
                                 if let Some(meta) = wseg.docs.get_meta(&patch.id) {
                                     if wseg.orig_del.contains(meta.doc_idx) {
@@ -566,6 +615,8 @@ impl Compactor {
                                                     doc_idx: meta.doc_idx,
                                                 },
                                             );
+                                            wal_inherited_slot
+                                                .insert(doc.id.clone(), (seg_idx, meta.doc_idx));
                                             wal_upserts.insert(doc.id.clone(), doc);
                                         }
                                     }
@@ -577,6 +628,8 @@ impl Compactor {
                     WalOp::Delete { id } => {
                         wal_upserts.remove(&id);
                         wal_vec_sources.remove(&id);
+                        wal_named_vec_sources.remove(&id);
+                        wal_inherited_slot.remove(&id);
                         wal_access_deltas.remove(&id);
                         wal_deletes.insert(id);
                     }
@@ -593,7 +646,7 @@ impl Compactor {
                         }
                         let new_id = new_document.id.clone();
 
-                        // 1) Invalidate `old_id` while preserving its lossless vector off-heap!
+                        // 1) Invalidate `old_id` while preserving its primary + named vectors off-heap!
                         if !wal_deletes.contains(&old_id) {
                             if let Some(old_doc) = wal_upserts.get_mut(&old_id) {
                                 if old_doc.is_alive(batch.written_at_ms) {
@@ -643,6 +696,10 @@ impl Compactor {
                                                         doc_idx: meta.doc_idx,
                                                     },
                                                 );
+                                                wal_inherited_slot.insert(
+                                                    old_doc.id.clone(),
+                                                    (seg_idx, meta.doc_idx),
+                                                );
                                                 wal_upserts.insert(old_doc.id.clone(), old_doc);
                                             }
                                         }
@@ -652,7 +709,7 @@ impl Compactor {
                             }
                         }
 
-                        // 2) Insert `new_document` (spilling vector off-heap into `wal_vecs.bin`).
+                        // 2) Insert `new_document` (spilling primary + named vectors off-heap).
                         if let Some(v) = new_document.vector.take() {
                             if inferred_dim.is_none() {
                                 inferred_dim = Some(v.len());
@@ -669,6 +726,29 @@ impl Compactor {
                         } else {
                             wal_vec_sources.remove(&new_id);
                         }
+                        let taken_named = std::mem::take(&mut new_document.named_vectors);
+                        if !taken_named.is_empty() {
+                            let mut sp_srcs = BTreeMap::new();
+                            for (space, vec) in taken_named {
+                                inferred_named_dims
+                                    .entry(space.clone())
+                                    .or_insert(vec.len());
+                                if !wal_named_spills.contains_key(&space) {
+                                    let spill = WalVectorSpill::create(
+                                        scratch_dir.path.join(format!("wal_vecs.{space}.bin")),
+                                    )?;
+                                    wal_named_spills.insert(space.clone(), spill);
+                                }
+                                if let Some(spill) = wal_named_spills.get_mut(&space) {
+                                    let src = spill.append(&vec)?;
+                                    sp_srcs.insert(space, src);
+                                }
+                            }
+                            wal_named_vec_sources.insert(new_id.clone(), sp_srcs);
+                        } else {
+                            wal_named_vec_sources.remove(&new_id);
+                        }
+                        wal_inherited_slot.remove(&new_id);
                         wal_deletes.remove(&new_id);
                         wal_access_deltas.remove(&new_id);
                         wal_upserts.insert(new_id.clone(), new_document);
@@ -708,6 +788,18 @@ impl Compactor {
                                     })
                                     .or_insert((delta_cnt, last_ts));
                             }
+                        }
+                    }
+                    WalOp::UpsertEdges { edges } => {
+                        for edge in edges {
+                            wal_edge_deletes.remove(&edge.id);
+                            wal_edge_upserts.insert(edge.id.clone(), edge);
+                        }
+                    }
+                    WalOp::DeleteEdges { edge_ids } => {
+                        for eid in edge_ids {
+                            wal_edge_upserts.remove(&eid);
+                            wal_edge_deletes.insert(eid);
                         }
                     }
                 }
@@ -796,6 +888,7 @@ impl Compactor {
                                     doc_idx: meta.doc_idx,
                                 },
                             );
+                            wal_inherited_slot.insert(doc.id.clone(), (seg_idx, meta.doc_idx));
                             wal_upserts.insert(doc.id.clone(), doc);
                         }
                     }
@@ -818,6 +911,8 @@ impl Compactor {
         });
         for id in &wal_expired_ids {
             wal_vec_sources.remove(id);
+            wal_named_vec_sources.remove(id);
+            wal_inherited_slot.remove(id);
         }
 
         for id in wal_upserts
@@ -868,9 +963,11 @@ impl Compactor {
             .pending_gc
             .iter()
             .any(|g| g.delete_after_ms <= now_ms && !pinned_protected.contains(&g.rel_key));
+        let has_edge_work = !wal_edge_upserts.is_empty() || !wal_edge_deletes.is_empty();
 
         let needs_data_work = !uncompacted_seqs.is_empty()
             || !wal_upserts.is_empty()
+            || has_edge_work
             || any_del_changed
             || engine_changed_any
             || force_merge_needed;
@@ -990,7 +1087,7 @@ impl Compactor {
 
         // 5. Select Tiered-LSM Suffix Split (`split_idx` in `0..=k`).
         //    Prefix `0..split_idx` keeps its `.kseg` untouched (only receiving tiny `.del` updates if needed);
-        //    Suffix `split_idx..k` + `wal_upserts` merges into at most 1 new `.kseg`.
+        //    Suffix `split_idx..k` + `wal_upserts` + edges merges into at most 1 new `.kseg`.
         let k = working_segs.len();
         let rem_live: Vec<usize> = working_segs
             .iter()
@@ -1005,11 +1102,11 @@ impl Compactor {
             let mut chosen = 0usize;
             for s in (0..=k).rev() {
                 let prefix_valid = (0..s).all(|j| {
-                    if rem_live[j] == 0 {
-                        // Completely emptied segments will be dropped & scheduled for GC directly!
-                        return true;
-                    }
                     let w = &working_segs[j];
+                    if rem_live[j] == 0 {
+                        // Drop completely empty prefix segments ONLY if they carry no live edges!
+                        return !w.has_edges;
+                    }
                     w.seg_ref.fulltext_engine == self.ft_engine_id
                         && w.seg_ref.vector_engine == self.vec_engine_id
                         && w.seg_ref.tokenizer_id == self.tokenizer_id
@@ -1021,7 +1118,9 @@ impl Compactor {
 
                 let kept_prefix: Vec<usize> = (0..s).filter(|&j| rem_live[j] > 0).collect();
                 let merged_est = wal_upserts.len() + (s..k).map(|m| rem_live[m]).sum::<usize>();
-                let after_count = kept_prefix.len() + usize::from(merged_est > 0);
+                let suffix_has_edges = has_edge_work || (s..k).any(|m| working_segs[m].has_edges);
+                let will_emit_new = merged_est > 0 || suffix_has_edges;
+                let after_count = kept_prefix.len() + usize::from(will_emit_new);
                 if after_count > max_segs {
                     continue;
                 }
@@ -1043,42 +1142,74 @@ impl Compactor {
         let merged_segments = k.saturating_sub(split_idx);
 
         // 6. Stream live unmasked document METADATA ONLY from merged suffix `split_idx..k` + `wal_upserts`.
-        //    Vectors stay off-heap (`SegmentDocsVecFileReader` / `wal_vecs.bin`) so ZERO `Vec<f32>`
-        //    accumulates in RAM and `MmapVecSidecar` pages are never faulted into process `RssFile`!
+        //    Primary AND named vectors stay off-heap (`SegmentDocsVecFileReader` / `wal_vecs*.bin`) so
+        //    ZERO `Vec<f32>` accumulates in RAM and `MmapVecSidecar` pages are never faulted into `RssFile`!
         let mut vec_segs_needed: HashSet<usize> = (split_idx..k).collect();
         for src in wal_vec_sources.values() {
             if let VectorSource::SegmentSlot { seg_idx, .. } = *src {
                 vec_segs_needed.insert(seg_idx);
             }
         }
+        for &(seg_idx, _) in wal_inherited_slot.values() {
+            vec_segs_needed.insert(seg_idx);
+        }
         let mut seg_vec_readers: HashMap<usize, SegmentDocsVecFileReader> =
             HashMap::with_capacity(vec_segs_needed.len());
+        let mut seg_named_vec_readers: HashMap<(usize, String), SegmentDocsVecFileReader> =
+            HashMap::new();
+        let mut all_named_spaces: BTreeSet<String> = wal_named_spills.keys().cloned().collect();
         let mut needed_sorted: Vec<usize> = vec_segs_needed.into_iter().collect();
         needed_sorted.sort_unstable();
         for seg_idx in needed_sorted {
+            let mut seg_needs = SegmentNeeds::DOCS_AND_LOSSLESS_VEC;
+            if seg_idx >= split_idx && working_segs[seg_idx].has_edges {
+                seg_needs.graph = true;
+            }
+            self.cache
+                .materialize_segment_components(ns, &working_segs[seg_idx].seg_ref, seg_needs)
+                .await?;
             let seg_dir = self
                 .cache
                 .seg_cache_dir(ns, &working_segs[seg_idx].seg_ref.seg_id);
-            if !seg_dir.join(DOCS_VEC_FILE).exists() {
-                self.cache
-                    .materialize_segment_components(
-                        ns,
-                        &working_segs[seg_idx].seg_ref,
-                        SegmentNeeds::DOCS_AND_LOSSLESS_VEC,
-                    )
-                    .await?;
-            }
             if let Some(reader) = SegmentDocsVecFileReader::open_if_exists(&seg_dir)? {
                 if inferred_dim.is_none() && reader.dim() > 0 {
                     inferred_dim = Some(reader.dim());
                 }
                 seg_vec_readers.insert(seg_idx, reader);
             }
+            if let Ok(entries) = fs::read_dir(&seg_dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if let Some(sp) = name
+                            .strip_prefix("docs_vec.")
+                            .and_then(|r| r.strip_suffix(".bin"))
+                        {
+                            if !sp.is_empty() {
+                                if let Some(reader) =
+                                    SegmentDocsVecFileReader::open_path_if_exists(&entry.path())?
+                                {
+                                    if reader.dim() > 0 {
+                                        inferred_named_dims
+                                            .entry(sp.to_string())
+                                            .or_insert(reader.dim());
+                                    }
+                                    all_named_spaces.insert(sp.to_string());
+                                    seg_named_vec_readers.insert((seg_idx, sp.to_string()), reader);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let merged_est_cap = wal_upserts.len() + (split_idx..k).map(|m| rem_live[m]).sum::<usize>();
         let mut suffix_live_docs: Vec<Document> = Vec::with_capacity(merged_est_cap);
         let mut suffix_vec_sources: Vec<VectorSource> = Vec::with_capacity(merged_est_cap);
+        let mut suffix_named_vec_sources: BTreeMap<String, Vec<VectorSource>> = all_named_spaces
+            .iter()
+            .map(|sp| (sp.clone(), Vec::with_capacity(merged_est_cap)))
+            .collect();
         if split_idx < k {
             let mut seen_suffix_ids: HashSet<String> =
                 HashSet::with_capacity(merged_est_cap.saturating_sub(wal_upserts.len()));
@@ -1110,6 +1241,20 @@ impl Compactor {
                                 } else {
                                     VectorSource::None
                                 };
+                            for (sp, col) in &mut suffix_named_vec_sources {
+                                let sp_src = if seg_named_vec_readers
+                                    .get(&(m, sp.clone()))
+                                    .is_some_and(|r| r.has_vector(meta.doc_idx))
+                                {
+                                    VectorSource::SegmentSlot {
+                                        seg_idx: m,
+                                        doc_idx: meta.doc_idx,
+                                    }
+                                } else {
+                                    VectorSource::None
+                                };
+                                col.push(sp_src);
+                            }
                             suffix_live_docs.push(doc);
                             suffix_vec_sources.push(vec_src);
                         }
@@ -1134,15 +1279,40 @@ impl Compactor {
                     inferred_dim = Some(dim);
                 }
             }
+            let doc_named = wal_named_vec_sources.remove(&doc.id);
+            let inherited = wal_inherited_slot.remove(&doc.id);
+            for (sp, col) in &mut suffix_named_vec_sources {
+                let sp_src = if let Some(src_sp) = doc_named.as_ref().and_then(|m| m.get(sp)) {
+                    if let VectorSource::SpillOffset { dim, .. } = *src_sp {
+                        inferred_named_dims.entry(sp.clone()).or_insert(dim);
+                    }
+                    *src_sp
+                } else if let Some((seg_idx, doc_idx)) = inherited {
+                    if seg_named_vec_readers
+                        .get(&(seg_idx, sp.clone()))
+                        .is_some_and(|r| r.has_vector(doc_idx))
+                    {
+                        VectorSource::SegmentSlot { seg_idx, doc_idx }
+                    } else {
+                        VectorSource::None
+                    }
+                } else {
+                    VectorSource::None
+                };
+                col.push(sp_src);
+            }
             suffix_live_docs.push(doc);
             suffix_vec_sources.push(src);
         }
         drop(wal_vec_sources);
+        drop(wal_named_vec_sources);
+        drop(wal_inherited_slot);
         let mut sort_order: Vec<usize> = (0..suffix_live_docs.len()).collect();
         sort_order.sort_by(|&a, &b| suffix_live_docs[a].id.cmp(&suffix_live_docs[b].id));
-        apply_permutation_pair(
+        apply_permutation_multi(
             &mut suffix_live_docs,
             &mut suffix_vec_sources,
+            &mut suffix_named_vec_sources,
             &mut sort_order,
         );
         drop(sort_order);
@@ -1151,6 +1321,56 @@ impl Compactor {
             Some(spill) => Some(spill.finish()?),
             None => None,
         };
+        let mut wal_named_spill_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (sp, spill) in wal_named_spills {
+            wal_named_spill_paths.insert(sp, spill.finish()?);
+        }
+
+        // 6b. Merge graph edges (`edges.kcol`, `KEDG v1`) LWW across `[WAL, merged suffix newest..oldest]`.
+        //     Preserve LSM edge tombstones ONLY when an older kept prefix segment holds edges
+        //     (minor compaction), and purge all tombstones completely on `compact_full` (`split_idx == 0`).
+        let has_older_edges_prefix =
+            (0..split_idx).any(|j| rem_live[j] > 0 && working_segs[j].has_edges);
+        let mut merged_edges_map: BTreeMap<String, EdgeRecord> = BTreeMap::new();
+        let mut merged_edge_tombstones: BTreeSet<String> = BTreeSet::new();
+        let mut seen_edge_ids: HashSet<String> = HashSet::new();
+
+        for (eid, edge) in wal_edge_upserts {
+            seen_edge_ids.insert(eid.clone());
+            merged_edges_map.insert(eid, edge);
+        }
+        for eid in wal_edge_deletes {
+            if seen_edge_ids.insert(eid.clone()) && has_older_edges_prefix {
+                merged_edge_tombstones.insert(eid);
+            }
+        }
+        for m in (split_idx..k).rev() {
+            if !working_segs[m].has_edges {
+                continue;
+            }
+            let seg_dir = self
+                .cache
+                .seg_cache_dir(ns, &working_segs[m].seg_ref.seg_id);
+            let ep = edges_kcol_path(&seg_dir);
+            if !ep.exists() {
+                continue;
+            }
+            let reader = EdgesKcolReader::open(&ep)?;
+            for edge in reader.all_edges() {
+                if seen_edge_ids.insert(edge.id.clone()) {
+                    merged_edges_map.insert(edge.id.clone(), edge);
+                }
+            }
+            for tid in reader.all_tombstones() {
+                if seen_edge_ids.insert(tid.to_string()) && has_older_edges_prefix {
+                    merged_edge_tombstones.insert(tid.to_string());
+                }
+            }
+        }
+        drop(seen_edge_ids);
+        let merged_edges_vec: Vec<EdgeRecord> = merged_edges_map.into_values().collect();
+        let merged_edge_tombstones_vec: Vec<String> = merged_edge_tombstones.into_iter().collect();
+        let has_new_edges = !merged_edges_vec.is_empty() || !merged_edge_tombstones_vec.is_empty();
 
         let new_epoch = base_manifest.epoch + 1;
         let mut next_catalog = base_manifest.column_catalog.clone();
@@ -1197,10 +1417,12 @@ impl Compactor {
             })
             .collect();
 
-        // 7. Stream-build new suffix `.kseg` (skipped completely on pure-delete / pure-mask compactions!).
+        // 7. Stream-build new suffix `.kseg` (skipped completely on pure-delete / pure-mask compactions
+        //    with no live suffix docs and no graph edges/tombstones!).
         let metric = base_manifest.distance_metric;
-        let build_result = if suffix_live_docs.is_empty() {
+        let build_result = if suffix_live_docs.is_empty() && !has_new_edges {
             drop(seg_vec_readers);
+            drop(seg_named_vec_readers);
             None
         } else {
             let ft_backend = self.registry.get_fulltext(&self.ft_engine_id)?;
@@ -1215,6 +1437,7 @@ impl Compactor {
             let seg_id_clone = new_seg_id.clone();
             let catalog_for_pack = next_catalog.clone();
             let scratch_path = scratch_dir.path.clone();
+            let named_dims_for_pack = inferred_named_dims.clone();
             let spill_est = (self.cfg.writer_memory_bytes as u64)
                 .min(self.memory.budget_bytes() / 2)
                 .max(1024);
@@ -1228,13 +1451,14 @@ impl Compactor {
                 .spawn_bg_cpu(move || -> Result<(PathBuf, u64, usize)> {
                     let doc_count = suffix_live_docs.len();
                     let kcol_out = scratch_path.join("docs.kcol");
+                    let edges_out = scratch_path.join(EDGES_KCOL_FILE);
                     let docs_vec_out = scratch_path.join("docs_vec.bin");
                     let ft_out = scratch_path.join("ft_build.idx");
                     let vec_out = scratch_path.join("vec_build.idx");
                     let kseg_out = scratch_path.join("bundle.kseg");
 
-                    // 7a. Stream lossless `docs_vec.bin` (`256 KiB` buffer) directly from segment
-                    //     file readers & `wal_vecs.bin` spill, then drop both immediately!
+                    // 7a. Stream primary `docs_vec.bin` AND each named space `docs_vec.{space}.bin`
+                    //     (`256 KiB` buffer) directly from segment file readers & WAL spills, then drop immediately!
                     let mut vec_slots: Vec<i32> = Vec::with_capacity(doc_count);
                     let mut vec_slot_to_doc_idx: Vec<u32> = Vec::new();
                     for (doc_idx, src) in suffix_vec_sources.iter().enumerate() {
@@ -1310,41 +1534,140 @@ impl Compactor {
                         let _ = fs::remove_file(spill_p);
                     }
 
+                    struct StagedNamedSpace {
+                        space: String,
+                        vector_count: usize,
+                        dim: usize,
+                        slot_to_doc_idx: Vec<u32>,
+                        docs_vec_path: PathBuf,
+                        vec_idx_path: PathBuf,
+                    }
+                    let mut staged_named: Vec<StagedNamedSpace> = Vec::new();
+                    for (space, sources) in suffix_named_vec_sources {
+                        let mut sp_slots: Vec<i32> = Vec::with_capacity(doc_count);
+                        let mut sp_slot_to_doc: Vec<u32> = Vec::new();
+                        for (doc_idx, src) in sources.iter().enumerate() {
+                            if matches!(src, VectorSource::None) {
+                                sp_slots.push(-1);
+                            } else {
+                                sp_slots.push(sp_slot_to_doc.len() as i32);
+                                sp_slot_to_doc.push(doc_idx as u32);
+                            }
+                        }
+                        let sp_vec_count = sp_slot_to_doc.len();
+                        let sp_dim = named_dims_for_pack.get(&space).copied().unwrap_or(0);
+                        if sp_vec_count > 0 && sp_dim > 0 {
+                            let row_bytes = sp_dim.saturating_mul(4);
+                            let sp_docs_vec_out = scratch_path.join(named_docs_vec_file(&space));
+                            let sp_vec_idx_out = scratch_path.join(named_vec_artifact_file(&space));
+                            let mut sp_spill_file = match wal_named_spill_paths.get(&space) {
+                                Some(p) => Some(File::open(p)?),
+                                None => None,
+                            };
+                            let stream = sources.iter().filter_map(|src| match *src {
+                                VectorSource::None => None,
+                                VectorSource::SegmentSlot { seg_idx, doc_idx } => {
+                                    let mut buf = vec![0u8; row_bytes];
+                                    let res = match seg_named_vec_readers
+                                        .get_mut(&(seg_idx, space.clone()))
+                                    {
+                                        Some(reader) => reader
+                                            .read_raw_vector_bytes(doc_idx, &mut buf)
+                                            .map(|()| Cow::Owned(buf)),
+                                        None => Err(KallimaError::CorruptArtifact(format!(
+                                            "missing docs_vec.{space}.bin reader for segment index {seg_idx}"
+                                        ))),
+                                    };
+                                    Some(res)
+                                }
+                                VectorSource::SpillOffset {
+                                    offset,
+                                    dim: src_dim,
+                                } => {
+                                    if src_dim != sp_dim {
+                                        return Some(Err(KallimaError::DimensionMismatch {
+                                            expected: sp_dim,
+                                            actual: src_dim,
+                                        }));
+                                    }
+                                    let mut buf = vec![0u8; row_bytes];
+                                    let res = match sp_spill_file.as_mut() {
+                                        Some(f) => f
+                                            .seek(SeekFrom::Start(offset))
+                                            .and_then(|_| f.read_exact(&mut buf))
+                                            .map(|()| Cow::Owned(buf))
+                                            .map_err(KallimaError::Io),
+                                        None => Err(KallimaError::CorruptArtifact(format!(
+                                            "missing wal_vecs.{space}.bin spill file"
+                                        ))),
+                                    };
+                                    Some(res)
+                                }
+                            });
+                            let wrote = write_docs_vec_bin_streaming(
+                                doc_count,
+                                sp_dim,
+                                &sp_slots,
+                                stream,
+                                &sp_docs_vec_out,
+                            )?;
+                            drop(sp_spill_file);
+                            if wrote {
+                                staged_named.push(StagedNamedSpace {
+                                    space,
+                                    vector_count: sp_vec_count,
+                                    dim: sp_dim,
+                                    slot_to_doc_idx: sp_slot_to_doc,
+                                    docs_vec_path: sp_docs_vec_out,
+                                    vec_idx_path: sp_vec_idx_out,
+                                });
+                            }
+                        }
+                    }
+                    drop(seg_named_vec_readers);
+                    for spill_p in wal_named_spill_paths.values() {
+                        let _ = fs::remove_file(spill_p);
+                    }
+
                     // 7b. Write columnar `docs.kcol`, IMMEDIATELY drop `suffix_live_docs` + trim
                     //     heap, and open zero-heap `KcolReader::open_sequential(&kcol_out)` so
-                    //     NEITHER `ft.idx` NOR `vec.idx` overlaps with `Vec<Document>` in RAM!
+                    //     NEITHER `ft.idx` NOR `vec*.idx` overlaps with `Vec<Document>` in RAM!
                     write_kcol_with_catalog(&suffix_live_docs, &kcol_out, Some(&catalog_for_pack))?;
                     drop(suffix_live_docs);
                     maybe_trim_heap();
 
                     let kcol_seq = KcolReader::open_sequential(&kcol_out)?;
-                    let mut ft_iter = (0..doc_count as u32).map(|doc_idx| {
-                        kcol_seq
-                            .load_doc_projected_with_catalog(
-                                doc_idx,
-                                true,
-                                true,
-                                None,
-                                Some(&catalog_for_pack),
-                            )?
-                            .ok_or_else(|| {
-                                KallimaError::CorruptArtifact(format!(
-                                    "missing staged docs.kcol row {doc_idx}"
-                                ))
-                            })
-                    });
-                    ft_backend.build_streaming_with_tokenizer(
-                        doc_count,
-                        &mut ft_iter,
-                        &ft_out,
-                        &budget,
-                        &tok_id,
-                    )?;
-                    maybe_trim_heap();
+                    let ft_path_opt = if doc_count > 0 {
+                        let mut ft_iter = (0..doc_count as u32).map(|doc_idx| {
+                            kcol_seq
+                                .load_doc_projected_with_catalog(
+                                    doc_idx,
+                                    true,
+                                    true,
+                                    None,
+                                    Some(&catalog_for_pack),
+                                )?
+                                .ok_or_else(|| {
+                                    KallimaError::CorruptArtifact(format!(
+                                        "missing staged docs.kcol row {doc_idx}"
+                                    ))
+                                })
+                        });
+                        ft_backend.build_streaming_with_tokenizer(
+                            doc_count,
+                            &mut ft_iter,
+                            &ft_out,
+                            &budget,
+                            &tok_id,
+                        )?;
+                        maybe_trim_heap();
+                        Some(ft_out.as_path())
+                    } else {
+                        None
+                    };
 
-                    // 7c. Stream-build `vec.idx` straight from staged `docs_vec.bin` (`256 KiB`
-                    //     reader) reusing zero-heap `kcol_seq` for doc IDs and per-slot filter
-                    //     summaries (`KRBQ` Flag `1 << 3`).
+                    // 7c. Stream-build primary `vec.idx` and each named space `vec.{space}.idx`
+                    //     straight from staged `docs_vec*.bin` reusing zero-heap `kcol_seq`.
                     let vec_path_opt = if has_vec_bin {
                         let docs_vec_ref = docs_vec_out.as_path();
                         let slot_to_doc_ref = vec_slot_to_doc_idx.as_slice();
@@ -1393,9 +1716,89 @@ impl Compactor {
                     } else {
                         None
                     };
-                    drop(kcol_seq);
                     drop(vec_slot_to_doc_idx);
+
+                    let mut named_spaces_meta: BTreeMap<String, NamedVectorSpaceMeta> =
+                        BTreeMap::new();
+                    let mut named_vec_artifacts: BTreeMap<
+                        String,
+                        (Option<PathBuf>, Option<PathBuf>),
+                    > = BTreeMap::new();
+                    for sp in &staged_named {
+                        let dv_ref = sp.docs_vec_path.as_path();
+                        let slot_to_doc_ref = sp.slot_to_doc_idx.as_slice();
+                        let id_lookup = |slot_idx: usize| -> &str {
+                            kcol_seq.doc_id(slot_to_doc_ref[slot_idx])
+                        };
+                        let sp_vc = sp.vector_count;
+                        let stream_factory =
+                            || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
+                                Ok(Box::new(StreamingDocsVecReader::open_with_id_lookup(
+                                    dv_ref,
+                                    sp_vc,
+                                    &id_lookup,
+                                )?))
+                            };
+                        let summary_for_slot = |slot_idx: usize| -> VectorFilterSummaryRecord {
+                            let doc_idx = slot_to_doc_ref[slot_idx];
+                            match kcol_seq.load_doc_projected_with_catalog(
+                                doc_idx,
+                                false,
+                                true,
+                                None,
+                                Some(&catalog_for_pack),
+                            ) {
+                                Ok(Some(doc)) => {
+                                    extract_doc_filter_summary(&doc, Some(&catalog_for_pack))
+                                }
+                                _ => {
+                                    let (created_at_ms, _, _) = kcol_seq.timestamps(doc_idx);
+                                    VectorFilterSummaryRecord {
+                                        created_at_ms,
+                                        tokens: Vec::new(),
+                                    }
+                                }
+                            }
+                        };
+                        vec_backend.build_streaming_with_summaries(
+                            sp.vector_count,
+                            sp.dim,
+                            metric,
+                            &sp.vec_idx_path,
+                            &budget,
+                            &stream_factory,
+                            Some(&summary_for_slot),
+                        )?;
+                        named_spaces_meta.insert(
+                            sp.space.clone(),
+                            NamedVectorSpaceMeta {
+                                vector_count: sp.vector_count,
+                                vector_dim: sp.dim,
+                            },
+                        );
+                        named_vec_artifacts.insert(
+                            sp.space.clone(),
+                            (Some(sp.vec_idx_path.clone()), Some(sp.docs_vec_path.clone())),
+                        );
+                        maybe_trim_heap();
+                    }
+                    drop(kcol_seq);
                     maybe_trim_heap();
+
+                    // 7d. Write optional `edges.kcol` (`KEDG v1`) ONLY when edges or tombstones exist (0 B otherwise).
+                    let edge_count = merged_edges_vec.len();
+                    let edges_path_opt = if has_new_edges {
+                        write_edges_kcol(
+                            &merged_edges_vec,
+                            &merged_edge_tombstones_vec,
+                            &edges_out,
+                        )?;
+                        Some(edges_out.as_path())
+                    } else {
+                        None
+                    };
+                    drop(merged_edges_vec);
+                    drop(merged_edge_tombstones_vec);
 
                     let meta = SegmentMeta {
                         schema_version: KSEG_SCHEMA_VERSION,
@@ -1409,25 +1812,35 @@ impl Compactor {
                         distance_metric: metric,
                         wal_seq: target_wal_seq,
                         built_at_ms: now_ms,
+                        named_vector_spaces: named_spaces_meta,
+                        edge_count,
                     };
 
-                    // 7d. Stream all staged files into `bundle.kseg` (`64 KiB` constant buffer).
-                    let sz = pack_kseg_from_staged_files(
+                    // 7e. Stream all staged files into `bundle.kseg` (`64 KiB` constant buffer).
+                    let sz = pack_kseg_from_staged_files_extended(
                         &meta,
                         &kcol_out,
-                        Some(&ft_out),
+                        edges_path_opt,
+                        ft_path_opt,
                         vec_path_opt,
                         has_vec_bin.then_some(docs_vec_out.as_path()),
+                        &named_vec_artifacts,
                         &kseg_out,
                     )?;
 
                     // Reclaim intermediate staged build files immediately on 2C2G hosts.
                     let _ = fs::remove_file(&kcol_out);
+                    let _ = fs::remove_file(&edges_out);
                     let _ = fs::remove_file(&ft_out);
                     let _ = fs::remove_dir_all(&ft_out);
                     let _ = fs::remove_file(&vec_out);
                     let _ = fs::remove_dir_all(&vec_out);
                     let _ = fs::remove_file(&docs_vec_out);
+                    for sp in staged_named {
+                        let _ = fs::remove_file(&sp.docs_vec_path);
+                        let _ = fs::remove_file(&sp.vec_idx_path);
+                        let _ = fs::remove_dir_all(&sp.vec_idx_path);
+                    }
                     maybe_trim_heap();
 
                     Ok((kseg_out, sz, doc_count))
@@ -1448,7 +1861,7 @@ impl Compactor {
             for j in 0..split_idx {
                 let w = &seg_plans[j];
                 if rem_live[j] == 0 {
-                    // Entire prefix segment is now dead: drop it and schedule `.kseg` + old `.del` for GC!
+                    // Entire prefix segment is now dead (and verified to have no edges): drop & GC!
                     schedule_gc(StorageClient::segment_rel_key(ns, &w.seg_ref.seg_id));
                     if w.seg_ref.del_gen > 0 {
                         schedule_gc(StorageClient::del_bitmap_rel_key(
@@ -1561,6 +1974,7 @@ impl Compactor {
             segments: next_segments,
             active_segment: None,
             vector_dim: inferred_dim,
+            named_vector_dims: inferred_named_dims,
             distance_metric: metric,
             compacted_setsum: next_setsum,
             pending_gc: next_pending_gc,

@@ -47,6 +47,30 @@ pub const VEC_HEADER_CACHE_FILE: &str = "vec_header.bin";
 pub const DOCS_VEC_SLOTS_CACHE_FILE: &str = "docs_vec_slots.bin";
 pub const PARTITIONS_CACHE_DIR: &str = "partitions";
 
+#[inline]
+pub fn vec_header_cache_file_for(space: Option<&str>) -> String {
+    match space {
+        None => VEC_HEADER_CACHE_FILE.to_string(),
+        Some(s) => format!("vec_header.{s}.bin"),
+    }
+}
+
+#[inline]
+pub fn docs_vec_slots_cache_file_for(space: Option<&str>) -> String {
+    match space {
+        None => DOCS_VEC_SLOTS_CACHE_FILE.to_string(),
+        Some(s) => format!("docs_vec_slots.{s}.bin"),
+    }
+}
+
+#[inline]
+pub fn partitions_cache_dir_for(space: Option<&str>) -> String {
+    match space {
+        None => PARTITIONS_CACHE_DIR.to_string(),
+        Some(s) => format!("{PARTITIONS_CACHE_DIR}_{s}"),
+    }
+}
+
 /// Initial speculative Range read for `KRBQ` coarse prefix (covers Header + Centroids + Dir +
 /// `80B`/partition summaries in 1 RTT for typical segments up to `nlist <= 250, dim = 768`).
 const INITIAL_HEADER_PROBE_BYTES: u64 = 512 * 1024;
@@ -66,12 +90,24 @@ pub async fn ensure_krbq_coarse_header(
     vec_entry: &KsegEntrySpec,
     seg_dir: &Path,
 ) -> Result<(KrbqCoarseIndex, bool)> {
+    ensure_krbq_coarse_header_for(storage, seg_key, vec_entry, seg_dir, None).await
+}
+
+/// Space-aware variant of [`ensure_krbq_coarse_header`] for both primary (`space = None`) and
+/// named multi-vector spaces (`space = Some("title")`).
+pub async fn ensure_krbq_coarse_header_for(
+    storage: &StorageClient,
+    seg_key: &ObjPath,
+    vec_entry: &KsegEntrySpec,
+    seg_dir: &Path,
+    space: Option<&str>,
+) -> Result<(KrbqCoarseIndex, bool)> {
     if vec_entry.encoding != EntryEncoding::Raw {
         return Err(KallimaError::CorruptArtifact(
             "lazy KRBQ partition range requires Raw vec.idx entry".into(),
         ));
     }
-    let header_path = seg_dir.join(VEC_HEADER_CACHE_FILE);
+    let header_path = seg_dir.join(vec_header_cache_file_for(space));
     if header_path.exists() {
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
@@ -126,10 +162,12 @@ pub struct LazyRabitqQueryStats {
     pub exact_reranked: usize,
 }
 
-/// Partition-addressable lazy reader for a large `ivf-rabitq-*` `.kseg v2` segment.
+/// Partition-addressable lazy reader for a large `ivf-rabitq-*` `.kseg v2` segment
+/// (primary vector space or an independent named multi-vector space).
 pub struct LazyRabitqHandle {
     seg_dir: PathBuf,
     seg_key: ObjPath,
+    space: Option<String>,
     storage: Arc<StorageClient>,
     block_cache: Option<Arc<SegmentedBlockCache>>,
     coarse: KrbqCoarseIndex,
@@ -179,7 +217,34 @@ impl LazyRabitqHandle {
         vector_count: usize,
         vector_dim: usize,
     ) -> Result<Self> {
-        let header_path = seg_dir.join(VEC_HEADER_CACHE_FILE);
+        Self::open_from_cached_header_with_cache_for_space(
+            seg_dir,
+            seg_key,
+            None,
+            storage,
+            block_cache,
+            vec_entry,
+            docs_vec_entry,
+            doc_count,
+            vector_count,
+            vector_dim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_from_cached_header_with_cache_for_space(
+        seg_dir: PathBuf,
+        seg_key: ObjPath,
+        space: Option<String>,
+        storage: Arc<StorageClient>,
+        block_cache: Option<Arc<SegmentedBlockCache>>,
+        vec_entry: KsegEntrySpec,
+        docs_vec_entry: Option<KsegEntrySpec>,
+        doc_count: usize,
+        vector_count: usize,
+        vector_dim: usize,
+    ) -> Result<Self> {
+        let header_path = seg_dir.join(vec_header_cache_file_for(space.as_deref()));
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
         let ratio = match coarse.header.bits {
@@ -191,6 +256,7 @@ impl LazyRabitqHandle {
         Ok(Self {
             seg_dir,
             seg_key,
+            space,
             storage,
             block_cache,
             coarse,
@@ -239,7 +305,9 @@ impl LazyRabitqHandle {
         let map = self
             .slots_map
             .get_or_try_init(|| async {
-                let cache_path = self.seg_dir.join(DOCS_VEC_SLOTS_CACHE_FILE);
+                let cache_path = self
+                    .seg_dir
+                    .join(docs_vec_slots_cache_file_for(self.space.as_deref()));
                 let raw = if cache_path.exists() {
                     fs::read(&cache_path)?
                 } else {
@@ -813,8 +881,14 @@ impl LazyRabitqHandle {
         wave: &[(usize, f32, f32)],
         wrote_cache: &mut bool,
     ) -> Result<Vec<Arc<[u8]>>> {
-        let parts_dir = self.seg_dir.join(PARTITIONS_CACHE_DIR);
+        let parts_dir = self
+            .seg_dir
+            .join(partitions_cache_dir_for(self.space.as_deref()));
         let seg_key_str = self.seg_key.as_ref();
+        let make_block_key = |pid: usize| match self.space.as_deref() {
+            None => BlockCacheKey::new(seg_key_str, format!("p_{pid:05}")),
+            Some(s) => BlockCacheKey::new(seg_key_str, format!("{s}/p_{pid:05}")),
+        };
         let bypass = current_bypass_cache();
         let profile = current_profile();
         let mut results: Vec<Option<Arc<[u8]>>> = vec![None; wave.len()];
@@ -823,7 +897,7 @@ impl LazyRabitqHandle {
 
         for (i, &(pid, _, _)) in wave.iter().enumerate() {
             let dir = self.coarse.directory[pid];
-            let block_key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}"));
+            let block_key = make_block_key(pid);
             if let Some(ref bc) = self.block_cache {
                 if let Some(bytes) = bc.get(&block_key, bypass) {
                     if bytes.len() == dir.byte_len as usize {
@@ -893,11 +967,7 @@ impl LazyRabitqHandle {
                 *wrote_cache = true;
                 let shared: Arc<[u8]> = Arc::from(slice);
                 if let Some(ref bc) = self.block_cache {
-                    bc.insert(
-                        BlockCacheKey::new(seg_key_str, format!("p_{pid:05}")),
-                        shared.clone(),
-                        bypass,
-                    );
+                    bc.insert(make_block_key(pid), shared.clone(), bypass);
                 }
                 results[slot_i] = Some(shared);
             }
