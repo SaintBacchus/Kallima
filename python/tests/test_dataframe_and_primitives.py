@@ -2046,4 +2046,80 @@ def test_slice18_graph_memory_and_named_multivector_python_sdk(tmp_path):
         assert c_mv[0].id == "m_body_match"
 
 
+def test_slice19_hotcache_and_byok_crypto_python_sdk(tmp_path):
+    """End-to-end Slice 19 Python SDK test: tantivy-split-v2 Hotcache + KENC v1 BYOK & crypto-shredding."""
+    import asyncio
 
+    store = tmp_path / "s19_store"
+    master_hex = "11" * 32
+    tenant_a_hex = "aa" * 32
+    tenant_b_hex = "bb" * 32
+    secret_a = "SLICE19_BYOK_SECRET_ALPHA_8842"
+    secret_b = "SLICE19_BYOK_SECRET_BETA_3319"
+
+    with kallima.open(
+        str(store),
+        cache_dir=str(tmp_path / "s19_wcache"),
+        fulltext_engine="tantivy-split-v2",
+        vector_engine="ivf-rabitq-v1",
+        encryption_master_key_hex=master_hex,
+        encryption_key_id="master-v1",
+        wal_count_threshold=0,
+    ) as db:
+        assert db.set_tenant_key("tenant_a", "kek-a-v1", tenant_a_hex) == 1
+        assert db.set_tenant_key("tenant_b", "kek-b-v1", tenant_b_hex) == 1
+
+        db.upsert(
+            "tenant_a",
+            [
+                {
+                    "id": f"a_{i:03d}",
+                    "text": f"encrypted hotcache doc {i} {secret_a if i == 5 else 'normal payload'}",
+                    "vector": [1.0 if i == 5 else 0.0, 0.0 if i == 5 else 1.0, 0.0, 0.0],
+                }
+                for i in range(40)
+            ],
+        )
+        db.compact("tenant_a", force_full=True)
+
+        db.upsert(
+            "tenant_b",
+            [
+                {
+                    "id": "b_001",
+                    "text": f"isolated tenant beta {secret_b}",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                }
+            ],
+        )
+        db.compact("tenant_b", force_full=True)
+
+        # Verify on-disk object files begin with KENC magic and leak 0 plaintext!
+        obj_root = store / "objects" / "ns" / "tenant_a"
+        obj_files = [p for p in obj_root.rglob("*") if p.is_file()]
+        assert len(obj_files) >= 2
+        for p in obj_files:
+            raw = p.read_bytes()
+            assert raw.startswith(b"KENC"), f"expected KENC magic in {p}"
+            assert secret_a.encode() not in raw, f"plaintext secret leaked in {p}"
+
+        # Query encrypted `tantivy-split-v2` + `ivf-rabitq-v1`
+        res_a = db.query("tenant_a", text=secret_a, top_k=5)
+        assert len(res_a) == 1 and res_a[0].id == "a_005"
+
+        # Key rotation + async wrapper check
+        ver2 = asyncio.run(db.aset_tenant_key("tenant_a", "kek-a-v2", "22" * 32))
+        assert ver2 == 2
+        db.upsert(
+            "tenant_a",
+            [{"id": "a_new", "text": "post rotation entry", "vector": [0.0, 0.0, 0.0, 1.0]}],
+        )
+        assert len(db.get("tenant_a", ["a_005", "a_new"])) == 2
+
+        # Instant crypto-shredding of tenant_a leaves tenant_b completely intact!
+        assert db.revoke_tenant_key("tenant_a") is True
+        with pytest.raises(RuntimeError):
+            db.query("tenant_a", text=secret_a, top_k=5)
+
+        res_b = db.query("tenant_b", text=secret_b, top_k=5)
+        assert len(res_b) == 1 and res_b[0].id == "b_001"

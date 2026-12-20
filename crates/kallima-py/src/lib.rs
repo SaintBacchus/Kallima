@@ -3818,6 +3818,19 @@ impl NativeEngine {
             .map_err(to_py_err)?;
         serde_to_py_obj(py, &rep)
     }
+
+    #[pyo3(signature = (namespace, key_id, key_hex))]
+    fn set_tenant_key(&self, namespace: &str, key_id: &str, key_hex: &str) -> PyResult<u32> {
+        let key = kallima_core::parse_hex_key_32(key_hex).map_err(to_py_err)?;
+        self.engine
+            .set_tenant_key(namespace, key_id, key)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (namespace))]
+    fn revoke_tenant_key(&self, namespace: &str) -> PyResult<bool> {
+        self.engine.revoke_tenant_key(namespace).map_err(to_py_err)
+    }
 }
 
 fn serde_to_py_obj<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<PyObject> {

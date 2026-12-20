@@ -19,7 +19,7 @@ pub use context::{
     ExecutionContextBuilder, INTERRUPT_CHECK_MASK,
 };
 pub use env::{detect_container_limits, resolve_container_limits, ContainerLimits};
-pub use executor::{ExecutorStats, RuntimeExecutor};
+pub use executor::{parallel_map_chunks, ExecutorStats, RuntimeExecutor};
 pub use guardrails::{
     estimate_query_working_set_bytes, CircuitBreakerRegistry, CircuitBreakerStats,
     QueryGuardrailTracker, QueryGuardrailUsage, QueryMemoryGuard,

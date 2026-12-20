@@ -27,7 +27,7 @@ pub mod types;
 
 pub use compact::{CompactionReport, MaintenanceScheduler, OrphanSweepReport, SchedulerStats};
 pub use config::{
-    CacheConfig, CompactionConfig, EngineConfig, IoConfig, ObservabilityConfig,
+    CacheConfig, CompactionConfig, EncryptionConfig, EngineConfig, IoConfig, ObservabilityConfig,
     QueryGuardrailsConfig, QueryGuardrailsOverride, RuntimeConfig, SchedulerConfig, StorageConfig,
     WriteConfig,
 };
@@ -72,6 +72,9 @@ pub use schema::{
     DEFAULT_MAX_PROMOTED_COLUMNS, OVERFLOW_COLUMN_ID, OVERFLOW_COLUMN_NAME,
 };
 pub use storage::layout::{ColumnStats, ColumnStatsBuilder, HyperLogLog10, McvEntry, TableStats};
+pub use storage::{
+    parse_hex_key_32, InMemoryKeyProvider, KencHeader, KeyProvider, WrappedDek, KENC_BLOCK_SIZE,
+};
 pub use types::{
     validate_vector_space_name, AttrValue, DistanceMetric, Document, EdgeRecord, Filter,
     FullTextOptions, GraphDirection, GraphHit, GraphQueryOptions, NamedVectorQuery,

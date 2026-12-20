@@ -32,8 +32,8 @@ use crate::types::{
     FullTextOptions, TextHit, TextMatchMode, DEFAULT_TOKENIZER_ID,
 };
 
-const TOKENIZER_NAME: &str = "kallima_ws";
-const TOKENIZER_META_FILE: &str = "kallima_tokenizer.txt";
+pub(super) const TOKENIZER_NAME: &str = "kallima_ws";
+pub(super) const TOKENIZER_META_FILE: &str = "kallima_tokenizer.txt";
 const SPLIT_MAGIC: &[u8; 4] = b"KSPL";
 const MAX_EXPANDED_TERMS_PER_TOKEN: usize = 128;
 
@@ -45,6 +45,9 @@ pub enum TantivyPackaging {
     /// Quickwit-style single immutable Split file with a footer offset table.
     /// Cold open maps the single file directly via a custom `Directory` (zero untar!).
     SingleFileSplit,
+    /// Quickwit-style `KSPL v2` single immutable Split file with build-time-recorded zstd
+    /// `Hotcache` + 32B `KSP2` trailer, enabling `< 5%` (`< 2%` at 1M) HTTP `Range` cold BM25.
+    SingleFileSplitV2,
 }
 
 impl TantivyPackaging {
@@ -52,6 +55,7 @@ impl TantivyPackaging {
         match self {
             TantivyPackaging::TarZst => "tantivy-tar-zst-v1",
             TantivyPackaging::SingleFileSplit => "tantivy-split-v1",
+            TantivyPackaging::SingleFileSplitV2 => "tantivy-split-v2",
         }
     }
 }
@@ -66,13 +70,13 @@ impl TantivyBackend {
     }
 }
 
-struct Fields {
-    doc_id: Field,
-    body: Field,
+pub(super) struct Fields {
+    pub(super) doc_id: Field,
+    pub(super) body: Field,
     /// Optional for backward compatibility with pre-Slice-7 indices on disk/OSS.
-    attr_body: Option<Field>,
-    expires_at_ms: Field,
-    attrs: Field,
+    pub(super) attr_body: Option<Field>,
+    pub(super) expires_at_ms: Field,
+    pub(super) attrs: Field,
 }
 
 fn build_schema() -> (Schema, Fields) {
@@ -111,7 +115,7 @@ fn build_schema() -> (Schema, Fields) {
     )
 }
 
-fn resolve_fields(schema: &Schema) -> Result<Fields> {
+pub(super) fn resolve_fields(schema: &Schema) -> Result<Fields> {
     let get = |name: &str| {
         schema.get_field(name).map_err(|e| {
             KallimaError::CorruptArtifact(format!("missing tantivy field {name}: {e}"))
@@ -261,6 +265,7 @@ where
         })?;
     if seg_ids.len() > 1 {
         let _ = writer.merge(&seg_ids).wait();
+        let _ = writer.garbage_collect_files().wait();
     }
     writer
         .wait_merging_threads()
@@ -335,6 +340,13 @@ impl TantivyBackend {
             }
             TantivyPackaging::SingleFileSplit => {
                 pack_dir_split_file(&tmp_dir, output_path)?;
+            }
+            TantivyPackaging::SingleFileSplitV2 => {
+                super::tantivy_hotcache::pack_dir_split_v2_file(
+                    &tmp_dir,
+                    output_path,
+                    tokenizer_id,
+                )?;
             }
         }
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -412,7 +424,7 @@ impl FullTextBackend for TantivyBackend {
                 })?;
                 (idx, Some(extract_dir), stored_tok)
             }
-            TantivyPackaging::SingleFileSplit => {
+            TantivyPackaging::SingleFileSplit | TantivyPackaging::SingleFileSplitV2 => {
                 let split_dir = SplitDirectory::open(artifact_path)?;
                 let stored_tok = split_dir
                     .atomic_read(Path::new(TOKENIZER_META_FILE))
@@ -428,6 +440,26 @@ impl FullTextBackend for TantivyBackend {
             }
         };
 
+        let resolved_tokenizer = stored_tokenizer.unwrap_or_else(|| tokenizer_id.to_string());
+        TantivyReader::from_opened_index(engine_id, index, resolved_tokenizer, unpacked_dir)
+    }
+}
+
+pub struct TantivyReader {
+    engine_id: &'static str,
+    reader: IndexReader,
+    fields: Fields,
+    tokenizer_id: String,
+    _unpacked_dir: Option<PathBuf>,
+}
+
+impl TantivyReader {
+    pub(super) fn from_opened_index(
+        engine_id: &'static str,
+        index: Index,
+        tokenizer_id: String,
+        unpacked_dir: Option<PathBuf>,
+    ) -> Result<Box<dyn FullTextReader>> {
         index
             .tokenizers()
             .register(TOKENIZER_NAME, WhitespaceTokenizer::default());
@@ -442,26 +474,14 @@ impl FullTextBackend for TantivyBackend {
                 message: e.to_string(),
             })?;
 
-        let resolved_tokenizer = stored_tokenizer.unwrap_or_else(|| tokenizer_id.to_string());
         Ok(Box::new(TantivyReader {
             engine_id,
             reader,
             fields,
-            tokenizer_id: resolved_tokenizer,
+            tokenizer_id,
             _unpacked_dir: unpacked_dir,
         }))
     }
-}
-
-pub struct TantivyReader {
-    engine_id: &'static str,
-    reader: IndexReader,
-    fields: Fields,
-    tokenizer_id: String,
-    _unpacked_dir: Option<PathBuf>,
-}
-
-impl TantivyReader {
     fn build_ttl_and_filter_query(
         &self,
         searcher: &Searcher,
@@ -1329,33 +1349,41 @@ impl SplitDirectory {
         let file = File::open(path)?;
         // SAFETY: Split files are immutable once created.
         let mmap = unsafe { Mmap::map(&file)? };
-        if mmap.len() < 12 || &mmap[mmap.len() - 4..] != SPLIT_MAGIC {
+        let (raw_entries, footer_start) = if mmap.len() >= super::tantivy_hotcache::KSP2_TRAILER_LEN
+            && &mmap[mmap.len() - 4..] == super::tantivy_hotcache::KSP2_MAGIC
+        {
+            let (footer, fstart) =
+                super::tantivy_hotcache::parse_ksp2_footer_from_file_bytes(&mmap)?;
+            (footer.entries, fstart)
+        } else if mmap.len() >= 12 && &mmap[mmap.len() - 4..] == SPLIT_MAGIC {
+            let fl_off = mmap.len() - 12;
+            let footer_len = u64::from_le_bytes([
+                mmap[fl_off],
+                mmap[fl_off + 1],
+                mmap[fl_off + 2],
+                mmap[fl_off + 3],
+                mmap[fl_off + 4],
+                mmap[fl_off + 5],
+                mmap[fl_off + 6],
+                mmap[fl_off + 7],
+            ]) as usize;
+            if footer_len.checked_add(12).is_none_or(|n| n > mmap.len()) {
+                return Err(KallimaError::CorruptArtifact(
+                    "invalid KSPL footer len".into(),
+                ));
+            }
+            let footer_start = mmap.len() - 12 - footer_len;
+            let footer: SplitFooter =
+                serde_json::from_slice(&mmap[footer_start..footer_start + footer_len])
+                    .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
+            (footer.entries, footer_start)
+        } else {
             return Err(KallimaError::CorruptArtifact(
-                "invalid KSPL split file".into(),
+                "invalid KSPL/KSP2 split file".into(),
             ));
-        }
-        let fl_off = mmap.len() - 12;
-        let footer_len = u64::from_le_bytes([
-            mmap[fl_off],
-            mmap[fl_off + 1],
-            mmap[fl_off + 2],
-            mmap[fl_off + 3],
-            mmap[fl_off + 4],
-            mmap[fl_off + 5],
-            mmap[fl_off + 6],
-            mmap[fl_off + 7],
-        ]) as usize;
-        if footer_len.checked_add(12).is_none_or(|n| n > mmap.len()) {
-            return Err(KallimaError::CorruptArtifact(
-                "invalid KSPL footer len".into(),
-            ));
-        }
-        let footer_start = mmap.len() - 12 - footer_len;
-        let footer: SplitFooter =
-            serde_json::from_slice(&mmap[footer_start..footer_start + footer_len])
-                .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
-        let mut entries = HashMap::with_capacity(footer.entries.len());
-        for (k, (off, len)) in footer.entries {
+        };
+        let mut entries = HashMap::with_capacity(raw_entries.len());
+        for (k, (off, len)) in raw_entries {
             let o = off as usize;
             let l = len as usize;
             if o.checked_add(l).is_none_or(|end| end > footer_start) {

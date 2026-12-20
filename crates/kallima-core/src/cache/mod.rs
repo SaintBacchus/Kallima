@@ -1,6 +1,7 @@
 pub mod block_cache;
 pub mod delta;
 pub mod doc_store;
+pub mod lazy_ft;
 pub mod lazy_rabitq;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -17,6 +18,9 @@ use ulid::Ulid;
 pub use crate::cache::block_cache::{BlockCacheKey, BlockCacheStats, SegmentedBlockCache};
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
+#[cfg(feature = "ft-tantivy")]
+use crate::cache::lazy_ft::{ensure_ksp2_hotcache, open_lazy_ft_from_cached_hotcache};
+use crate::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
 use crate::cache::lazy_rabitq::{
     ensure_krbq_coarse_header_for, vec_header_cache_file_for, LazyRabitqHandle,
     VEC_HEADER_CACHE_FILE,
@@ -44,13 +48,18 @@ use crate::types::Document;
 
 /// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
 /// Allows cold `get` / `count` / `aggregate` / `scan` / pure-filter / pure-BM25 / quantized-vector,
-/// `ivf-rabitq-v1` partition-level cold queries, optional `edges.kcol` graph expansion, and
-/// independent named multi-vector space queries to download ONLY the exact bytes they need!
+/// `ivf-rabitq-v1` partition-level cold queries, `tantivy-split-v2` Hotcache lazy BM25, optional
+/// `edges.kcol` graph expansion, and independent named multi-vector space queries to download
+/// ONLY the exact bytes they need!
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SegmentNeeds {
     pub fulltext: bool,
     pub vector: bool,
     pub lossless_vec: bool,
+    /// When true, `tantivy-split-v2` (`KSPL v2`) `.kseg v2` segments satisfy `fulltext`
+    /// via `ft_hotcache.bin` + on-demand `64 KiB` block HTTP `Range` GETs without downloading
+    /// the full `ft.idx`.
+    pub lazy_ft_ok: bool,
     /// When true, large `ivf-rabitq*` `.kseg v2` segments satisfy `vector` + `lossless_vec`
     /// via partition-level HTTP `Range` (`vec_header.bin` + `partitions/` + random-row
     /// `docs_vec.bin` Range rerank) without downloading full `vec.idx` or `docs_vec.bin`.
@@ -70,6 +79,7 @@ impl SegmentNeeds {
         fulltext: false,
         vector: false,
         lossless_vec: false,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -79,6 +89,7 @@ impl SegmentNeeds {
         fulltext: true,
         vector: false,
         lossless_vec: false,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -88,6 +99,7 @@ impl SegmentNeeds {
         fulltext: false,
         vector: true,
         lossless_vec: false,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -97,6 +109,7 @@ impl SegmentNeeds {
         fulltext: false,
         vector: true,
         lossless_vec: true,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -106,6 +119,7 @@ impl SegmentNeeds {
         fulltext: true,
         vector: true,
         lossless_vec: false,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -115,6 +129,7 @@ impl SegmentNeeds {
         fulltext: false,
         vector: false,
         lossless_vec: true,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: true,
@@ -124,6 +139,7 @@ impl SegmentNeeds {
         fulltext: false,
         vector: false,
         lossless_vec: false,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: false,
@@ -133,6 +149,7 @@ impl SegmentNeeds {
         fulltext: true,
         vector: true,
         lossless_vec: true,
+        lazy_ft_ok: false,
         lazy_vec_ok: false,
         named_vectors: BTreeSet::new(),
         all_named_lossless: true,
@@ -144,6 +161,7 @@ impl SegmentNeeds {
         self.fulltext
             && self.vector
             && self.lossless_vec
+            && !self.lazy_ft_ok
             && !self.lazy_vec_ok
             && self.all_named_lossless
             && self.graph
@@ -156,6 +174,9 @@ impl SegmentNeeds {
             fulltext: self.fulltext || other.fulltext,
             vector: self.vector || other.vector,
             lossless_vec: self.lossless_vec || other.lossless_vec,
+            lazy_ft_ok: (self.lazy_ft_ok || !self.fulltext)
+                && (other.lazy_ft_ok || !other.fulltext)
+                && (self.lazy_ft_ok || other.lazy_ft_ok),
             lazy_vec_ok: (self.lazy_vec_ok || !self.lossless_vec)
                 && (other.lazy_vec_ok || !other.lossless_vec)
                 && (self.lazy_vec_ok || other.lazy_vec_ok),
@@ -184,6 +205,8 @@ pub struct OpenedSegment {
     pub seg_dir: PathBuf,
     pub docs: MmapDocStore,
     pub ft_reader: Option<Box<dyn FullTextReader>>,
+    /// True when `ft_reader` is a lazy `KSPL v2` `Hotcache` HTTP-Range handle (`ft.idx` not fully downloaded).
+    pub ft_is_lazy: bool,
     pub vec_reader: Option<Box<dyn VectorReader>>,
     /// Lazy partition-addressable `ivf-rabitq-*` handle for large `.kseg v2` segments (zero full `vec.idx` / `docs_vec.bin` download).
     pub lazy_rabitq: Option<Arc<LazyRabitqHandle>>,
@@ -204,8 +227,11 @@ pub struct OpenedSegment {
 impl OpenedSegment {
     /// Returns true if all components requested by `needs` that exist in this segment are loaded.
     pub fn satisfies(&self, needs: &SegmentNeeds) -> bool {
-        if needs.fulltext && self.has_remote_ft && self.ft_reader.is_none() {
-            return false;
+        if needs.fulltext && self.has_remote_ft {
+            let ok = self.ft_reader.is_some() && (!self.ft_is_lazy || needs.lazy_ft_ok);
+            if !ok {
+                return false;
+            }
         }
         if needs.vector && self.has_remote_vec {
             let ok = self.vec_reader.is_some() || (needs.lazy_vec_ok && self.lazy_rabitq.is_some());
@@ -290,6 +316,7 @@ impl OpenedSegment {
                     .remote_named_lossless_spaces
                     .iter()
                     .any(|s| self.docs.has_named_lossless_vectors(s)),
+            lazy_ft_ok: self.ft_is_lazy,
             lazy_vec_ok: any_lazy,
             named_vectors,
             all_named_lossless,
@@ -1651,6 +1678,12 @@ impl NamespaceCacheManager {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let key = self.storage.segment_key(ns, &seg_ref.seg_id);
         let is_rabitq = seg_ref.vector_engine.starts_with("ivf-rabitq");
+        let is_split_v2 = seg_ref.fulltext_engine == "tantivy-split-v2";
+        let wants_lazy_ft = cfg!(feature = "ft-tantivy")
+            && needs.lazy_ft_ok
+            && needs.fulltext
+            && is_split_v2
+            && !seg_dir.join(FT_ARTIFACT_FILE).exists();
         let wants_lazy_primary = needs.lazy_vec_ok
             && needs.vector
             && is_rabitq
@@ -1676,6 +1709,7 @@ impl NamespaceCacheManager {
 
         // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
         if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
+            let use_lazy_ft = can_footer_use_lazy_ft(&footer, wants_lazy_ft);
             let use_lazy_primary = can_footer_use_lazy_rabitq_for_space(
                 &footer,
                 None,
@@ -1683,13 +1717,29 @@ impl NamespaceCacheManager {
                 needs.lossless_vec && !needs.all_named_lossless,
             );
             let lazy_named = wants_lazy_named(&footer);
-            let missing =
-                missing_entries_for_needs(&footer, &seg_dir, &needs, use_lazy_primary, &lazy_named);
+            let missing = missing_entries_for_needs(
+                &footer,
+                &seg_dir,
+                &needs,
+                use_lazy_ft,
+                use_lazy_primary,
+                &lazy_named,
+            );
             let mut all_warm = true;
             if !missing.is_empty() {
                 self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
                     .await?;
                 all_warm = false;
+            }
+            #[cfg(feature = "ft-tantivy")]
+            if use_lazy_ft {
+                if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
+                    let ft_warm =
+                        ensure_ksp2_hotcache(&self.storage, &key, ft_entry, &seg_dir).await?;
+                    if !ft_warm {
+                        all_warm = false;
+                    }
+                }
             }
             if use_lazy_primary {
                 if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
@@ -1733,7 +1783,8 @@ impl NamespaceCacheManager {
             return Ok(true);
         }
 
-        let wants_any_lazy = wants_lazy_primary
+        let wants_any_lazy = wants_lazy_ft
+            || wants_lazy_primary
             || (needs.lazy_vec_ok
                 && is_rabitq
                 && needs
@@ -1741,7 +1792,7 @@ impl NamespaceCacheManager {
                     .iter()
                     .any(|s| !named_vec_artifact_path(&seg_dir, s).exists()));
 
-        // Case C: Pure Cold segment — full GET ONLY when caller needs ALL entries and is NOT using lazy RaBitQ!
+        // Case C: Pure Cold segment — full GET ONLY when caller needs ALL entries and is NOT using lazy Range handles!
         if needs.is_all() && !wants_any_lazy {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
@@ -1754,8 +1805,8 @@ impl NamespaceCacheManager {
             return Ok(false);
         }
 
-        // Case D: Pure Cold segment with partial `needs` (or lazy `ivf-rabitq-*`) -> use `.kseg v2`
-        // HTTP `Range` partial fetch for segments > 64 KiB (tiny <= 64 KiB segments download in 1 RTT).
+        // Case D: Pure Cold segment with partial `needs` (or lazy `ivf-rabitq-*` / `tantivy-split-v2`) ->
+        // use `.kseg v2` HTTP `Range` partial fetch for segments > 64 KiB (tiny <= 64 KiB segments download in 1 RTT).
         const PARTIAL_RANGE_MIN_SEG_BYTES: u64 = 64 * 1024;
         let total_size = if seg_ref.size_bytes > 0 {
             seg_ref.size_bytes
@@ -1819,6 +1870,7 @@ impl NamespaceCacheManager {
             parse_kseg_v2_footer(&f_bytes, footer_crc)?
         };
 
+        let use_lazy_ft = can_footer_use_lazy_ft(&footer, wants_lazy_ft);
         let use_lazy_primary = can_footer_use_lazy_rabitq_for_space(
             &footer,
             None,
@@ -1829,8 +1881,14 @@ impl NamespaceCacheManager {
 
         // Extract requested entries directly from `tail` if they fit inside the 4 KiB tail,
         // otherwise fetch ONLY the requested entries via coalesced HTTP Range GETs!
-        let wanted =
-            missing_entries_for_needs(&footer, &seg_dir, &needs, use_lazy_primary, &lazy_named);
+        let wanted = missing_entries_for_needs(
+            &footer,
+            &seg_dir,
+            &needs,
+            use_lazy_ft,
+            use_lazy_primary,
+            &lazy_named,
+        );
         let mut remote_needed = Vec::new();
         for entry in wanted {
             if entry.offset >= tail_start && entry.end() <= total_size {
@@ -1844,6 +1902,12 @@ impl NamespaceCacheManager {
         if !remote_needed.is_empty() {
             self.fetch_kseg_v2_entries_coalesced(&key, &remote_needed, &seg_dir)
                 .await?;
+        }
+        #[cfg(feature = "ft-tantivy")]
+        if use_lazy_ft {
+            if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
+                let _ = ensure_ksp2_hotcache(&self.storage, &key, ft_entry, &seg_dir).await?;
+            }
         }
         if use_lazy_primary {
             if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
@@ -1976,13 +2040,59 @@ impl NamespaceCacheManager {
         needs: &SegmentNeeds,
     ) -> Result<OpenedSegment> {
         let docs = MmapDocStore::open(seg_dir)?;
+        let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
 
         let ft_path = ft_artifact_path(seg_dir);
-        let ft_reader = if needs.fulltext && ft_path.exists() {
+        let (ft_reader, ft_is_lazy) = if needs.fulltext && ft_path.exists() {
             let backend = self.registry.get_fulltext(&seg_ref.fulltext_engine)?;
-            Some(backend.open_with_tokenizer(&ft_path, &seg_ref.tokenizer_id)?)
+            (
+                Some(backend.open_with_tokenizer(&ft_path, &seg_ref.tokenizer_id)?),
+                false,
+            )
         } else {
-            None
+            #[cfg(feature = "ft-tantivy")]
+            {
+                if needs.fulltext
+                    && needs.lazy_ft_ok
+                    && seg_ref.fulltext_engine == "tantivy-split-v2"
+                    && seg_dir.join(FT_HOTCACHE_FILE).exists()
+                {
+                    match (
+                        ns_opt,
+                        cached_footer.as_ref(),
+                        tokio::runtime::Handle::try_current().ok(),
+                    ) {
+                        (Some(ns), Some(footer), Some(rt_handle)) => {
+                            if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
+                                if ft_entry.encoding == EntryEncoding::Raw {
+                                    let seg_key = self.storage.segment_key(ns, seg_id);
+                                    let reader = open_lazy_ft_from_cached_hotcache(
+                                        seg_dir.to_path_buf(),
+                                        seg_key,
+                                        self.storage.clone(),
+                                        self.block_cache.clone(),
+                                        ft_entry,
+                                        &seg_ref.tokenizer_id,
+                                        rt_handle,
+                                    )?;
+                                    (Some(reader), true)
+                                } else {
+                                    (None, false)
+                                }
+                            } else {
+                                (None, false)
+                            }
+                        }
+                        _ => (None, false),
+                    }
+                } else {
+                    (None, false)
+                }
+            }
+            #[cfg(not(feature = "ft-tantivy"))]
+            {
+                (None, false)
+            }
         };
 
         let vec_path = vec_artifact_path(seg_dir);
@@ -1993,7 +2103,6 @@ impl NamespaceCacheManager {
             None
         };
 
-        let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
         let lazy_rabitq = if vec_reader.is_none()
             && needs.vector
             && seg_ref.vector_engine.starts_with("ivf-rabitq")
@@ -2153,6 +2262,7 @@ impl NamespaceCacheManager {
             seg_dir: seg_dir.to_path_buf(),
             docs,
             ft_reader,
+            ft_is_lazy,
             vec_reader,
             lazy_rabitq,
             named_vec_readers,
@@ -2880,15 +2990,16 @@ fn parse_named_docs_vec_space_from_file(name: &str) -> Option<&str> {
 }
 
 fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
-    let in_partitions_dir = path
+    let in_evictable_blocks_dir = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .is_some_and(|dir_name| {
             dir_name == crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR
                 || dir_name.starts_with("partitions_")
+                || dir_name == FT_BLOCKS_CACHE_DIR
         });
-    if in_partitions_dir {
+    if in_evictable_blocks_dir {
         return (DiskBlockTier::Data, true);
     }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -2897,6 +3008,7 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
         "kseg_v2_footer.json"
             | SEG_META_FILE
             | VEC_HEADER_CACHE_FILE
+            | FT_HOTCACHE_FILE
             | DOCS_KCOL_FILE
             | crate::cache::lazy_rabitq::DOCS_VEC_SLOTS_CACHE_FILE
     ) || fname.starts_with("del_")
@@ -2907,6 +3019,15 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
     } else {
         (DiskBlockTier::Data, false)
     }
+}
+
+fn can_footer_use_lazy_ft(footer: &KsegV2Footer, wants_lazy_ft: bool) -> bool {
+    if !wants_lazy_ft || !footer.has_entry(DOCS_KCOL_FILE) {
+        return false;
+    }
+    footer
+        .entry(FT_ARTIFACT_FILE)
+        .is_some_and(|e| e.encoding == EntryEncoding::Raw)
 }
 
 fn can_footer_use_lazy_rabitq_for_space(
@@ -2946,6 +3067,7 @@ fn missing_entries_for_needs(
     footer: &KsegV2Footer,
     seg_dir: &Path,
     needs: &SegmentNeeds,
+    use_lazy_ft: bool,
     use_lazy_primary: bool,
     lazy_named_spaces: &BTreeSet<String>,
 ) -> Vec<KsegEntrySpec> {
@@ -2970,7 +3092,7 @@ fn missing_entries_for_needs(
 
     // Always materialize `docs.kcol` (plus `seg_meta.json` is written from footer directly).
     check(DOCS_KCOL_FILE);
-    if needs.fulltext {
+    if needs.fulltext && !use_lazy_ft {
         check(FT_ARTIFACT_FILE);
     }
     if needs.vector && !use_lazy_primary {

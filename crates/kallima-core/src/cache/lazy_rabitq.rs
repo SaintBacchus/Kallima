@@ -30,8 +30,8 @@ use crate::error::{KallimaError, Result};
 use crate::index::spi::DocIdPredicate;
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
 use crate::index::vector::ivf_rabitq::{
-    adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqPartitionSummary, RabitqBits,
-    RabitqCandidate,
+    adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqL2Block,
+    KrbqPartitionSummary, RabitqBits, RabitqCandidate, RabitqPreparedQuery, RankedLeafPartition,
 };
 use crate::runtime::context::{
     check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
@@ -282,7 +282,12 @@ impl LazyRabitqHandle {
 
     #[inline]
     pub fn nlist(&self) -> usize {
-        self.coarse.directory.len()
+        self.coarse.header.nlist
+    }
+
+    #[inline]
+    pub fn coarse(&self) -> &KrbqCoarseIndex {
+        &self.coarse
     }
 
     #[inline]
@@ -332,9 +337,183 @@ impl LazyRabitqHandle {
         Ok(Some(map))
     }
 
-    /// Executes partition-level HTTP `Range` vector search + optional `KRBQ` Flag `1 << 3`
-    /// zero-false-negative Bloom partition pruning + selectivity-aware filtered wave probing +
-    /// error-bound-pruned exact `f32` random-row `docs_vec.bin` Range rerank.
+    /// Resolves ranked leaf partitions for either flat `KRBQ v1` or 2-level hierarchical `KRBQ v2`:
+    /// - `KRBQ v1`: ranks in-memory centroids + optional Bloom summary pruning (`0` extra RTTs).
+    /// - `KRBQ v2`: ranks L1 super-centroids (`< 512 KiB` header) with L1 Bloom pruning ->
+    ///   fetches missing L2 sub-centroid blocks in 1 coalesced Range GET (cached in
+    ///   `SegmentedBlockCache` + `partitions/l2_g_{g:04}.bin`) -> ranks L2 leaves with leaf Bloom pruning!
+    async fn resolve_ranked_leaves_async(
+        &self,
+        pq: &RabitqPreparedQuery,
+        is_filtered: bool,
+        summary_pred: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)>,
+        wrote_cache: &mut bool,
+    ) -> Result<(Vec<RankedLeafPartition>, usize)> {
+        if !self.coarse.is_hierarchical() {
+            let (ranked, pruned) = if let Some(pred) = summary_pred {
+                self.coarse.rank_partitions_filtered(pq, pred)
+            } else {
+                (self.coarse.rank_partitions(pq), 0)
+            };
+            let leaves = ranked
+                .into_iter()
+                .map(|(pid, c_base, q_res_norm)| RankedLeafPartition {
+                    leaf_id: pid,
+                    dir: self.coarse.directory[pid],
+                    c_base,
+                    q_res_norm,
+                })
+                .collect();
+            return Ok((leaves, pruned));
+        }
+
+        // 2-Level Hierarchical `KRBQ v2` path:
+        // Level 1: Rank L1 super-centroids + apply zero-FN L1 Bloom pruning.
+        let (l1_ranked, l1_pruned) = self.coarse.rank_l1_groups_filtered(
+            pq,
+            summary_pred.map(|f| f as &dyn Fn(&KrbqPartitionSummary) -> bool),
+        );
+        if l1_ranked.is_empty() {
+            return Ok((Vec::new(), l1_pruned));
+        }
+
+        let base_l1 = self.coarse.default_l1_probe();
+        let initial_l1 = if is_filtered {
+            base_l1.saturating_mul(2).min(l1_ranked.len())
+        } else {
+            base_l1.min(l1_ranked.len())
+        };
+        let mut l2_blocks = self
+            .fetch_l2_blocks_batch(&l1_ranked[..initial_l1], wrote_cache)
+            .await?;
+        let (mut leaves, mut l2_pruned) = self.coarse.rank_l2_leaves_filtered(
+            pq,
+            &l2_blocks,
+            summary_pred.map(|f| f as &dyn Fn(&KrbqPartitionSummary) -> bool),
+        );
+
+        // If filtered query pruned most leaves in initial L1 wave and more surviving L1 groups
+        // exist, expand once so low-selectivity filtered queries keep >= 0.96 recall.
+        if is_filtered && leaves.len() < self.nprobe && initial_l1 < l1_ranked.len() {
+            let extra_blocks = self
+                .fetch_l2_blocks_batch(&l1_ranked[initial_l1..], wrote_cache)
+                .await?;
+            l2_blocks.extend(extra_blocks);
+            let (all_leaves, all_l2_pruned) = self.coarse.rank_l2_leaves_filtered(
+                pq,
+                &l2_blocks,
+                summary_pred.map(|f| f as &dyn Fn(&KrbqPartitionSummary) -> bool),
+            );
+            leaves = all_leaves;
+            l2_pruned = all_l2_pruned;
+        }
+
+        Ok((leaves, l1_pruned.saturating_add(l2_pruned)))
+    }
+
+    /// Loads `KRBQ v2` L2 sub-centroid blocks from `SegmentedBlockCache`, local disk
+    /// `partitions/l2_g_{g:04}.bin`, or 1 coalesced HTTP `Range` GET.
+    async fn fetch_l2_blocks_batch(
+        &self,
+        groups: &[(usize, f32)],
+        wrote_cache: &mut bool,
+    ) -> Result<Vec<KrbqL2Block>> {
+        let parts_dir = self
+            .seg_dir
+            .join(partitions_cache_dir_for(self.space.as_deref()));
+        let seg_key_str = self.seg_key.as_ref();
+        let make_block_key = |gid: usize| match self.space.as_deref() {
+            None => BlockCacheKey::new(seg_key_str, format!("l2_g_{gid:04}")),
+            Some(s) => BlockCacheKey::new(seg_key_str, format!("{s}/l2_g_{gid:04}")),
+        };
+        let bypass = current_bypass_cache();
+        let mut raw_blocks: Vec<Option<Arc<[u8]>>> = vec![None; groups.len()];
+        let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
+
+        for (i, &(gid, _)) in groups.iter().enumerate() {
+            let ge = self.coarse.l1_groups[gid];
+            let block_key = make_block_key(gid);
+            if let Some(ref bc) = self.block_cache {
+                if let Some(bytes) = bc.get(&block_key, bypass) {
+                    if bytes.len() == ge.l2_block_len as usize {
+                        raw_blocks[i] = Some(bytes);
+                        continue;
+                    }
+                }
+            }
+            let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
+            if l2_path.exists() {
+                if let Ok(bytes) = fs::read(&l2_path) {
+                    if bytes.len() == ge.l2_block_len as usize {
+                        let shared: Arc<[u8]> = Arc::from(bytes);
+                        if let Some(ref bc) = self.block_cache {
+                            bc.insert(block_key, shared.clone(), bypass);
+                        }
+                        raw_blocks[i] = Some(shared);
+                        continue;
+                    }
+                }
+            }
+            let start = self.vec_entry.offset.saturating_add(ge.l2_block_off);
+            let end = start.saturating_add(ge.l2_block_len as u64);
+            missing.push((i, gid, start..end));
+        }
+
+        if !missing.is_empty() {
+            fs::create_dir_all(&parts_dir)?;
+            let ranges: Vec<Range<u64>> = missing.iter().map(|(_, _, r)| r.clone()).collect();
+            let spans = self
+                .storage
+                .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
+                .await?;
+            for (slot_i, gid, range) in missing {
+                let span = spans
+                    .iter()
+                    .find(|f| range.start >= f.span.start && range.end <= f.span.end)
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "missing coalesced range for KRBQ v2 L2 block {gid} in {}",
+                            self.seg_key
+                        ))
+                    })?;
+                let buf = span.data.as_ref().ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing KRBQ v2 L2 block {gid} bytes in {}",
+                        self.seg_key
+                    ))
+                })?;
+                let s = (range.start - span.span.start) as usize;
+                let e = (range.end - span.span.start) as usize;
+                if e > buf.len() {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "truncated range response for KRBQ v2 L2 block {gid}"
+                    )));
+                }
+                let slice = &buf[s..e];
+                let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
+                write_atomic_file(&l2_path, slice)?;
+                *wrote_cache = true;
+                let shared: Arc<[u8]> = Arc::from(slice);
+                if let Some(ref bc) = self.block_cache {
+                    bc.insert(make_block_key(gid), shared.clone(), bypass);
+                }
+                raw_blocks[slot_i] = Some(shared);
+            }
+        }
+
+        let mut parsed = Vec::with_capacity(groups.len());
+        for (opt, &(gid, _)) in raw_blocks.into_iter().zip(groups.iter()) {
+            let bytes = opt.ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!("missing L2 block bytes for group {gid}"))
+            })?;
+            parsed.push(self.coarse.parse_l2_block(gid, &bytes)?);
+        }
+        Ok(parsed)
+    }
+
+    /// Executes partition-level HTTP `Range` vector search (1-level `KRBQ v1` or 2-level
+    /// hierarchical `KRBQ v2`) + optional `KRBQ` Flag `1 << 3` zero-false-negative Bloom pruning
+    /// + selectivity-aware filtered wave probing + error-bound-pruned exact `f32` rerank.
     ///
     /// Returns `(hits, wrote_local_cache)`.
     #[allow(clippy::too_many_arguments)]
@@ -381,14 +560,14 @@ impl LazyRabitqHandle {
             let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
                 self.coarse.header.num_vecs,
                 self.coarse.header.dim,
-                self.coarse.directory.len(),
+                self.coarse.header.nlist,
                 !docs.has_lossless_vectors(),
             );
             if allow_set.len() <= direct_cutoff
                 && (docs.has_lossless_vectors() || self.docs_vec_entry.is_some())
             {
                 if let Some(ref p) = profile {
-                    p.add_partitions_pruned(self.coarse.directory.len() as u64);
+                    p.add_partitions_pruned(self.coarse.header.nlist as u64);
                 }
                 let mut rows: Vec<(String, usize)> = Vec::with_capacity(allow_set.len());
                 for (i, id) in allow_set.iter().enumerate() {
@@ -448,17 +627,20 @@ impl LazyRabitqHandle {
         }
 
         // =====================================================================
-        // Step 2: Rank coarse centroids (f16 SIMD), apply zero-FN KRBQ Flag 1<<3
-        //         Bloom pruning BEFORE Wave 1, and fetch ONLY missing partitions!
+        // Step 2: Rank coarse centroids (1-level v1 or 2-level v2 L1->L2 Range),
+        //         apply zero-FN Bloom pruning BEFORE Wave 1, and fetch ONLY missing leaves!
         // =====================================================================
         let t_coarse = Instant::now();
         let pq = self.coarse.prepare_query(q_vec)?;
-        let (ranked, bloom_pruned) = if let Some(f) = filter {
-            self.coarse
-                .rank_partitions_filtered(&pq, |sum| sum.may_match_filter(f, catalog, schema))
-        } else {
-            (self.coarse.rank_partitions(&pq), 0)
-        };
+        let is_filtered = filter.is_some() || pred.exact_allow_set().is_some();
+        let filter_fn = filter
+            .map(|f| move |sum: &KrbqPartitionSummary| sum.may_match_filter(f, catalog, schema));
+        let pred_ref: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)> = filter_fn
+            .as_ref()
+            .map(|f| f as &(dyn Fn(&KrbqPartitionSummary) -> bool + Sync));
+        let (ranked, bloom_pruned) = self
+            .resolve_ranked_leaves_async(&pq, is_filtered, pred_ref, &mut wrote_cache)
+            .await?;
         if let Some(ref p) = profile {
             p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
         }
@@ -469,7 +651,6 @@ impl LazyRabitqHandle {
             return Ok((Vec::new(), wrote_cache));
         }
 
-        let is_filtered = filter.is_some() || pred.exact_allow_set().is_some();
         let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(6)).max(48)
         } else {
@@ -494,16 +675,16 @@ impl LazyRabitqHandle {
             }
 
             let t_fs = Instant::now();
-            for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
+            for (item, bytes) in wave.iter().zip(part_blobs.iter()) {
                 check_current_interrupt_now()?;
-                let count = self.coarse.directory[pid].count as usize;
+                let count = item.dir.count as usize;
                 scanned_docs = scanned_docs.saturating_add(count);
                 self.coarse.score_partition_bytes(
                     bytes,
                     count,
                     &pq,
-                    c_base,
-                    q_res_norm,
+                    item.c_base,
+                    item.q_res_norm,
                     |vec_slot| {
                         let doc_idx = match slots_map {
                             None => vec_slot,
@@ -691,7 +872,7 @@ impl LazyRabitqHandle {
     }
 
     /// Variant of [`LazyRabitqHandle::search_dense_slots_async`] supporting optional `KRBQ` Flag
-    /// `1 << 3` partition summary pruning before Wave 1 HTTP `Range` fetches.
+    /// `1 << 3` partition summary pruning (both L1 and L2 for `KRBQ v2`) before Wave 1 fetches.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_dense_slots_with_summary_async(
         &self,
@@ -701,7 +882,7 @@ impl LazyRabitqHandle {
         top_k: usize,
         rerank_exact: bool,
         is_filtered: bool,
-        summary_pred: Option<&dyn Fn(&KrbqPartitionSummary) -> bool>,
+        summary_pred: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)>,
         slot_filter: impl Fn(u32) -> bool,
     ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
         check_current_interrupt_now()?;
@@ -716,11 +897,10 @@ impl LazyRabitqHandle {
         }
 
         let pq = self.coarse.prepare_query(q_vec)?;
-        let (ranked, bloom_pruned) = if let Some(pred) = summary_pred {
-            self.coarse.rank_partitions_filtered(&pq, pred)
-        } else {
-            (self.coarse.rank_partitions(&pq), 0)
-        };
+        let mut wrote_cache = false;
+        let (ranked, bloom_pruned) = self
+            .resolve_ranked_leaves_async(&pq, is_filtered, summary_pred, &mut wrote_cache)
+            .await?;
         if ranked.is_empty() {
             return Ok((
                 Vec::new(),
@@ -733,7 +913,6 @@ impl LazyRabitqHandle {
             ));
         }
 
-        let mut wrote_cache = false;
         let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(6)).max(48)
         } else {
@@ -751,15 +930,15 @@ impl LazyRabitqHandle {
             let end = (probed + wave_size).min(ranked.len());
             let wave = &ranked[probed..end];
             let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
-            for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
-                let count = self.coarse.directory[pid].count as usize;
+            for (item, bytes) in wave.iter().zip(part_blobs.iter()) {
+                let count = item.dir.count as usize;
                 scanned_docs = scanned_docs.saturating_add(count);
                 self.coarse.score_partition_bytes(
                     bytes,
                     count,
                     &pq,
-                    c_base,
-                    q_res_norm,
+                    item.c_base,
+                    item.q_res_norm,
                     &slot_filter,
                     &mut candidates,
                 )?;
@@ -874,11 +1053,12 @@ impl LazyRabitqHandle {
         ))
     }
 
-    /// Loads partitions from (1) scan-resistant RAM [`SegmentedBlockCache`], (2) local NVMe disk
-    /// `partitions/p_{id:05}.bin`, and (3) fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced`.
+    /// Loads leaf partitions from (1) scan-resistant RAM [`SegmentedBlockCache`], (2) local NVMe
+    /// disk `partitions/p_{id:05}.bin`, and (3) fetches ONLY missing partitions via
+    /// `StorageClient::get_ranges_coalesced`. Works seamlessly for both `KRBQ v1` and `KRBQ v2`.
     async fn fetch_partitions_batch(
         &self,
-        wave: &[(usize, f32, f32)],
+        wave: &[RankedLeafPartition],
         wrote_cache: &mut bool,
     ) -> Result<Vec<Arc<[u8]>>> {
         let parts_dir = self
@@ -895,8 +1075,9 @@ impl LazyRabitqHandle {
         let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
         let mut cache_hits = 0u64;
 
-        for (i, &(pid, _, _)) in wave.iter().enumerate() {
-            let dir = self.coarse.directory[pid];
+        for (i, item) in wave.iter().enumerate() {
+            let pid = item.leaf_id;
+            let dir = item.dir;
             let block_key = make_block_key(pid);
             if let Some(ref bc) = self.block_cache {
                 if let Some(bytes) = bc.get(&block_key, bypass) {

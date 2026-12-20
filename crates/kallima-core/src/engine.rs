@@ -1106,10 +1106,18 @@ impl KallimaEngine {
 
     /// Opens an embedded `KallimaEngine` with default compiled-in backends and `SystemClock`.
     pub fn open(cfg: EngineConfig) -> Result<Self> {
-        let storage = Arc::new(StorageClient::from_config_with_io(
-            &cfg.storage,
-            cfg.io.clone(),
-        )?);
+        let mut storage = StorageClient::from_config_with_io(&cfg.storage, cfg.io.clone())?;
+        if let Some(ref master_hex) = cfg.encryption.master_key_hex {
+            let key = crate::storage::parse_hex_key_32(master_hex)?;
+            let key_id = cfg
+                .encryption
+                .key_id
+                .clone()
+                .unwrap_or_else(|| "default-kek".to_string());
+            let kp = crate::storage::InMemoryKeyProvider::from_master_key(key_id, key);
+            storage = storage.with_key_provider(Arc::new(kp));
+        }
+        let storage = Arc::new(storage);
         let registry = default_registry();
         let clock = Arc::new(SystemClock);
         Self::open_with(cfg, registry, clock, storage)
@@ -1450,6 +1458,7 @@ impl KallimaEngine {
                 fulltext: false,
                 vector: true,
                 lossless_vec: true,
+                lazy_ft_ok: false,
                 lazy_vec_ok: true,
                 named_vectors: BTreeSet::new(),
                 all_named_lossless: false,
@@ -4254,6 +4263,7 @@ impl KallimaEngine {
             fulltext: req.text.is_some(),
             vector: req.vector.is_some(),
             lossless_vec: req.include_vectors || (has_any_vec && req.rerank_exact),
+            lazy_ft_ok: req.text.is_some(),
             lazy_vec_ok: has_any_vec && !req.include_vectors,
             named_vectors,
             all_named_lossless: req.include_vectors,
@@ -7494,11 +7504,47 @@ impl KallimaEngine {
         let now_ms = self.inner.clock.now_ms();
         write_tombstone(&self.inner.storage, ns, now_ms).await?;
         self.inner.cache.purge_local(ns);
+        self.inner.storage.invalidate_kenc_cache_for_ns(ns);
         self.inner.scheduler.remove(ns);
         self.inner.scheduler.forget_touched(ns);
         self.inner.usage.remove_namespace(ns);
         let purged = self.inner.storage.purge_namespace_objects(ns).await?;
         Ok(purged)
+    }
+
+    /// Installs or rotates a per-tenant AES-256 Key Encryption Key (KEK) on the active
+    /// [`crate::storage::KeyProvider`] for `ns`. Returns the newly active key version.
+    ///
+    /// Existing objects wrapped under older versions remain readable while all subsequent
+    /// WAL/Manifest/`.kseg` writes for `ns` wrap fresh per-object DEKs under the new version.
+    pub fn set_tenant_key(&self, ns: &str, key_id: &str, key: [u8; 32]) -> Result<u32> {
+        reject_sys_table_mutation(ns, "set_tenant_key")?;
+        validate_namespace_id(ns)?;
+        let provider = self.inner.storage.key_provider().ok_or_else(|| {
+            KallimaError::InvalidArgument(
+                "client-side encryption (KENC v1) is not enabled on this engine".into(),
+            )
+        })?;
+        let ver = provider.set_tenant_key(ns, key_id, key)?;
+        self.inner.storage.invalidate_kenc_cache_for_ns(ns);
+        Ok(ver)
+    }
+
+    /// Instantly crypto-shreds a tenant namespace by revoking all KEK versions for `ns` on the
+    /// active [`crate::storage::KeyProvider`], clearing cached KENC headers, and purging local
+    /// Hot/Warm/BlockCache state for `ns` so subsequent reads fail immediately.
+    pub fn revoke_tenant_key(&self, ns: &str) -> Result<bool> {
+        reject_sys_table_mutation(ns, "revoke_tenant_key")?;
+        validate_namespace_id(ns)?;
+        let provider = self.inner.storage.key_provider().ok_or_else(|| {
+            KallimaError::InvalidArgument(
+                "client-side encryption (KENC v1) is not enabled on this engine".into(),
+            )
+        })?;
+        let revoked = provider.revoke_tenant_key(ns)?;
+        self.inner.storage.invalidate_kenc_cache_for_ns(ns);
+        self.inner.cache.purge_local(ns);
+        Ok(revoked)
     }
 }
 

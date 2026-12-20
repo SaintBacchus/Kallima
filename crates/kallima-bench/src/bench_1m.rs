@@ -207,17 +207,23 @@ fn slot_recall(hits: &[(u32, f32)], gt: &HashSet<u32>, k: usize) -> f64 {
 pub(crate) async fn run_1m_streaming_bench(
 ) -> Result<OneMillionBenchReport, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let budget = BuildBudget::default(); // 15 MiB writer budget, 1 thread (2C2G safe)
+    let budget = BuildBudget {
+        num_threads: std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(1),
+        ..BuildBudget::default()
+    }; // 15 MiB writer budget (2C2G safe)
     let registry = default_registry();
     let backend = registry.get_vector("ivf-rabitq-v1")?;
 
     println!("=== Kallima Suite 1B-1M: Million-Scale Streaming IVF-RaBitQ & Partition-Range ===");
     println!(
-        "Scale: {} x {}d | Engine: {} | Writer Budget: {:.1} MiB | Active SIMD: {}",
+        "Scale: {} x {}d | Engine: {} | Writer Budget: {:.1} MiB | Threads: {} | Active SIMD: {}",
         NUM_VECS_1M,
         DIM_1M,
         backend.engine_id(),
         budget.writer_memory_bytes as f64 / (1024.0 * 1024.0),
+        budget.num_threads,
         kallima_core::simd::active_simd_isa()
     );
     println!("Initial RSS: {:.1} MiB", read_rss_mib());
@@ -411,9 +417,17 @@ pub(crate) async fn run_1m_streaming_bench(
     fs::create_dir_all(&cold_cache_dir)?;
 
     let t_q1 = Instant::now();
-    let (_coarse, was_warm) =
+    let (coarse, was_warm) =
         ensure_krbq_coarse_header(&storage, &seg_key, &vec_entry, &cold_cache_dir).await?;
     assert!(!was_warm);
+    println!(
+        "[Step 3] Hydrated KRBQ v{} header: {:.1} KiB (hierarchical={}, L1={}, L2 nlist={})",
+        coarse.header.version,
+        coarse.header.coarse_prefix_bytes() as f64 / 1024.0,
+        coarse.header.is_hierarchical(),
+        coarse.l1_groups.len(),
+        coarse.header.nlist
+    );
     let lazy = LazyRabitqHandle::open_from_cached_header(
         cold_cache_dir.clone(),
         seg_key.clone(),

@@ -21,6 +21,9 @@ pub fn default_registry() -> EngineRegistry {
         reg.register_fulltext(Arc::new(TantivyBackend::new(
             TantivyPackaging::SingleFileSplit,
         )));
+        reg.register_fulltext(Arc::new(TantivyBackend::new(
+            TantivyPackaging::SingleFileSplitV2,
+        )));
     }
 
     #[cfg(feature = "ft-sqlite")]

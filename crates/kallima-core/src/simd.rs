@@ -11,12 +11,23 @@ use half::f16;
 pub fn active_simd_isa() -> &'static str {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
+        let has_avx512_vpopcnt = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vpopcntdq");
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             if std::arch::is_x86_feature_detected!("f16c") {
+                if has_avx512_vpopcnt {
+                    return "avx512+vpopcntdq+avx2+fma+f16c";
+                }
                 return "avx2+fma+f16c";
             }
+            if has_avx512_vpopcnt {
+                return "avx512+vpopcntdq+avx2+fma";
+            }
             return "avx2+fma";
+        }
+        if has_avx512_vpopcnt {
+            return "avx512+vpopcntdq";
         }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -439,26 +450,85 @@ pub fn rabitq4_lut_scan_block16(
 
 /// Bitwise binary inner product `popcnt(q_bits & v_bits)` across packed `u64` words
 /// (used for 1-bit RaBitQ 32x ultra-compact mode).
+///
+/// Dispatches to x86_64 `AVX-512 VPOPCNTDQ` (`_mm512_popcnt_epi64`, 512 bits/instruction,
+/// 2x unrolled = 1024 bits/iter) at runtime when supported, falling back to 4x-unrolled
+/// hardware `POPCNT` scalar loops.
 #[inline]
 pub fn rabitq1_dot_u64(q_bits: &[u64], v_bits: &[u64]) -> u32 {
     let n = q_bits.len().min(v_bits.len());
-    let mut sum = 0u32;
-    let chunks = n / 4;
-    for c in 0..chunks {
-        let i = c * 4;
-        sum += (q_bits[i] & v_bits[i]).count_ones()
-            + (q_bits[i + 1] & v_bits[i + 1]).count_ones()
-            + (q_bits[i + 2] & v_bits[i + 2]).count_ones()
-            + (q_bits[i + 3] & v_bits[i + 3]).count_ones();
+    let (q_bits, v_bits) = (&q_bits[..n], &v_bits[..n]);
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if n >= 8
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+        {
+            // SAFETY: CPU flags verified at runtime; `q_bits.len() == v_bits.len() == n`.
+            return unsafe { x86_avx512::rabitq1_dot_u64_avx512(q_bits, v_bits) };
+        }
     }
-    for i in (chunks * 4)..n {
-        sum += (q_bits[i] & v_bits[i]).count_ones();
+    scalar::rabitq1_dot_u64_scalar(q_bits, v_bits)
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+mod x86_avx512 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,avx512vpopcntdq")]
+    pub unsafe fn rabitq1_dot_u64_avx512(q_bits: &[u64], v_bits: &[u64]) -> u32 {
+        let n = q_bits.len();
+        let qp = q_bits.as_ptr();
+        let vp = v_bits.as_ptr();
+        let mut acc0 = _mm512_setzero_si512();
+        let mut acc1 = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 16 <= n {
+            let qa0 = _mm512_loadu_si512(qp.add(i).cast());
+            let va0 = _mm512_loadu_si512(vp.add(i).cast());
+            let qa1 = _mm512_loadu_si512(qp.add(i + 8).cast());
+            let va1 = _mm512_loadu_si512(vp.add(i + 8).cast());
+            acc0 = _mm512_add_epi64(acc0, _mm512_popcnt_epi64(_mm512_and_si512(qa0, va0)));
+            acc1 = _mm512_add_epi64(acc1, _mm512_popcnt_epi64(_mm512_and_si512(qa1, va1)));
+            i += 16;
+        }
+        while i + 8 <= n {
+            let qa = _mm512_loadu_si512(qp.add(i).cast());
+            let va = _mm512_loadu_si512(vp.add(i).cast());
+            acc0 = _mm512_add_epi64(acc0, _mm512_popcnt_epi64(_mm512_and_si512(qa, va)));
+            i += 8;
+        }
+        let total_vec = _mm512_add_epi64(acc0, acc1);
+        let mut sum = _mm512_reduce_add_epi64(total_vec) as u32;
+        while i < n {
+            sum += (*qp.add(i) & *vp.add(i)).count_ones();
+            i += 1;
+        }
+        sum
     }
-    sum
 }
 
 pub(crate) mod scalar {
     use super::f16;
+
+    #[inline]
+    pub fn rabitq1_dot_u64_scalar(q_bits: &[u64], v_bits: &[u64]) -> u32 {
+        let n = q_bits.len().min(v_bits.len());
+        let mut sum = 0u32;
+        let chunks = n / 4;
+        for c in 0..chunks {
+            let i = c * 4;
+            sum += (q_bits[i] & v_bits[i]).count_ones()
+                + (q_bits[i + 1] & v_bits[i + 1]).count_ones()
+                + (q_bits[i + 2] & v_bits[i + 2]).count_ones()
+                + (q_bits[i + 3] & v_bits[i + 3]).count_ones();
+        }
+        for i in (chunks * 4)..n {
+            sum += (q_bits[i] & v_bits[i]).count_ones();
+        }
+        sum
+    }
 
     #[inline]
     fn le_f32(b: &[u8], off: usize) -> f32 {
@@ -1614,8 +1684,8 @@ mod tests {
             );
         }
 
-        // Verify `rabitq1_dot_u64` across edge word counts
-        for &words in &[0usize, 1, 2, 3, 4, 5, 7, 16, 17] {
+        // Verify `rabitq1_dot_u64` across edge word counts (including AVX-512 8/16/32+ word paths)
+        for &words in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 32, 33] {
             let a: Vec<u64> = (0..words)
                 .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xAAAA_5555_1234_5678)
                 .collect();
@@ -1624,6 +1694,7 @@ mod tests {
                 .collect();
             let expected: u32 = a.iter().zip(&b).map(|(x, y)| (x & y).count_ones()).sum();
             assert_eq!(rabitq1_dot_u64(&a, &b), expected);
+            assert_eq!(scalar::rabitq1_dot_u64_scalar(&a, &b), expected);
         }
     }
 }

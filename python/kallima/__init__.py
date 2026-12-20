@@ -1830,6 +1830,23 @@ class KallimaClient:
     async def adelete_namespace(self, namespace: str) -> int:
         return await asyncio.to_thread(self.delete_namespace, namespace)
 
+    def set_tenant_key(self, namespace: str, key_id: str, key_hex: str) -> int:
+        """Installs or rotates a per-tenant 32-byte AES-256 KEK (64-char hex) for `namespace`.
+
+        Returns the newly active key version. Requires `encryption_master_key_hex` enabled at open().
+        """
+        return int(self._native.set_tenant_key(namespace, key_id, key_hex))
+
+    def revoke_tenant_key(self, namespace: str) -> bool:
+        """Instantly crypto-shreds `namespace` by revoking its KEKs and purging local caches."""
+        return bool(self._native.revoke_tenant_key(namespace))
+
+    async def aset_tenant_key(self, namespace: str, key_id: str, key_hex: str) -> int:
+        return await asyncio.to_thread(self.set_tenant_key, namespace, key_id, key_hex)
+
+    async def arevoke_tenant_key(self, namespace: str) -> bool:
+        return await asyncio.to_thread(self.revoke_tenant_key, namespace)
+
 
 def _split_bucket_and_prefix(rest: str, explicit_prefix: str | None) -> tuple[str, str | None]:
     cleaned = rest.strip("/")
@@ -1889,6 +1906,8 @@ def open(
     block_cache_bytes: int = 64 * 1024 * 1024,
     slow_query_threshold_ms: int = 250,
     guardrails: Mapping[str, Any] | None = None,
+    encryption_master_key_hex: str | None = None,
+    encryption_key_id: str | None = None,
     worker_threads: int = 2,
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
@@ -2029,6 +2048,13 @@ def open(
     }
     if guardrails is not None:
         engine_cfg["guardrails"] = dict(guardrails)
+    if encryption_master_key_hex is not None or encryption_key_id is not None:
+        enc_cfg: dict[str, Any] = {}
+        if encryption_master_key_hex is not None:
+            enc_cfg["master_key_hex"] = encryption_master_key_hex
+        if encryption_key_id is not None:
+            enc_cfg["key_id"] = encryption_key_id
+        engine_cfg["encryption"] = enc_cfg
 
     native = _NativeEngine.open_from_json(json.dumps(engine_cfg), worker_threads)
     return KallimaClient(native, embedder=embedder, temp_cache_dir=temp_dir_obj)

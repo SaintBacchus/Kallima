@@ -35,6 +35,23 @@ pub struct EngineConfig {
     /// Bounded LRU capacity for per-namespace usage metering & sliding rate windows (default: 4096).
     #[serde(default = "default_usage_max_tracked_namespaces")]
     pub usage_max_tracked_namespaces: usize,
+    /// Optional client-side `KENC v1` chunked AES-256-GCM BYOK encryption configuration.
+    #[serde(default)]
+    pub encryption: EncryptionConfig,
+}
+
+/// Optional client-side envelope encryption (`KENC v1`, 64 KiB AES-256-GCM block framing).
+/// Disabled by default (`master_key_hex == None` -> 0 bytes / 0 CPU overhead).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncryptionConfig {
+    /// Optional 64-char hex-encoded 256-bit default master KEK (`32` bytes).
+    /// When set, `KallimaEngine::open` initializes an [`InMemoryKeyProvider`] with this fallback KEK
+    /// (and per-tenant keys can be added/rotated/revoked at runtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key_hex: Option<String>,
+    /// Logical key identifier for `master_key_hex` (default: `"default-kek"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 fn default_fulltext_engine() -> String {
@@ -66,6 +83,7 @@ impl Default for EngineConfig {
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
             usage_max_tracked_namespaces: default_usage_max_tracked_namespaces(),
+            encryption: EncryptionConfig::default(),
         }
     }
 }

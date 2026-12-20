@@ -1,0 +1,1219 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use futures::stream::BoxStream;
+use kallima_core::cache::block_cache::SegmentedBlockCache;
+use kallima_core::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
+use kallima_core::cache::lazy_rabitq::{ensure_krbq_coarse_header, LazyRabitqHandle};
+use kallima_core::clock::ManualClock;
+use kallima_core::config::{EngineConfig, IoConfig, StorageConfig};
+use kallima_core::engine::{ConsistencyLevel, KallimaEngine, QueryRequest, UpsertDoc, WarmMode};
+use kallima_core::index::default_registry;
+use kallima_core::index::spi::{
+    BuildBudget, VectorBackend, VectorFilterSummaryRecord, VectorReader,
+};
+use kallima_core::index::vector::ivf_rabitq::{
+    rebalance_krbq_partitions, IvfRabitqVectorBackend, IvfRabitqVectorReader, KrbqHeader,
+    KrbqPartitionSummary, KRBQ_VERSION_2, MAX_L1_SUPER_CENTROIDS,
+};
+use kallima_core::runtime::MemoryManager;
+use kallima_core::simd::{dot_f32, norm_sq_f32};
+use kallima_core::storage::kcol::write_kcol_with_catalog;
+use kallima_core::storage::kseg::{
+    pack_kseg_from_staged_files, parse_kseg_v2_footer, parse_kseg_v2_trailer,
+    write_docs_vec_bin_streaming, SegmentMeta, DOCS_VEC_FILE, FT_ARTIFACT_FILE, VEC_ARTIFACT_FILE,
+};
+use kallima_core::storage::manifest::load_latest_manifest;
+use kallima_core::storage::{InMemoryKeyProvider, StorageClient, KENC_MAGIC};
+use kallima_core::types::{
+    AttrValue, DistanceMetric, Document, Filter, FullTextOptions, TextMatchMode, VectorRecord,
+};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjPath;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use tempfile::tempdir;
+
+#[derive(Debug, Clone)]
+struct RecordedRead {
+    path: String,
+    range: Range<u64>,
+}
+
+/// Wraps `InMemory` ObjectStore to record every byte range read AND allow raw byte inspection/tampering.
+#[derive(Debug)]
+struct RecordingObjectStore {
+    inner: InMemory,
+    reads: Arc<Mutex<Vec<RecordedRead>>>,
+}
+
+impl RecordingObjectStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemory::new(),
+            reads: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn clear_reads(&self) {
+        self.reads.lock().unwrap().clear();
+    }
+
+    fn snapshot_reads(&self) -> Vec<RecordedRead> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    async fn raw_get(&self, path: &ObjPath) -> Vec<u8> {
+        self.inner
+            .get(path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn raw_put_overwrite(&self, path: &ObjPath, bytes: Vec<u8>) {
+        self.inner
+            .put(path, PutPayload::from_bytes(bytes.into()))
+            .await
+            .unwrap();
+    }
+}
+
+impl fmt::Display for RecordingObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RecordingObjectStore")
+    }
+}
+
+impl ObjectStore for RecordingObjectStore {
+    fn put_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.put_opts(location, payload, opts).await })
+    }
+
+    fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjPath,
+        opts: PutMultipartOptions,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = object_store::Result<Box<dyn MultipartUpload>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.put_multipart_opts(location, opts).await })
+    }
+
+    fn get_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjPath,
+        options: GetOptions,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<GetResult>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let reads = self.reads.clone();
+        let path_str = location.to_string();
+        Box::pin(async move {
+            let res = self.inner.get_opts(location, options).await?;
+            reads.lock().unwrap().push(RecordedRead {
+                path: path_str,
+                range: res.range.clone(),
+            });
+            Ok(res)
+        })
+    }
+
+    fn delete<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjPath,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.delete(location).await })
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        prefix: Option<&'life1 ObjPath>,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<ListResult>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.list_with_delimiter(prefix).await })
+    }
+
+    fn copy<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 ObjPath,
+        to: &'life2 ObjPath,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.copy(from, to).await })
+    }
+
+    fn copy_if_not_exists<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 ObjPath,
+        to: &'life2 ObjPath,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.copy_if_not_exists(from, to).await })
+    }
+}
+
+fn make_clustered_unit_vec(seed: usize, center: &[f32], noise_scale: f32) -> Vec<f32> {
+    let dim = center.len();
+    let mut v = Vec::with_capacity(dim);
+    let mut x = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xD1B5_4A32_D192_ED03);
+    for &c in center {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+        v.push(c + noise_scale * u);
+    }
+    let n = norm_sq_f32(&v).sqrt();
+    if n > 0.0 {
+        for e in &mut v {
+            *e /= n;
+        }
+    }
+    v
+}
+
+fn make_unit_vec(seed: usize, dim: usize) -> Vec<f32> {
+    let zeros = vec![0.0f32; dim];
+    make_clustered_unit_vec(seed, &zeros, 1.0)
+}
+
+fn range_overlap(a: &Range<u64>, b: &Range<u64>) -> u64 {
+    let s = a.start.max(b.start);
+    let e = a.end.min(b.end);
+    e.saturating_sub(s)
+}
+
+/// Pillar 1: Quickwit-style `tantivy-split-v2` (`KSPL v2` `Hotcache`) end-to-end test:
+/// - Verifies `< 5%` of `ft.idx` downloaded on a cold single-term BM25 query over a multi-MiB index
+/// - Verifies bit-exact BM25 score parity against local mmap `tantivy-split-v1` across
+///   Standard (EN + ZH), Phrase, Prefix, Fuzzy, field_boosts, Filter, and TTL expiry
+/// - Verifies 2nd query hits `SegmentedBlockCache` (0 additional Range GETs) and `WarmMode::Full` upgrades cleanly.
+#[tokio::test]
+async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
+    let store = Arc::new(RecordingObjectStore::new());
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let write_cache_v1 = tempdir().unwrap();
+    let write_cache_v2 = tempdir().unwrap();
+
+    let mut cfg_v1 = EngineConfig {
+        storage: StorageConfig::Memory,
+        default_fulltext_engine: "tantivy-split-v1".to_string(),
+        ..EngineConfig::default()
+    };
+    cfg_v1.cache.dir = write_cache_v1.path().to_path_buf();
+    cfg_v1.cache.idle_unload_secs = 0;
+    cfg_v1.compaction.wal_count_threshold = 0;
+
+    let mut cfg_v2 = cfg_v1.clone();
+    cfg_v2.cache.dir = write_cache_v2.path().to_path_buf();
+    cfg_v2.default_fulltext_engine = "tantivy-split-v2".to_string();
+
+    let eng_v1 = KallimaEngine::open_with(
+        cfg_v1.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+    let eng_v2 = KallimaEngine::open_with(
+        cfg_v2.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+
+    // Build a realistic 10,000-doc corpus with a Zipfian vocabulary (~4,000 terms, ~85 tokens/doc)
+    // so the clean single-segment `ft.idx` exceeds 2.5 MiB and demonstrates `< 5%` cold egress.
+    let n_docs = 10_000usize;
+    let mut docs = Vec::with_capacity(n_docs);
+    for i in 0..n_docs {
+        let mut text = String::with_capacity(900);
+        use std::fmt::Write as _;
+        let _ = write!(&mut text, "docgrp_{} ", i / 32);
+        let mut h: u64 = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+        for _ in 0..84 {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            let v = h.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            // Skewed vocabulary (Zipf-like mix of common + medium + tail terms across ~4,000 words).
+            let tok = if (v & 3) == 0 {
+                v % 256
+            } else {
+                256 + (v % 3_840)
+            };
+            let _ = write!(&mut text, "word{tok:04} ");
+        }
+        // Inject rare targeted terms & bilingual phrases on a few specific documents.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("bucket".into(), AttrValue::I64((i % 20) as i64));
+        let mut ttl_secs = None;
+        if i == 42 || i == 3141 || i == 5555 {
+            text.push_str(" zephyrkallima quantum ledger 枯叶蝶热缓存");
+            attrs.insert(
+                "title".into(),
+                AttrValue::String("zephyrkallima architectural guide".into()),
+            );
+        }
+        if i == 3141 {
+            // Expires after clock advances 200 seconds.
+            ttl_secs = Some(100);
+        }
+        if i == 1337 {
+            text.push_str(" zephyrkallimz fuzzy neighbor quickwit split");
+            attrs.insert("title".into(), AttrValue::String("fuzzy test".into()));
+        }
+        docs.push(UpsertDoc {
+            id: format!("doc_{i:05}"),
+            text: Some(text),
+            vector: None,
+            named_vectors: BTreeMap::new(),
+            attributes: attrs,
+            ttl_secs,
+            created_at_ms: Some(1_700_000_000_000 + i as i64),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            importance: None,
+        });
+    }
+
+    // Write in 1,000-doc batches and compact to 1 immutable `.kseg v2` per namespace.
+    for chunk in docs.chunks(1000) {
+        eng_v1.upsert("ns_v1", chunk.to_vec()).await.unwrap();
+        eng_v2.upsert("ns_v2", chunk.to_vec()).await.unwrap();
+    }
+    eng_v1.compact_full("ns_v1").await.unwrap();
+    eng_v2.compact_full("ns_v2").await.unwrap();
+
+    // Locate `ft.idx` entry byte bounds inside `ns_v2`'s `.kseg v2`.
+    let m2 = load_latest_manifest(&storage, "ns_v2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m2.segments.len(), 1);
+    let seg2 = &m2.segments[0];
+    assert_eq!(seg2.fulltext_engine, "tantivy-split-v2");
+    let seg2_key = storage.segment_key("ns_v2", &seg2.seg_id);
+    let seg2_raw = store.raw_get(&seg2_key).await;
+    let (foff, flen, fcrc) = parse_kseg_v2_trailer(&seg2_raw).unwrap();
+    let footer2 = parse_kseg_v2_footer(
+        &seg2_raw[foff as usize..(foff as usize + flen as usize)],
+        fcrc,
+    )
+    .unwrap();
+    let ft_entry = footer2.entry(FT_ARTIFACT_FILE).unwrap();
+    assert!(
+        ft_entry.raw_len > 2 * 1024 * 1024,
+        "expected multi-MiB ft.idx, got {} bytes",
+        ft_entry.raw_len
+    );
+    let ft_byte_range = ft_entry.offset..ft_entry.end();
+
+    // Open a completely fresh Cold reader for `ns_v2` (empty cache dir!).
+    let cold_cache_v2 = tempdir().unwrap();
+    let mut cold_cfg_v2 = cfg_v2.clone();
+    cold_cfg_v2.cache.dir = cold_cache_v2.path().to_path_buf();
+    let cold_v2 = KallimaEngine::open_with(
+        cold_cfg_v2,
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+
+    // 1. Cold single-term BM25 query on `ns_v2`: must download `< 5%` of `ft.idx`!
+    store.clear_reads();
+    let q_rare = QueryRequest {
+        text: Some("zephyrkallima".into()),
+        top_k: 10,
+        consistency: ConsistencyLevel::Strong,
+        ..QueryRequest::default()
+    };
+    let r_v1_rare = eng_v1.query("ns_v1", q_rare.clone()).await.unwrap();
+    store.clear_reads();
+    let r_v2_rare = cold_v2.query("ns_v2", q_rare.clone()).await.unwrap();
+
+    let reads_cold = store.snapshot_reads();
+    let ft_bytes_downloaded: u64 = reads_cold
+        .iter()
+        .filter(|r| r.path == seg2_key.as_ref())
+        .map(|r| range_overlap(&r.range, &ft_byte_range))
+        .sum();
+    let seg2_cache_dir = cold_cache_v2
+        .path()
+        .join("ns")
+        .join("ns_v2")
+        .join(format!("seg_{}", seg2.seg_id));
+    let hot_len = std::fs::metadata(seg2_cache_dir.join(FT_HOTCACHE_FILE))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let ratio = ft_bytes_downloaded as f64 / ft_entry.raw_len as f64;
+    eprintln!(
+        "[slice19-hotcache] ft.idx={} bytes, hotcache={} bytes, cold_bm25_downloaded={} bytes ({:.2}%)",
+        ft_entry.raw_len,
+        hot_len,
+        ft_bytes_downloaded,
+        ratio * 100.0
+    );
+    assert!(
+        ratio < 0.05,
+        "expected < 5% of ft.idx downloaded on cold BM25, got {:.2}% ({} / {} bytes)",
+        ratio * 100.0,
+        ft_bytes_downloaded,
+        ft_entry.raw_len
+    );
+
+    // Local cache must contain `ft_hotcache.bin` and `ft_blocks/`, NOT full `ft.idx`!
+    assert!(seg2_cache_dir.join(FT_HOTCACHE_FILE).exists());
+    assert!(seg2_cache_dir.join(FT_BLOCKS_CACHE_DIR).exists());
+    assert!(!seg2_cache_dir.join(FT_ARTIFACT_FILE).exists());
+
+    // Exact score & ranking parity between `tantivy-split-v2` (lazy) and `tantivy-split-v1` (mmap)!
+    assert_eq!(r_v1_rare.results.len(), 3);
+    assert_eq!(r_v2_rare.results.len(), r_v1_rare.results.len());
+    for (a, b) in r_v1_rare.results.iter().zip(r_v2_rare.results.iter()) {
+        assert_eq!(a.id, b.id);
+        assert!(
+            (a.score - b.score).abs() < 1e-6,
+            "BM25 score mismatch for {}: v1={} vs v2={}",
+            a.id,
+            a.score,
+            b.score
+        );
+    }
+
+    // 2. Second identical query hits `Hotcache` + `SegmentedBlockCache` -> 0 remote segment Range GETs!
+    store.clear_reads();
+    let r_v2_hot = cold_v2.query("ns_v2", q_rare.clone()).await.unwrap();
+    assert_eq!(r_v2_hot.results.len(), 3);
+    let seg_reads_second: usize = store
+        .snapshot_reads()
+        .iter()
+        .filter(|r| r.path == seg2_key.as_ref())
+        .count();
+    assert_eq!(
+        seg_reads_second, 0,
+        "expected 0 segment Range GETs on cached repeat BM25 query"
+    );
+
+    // 3. Bit-exact parity across Phrase, Prefix, Fuzzy, Bilingual ZH, field_boosts, and Filter!
+    let mut boosts = BTreeMap::new();
+    boosts.insert("title".into(), 3.0f32);
+    boosts.insert("text".into(), 1.0f32);
+    let parity_queries = vec![
+        // Chinese bilingual bigram
+        QueryRequest {
+            text: Some("枯叶蝶热缓存".into()),
+            top_k: 5,
+            ..QueryRequest::default()
+        },
+        // Phrase query
+        QueryRequest {
+            text: Some("zephyrkallima quantum ledger".into()),
+            top_k: 5,
+            fulltext_options: FullTextOptions {
+                mode: TextMatchMode::Phrase { slop: 0 },
+                ..FullTextOptions::default()
+            },
+            ..QueryRequest::default()
+        },
+        // Prefix query
+        QueryRequest {
+            text: Some("zephyrkall".into()),
+            top_k: 10,
+            fulltext_options: FullTextOptions {
+                mode: TextMatchMode::Prefix,
+                ..FullTextOptions::default()
+            },
+            ..QueryRequest::default()
+        },
+        // Fuzzy query (matches `zephyrkallima` AND `zephyrkallimz`)
+        QueryRequest {
+            text: Some("zephyrkallima".into()),
+            top_k: 10,
+            fulltext_options: FullTextOptions {
+                mode: TextMatchMode::Fuzzy { distance: 1 },
+                ..FullTextOptions::default()
+            },
+            ..QueryRequest::default()
+        },
+        // Field boosts + Filter
+        QueryRequest {
+            text: Some("architectural guide".into()),
+            top_k: 5,
+            filter: Some(Filter::Eq {
+                field: "bucket".into(),
+                value: AttrValue::I64(2),
+            }),
+            fulltext_options: FullTextOptions {
+                field_boosts: boosts,
+                ..FullTextOptions::default()
+            },
+            ..QueryRequest::default()
+        },
+    ];
+    for q in parity_queries {
+        let rv1 = eng_v1.query("ns_v1", q.clone()).await.unwrap();
+        let rv2 = cold_v2.query("ns_v2", q).await.unwrap();
+        assert!(!rv1.results.is_empty());
+        assert_eq!(rv1.results.len(), rv2.results.len());
+        for (a, b) in rv1.results.iter().zip(rv2.results.iter()) {
+            assert_eq!(a.id, b.id);
+            assert!((a.score - b.score).abs() < 1e-5);
+        }
+    }
+
+    // 4. Advance deterministic ManualClock past TTL of `doc_03141` -> must be excluded on both!
+    clock.advance_ms(200_000);
+    let rv1_ttl = eng_v1.query("ns_v1", q_rare.clone()).await.unwrap();
+    let rv2_ttl = cold_v2.query("ns_v2", q_rare.clone()).await.unwrap();
+    assert_eq!(rv1_ttl.results.len(), 2);
+    assert_eq!(rv2_ttl.results.len(), 2);
+    assert!(rv2_ttl.results.iter().all(|d| d.id != "doc_03141"));
+
+    // 5. `WarmMode::Full` cleanly upgrades the lazy FT segment to full local `ft.idx`!
+    cold_v2
+        .warm_namespace("ns_v2", WarmMode::Full)
+        .await
+        .unwrap();
+    assert!(seg2_cache_dir.join(FT_ARTIFACT_FILE).exists());
+    let rv2_full = cold_v2.query("ns_v2", q_rare).await.unwrap();
+    assert_eq!(rv2_full.results.len(), 2);
+}
+
+/// Pillar 2: 2-Level Hierarchical `KRBQ v2` + Multi-Thread Pass 2 byte-exact parity +
+/// `< 512 KiB` L1 cold header + L1/L2 Bloom pruning + LazyRabitqHandle Range recall >= 0.95.
+#[tokio::test]
+async fn test_krbq_v2_hierarchical_mt_pass2_byte_identical_and_cold_range_recall() {
+    let dir = tempdir().unwrap();
+    let n = 2_400usize;
+    let dim = 64usize;
+    let num_clusters = 24usize;
+    let centers: Vec<Vec<f32>> = (0..num_clusters)
+        .map(|c| make_unit_vec(1000 + c * 37, dim))
+        .collect();
+
+    let mut records = Vec::with_capacity(n);
+    let mut docs = Vec::with_capacity(n);
+    for i in 0..n {
+        let cluster = i % num_clusters;
+        let vec = make_clustered_unit_vec(50_000 + i, &centers[cluster], 0.12);
+        let mut attrs = BTreeMap::new();
+        // Put cluster 0 exclusively in `tenant_tag = "vip"` so L1 & L2 Bloom filters prune cleanly!
+        let tag = if cluster == 0 { "vip" } else { "std" };
+        attrs.insert("tier".into(), AttrValue::String(tag.into()));
+        attrs.insert("cluster".into(), AttrValue::I64(cluster as i64));
+        records.push(VectorRecord {
+            doc_id: format!("v_{i:05}"),
+            vector: vec.clone(),
+        });
+        docs.push(Document {
+            id: format!("v_{i:05}"),
+            text: None,
+            vector: Some(vec),
+            attributes: attrs,
+            created_at_ms: 1_700_000_000_000 + (cluster as i64) * 1000,
+            updated_at_ms: 1_700_000_000_000,
+            ..Document::default()
+        });
+    }
+
+    let backend = IvfRabitqVectorBackend::new_4bit().with_hierarchical_threshold(400);
+    let idx_t1 = dir.path().join("krbq_v2_t1.idx");
+    let idx_t4 = dir.path().join("krbq_v2_t4.idx");
+    let stream_factory = || -> kallima_core::Result<Box<dyn Iterator<Item = kallima_core::Result<VectorRecord>> + '_>> {
+        Ok(Box::new(records.iter().cloned().map(Ok)))
+    };
+    let summary_fn = |slot: usize| -> VectorFilterSummaryRecord {
+        let d = &docs[slot];
+        let tier = if slot.is_multiple_of(num_clusters) {
+            "s:vip"
+        } else {
+            "s:std"
+        };
+        VectorFilterSummaryRecord {
+            created_at_ms: d.created_at_ms,
+            tokens: vec![("tier".into(), tier.into())],
+        }
+    };
+
+    let budget_1 = BuildBudget {
+        writer_memory_bytes: 2 * 1024 * 1024,
+        num_threads: 1,
+    };
+    let budget_4 = BuildBudget {
+        writer_memory_bytes: 2 * 1024 * 1024,
+        num_threads: 4,
+    };
+    backend
+        .build_streaming_with_summaries(
+            n,
+            dim,
+            DistanceMetric::Cosine,
+            &idx_t1,
+            &budget_1,
+            &stream_factory,
+            Some(&summary_fn),
+        )
+        .unwrap();
+    backend
+        .build_streaming_with_summaries(
+            n,
+            dim,
+            DistanceMetric::Cosine,
+            &idx_t4,
+            &budget_4,
+            &stream_factory,
+            Some(&summary_fn),
+        )
+        .unwrap();
+
+    // 1. Multi-thread Pass 2 (`num_threads = 4`) MUST produce 100% byte-identical `.idx` vs `num_threads = 1`!
+    let bytes_t1 = fs::read(&idx_t1).unwrap();
+    let bytes_t4 = fs::read(&idx_t4).unwrap();
+    assert_eq!(
+        bytes_t1, bytes_t4,
+        "KRBQ v2 multi-thread Pass 2 must be 100% byte-identical to single-thread Pass 2"
+    );
+
+    let hdr = KrbqHeader::parse(&bytes_t1).unwrap();
+    assert_eq!(hdr.version, KRBQ_VERSION_2);
+    assert!(hdr.is_hierarchical());
+    assert!(hdr.nlist >= 16);
+    assert!(
+        hdr.coarse_prefix_bytes() < 512 * 1024,
+        "KRBQ v2 L1 prefix must be < 512 KiB, got {} bytes",
+        hdr.coarse_prefix_bytes()
+    );
+
+    // 2. Verify local mmap `IvfRabitqVectorReader::open` transparently opens & searches `KRBQ v2`!
+    let local_reader = IvfRabitqVectorReader::open(&idx_t1, 0.16).unwrap();
+    assert!(local_reader.coarse().is_hierarchical());
+    assert!(local_reader.coarse().l1_groups.len() <= MAX_L1_SUPER_CENTROIDS);
+    let q0 = make_clustered_unit_vec(999_001, &centers[3], 0.08);
+    let local_hits = local_reader.search(&q0, 10, None).unwrap();
+    assert_eq!(local_hits.len(), 10);
+
+    // 3. Pack `.kseg v2` with `KRBQ v2` `vec.idx` + `docs_vec.bin` onto `RecordingObjectStore`
+    //    and exercise full 2-level cold Range search via `LazyRabitqHandle`!
+    let kcol_path = dir.path().join("docs.kcol");
+    let docs_vec_path = dir.path().join("docs_vec.bin");
+    let kseg_path = dir.path().join("seg_v2.kseg");
+    write_kcol_with_catalog(&docs, &kcol_path, None).unwrap();
+    let vec_slots: Vec<i32> = (0..n as i32).collect();
+    let vec_stream = records.iter().map(|r| {
+        let mut bytes = Vec::with_capacity(dim * 4);
+        for &f in &r.vector {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
+    });
+    write_docs_vec_bin_streaming(n, dim, &vec_slots, vec_stream, &docs_vec_path).unwrap();
+    let meta = SegmentMeta {
+        schema_version: 2,
+        seg_id: "seg_krbq_v2".into(),
+        wal_seq: 1,
+        built_at_ms: 1_700_000_000_000,
+        doc_count: n,
+        vector_count: n,
+        vector_dim: Some(dim),
+        distance_metric: DistanceMetric::Cosine,
+        fulltext_engine: "none".into(),
+        vector_engine: "ivf-rabitq-v1".into(),
+        tokenizer_id: "bilingual-bigram-v1".into(),
+        named_vector_spaces: BTreeMap::new(),
+        edge_count: 0,
+    };
+    pack_kseg_from_staged_files(
+        &meta,
+        &kcol_path,
+        None,
+        Some(&idx_t1),
+        Some(&docs_vec_path),
+        &kseg_path,
+    )
+    .unwrap();
+
+    let kseg_bytes = fs::read(&kseg_path).unwrap();
+    let (foff, flen, fcrc) = parse_kseg_v2_trailer(&kseg_bytes).unwrap();
+    let footer = parse_kseg_v2_footer(
+        &kseg_bytes[foff as usize..(foff as usize + flen as usize)],
+        fcrc,
+    )
+    .unwrap();
+    let vec_entry = footer.entry(VEC_ARTIFACT_FILE).unwrap().clone();
+    let dv_entry = footer.entry(DOCS_VEC_FILE).unwrap().clone();
+
+    let store = Arc::new(RecordingObjectStore::new());
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    let seg_key = ObjPath::from("ns/hier/segments/seg_krbq_v2.kseg");
+    store.raw_put_overwrite(&seg_key, kseg_bytes).await;
+
+    let seg_cache_dir = dir.path().join("lazy_cache");
+    let (coarse_hdr, was_warm) =
+        ensure_krbq_coarse_header(&storage, &seg_key, &vec_entry, &seg_cache_dir)
+            .await
+            .unwrap();
+    assert!(!was_warm);
+    assert!(coarse_hdr.is_hierarchical());
+    assert!(
+        coarse_hdr.directory.is_empty(),
+        "lazy KRBQ v2 header must cache ONLY L1 prefix, not all L2 blocks"
+    );
+    assert_eq!(
+        fs::metadata(seg_cache_dir.join("vec_header.bin"))
+            .unwrap()
+            .len() as usize,
+        hdr.coarse_prefix_bytes()
+    );
+
+    let mem = MemoryManager::new(64 * 1024 * 1024);
+    let block_cache = SegmentedBlockCache::new(16 * 1024 * 1024, mem);
+    let lazy = LazyRabitqHandle::open_from_cached_header_with_cache(
+        seg_cache_dir.clone(),
+        seg_key.clone(),
+        storage.clone(),
+        Some(block_cache),
+        vec_entry,
+        Some(dv_entry),
+        n,
+        n,
+        dim,
+    )
+    .unwrap();
+
+    // Measure Recall@10 across 12 queries vs exact f32 brute-force Oracle!
+    let mut total_recall = 0.0f64;
+    let n_queries = 12usize;
+    for qi in 0..n_queries {
+        let q = make_clustered_unit_vec(88_000 + qi, &centers[qi % num_clusters], 0.10);
+        // Exact Oracle
+        let mut oracle: Vec<(u32, f32)> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i as u32, dot_f32(&q, &r.vector)))
+            .collect();
+        oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let truth: HashSet<u32> = oracle.iter().take(10).map(|x| x.0).collect();
+
+        let (hits, _stats) = lazy
+            .search_dense_slots_async(&q, &q, DistanceMetric::Cosine, 10, true, false, |_| true)
+            .await
+            .unwrap();
+        let got: HashSet<u32> = hits.iter().map(|x| x.0).collect();
+        let matched = truth.intersection(&got).count();
+        total_recall += matched as f64 / 10.0;
+    }
+    let avg_recall = total_recall / n_queries as f64;
+    assert!(
+        avg_recall >= 0.95,
+        "KRBQ v2 2-level lazy Range Recall@10 must be >= 0.95, got {:.3}",
+        avg_recall
+    );
+
+    // Repeat query 0: L2 blocks & leaf partitions must hit `SegmentedBlockCache`!
+    let q_rep = make_clustered_unit_vec(88_000, &centers[0], 0.10);
+    store.clear_reads();
+    let (hits_rep, _) = lazy
+        .search_dense_slots_async(
+            &q_rep,
+            &q_rep,
+            DistanceMetric::Cosine,
+            10,
+            false,
+            false,
+            |_| true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_rep.len(), 10);
+    assert_eq!(
+        store.snapshot_reads().len(),
+        0,
+        "cached L2 + leaf blocks should require 0 remote Range GETs on repeat query"
+    );
+
+    // Filtered query with L1 + L2 Bloom summary pruning (`tier == "vip"`, only 1/24 of docs):
+    let vip_pred = |sum: &KrbqPartitionSummary| sum.may_contain_token("tier", "s:vip");
+    let (vip_hits, vip_stats) = lazy
+        .search_dense_slots_with_summary_async(
+            &q_rep,
+            &q_rep,
+            DistanceMetric::Cosine,
+            10,
+            true,
+            true,
+            Some(&vip_pred),
+            |slot| (slot as usize).is_multiple_of(num_clusters),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vip_hits.len(), 10);
+    assert!(vip_hits
+        .iter()
+        .all(|(s, _)| (*s as usize).is_multiple_of(num_clusters)));
+    assert!(
+        vip_stats.partitions_pruned_bloom > 0,
+        "KRBQ v2 L1/L2 Bloom summaries must prune non-matching partitions"
+    );
+}
+
+/// Pillar 2b: Deterministic local IVF partition split/merge rebalancing helper.
+#[test]
+fn test_krbq_local_partition_split_and_merge_rebalance() {
+    let dim = 16usize;
+    let c0 = make_unit_vec(1, dim);
+    let c1 = make_unit_vec(2, dim);
+    let c2 = make_unit_vec(3, dim);
+    let c3 = make_unit_vec(4, dim);
+    let c4 = make_unit_vec(5, dim);
+
+    let mut vectors = Vec::new();
+    let mut assignments = Vec::new();
+    // Partition 0: oversized (72 vectors across two distinct sub-clusters)
+    for i in 0..36 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(100 + i, &c0, 0.08));
+        assignments.push(0);
+    }
+    for i in 0..36 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(200 + i, &c1, 0.08));
+        assignments.push(0);
+    }
+    // Partition 1 & 2: normal (14 vectors each)
+    for i in 0..14 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(300 + i, &c2, 0.08));
+        assignments.push(1);
+    }
+    for i in 0..14 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(400 + i, &c3, 0.08));
+        assignments.push(2);
+    }
+    // Partition 3 & 4: tiny underfilled (2 vectors each)
+    for i in 0..2 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(500 + i, &c4, 0.05));
+        assignments.push(3);
+    }
+    for i in 0..2 {
+        vectors.extend_from_slice(&make_clustered_unit_vec(600 + i, &c2, 0.05));
+        assignments.push(4);
+    }
+
+    let mut centroids = Vec::new();
+    for c in [&c0, &c2, &c3, &c4, &c1] {
+        centroids.extend_from_slice(c);
+    }
+
+    let (new_centroids, new_assign, stats) = rebalance_krbq_partitions(
+        &vectors,
+        dim,
+        DistanceMetric::Cosine,
+        &centroids,
+        &assignments,
+        5,
+        24,
+    )
+    .unwrap();
+
+    assert_eq!(stats.initial_partitions, 5);
+    assert!(
+        stats.splits_performed >= 2,
+        "oversized partition must split"
+    );
+    assert!(stats.merges_performed >= 2, "tiny partitions must merge");
+    assert_eq!(new_centroids.len(), stats.final_partitions * dim);
+    assert_eq!(new_assign.len(), assignments.len());
+
+    let mut counts = vec![0usize; stats.final_partitions];
+    for &a in &new_assign {
+        assert!(a < stats.final_partitions);
+        counts[a] += 1;
+    }
+    for (pid, &cnt) in counts.iter().enumerate() {
+        assert!(
+            (5..=24).contains(&cnt),
+            "rebalanced partition {pid} has count {cnt}, expected 5..=24"
+        );
+        let norm = norm_sq_f32(&new_centroids[pid * dim..(pid + 1) * dim]).sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-4,
+            "Cosine centroid must stay unit-normalized"
+        );
+    }
+}
+
+/// Pillar 3: End-to-end `KENC v1` chunked AES-256-GCM BYOK encryption inside `KallimaEngine`:
+/// - All objects on ObjectStore are `KENC v1` ciphertext (0 plaintext leaks!)
+/// - Preserves `.kseg v2` HTTP `Range` cold search on BOTH `tantivy-split-v2` and `ivf-rabitq-v1`
+/// - Supports `branch_namespace` across tenant keys, `set_tenant_key` rotation, and instant
+///   `revoke_tenant_key` crypto-shredding without affecting sibling tenants!
+#[tokio::test]
+async fn test_kenc_v1_end_to_end_encrypted_range_cold_search_and_byok_shredding() {
+    let store = Arc::new(RecordingObjectStore::new());
+    let kp = Arc::new(InMemoryKeyProvider::from_master_key(
+        "master-v1",
+        [0x11u8; 32],
+    ));
+    kp.rotate_tenant_key("tenant_a", "kek-a-v1", [0xAAu8; 32]);
+    kp.rotate_tenant_key("tenant_b", "kek-b-v1", [0xBBu8; 32]);
+    let storage = Arc::new(StorageClient::new(store.clone(), None).with_key_provider(kp.clone()));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let write_cache = tempdir().unwrap();
+    let mut cfg = EngineConfig {
+        storage: StorageConfig::Memory,
+        default_fulltext_engine: "tantivy-split-v2".into(),
+        default_vector_engine: "ivf-rabitq-v1".into(),
+        ..EngineConfig::default()
+    };
+    cfg.cache.dir = write_cache.path().to_path_buf();
+    cfg.cache.idle_unload_secs = 0;
+    cfg.compaction.wal_count_threshold = 0;
+
+    let engine = KallimaEngine::open_with(
+        cfg.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+
+    let dim = 384usize;
+    let secret_a = "TOP_SECRET_ALPHA_PROJECT_OMEGA_991";
+    let secret_b = "TOP_SECRET_BETA_VAULT_KEY_774";
+
+    let mut docs_a = Vec::with_capacity(1_200);
+    for i in 0..1_200 {
+        let mut text = format!(
+            "encrypted tenant alpha record_{i:04} filler_{} chunk_{} payload_{} block_{}",
+            i % 97,
+            i % 53,
+            i % 41,
+            i % 29
+        );
+        if i == 77 {
+            text.push(' ');
+            text.push_str(secret_a);
+        }
+        docs_a.push(UpsertDoc {
+            id: format!("a_{i:04}"),
+            text: Some(text),
+            vector: Some(make_unit_vec(10_000 + i, dim)),
+            named_vectors: BTreeMap::new(),
+            attributes: BTreeMap::new(),
+            ttl_secs: None,
+            created_at_ms: Some(1_700_000_000_000 + i as i64),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            importance: None,
+        });
+    }
+    engine.upsert("tenant_a", docs_a).await.unwrap();
+    engine.compact_full("tenant_a").await.unwrap();
+
+    engine
+        .upsert(
+            "tenant_b",
+            vec![UpsertDoc {
+                id: "b_0001".into(),
+                text: Some(format!("tenant beta confidential {secret_b}")),
+                vector: Some(make_unit_vec(99, dim)),
+                named_vectors: BTreeMap::new(),
+                attributes: BTreeMap::new(),
+                ttl_secs: None,
+                created_at_ms: Some(1_700_000_000_000),
+                valid_from_ms: None,
+                valid_until_ms: None,
+                importance: None,
+            }],
+        )
+        .await
+        .unwrap();
+    engine.compact_full("tenant_b").await.unwrap();
+
+    // 1. Inspect raw ObjectStore bytes: every object MUST start with `KENC` and leak 0 plaintext!
+    let keys_a = storage
+        .list_prefix(&ObjPath::from("ns/tenant_a/"))
+        .await
+        .unwrap();
+    assert!(!keys_a.is_empty());
+    let mut kseg_a_key = None;
+    let mut kseg_a_cipher_len = 0u64;
+    for key in &keys_a {
+        let raw = store.raw_get(key).await;
+        assert!(
+            raw.starts_with(KENC_MAGIC),
+            "object {key} must be KENC v1 encrypted!"
+        );
+        assert!(
+            !raw.windows(secret_a.len())
+                .any(|w| w == secret_a.as_bytes()),
+            "plaintext secret leaked inside encrypted object {key}!"
+        );
+        if key.as_ref().ends_with(".kseg") {
+            kseg_a_key = Some(key.clone());
+            kseg_a_cipher_len = raw.len() as u64;
+        }
+    }
+    let kseg_a_key = kseg_a_key.unwrap();
+
+    // 2. Cold encrypted `.kseg v2` Range query on fresh cache dir: preserves Range egress savings!
+    let cold_cache = tempdir().unwrap();
+    let mut cold_cfg = cfg.clone();
+    cold_cfg.cache.dir = cold_cache.path().to_path_buf();
+    let cold_engine =
+        KallimaEngine::open_with(cold_cfg, default_registry(), clock.clone(), storage.clone())
+            .unwrap();
+
+    store.clear_reads();
+    let q_bm25 = QueryRequest {
+        text: Some(secret_a.into()),
+        top_k: 5,
+        ..QueryRequest::default()
+    };
+    let r_a = cold_engine.query("tenant_a", q_bm25.clone()).await.unwrap();
+    assert_eq!(r_a.results.len(), 1);
+    assert_eq!(r_a.results[0].id, "a_0077");
+
+    let kseg_bytes_read: u64 = store
+        .snapshot_reads()
+        .iter()
+        .filter(|r| r.path == kseg_a_key.as_ref())
+        .map(|r| r.range.end.saturating_sub(r.range.start))
+        .sum();
+    eprintln!(
+        "[slice19-kenc] encrypted kseg={} bytes, cold_bm25_downloaded={} bytes ({:.2}%)",
+        kseg_a_cipher_len,
+        kseg_bytes_read,
+        (kseg_bytes_read as f64 / kseg_a_cipher_len as f64) * 100.0
+    );
+    assert!(
+        kseg_bytes_read * 3 < kseg_a_cipher_len,
+        "encrypted cold BM25 should use HTTP Range and download < 33% of encrypted kseg ({kseg_bytes_read} vs {kseg_a_cipher_len})"
+    );
+
+    // Cold encrypted vector query on `tenant_a`:
+    let r_vec = cold_engine
+        .query(
+            "tenant_a",
+            QueryRequest {
+                vector: Some(make_unit_vec(10_077, dim)),
+                top_k: 5,
+                rerank_exact: true,
+                ..QueryRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_vec.results[0].id, "a_0077");
+
+    // 3. `branch_namespace` cleanly decrypts under `tenant_a` and re-encrypts under `tenant_clone`!
+    cold_engine
+        .set_tenant_key("tenant_clone", "kek-clone-v1", [0xCCu8; 32])
+        .unwrap();
+    cold_engine
+        .branch_namespace("tenant_a", "tenant_clone")
+        .await
+        .unwrap();
+    let r_clone = cold_engine
+        .query("tenant_clone", q_bm25.clone())
+        .await
+        .unwrap();
+    assert_eq!(r_clone.results.len(), 1);
+    assert_eq!(r_clone.results[0].id, "a_0077");
+
+    // 4. Key rotation on `tenant_a`: old segments + new WAL writes both remain readable!
+    let new_ver = cold_engine
+        .set_tenant_key("tenant_a", "kek-a-v2", [0x22u8; 32])
+        .unwrap();
+    assert_eq!(new_ver, 2);
+    cold_engine
+        .upsert(
+            "tenant_a",
+            vec![UpsertDoc {
+                id: "a_rotated".into(),
+                text: Some("post rotation secret entry".into()),
+                vector: Some(make_unit_vec(777, dim)),
+                named_vectors: BTreeMap::new(),
+                attributes: BTreeMap::new(),
+                ttl_secs: None,
+                created_at_ms: Some(1_700_000_001_000),
+                valid_from_ms: None,
+                valid_until_ms: None,
+                importance: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let got_both = cold_engine
+        .get(
+            "tenant_a",
+            &["a_0077".into(), "a_rotated".into()],
+            false,
+            ConsistencyLevel::Strong,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_both.len(), 2);
+
+    // 5. Instant per-tenant crypto-shredding: `revoke_tenant_key("tenant_a")` immediately blocks
+    //    `tenant_a` (purging Hot/Warm/BlockCache), while `tenant_b` & `tenant_clone` stay 100% healthy!
+    assert!(cold_engine.revoke_tenant_key("tenant_a").unwrap());
+    let err_shred = cold_engine.query("tenant_a", q_bm25.clone()).await;
+    assert!(
+        err_shred.is_err(),
+        "crypto-shredded tenant_a must immediately fail reads"
+    );
+
+    let r_b = cold_engine
+        .query(
+            "tenant_b",
+            QueryRequest {
+                text: Some(secret_b.into()),
+                top_k: 5,
+                ..QueryRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_b.results.len(), 1);
+    assert_eq!(r_b.results[0].id, "b_0001");
+
+    let r_clone_after = cold_engine.query("tenant_clone", q_bm25).await.unwrap();
+    assert_eq!(r_clone_after.results.len(), 1);
+    assert_eq!(r_clone_after.results[0].id, "a_0077");
+}
+
+/// Pillar 3b: `KENC v1` streaming multipart upload + arbitrary cross-block Range reads +
+/// 1-bit ciphertext tamper rejection + cross-tenant AAD attack rejection.
+#[tokio::test]
+async fn test_kenc_v1_streaming_multipart_and_tamper_rejection() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(RecordingObjectStore::new());
+    let kp = Arc::new(InMemoryKeyProvider::from_master_key("m1", [0x55u8; 32]));
+    let storage =
+        StorageClient::new_with_io(store.clone(), None, IoConfig::default()).with_key_provider(kp);
+
+    // Build a 300 KiB deterministic payload spanning 5 KENC blocks (4 * 64 KiB + 44 KiB).
+    let plain: Vec<u8> = (0..300 * 1024usize)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let local_file = dir.path().join("payload.bin");
+    fs::write(&local_file, &plain).unwrap();
+
+    let key = ObjPath::from("ns/tenant_mp/segments/seg_mp.kseg");
+    storage
+        .put_create_file_with_threshold(&key, &local_file, 128 * 1024, 64 * 1024)
+        .await
+        .unwrap();
+
+    // Head size reports exact plaintext length!
+    assert_eq!(
+        storage.head_size(&key).await.unwrap(),
+        Some(plain.len() as u64)
+    );
+
+    // Full decrypt matches plaintext byte-for-byte.
+    let full = storage.get_bytes(&key).await.unwrap().unwrap();
+    assert_eq!(full.as_ref(), plain.as_slice());
+
+    // Arbitrary cross-block Range read (spans blocks 1, 2, 3) matches plaintext byte-for-byte!
+    let slice_range = 70_000u64..210_000u64;
+    let ranged = storage
+        .get_range(&key, slice_range.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ranged.as_ref(),
+        &plain[slice_range.start as usize..slice_range.end as usize]
+    );
+
+    // Cross-tenant AAD attack: copying raw ciphertext bytes to another namespace key MUST fail!
+    let raw_cipher = store.raw_get(&key).await;
+    assert!(raw_cipher.starts_with(KENC_MAGIC));
+    let forged_key = ObjPath::from("ns/tenant_evil/segments/seg_mp.kseg");
+    store
+        .raw_put_overwrite(&forged_key, raw_cipher.clone())
+        .await;
+    assert!(
+        storage.get_bytes(&forged_key).await.is_err(),
+        "copying KENC v1 ciphertext to a different namespace/path must fail AAD verification"
+    );
+
+    // 1-bit tamper in block 2 ciphertext -> full GET and Range hitting block 2 MUST fail,
+    // while Range strictly inside untouched block 0 still authenticates cleanly!
+    let mut tampered = raw_cipher;
+    let tamper_pos = tampered.len() / 2;
+    tampered[tamper_pos] ^= 0x01;
+    store.raw_put_overwrite(&key, tampered).await;
+    storage.invalidate_kenc_cache_for_ns("tenant_mp");
+
+    assert!(storage.get_bytes(&key).await.is_err());
+    assert!(storage.get_range(&key, 130_000..160_000).await.is_err());
+    let untouched_b0 = storage.get_range(&key, 100..4096).await.unwrap().unwrap();
+    assert_eq!(untouched_b0.as_ref(), &plain[100..4096]);
+}

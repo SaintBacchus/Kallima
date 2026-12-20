@@ -1,0 +1,950 @@
+//! Quickwit-style `KSPL v2` (`tantivy-split-v2`) single-file split with build-time-recorded
+//! zstd `Hotcache` + lazy 64 KiB block-cached `RangeCachedDirectory`.
+//!
+//! # On-Disk Layout (`ft.idx` stored `EntryEncoding::Raw` inside `.kseg v2`)
+//! ```text
+//! [raw inner Tantivy files ...][SplitV2Footer JSON][hotcache_zstd (KHOT)][32B KSP2 trailer]
+//! ```
+//!
+//! # 32-Byte `KSP2` Trailer (little-endian)
+//! - `[0..8]`   `footer_len: u64`
+//! - `[8..16]`  `hotcache_len: u64`
+//! - `[16..20]` `payload_crc32: u32` (CRC32 over `[SplitV2Footer JSON || hotcache_zstd]`)
+//! - `[20..24]` `version: u32` (`= 2`)
+//! - `[24..28]` `reserved: u32` (`= 0`)
+//! - `[28..32]` `magic: [u8; 4]` (`= *b"KSP2"`)
+//!
+//! # Strict 5-Layer Isolation
+//! All `tantivy::*` types remain strictly inside `index/fulltext/`. Layer 3 (`cache/`) supplies
+//! an opaque [`Ksp2BlockFetcher`] backed by [`crate::cache::block_cache::SegmentedBlockCache`],
+//! local `ft_blocks/` disk LRU, and `StorageClient::get_ranges_coalesced` (`IoScheduler v2`).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+use tantivy::directory::{
+    Directory, FileHandle, MmapDirectory, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
+};
+use tantivy::{HasLen, Index, ReloadPolicy};
+
+use crate::error::{KallimaError, Result};
+use crate::index::spi::FullTextReader;
+
+use super::tantivy_backend::{resolve_fields, TantivyReader, TOKENIZER_META_FILE, TOKENIZER_NAME};
+
+pub const KSP2_MAGIC: &[u8; 4] = b"KSP2";
+pub const KSP2_VERSION: u32 = 2;
+pub const KSP2_TRAILER_LEN: usize = 32;
+pub const HOTCACHE_MAGIC: &[u8; 4] = b"KHOT";
+pub const HOTCACHE_VERSION: u32 = 1;
+
+/// Aligned remote Range block size (`16 KiB`) for `RangeCachedDirectory` misses.
+/// Matches Tantivy's native `16 KiB` compressed store blocks and `4 KiB` FST/sstable blocks,
+/// minimizing cold BM25 read amplification (`< 2%` of `ft.idx`) while staying sub-block aligned
+/// inside `KENC v1` `64 KiB` AEAD chunks.
+pub const FT_RANGE_BLOCK_SIZE: u64 = 16 * 1024;
+
+/// Initial speculative tail probe (`32 KiB`) when hydrating `ft_hotcache.bin` on cold open.
+pub const KSP2_INITIAL_TAIL_PROBE_BYTES: u64 = 32 * 1024;
+
+/// Merge recorded hotcache byte ranges separated by at most this gap.
+const HOTCACHE_COALESCE_GAP: usize = 1024;
+
+/// Always include full contents of tiny files (`<= 4 KiB`) in `Hotcache`.
+const HOTCACHE_TINY_FILE_BYTES: usize = 4096;
+
+/// Hard cap on any single non-metadata hotcache slice (raw bytes before zstd compression) so
+/// `.term` FSTs compress cleanly into `Hotcache` while multi-MiB postings/store stay remote.
+const HOTCACHE_MAX_SINGLE_SLICE_BYTES: usize = 256 * 1024;
+
+/// Opaque 64 KiB aligned block fetcher implemented by Layer 3 (`cache/`).
+pub trait Ksp2BlockFetcher: Send + Sync + std::fmt::Debug {
+    /// Total byte length of the raw `ft.idx` entry inside `.kseg v2`.
+    fn total_len(&self) -> u64;
+
+    /// Fetches aligned `FT_RANGE_BLOCK_SIZE` blocks `first_block..=last_block` (inclusive).
+    /// Each returned `Arc<[u8]>` covers `[b * 64 KiB .. min((b + 1) * 64 KiB, total_len)]`.
+    fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ksp2Trailer {
+    pub footer_len: u64,
+    pub hotcache_len: u64,
+    pub payload_crc32: u32,
+    pub version: u32,
+}
+
+impl Ksp2Trailer {
+    pub fn to_bytes(&self) -> [u8; KSP2_TRAILER_LEN] {
+        let mut out = [0u8; KSP2_TRAILER_LEN];
+        out[0..8].copy_from_slice(&self.footer_len.to_le_bytes());
+        out[8..16].copy_from_slice(&self.hotcache_len.to_le_bytes());
+        out[16..20].copy_from_slice(&self.payload_crc32.to_le_bytes());
+        out[20..24].copy_from_slice(&self.version.to_le_bytes());
+        out[24..28].copy_from_slice(&0u32.to_le_bytes());
+        out[28..32].copy_from_slice(KSP2_MAGIC);
+        out
+    }
+
+    pub fn bundle_len(&self) -> Option<u64> {
+        self.footer_len
+            .checked_add(self.hotcache_len)
+            .and_then(|n| n.checked_add(KSP2_TRAILER_LEN as u64))
+    }
+}
+
+/// Parses a 32-byte `KSP2` trailer from the end of `tail`. Returns `None` if magic != `KSP2`.
+pub fn parse_ksp2_trailer(tail: &[u8]) -> Option<Ksp2Trailer> {
+    if tail.len() < KSP2_TRAILER_LEN {
+        return None;
+    }
+    let t = &tail[tail.len() - KSP2_TRAILER_LEN..];
+    if &t[28..32] != KSP2_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes([t[20], t[21], t[22], t[23]]);
+    if version != KSP2_VERSION {
+        return None;
+    }
+    let footer_len = u64::from_le_bytes([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]]);
+    let hotcache_len = u64::from_le_bytes([t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]]);
+    let payload_crc32 = u32::from_le_bytes([t[16], t[17], t[18], t[19]]);
+    Some(Ksp2Trailer {
+        footer_len,
+        hotcache_len,
+        payload_crc32,
+        version,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitV2Footer {
+    /// Inner Tantivy filename -> `(byte_offset_in_ft_idx, byte_len)`.
+    pub entries: HashMap<String, (u64, u64)>,
+    #[serde(default)]
+    pub tokenizer_id: String,
+    #[serde(default)]
+    pub raw_hotcache_bytes: u64,
+}
+
+type HotSliceList = Vec<(usize, Arc<[u8]>)>;
+type HotSliceMap = HashMap<String, HotSliceList>;
+
+/// Decoded in-memory `KSPL v2` metadata + `Hotcache` slice map.
+#[derive(Debug, Clone)]
+pub struct Ksp2HotcacheBundle {
+    pub footer: SplitV2Footer,
+    /// Inner filename -> sorted non-overlapping `(file_offset, immutable_bytes)`.
+    hot_slices: Arc<HotSliceMap>,
+    pub compressed_hotcache_bytes: usize,
+}
+
+impl Ksp2HotcacheBundle {
+    /// Parses and CRC32-verifies a `[SplitV2Footer JSON][hotcache_zstd][32B KSP2 trailer]` bundle
+    /// (the exact bytes stored in `seg_dir/ft_hotcache.bin`).
+    pub fn from_bundle_bytes(bundle: &[u8]) -> Result<Self> {
+        let trailer = parse_ksp2_trailer(bundle).ok_or_else(|| {
+            KallimaError::CorruptArtifact("invalid or missing KSP2 trailer".into())
+        })?;
+        let expected_len = trailer
+            .bundle_len()
+            .ok_or_else(|| KallimaError::CorruptArtifact("KSP2 trailer length overflow".into()))?
+            as usize;
+        if bundle.len() < expected_len {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "truncated KSP2 bundle: got {} bytes, expected at least {expected_len}",
+                bundle.len()
+            )));
+        }
+        let start = bundle.len() - expected_len;
+        let payload_end = bundle.len() - KSP2_TRAILER_LEN;
+        let payload = &bundle[start..payload_end];
+        let actual_crc = crc32fast::hash(payload);
+        if actual_crc != trailer.payload_crc32 {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "KSP2 bundle CRC32 mismatch: expected 0x{:08x}, got 0x{:08x}",
+                trailer.payload_crc32, actual_crc
+            )));
+        }
+        let fl = trailer.footer_len as usize;
+        let footer: SplitV2Footer = serde_json::from_slice(&payload[..fl])
+            .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt KSP2 footer JSON: {e}")))?;
+        let hotcache_zstd = &payload[fl..];
+        let hot_raw = zstd::stream::decode_all(hotcache_zstd).map_err(|e| {
+            KallimaError::CorruptArtifact(format!("corrupt KSP2 zstd hotcache: {e}"))
+        })?;
+        let hot_slices = decode_hotcache_blob(&hot_raw)?;
+        Ok(Self {
+            footer,
+            hot_slices: Arc::new(hot_slices),
+            compressed_hotcache_bytes: hotcache_zstd.len(),
+        })
+    }
+
+    pub fn hot_slice_count(&self) -> usize {
+        self.hot_slices.values().map(Vec::len).sum()
+    }
+
+    pub fn hot_raw_bytes(&self) -> usize {
+        self.hot_slices
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|(_, b)| b.len())
+            .sum()
+    }
+}
+
+/// Parses `SplitV2Footer` (and verifies CRC32) from a complete local mmap'd `KSP2` file,
+/// returning `(footer, footer_start_offset)` for zero-copy local `SplitDirectory` opens.
+pub(super) fn parse_ksp2_footer_from_file_bytes(bytes: &[u8]) -> Result<(SplitV2Footer, usize)> {
+    let trailer = parse_ksp2_trailer(bytes)
+        .ok_or_else(|| KallimaError::CorruptArtifact("invalid KSP2 split file trailer".into()))?;
+    let bundle_len = trailer
+        .bundle_len()
+        .ok_or_else(|| KallimaError::CorruptArtifact("KSP2 trailer length overflow".into()))?
+        as usize;
+    if bundle_len > bytes.len() {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "KSP2 bundle len {bundle_len} exceeds file len {}",
+            bytes.len()
+        )));
+    }
+    let footer_start = bytes.len() - bundle_len;
+    let payload_end = bytes.len() - KSP2_TRAILER_LEN;
+    let payload = &bytes[footer_start..payload_end];
+    let actual_crc = crc32fast::hash(payload);
+    if actual_crc != trailer.payload_crc32 {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "KSP2 file CRC32 mismatch: expected 0x{:08x}, got 0x{:08x}",
+            trailer.payload_crc32, actual_crc
+        )));
+    }
+    let fl = trailer.footer_len as usize;
+    let footer: SplitV2Footer = serde_json::from_slice(&payload[..fl])
+        .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt KSP2 footer JSON: {e}")))?;
+    Ok((footer, footer_start))
+}
+
+// ============================================================================
+// Build-Time Hotcache Recording & KSPL v2 Packing
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordingDirectory {
+    inner: MmapDirectory,
+    recorded: Arc<Mutex<HashMap<String, Vec<Range<usize>>>>>,
+}
+
+impl RecordingDirectory {
+    fn open(dir: &Path) -> Result<Self> {
+        let inner = MmapDirectory::open(dir).map_err(|e| KallimaError::Backend {
+            engine: "tantivy-split-v2",
+            message: format!("MmapDirectory::open failed during hotcache recording: {e}"),
+        })?;
+        Ok(Self {
+            inner,
+            recorded: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn key_for(path: &Path) -> String {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn record_range(&self, name: &str, range: Range<usize>) {
+        if name.is_empty() || range.is_empty() {
+            return;
+        }
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name.to_string())
+            .or_default()
+            .push(range);
+    }
+
+    fn snapshot_recorded(&self) -> HashMap<String, Vec<Range<usize>>> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Debug)]
+struct RecordingFileHandle {
+    inner: Arc<dyn FileHandle>,
+    name: String,
+    recorded: Arc<Mutex<HashMap<String, Vec<Range<usize>>>>>,
+}
+
+impl HasLen for RecordingFileHandle {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FileHandle for RecordingFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
+        if !range.is_empty() && !self.name.is_empty() {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.name.clone())
+                .or_default()
+                .push(range.clone());
+        }
+        self.inner.read_bytes(range)
+    }
+}
+
+impl Directory for RecordingDirectory {
+    fn get_file_handle(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
+        let handle = self.inner.get_file_handle(path)?;
+        Ok(Arc::new(RecordingFileHandle {
+            inner: handle,
+            name: Self::key_for(path),
+            recorded: self.recorded.clone(),
+        }))
+    }
+
+    fn delete(&self, path: &Path) -> std::result::Result<(), DeleteError> {
+        self.inner.delete(path)
+    }
+
+    fn exists(&self, path: &Path) -> std::result::Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+
+    fn open_write(&self, path: &Path) -> std::result::Result<WritePtr, OpenWriteError> {
+        self.inner.open_write(path)
+    }
+
+    fn atomic_read(&self, path: &Path) -> std::result::Result<Vec<u8>, OpenReadError> {
+        let bytes = self.inner.atomic_read(path)?;
+        let key = Self::key_for(path);
+        self.record_range(&key, 0..bytes.len());
+        Ok(bytes)
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        self.inner.atomic_write(path, data)
+    }
+
+    fn sync_directory(&self) -> std::io::Result<()> {
+        self.inner.sync_directory()
+    }
+
+    fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(watch_callback)
+    }
+
+    fn acquire_lock(
+        &self,
+        lock: &tantivy::directory::Lock,
+    ) -> std::result::Result<tantivy::directory::DirectoryLock, tantivy::directory::error::LockError>
+    {
+        self.inner.acquire_lock(lock)
+    }
+}
+
+fn is_always_full_metadata_file(name: &str) -> bool {
+    matches!(name, "meta.json" | ".managed.json" | TOKENIZER_META_FILE)
+}
+
+fn coalesce_ranges_usize(mut ranges: Vec<Range<usize>>, file_len: usize) -> Vec<Range<usize>> {
+    ranges.retain(|r| r.start < r.end && r.start < file_len);
+    for r in &mut ranges {
+        if r.end > file_len {
+            r.end = file_len;
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end.saturating_add(HOTCACHE_COALESCE_GAP) {
+                if r.end > last.end {
+                    last.end = r.end;
+                }
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+/// Runs a lightweight read-only probe against `src_dir` via [`RecordingDirectory`] to record:
+/// 1. `open_ranges`: exact byte ranges read by `Index::open` + `IndexReader` + `searcher()`
+///    (ALWAYS included in `Hotcache` so `open_lazy_tantivy_split_v2` executes with 0 remote IO).
+/// 2. `probe_ranges`: additional FST/fieldnorm/fast-field/store-checkpoint header ranges
+///    (capped individually at `HOTCACHE_MAX_SINGLE_SLICE_BYTES` so `Hotcache` stays compact).
+#[allow(clippy::type_complexity)]
+fn record_hotcache_ranges(
+    src_dir: &Path,
+) -> Result<(
+    HashMap<String, Vec<Range<usize>>>,
+    HashMap<String, Vec<Range<usize>>>,
+)> {
+    let rec_dir = RecordingDirectory::open(src_dir)?;
+    let index = Index::open(rec_dir.clone()).map_err(|e| KallimaError::Backend {
+        engine: "tantivy-split-v2",
+        message: format!("hotcache probe Index::open failed: {e}"),
+    })?;
+    index.tokenizers().register(
+        TOKENIZER_NAME,
+        tantivy::tokenizer::WhitespaceTokenizer::default(),
+    );
+
+    let fields = resolve_fields(&index.schema())?;
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()
+        .map_err(|e| KallimaError::Backend {
+            engine: "tantivy-split-v2",
+            message: format!("hotcache probe IndexReader failed: {e}"),
+        })?;
+    let searcher = reader.searcher();
+    let open_ranges = rec_dir.snapshot_recorded();
+
+    // Clear recorded map before optional query-probe reads so open_ranges stay strictly isolated.
+    rec_dir
+        .recorded
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+
+    for seg_reader in searcher.segment_readers() {
+        // 1. Term dictionary FST / sstable index blocks (body, attr_body, attrs).
+        if let Ok(inv) = seg_reader.inverted_index(fields.body) {
+            let _ = inv.terms().get(b"__kallima_hotcache_probe__");
+        }
+        if let Some(af) = fields.attr_body {
+            if let Ok(inv) = seg_reader.inverted_index(af) {
+                let _ = inv.terms().get(b"__kallima_hotcache_probe__");
+            }
+        }
+        if let Ok(inv) = seg_reader.inverted_index(fields.attrs) {
+            let _ = inv.terms().get(b"__kallima_hotcache_probe__");
+        }
+        // 2. Fieldnorms metadata/footers for BM25 length normalization.
+        let _ = seg_reader.fieldnorms_readers().get_field(fields.body);
+        if let Some(af) = fields.attr_body {
+            let _ = seg_reader.fieldnorms_readers().get_field(af);
+        }
+        // 3. Fast field metadata for TTL `expires_at_ms` range gate (triggers min/max header read).
+        if let Ok(col) = seg_reader.fast_fields().i64("expires_at_ms") {
+            let _ = col.min_value();
+            let _ = col.max_value();
+        }
+        // 4. Store checkpoint index so top-K `doc_id` lookups read only the target compressed block.
+        let _ = seg_reader.get_store_reader(0);
+    }
+
+    let probe_ranges = rec_dir.snapshot_recorded();
+    Ok((open_ranges, probe_ranges))
+}
+
+fn encode_hotcache_blob(slices: &[(String, u64, Vec<u8>)]) -> Vec<u8> {
+    let total_est: usize = 12
+        + slices
+            .iter()
+            .map(|(n, _, d)| 2 + n.len() + 8 + 4 + d.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(total_est);
+    out.extend_from_slice(HOTCACHE_MAGIC);
+    out.extend_from_slice(&HOTCACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&(slices.len() as u32).to_le_bytes());
+    for (name, off, data) in slices {
+        let nb = name.as_bytes();
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn decode_hotcache_blob(raw: &[u8]) -> Result<HotSliceMap> {
+    if raw.len() < 12 || &raw[0..4] != HOTCACHE_MAGIC {
+        return Err(KallimaError::CorruptArtifact(
+            "invalid KHOT hotcache magic".into(),
+        ));
+    }
+    let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if version != HOTCACHE_VERSION {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "unsupported KHOT hotcache version {version}"
+        )));
+    }
+    let count = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let mut cursor = 12usize;
+    let mut map: HotSliceMap = HashMap::new();
+    for _ in 0..count {
+        if cursor + 2 > raw.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated KHOT entry name_len".into(),
+            ));
+        }
+        let name_len = u16::from_le_bytes([raw[cursor], raw[cursor + 1]]) as usize;
+        cursor += 2;
+        if cursor + name_len + 12 > raw.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated KHOT entry header".into(),
+            ));
+        }
+        let name = std::str::from_utf8(&raw[cursor..cursor + name_len])
+            .map_err(|e| KallimaError::CorruptArtifact(format!("invalid UTF-8 in KHOT: {e}")))?
+            .to_string();
+        cursor += name_len;
+        let off = u64::from_le_bytes([
+            raw[cursor],
+            raw[cursor + 1],
+            raw[cursor + 2],
+            raw[cursor + 3],
+            raw[cursor + 4],
+            raw[cursor + 5],
+            raw[cursor + 6],
+            raw[cursor + 7],
+        ]) as usize;
+        cursor += 8;
+        let data_len = u32::from_le_bytes([
+            raw[cursor],
+            raw[cursor + 1],
+            raw[cursor + 2],
+            raw[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        if cursor + data_len > raw.len() {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated KHOT entry data".into(),
+            ));
+        }
+        let data: Arc<[u8]> = Arc::from(&raw[cursor..cursor + data_len]);
+        cursor += data_len;
+        map.entry(name).or_default().push((off, data));
+    }
+    for slices in map.values_mut() {
+        slices.sort_by_key(|(off, _)| *off);
+    }
+    Ok(map)
+}
+
+/// Packs a Tantivy build directory into a `KSPL v2` (`tantivy-split-v2`) single file with
+/// streaming raw file concatenation, build-time-recorded zstd `Hotcache`, and 32B `KSP2` trailer.
+pub(super) fn pack_dir_split_v2_file(
+    src_dir: &Path,
+    dst_file: &Path,
+    tokenizer_id: &str,
+) -> Result<()> {
+    let (open_ranges_map, probe_ranges_map) = record_hotcache_ranges(src_dir)?;
+
+    let mut files: Vec<PathBuf> = fs::read_dir(src_dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+
+    let mut w = BufWriter::with_capacity(64 * 1024, File::create(dst_file)?);
+    let mut entries = HashMap::new();
+    let mut offset = 0u64;
+    let mut hot_slices: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    let mut raw_hotcache_bytes = 0u64;
+
+    // Stream inner files one at a time using a 64 KiB buffer so peak RAM stays tiny even at 1M docs.
+    let mut copy_buf = vec![0u8; 64 * 1024];
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name == ".tantivy-writer.lock" || name == ".tantivy-meta.lock" || name.is_empty() {
+            continue;
+        }
+        let file_len = fs::metadata(path)?.len();
+        let file_len_usize = file_len as usize;
+
+        // Determine hotcache slices for this inner file before streaming it out:
+        // 1. Metadata & tiny files (<= 4 KiB) are always stored whole.
+        // 2. Mandatory `open_ranges` are ALWAYS retained so cold `Index::open` does 0 remote IO.
+        // 3. Optional `probe_ranges` are filtered individually by `HOTCACHE_MAX_SINGLE_SLICE_BYTES`
+        //    before coalescing with `open_ranges`, guaranteeing compact Hotcache even at 1M docs.
+        let ranges_to_cache: Vec<Range<usize>> =
+            if is_always_full_metadata_file(&name) || file_len_usize <= HOTCACHE_TINY_FILE_BYTES {
+                if file_len_usize > 0 {
+                    vec![Range {
+                        start: 0,
+                        end: file_len_usize,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let mut combined = Vec::new();
+                if let Some(mandatory) = open_ranges_map.get(&name) {
+                    combined.extend(mandatory.iter().cloned());
+                }
+                if let Some(optional) = probe_ranges_map.get(&name) {
+                    for r in coalesce_ranges_usize(optional.clone(), file_len_usize) {
+                        if r.len() <= HOTCACHE_MAX_SINGLE_SLICE_BYTES {
+                            combined.push(r);
+                        }
+                    }
+                }
+                coalesce_ranges_usize(combined, file_len_usize)
+            };
+
+        if !ranges_to_cache.is_empty() {
+            let mut rf = File::open(path)?;
+            for r in ranges_to_cache {
+                use std::io::Seek;
+                rf.seek(std::io::SeekFrom::Start(r.start as u64))?;
+                let mut slice_buf = vec![0u8; r.len()];
+                rf.read_exact(&mut slice_buf)?;
+                raw_hotcache_bytes = raw_hotcache_bytes.saturating_add(slice_buf.len() as u64);
+                hot_slices.push((name.clone(), r.start as u64, slice_buf));
+            }
+        }
+
+        // Stream full raw inner file into dst_file.
+        let mut rf = File::open(path)?;
+        let mut written = 0u64;
+        loop {
+            let n = rf.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&copy_buf[..n])?;
+            written = written.saturating_add(n as u64);
+        }
+        entries.insert(name, (offset, written));
+        offset = offset.saturating_add(written);
+    }
+
+    hot_slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let hot_raw = encode_hotcache_blob(&hot_slices);
+    let hot_zstd = zstd::bulk::compress(&hot_raw, 3)?;
+
+    let footer = SplitV2Footer {
+        entries,
+        tokenizer_id: tokenizer_id.to_string(),
+        raw_hotcache_bytes,
+    };
+    let footer_bytes =
+        serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&footer_bytes);
+    hasher.update(&hot_zstd);
+    let payload_crc32 = hasher.finalize();
+
+    let trailer = Ksp2Trailer {
+        footer_len: footer_bytes.len() as u64,
+        hotcache_len: hot_zstd.len() as u64,
+        payload_crc32,
+        version: KSP2_VERSION,
+    };
+
+    w.write_all(&footer_bytes)?;
+    w.write_all(&hot_zstd)?;
+    w.write_all(&trailer.to_bytes())?;
+    w.flush()?;
+    Ok(())
+}
+
+// ============================================================================
+// Lazy RangeCachedDirectory & LazyTantivyHandle
+// ============================================================================
+
+struct ArcSliceRef(Arc<[u8]>, usize, usize);
+
+unsafe impl stable_deref_trait::StableDeref for ArcSliceRef {}
+
+impl Deref for ArcSliceRef {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[self.1..self.2]
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RangeCachedDirectory {
+    entries: Arc<HashMap<String, (u64, u64)>>,
+    hot_slices: Arc<HotSliceMap>,
+    fetcher: Arc<dyn Ksp2BlockFetcher>,
+}
+
+impl RangeCachedDirectory {
+    fn key_for(path: &Path) -> String {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+#[derive(Debug)]
+struct RangeCachedFileHandle {
+    name: String,
+    file_offset: u64,
+    file_len: usize,
+    hot_slices: Option<Arc<HotSliceList>>,
+    fetcher: Arc<dyn Ksp2BlockFetcher>,
+}
+
+impl HasLen for RangeCachedFileHandle {
+    fn len(&self) -> usize {
+        self.file_len
+    }
+}
+
+impl RangeCachedFileHandle {
+    fn lookup_hotcache(&self, range: &Range<usize>) -> Option<OwnedBytes> {
+        let slices = self.hot_slices.as_ref()?;
+        // Find the last slice whose start <= range.start.
+        let idx = slices.partition_point(|(off, _)| *off <= range.start);
+        if idx == 0 {
+            return None;
+        }
+        let (s_off, ref data) = slices[idx - 1];
+        let s_end = s_off.checked_add(data.len())?;
+        if range.end <= s_end {
+            let local_start = range.start - s_off;
+            let local_end = range.end - s_off;
+            Some(OwnedBytes::new(ArcSliceRef(
+                data.clone(),
+                local_start,
+                local_end,
+            )))
+        } else {
+            None
+        }
+    }
+}
+
+impl FileHandle for RangeCachedFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
+        if range.start > range.end || range.end > self.file_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "RangeCachedFileHandle '{}': range {:?} out of bounds (len={})",
+                    self.name, range, self.file_len
+                ),
+            ));
+        }
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
+        // Fast path: 0-copy, 0-IO hit in preloaded Hotcache!
+        if let Some(hit) = self.lookup_hotcache(&range) {
+            return Ok(hit);
+        }
+
+        // Slow path: aligned 64 KiB block fetch via Layer 3 cache/IoScheduler.
+        let abs_start = self
+            .file_offset
+            .checked_add(range.start as u64)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+            })?;
+        let abs_end = self
+            .file_offset
+            .checked_add(range.end as u64)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+            })?;
+        if abs_end > self.fetcher.total_len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "RangeCachedFileHandle '{}': absolute range {abs_start}..{abs_end} exceeds total_len {}",
+                    self.name,
+                    self.fetcher.total_len()
+                ),
+            ));
+        }
+
+        let first_block = abs_start / FT_RANGE_BLOCK_SIZE;
+        let last_block = (abs_end - 1) / FT_RANGE_BLOCK_SIZE;
+        let blocks = self
+            .fetcher
+            .fetch_blocks(first_block, last_block)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        let expected_blocks = (last_block - first_block + 1) as usize;
+        if blocks.len() != expected_blocks {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "RangeCachedFileHandle '{}': expected {expected_blocks} blocks, got {}",
+                    self.name,
+                    blocks.len()
+                ),
+            ));
+        }
+
+        if first_block == last_block {
+            let block_origin = first_block * FT_RANGE_BLOCK_SIZE;
+            let local_start = (abs_start - block_origin) as usize;
+            let local_end = (abs_end - block_origin) as usize;
+            if local_end > blocks[0].len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated cached block in RangeCachedFileHandle",
+                ));
+            }
+            return Ok(OwnedBytes::new(ArcSliceRef(
+                blocks[0].clone(),
+                local_start,
+                local_end,
+            )));
+        }
+
+        // Stitch across multiple aligned 64 KiB blocks.
+        let mut out = Vec::with_capacity(range.len());
+        for (idx, blk) in blocks.iter().enumerate() {
+            let b_id = first_block + idx as u64;
+            let b_origin = b_id * FT_RANGE_BLOCK_SIZE;
+            let slice_start = abs_start.saturating_sub(b_origin) as usize;
+            let slice_end = abs_end
+                .min(b_origin + blk.len() as u64)
+                .saturating_sub(b_origin) as usize;
+            if slice_start > slice_end || slice_end > blk.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated multi-block span in RangeCachedFileHandle",
+                ));
+            }
+            out.extend_from_slice(&blk[slice_start..slice_end]);
+        }
+        Ok(OwnedBytes::new(out))
+    }
+}
+
+impl Directory for RangeCachedDirectory {
+    fn get_file_handle(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
+        let key = Self::key_for(path);
+        let &(file_offset, file_len_u64) = self
+            .entries
+            .get(&key)
+            .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
+        let hot = self.hot_slices.get(&key).map(|v| Arc::new(v.clone()));
+        Ok(Arc::new(RangeCachedFileHandle {
+            name: key,
+            file_offset,
+            file_len: file_len_u64 as usize,
+            hot_slices: hot,
+            fetcher: self.fetcher.clone(),
+        }))
+    }
+
+    fn delete(&self, path: &Path) -> std::result::Result<(), DeleteError> {
+        Err(DeleteError::IoError {
+            io_error: Arc::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "RangeCachedDirectory is read-only",
+            )),
+            filepath: path.to_path_buf(),
+        })
+    }
+
+    fn exists(&self, path: &Path) -> std::result::Result<bool, OpenReadError> {
+        Ok(self.entries.contains_key(&Self::key_for(path)))
+    }
+
+    fn open_write(&self, path: &Path) -> std::result::Result<WritePtr, OpenWriteError> {
+        Err(OpenWriteError::IoError {
+            io_error: Arc::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "RangeCachedDirectory is read-only",
+            )),
+            filepath: path.to_path_buf(),
+        })
+    }
+
+    fn atomic_read(&self, path: &Path) -> std::result::Result<Vec<u8>, OpenReadError> {
+        let handle = self.get_file_handle(path)?;
+        let len = handle.len();
+        let bytes = handle
+            .read_bytes(0..len)
+            .map_err(|e| OpenReadError::IoError {
+                io_error: Arc::new(e),
+                filepath: path.to_path_buf(),
+            })?;
+        Ok(bytes.as_slice().to_vec())
+    }
+
+    fn atomic_write(&self, _path: &Path, _data: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "RangeCachedDirectory is read-only",
+        ))
+    }
+
+    fn sync_directory(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        Ok(WatchHandle::empty())
+    }
+
+    fn acquire_lock(
+        &self,
+        _lock: &tantivy::directory::Lock,
+    ) -> std::result::Result<tantivy::directory::DirectoryLock, tantivy::directory::error::LockError>
+    {
+        Ok(tantivy::directory::DirectoryLock::from(Box::new(())))
+    }
+}
+
+/// Opens a lazy HTTP-Range-backed [`FullTextReader`] (`LazyTantivyHandle`) from a preloaded
+/// [`Ksp2HotcacheBundle`] and a Layer 3 [`Ksp2BlockFetcher`].
+///
+/// Cold open performs **0 remote Range GETs** because every file slice touched by `Index::open`
+/// and `IndexReader` creation is already served from `bundle.hot_slices`.
+pub fn open_lazy_tantivy_split_v2(
+    bundle: Ksp2HotcacheBundle,
+    fetcher: Arc<dyn Ksp2BlockFetcher>,
+    fallback_tokenizer_id: &str,
+) -> Result<Box<dyn FullTextReader>> {
+    let resolved_tokenizer = if !bundle.footer.tokenizer_id.is_empty() {
+        bundle.footer.tokenizer_id.clone()
+    } else {
+        fallback_tokenizer_id.to_string()
+    };
+    let dir = RangeCachedDirectory {
+        entries: Arc::new(bundle.footer.entries),
+        hot_slices: bundle.hot_slices,
+        fetcher,
+    };
+    let index = Index::open(dir).map_err(|e| KallimaError::Backend {
+        engine: "tantivy-split-v2",
+        message: format!("lazy KSP2 Index::open failed: {e}"),
+    })?;
+    TantivyReader::from_opened_index("tantivy-split-v2", index, resolved_tokenizer, None)
+}

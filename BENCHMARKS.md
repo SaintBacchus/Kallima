@@ -603,6 +603,30 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **命名多向量空间与严格 `0 B` HTTP `Range` 隔离（`flat-sq8-v1` & `ivf-rabitq-v1`）** | 支持单 Namespace 最多 `MAX_NAMED_VECTOR_SPACES = 8` 异构维度空间（第 9 个返回 `InvalidArgument`，维数不匹配返回 `DimensionMismatch`）、加权 `multi_vectors` RRF 以及跨 `patch`/`patch_where`/`supersede`/`compact_full`/`branch_namespace`/`restore_namespace` 完整保留；经 `RecordingObjectStore` 逐字节校验：`> 200 KiB` 含主向量 + `title`(16d) + `body`(256d) + `ft.idx` + `edges.kcol` 的段在冷查仅 `"title"` 空间时，对 **`flat-sq8-v1`** 与 **`ivf-rabitq-v1`** 均严格下载 **`0 B`** `vec.body.idx`/`docs_vec.body.bin`/`vec.idx`/`docs_vec.bin`/`ft.idx`/`edges.kcol`；冷态 `expand_graph` 仅拉取 Footer 尾探针 + `edges.kcol`（节省 **`> 95%`** 下行流量、严格 `0 B` 触碰任何向量与全文索引） | 为多模态/多粒度表征（标题/正文/代码/摘要）实现真正的列式按需冷加载与极低 OSS 出网账单 |
 | **跨语言全量门禁** | Rust **130/130** + Python **23/23**（含同步与 `aupsert_edges`/`adelete_edges`/`aexpand_graph`/`aquery(multi_vectors=..., graph=...)` 与冷重启验证）全绿 | Rust 内核与 Python SDK 功能、异步接口与类型桩全面对齐 |
 
+---
+
+## 18. Phase 3B（Slice 19）验证基线：千万级冷查（`tantivy-split-v2` `Hotcache`、两级 `KRBQ v2`/`AVX-512`）与分块 AEAD BYOK 加密（`KENC v1`）
+
+> 架构红线确认：**零新增外部 crate 依赖**（`Cargo.toml`、`crates/*/Cargo.toml`、`Cargo.lock` 零变更，100% 纯 Rust + `std::arch` 自研实现）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 基线与 `tantivy-split-v2` 零回退** | `VmHWM = 340.3 MiB`（严守 `< 512 MiB`）；`tantivy-split-v2` `50k` 文档体积 `3,959.9 KiB`（较 `tantivy-split-v1` `3,909.4 KiB` 仅增 **`50.5 KiB` / `+1.29%`** `Hotcache` 开销）、构建 `2,521.8 ms`（`+2.6%`）、Open **`0.31 ms`**、EN/ZH P50 **`1.35 / 1.24 ms`**；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.44 ms`** / 1% Flt P99 **`1.81 ms`**（`R@10 = 0.97`） | 新增 `KSPL v2`、`KRBQ v2` 与 `KENC v1` 对 2C2G 内存与本地热查询路径零回退，且修复 Tantivy 多段合并后遗留旧文件 GC |
+| **Quickwit 式 `tantivy-split-v2`（`KSPL v2` `Hotcache`）冷查 BM25** | `10,000` 文档 `ft.idx = 2,168,006 B`（`2.07 MiB`）实测 `ft_hotcache.bin = 20,506 B`（**`0.95%`**），单 Rare Term 冷 BM25 总下载 **`101,719 B`（`4.69% < 5%`）**；与本地 mmap `tantivy-split-v1` 在 Standard/中文双字/Phrase/Prefix/Fuzzy/`field_boosts`/Filter/TTL 上分数 **逐位一致（`< 1e-6`）**；二次相同查询 **`0` 次**远端段 Range GET；`WarmMode::Full` 无缝升级完整本地 `ft.idx` | 彻底补齐大全文段冷态零全量下载缺口，Layer 3 `cache::lazy_ft` 严格保持 0 `tantivy::` 泄漏且 `ft_blocks/` 可独立驱逐 |
+| **`1M × 768d` 两级分层 `KRBQ v2` + 4 线程 Pass 2（`--profile 1m`, `3,475.0 MiB` 段）** | 4 线程 Pass 2 流式外排构建（`15 MiB` 预算）耗时 **`33.03 s`**（构建峰值 **`VmHWM = 56.5 MiB`**，且与 1 线程产出 **100% 逐字节一致**）；冷启动 `vec_header.bin` 仅 **`95.0 KiB`**（`hierarchical=true, L1=45, L2 nlist=2000`，较 v1 缩小 `~22×`）；首查冷下仅 **`17.31 MiB / 3,475.0 MiB`（`0.50%`，节省 `99.50%`）**、延迟 **`49.14 ms`**、**`Recall@10 = 1.0000`**（20Q 均 `1.0000`、误差界裁剪 **`99.8%`**、`max_err = 1.79e-7`）；Warm P50/P99 **`17.37 / 22.49 ms`**；10% 过滤 P99 **`55.02 ms`**（`R@10 = 0.9900`）；1% 过滤 P99 **`141.10 ms`**（`R@10 = 0.9550`，L1+L2 Bloom 裁剪 **`75.3%`**）；全进程 `VmHWM = 477.4 MiB`；同期补齐 `AVX-512 VPOPCNTDQ` 运行时分发与 `rebalance_krbq_partitions` 局部分裂/合并 | 彻底打破单级 `nlist = 1024` 瓶颈，支持千万级向量 `< 512 KiB` 头部毫秒冷唤醒与 `< 40 s` 百万级多核流式构建 |
+| **分段 AEAD BYOK 客户端加密（`KENC v1`）与瞬间加密销毁** | 纯 Rust NIST FIPS 197 AES-256（支持 x86_64 `AES-NI` 硬件加速）+ 4-bit Shoup GHASH 通过 NIST SP 800-38D KAT Tests 13/14/15/16；全对象以 `KENC` 开头且 **0 字节明文泄露**；`2.38 MiB` 加密 `.kseg v2` 冷 BM25 经 O(1) Range-to-Block 仅下载 **`418,890 B`（`17.56%`，跳过 `82.44%`）**；验证流式 Multipart 加密、`branch_namespace` 跨租户重加密、`set_tenant_key` 平滑轮换、`revoke_tenant_key` 瞬间清除 DEK/热温缓存加密销毁（零波及其他租户），以及 1-bit 篡改与跨租户 AAD 移植 100% 拒绝 | 满足企业多租户零信任 BYOK 合规与毫秒级加密销毁，且零损耗保留 `.kseg v2` HTTP `Range` 冷查省流优势 |
+| **跨语言全量门禁** | Rust **137/137** + Python **24/24**（含 `encryption_master_key_hex`、`set_tenant_key`/`revoke_tenant_key` 及 `aset_tenant_key`/`arevoke_tenant_key` 端到端测试）全绿；`clippy --workspace --all-targets -- -D warnings` 0 警告 | Phase 3B（Slices 16–19）全部收官，Rust 内核与 Python SDK 全面对齐 |
+
 
 
 

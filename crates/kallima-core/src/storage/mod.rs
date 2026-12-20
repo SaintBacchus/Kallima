@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod del_bitmap;
 pub mod edges;
 pub mod io_scheduler;
@@ -7,6 +8,7 @@ pub mod layout;
 pub mod manifest;
 pub mod wal;
 
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +25,10 @@ use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, PutResult};
 
 use crate::config::{IoConfig, StorageConfig};
 use crate::error::{KallimaError, Result};
+pub use crypto::{
+    parse_hex_key_32, Aes256Gcm, InMemoryKeyProvider, KencHeader, KeyProvider, WrappedDek,
+    KENC_BLOCK_SIZE, KENC_MAGIC, KENC_VERSION,
+};
 pub use io_scheduler::{
     coalesce_ranges, current_io_priority, is_transient_storage_error, with_io_priority, IoPermit,
     IoPriority, IoScheduler, RangeFetch,
@@ -216,6 +222,17 @@ pub struct RemoteObjectMeta {
 /// - Tracks operation counts, HTTP Range gets, bytes downloaded & optional simulated latency
 /// - Schedules every operation through [`IoScheduler`] (foreground/background priority pools,
 ///   transient-error retry, coalesced parallel Range fan-out)
+const MAX_KENC_HEADER_CACHE: usize = 4096;
+
+#[derive(Clone)]
+enum CachedKencEntry {
+    Encrypted {
+        header: Arc<crypto::KencHeader>,
+        gcm: Arc<crypto::Aes256Gcm>,
+    },
+    Plaintext,
+}
+
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
     prefix: Option<String>,
@@ -233,6 +250,10 @@ pub struct StorageClient {
     conflicts: AtomicU64,
     /// Weak per-engine observers notified `(namespace, bytes)` on every download for egress metering.
     egress_observers: Mutex<Vec<Weak<EgressObserver>>>,
+    /// Optional client-side `KENC v1` BYOK envelope KeyProvider (`None` = zero overhead).
+    key_provider: Option<Arc<dyn crypto::KeyProvider>>,
+    /// Bounded cache of parsed `KENC v1` headers & unwrapped per-object `Aes256Gcm` schedules.
+    kenc_headers: Mutex<HashMap<String, CachedKencEntry>>,
 }
 
 /// Callback invoked `(namespace, bytes)` whenever `StorageClient` downloads bytes for a namespace.
@@ -406,7 +427,164 @@ impl StorageClient {
             deletes: AtomicU64::new(0),
             conflicts: AtomicU64::new(0),
             egress_observers: Mutex::new(Vec::new()),
+            key_provider: None,
+            kenc_headers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Attaches a client-side BYOK [`KeyProvider`] enabling transparent `KENC v1` 64 KiB
+    /// block-framed AES-256-GCM encryption while preserving 100% of HTTP `Range` cold queries.
+    pub fn with_key_provider(mut self, provider: Arc<dyn crypto::KeyProvider>) -> Self {
+        self.key_provider = Some(provider);
+        self
+    }
+
+    /// Returns the attached BYOK [`KeyProvider`], if encryption is enabled.
+    #[inline]
+    pub fn key_provider(&self) -> Option<&Arc<dyn crypto::KeyProvider>> {
+        self.key_provider.as_ref()
+    }
+
+    /// Immediately evicts (and zeroizes on drop) all cached `KENC v1` headers & unwrapped DEKs
+    /// for `ns`, guaranteeing instant crypto-shredding after `revoke_tenant_key(ns)`.
+    pub fn invalidate_kenc_cache_for_ns(&self, ns: &str) {
+        let needle = match &self.prefix {
+            Some(p) => format!("{p}/ns/{ns}/"),
+            None => format!("ns/{ns}/"),
+        };
+        let mut guard = self.kenc_headers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|k, _| !k.starts_with(&needle));
+    }
+
+    fn invalidate_kenc_entry(&self, path: &ObjPath) {
+        if self.key_provider.is_some() {
+            let mut guard = self.kenc_headers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(path.as_ref());
+        }
+    }
+
+    fn extract_ns_and_rel_key(&self, path: &ObjPath) -> (String, String) {
+        let raw = path.as_ref();
+        let rel = match &self.prefix {
+            Some(p) => raw
+                .strip_prefix(p.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+                .unwrap_or(raw),
+            None => raw,
+        };
+        let ns = self
+            .extract_namespace_from_path(path)
+            .unwrap_or("_global")
+            .to_string();
+        (ns, rel.to_string())
+    }
+
+    fn cache_kenc_entry(&self, path_key: String, entry: CachedKencEntry) {
+        let mut guard = self.kenc_headers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_KENC_HEADER_CACHE {
+            // Simple bounded clear-half eviction to avoid unbounded RAM growth.
+            let drop_count = guard.len() / 2;
+            let keys: Vec<String> = guard.keys().take(drop_count).cloned().collect();
+            for k in keys {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(path_key, entry);
+    }
+
+    async fn load_or_fetch_kenc_entry(
+        &self,
+        path: &ObjPath,
+        priority: IoPriority,
+    ) -> Result<Option<CachedKencEntry>> {
+        let Some(ref provider) = self.key_provider else {
+            return Ok(Some(CachedKencEntry::Plaintext));
+        };
+        let path_key = path.as_ref().to_string();
+        if let Some(cached) = self
+            .kenc_headers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path_key)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+
+        // 1-RTT speculative prefix read (256B covers the full KENC v1 header for key_ids <= 140B).
+        let probe_range = 0..crypto::KENC_INITIAL_HEADER_PROBE_BYTES;
+        let probe_opt = self
+            .io
+            .execute(priority, || async {
+                self.gets.fetch_add(1, Ordering::Relaxed);
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                match self.store.get_range(path, probe_range.clone()).await {
+                    Ok(bytes) => {
+                        let len = bytes.len() as u64;
+                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                        self.record_egress(path, len);
+                        Ok(Some(bytes))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await?;
+        let Some(probe) = probe_opt else {
+            return Ok(None);
+        };
+
+        let Some((header_len, _)) = crypto::KencHeader::parse_prefix(&probe)? else {
+            self.cache_kenc_entry(path_key, CachedKencEntry::Plaintext);
+            return Ok(Some(CachedKencEntry::Plaintext));
+        };
+
+        let full_hdr = if probe.len() >= header_len as usize {
+            probe.to_vec()
+        } else {
+            let rem_range = (probe.len() as u64)..(header_len as u64);
+            let rem_opt = self
+                .io
+                .execute(priority, || async {
+                    self.gets.fetch_add(1, Ordering::Relaxed);
+                    self.range_gets.fetch_add(1, Ordering::Relaxed);
+                    match self.store.get_range(path, rem_range.clone()).await {
+                        Ok(bytes) => {
+                            let len = bytes.len() as u64;
+                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                            self.record_egress(path, len);
+                            Ok(Some(bytes))
+                        }
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(KallimaError::Storage(e.to_string())),
+                    }
+                })
+                .await?;
+            let Some(rem) = rem_opt else {
+                return Ok(None);
+            };
+            let mut combined = Vec::with_capacity(header_len as usize);
+            combined.extend_from_slice(&probe);
+            combined.extend_from_slice(&rem);
+            combined
+        };
+
+        let hdr = crypto::KencHeader::parse(&full_hdr)?;
+        let (ns_id, _) = self.extract_ns_and_rel_key(path);
+        let mut dek = provider.unwrap_dek(&ns_id, &hdr.wrapped_dek)?;
+        let gcm = Arc::new(crypto::Aes256Gcm::new(&dek));
+        for b in &mut dek {
+            // SAFETY: volatile zeroize of unwrapped DEK after expanding AES-256 schedule.
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        let entry = CachedKencEntry::Encrypted {
+            header: Arc::new(hdr),
+            gcm,
+        };
+        self.cache_kenc_entry(path_key, entry.clone());
+        Ok(Some(entry))
     }
 
     /// Registers a weak per-namespace download observer `(namespace, bytes)` for metering.
@@ -656,7 +834,20 @@ impl StorageClient {
                 self.io.throttle_background_bytes(priority, len).await?;
                 crate::runtime::record_current_bytes_read(len)?;
             }
-            Ok(res)
+            match res {
+                Some(raw) if raw.len() >= 4 && &raw[0..4] == crypto::KENC_MAGIC => {
+                    let provider = self.key_provider.as_ref().ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "encrypted KENC v1 object '{}' requires an active KeyProvider",
+                            path.as_ref()
+                        ))
+                    })?;
+                    let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+                    let plain = crypto::decrypt_kenc_v1(provider.as_ref(), &ns_id, &rel_key, &raw)?;
+                    Ok(Some(Bytes::from(plain)))
+                }
+                other => Ok(other),
+            }
         }
         .instrument(span)
         .await
@@ -688,6 +879,67 @@ impl StorageClient {
             prio = priority.as_str()
         );
         async move {
+            // Fast O(1) KENC v1 Range-to-Block translation when client-side BYOK is enabled.
+            if self.key_provider.is_some() {
+                let Some(entry) = self.load_or_fetch_kenc_entry(path, priority).await? else {
+                    return Ok(None);
+                };
+                if let CachedKencEntry::Encrypted { header, gcm } = entry {
+                    let Some((fb, lb, phys_range, clamped_plain)) =
+                        header.translate_plain_range(range.clone())
+                    else {
+                        return Ok(Some(Bytes::new()));
+                    };
+                    let delay = self.simulated_get_delay;
+                    let path_key = path.as_ref().to_string();
+                    let phys_opt = self
+                        .io
+                        .execute_range_dedup(path_key, phys_range.clone(), priority, || async {
+                            self.gets.fetch_add(1, Ordering::Relaxed);
+                            self.range_gets.fetch_add(1, Ordering::Relaxed);
+                            let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
+                            let _inflight = RangeInflightGuard {
+                                inflight: &self.range_inflight,
+                            };
+                            if let Some(delay) = delay {
+                                tokio::time::sleep(delay).await;
+                            }
+                            match self.store.get_range(path, phys_range.clone()).await {
+                                Ok(bytes) => {
+                                    let len = bytes.len() as u64;
+                                    self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                                    self.record_egress(path, len);
+                                    Ok(Some(bytes))
+                                }
+                                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                                Err(e) => Err(KallimaError::Storage(e.to_string())),
+                            }
+                        })
+                        .await?;
+                    let Some(phys_bytes) = phys_opt else {
+                        return Ok(None);
+                    };
+                    if let Some(prof) = crate::runtime::current_profile() {
+                        prof.add_range_gets(1);
+                        prof.add_bytes_downloaded(phys_bytes.len() as u64);
+                    }
+                    crate::runtime::record_current_bytes_read(phys_bytes.len() as u64)?;
+                    let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+                    let plain = crypto::decrypt_kenc_v1_blocks(
+                        &header,
+                        &gcm,
+                        &ns_id,
+                        &rel_key,
+                        fb,
+                        lb,
+                        &phys_bytes,
+                        clamped_plain,
+                    )?;
+                    return Ok(Some(Bytes::from(plain)));
+                }
+            }
+
             let delay = self.simulated_get_delay;
             let path_key = path.as_ref().to_string();
             let out = self
@@ -760,6 +1012,17 @@ impl StorageClient {
     }
 
     pub async fn head_size(&self, path: &ObjPath) -> Result<Option<u64>> {
+        if self.key_provider.is_some() {
+            let Some(entry) = self
+                .load_or_fetch_kenc_entry(path, current_io_priority())
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let CachedKencEntry::Encrypted { header, .. } = entry {
+                return Ok(Some(header.plaintext_len));
+            }
+        }
         self.io
             .execute(current_io_priority(), || async {
                 match self.store.head(path).await {
@@ -785,8 +1048,19 @@ impl StorageClient {
 
     pub async fn put_overwrite(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
         use tracing::Instrument;
+        let payload = if let Some(ref provider) = self.key_provider {
+            let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+            Bytes::from(crypto::encrypt_kenc_v1(
+                provider.as_ref(),
+                &ns_id,
+                &rel_key,
+                &data,
+            )?)
+        } else {
+            data
+        };
         let priority = current_io_priority();
-        let len = data.len() as u64;
+        let len = payload.len() as u64;
         let span = tracing::debug_span!(
             "kallima.storage.put",
             key = path.as_ref(),
@@ -795,14 +1069,17 @@ impl StorageClient {
         );
         async move {
             self.puts.fetch_add(1, Ordering::Relaxed);
-            self.io
+            let res = self
+                .io
                 .execute_with_bytes(priority, len, || async {
                     self.store
-                        .put(path, PutPayload::from_bytes(data.clone()))
+                        .put(path, PutPayload::from_bytes(payload.clone()))
                         .await
                         .map_err(|e| KallimaError::Storage(e.to_string()))
                 })
-                .await
+                .await?;
+            self.invalidate_kenc_entry(path);
+            Ok(res)
         }
         .instrument(span)
         .await
@@ -812,8 +1089,19 @@ impl StorageClient {
     /// IO scheduler classifies as permanent (never retried or swallowed).
     pub async fn put_create(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
         use tracing::Instrument;
+        let payload = if let Some(ref provider) = self.key_provider {
+            let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+            Bytes::from(crypto::encrypt_kenc_v1(
+                provider.as_ref(),
+                &ns_id,
+                &rel_key,
+                &data,
+            )?)
+        } else {
+            data
+        };
         let priority = current_io_priority();
-        let len = data.len() as u64;
+        let len = payload.len() as u64;
         let span = tracing::debug_span!(
             "kallima.storage.put_create",
             key = path.as_ref(),
@@ -822,12 +1110,13 @@ impl StorageClient {
         );
         async move {
             self.puts.fetch_add(1, Ordering::Relaxed);
-            self.io
+            let res = self
+                .io
                 .execute_with_bytes(priority, len, || async {
                     let opts = PutOptions::from(PutMode::Create);
                     match self
                         .store
-                        .put_opts(path, PutPayload::from_bytes(data.clone()), opts)
+                        .put_opts(path, PutPayload::from_bytes(payload.clone()), opts)
                         .await
                     {
                         Ok(res) => Ok(res),
@@ -838,7 +1127,9 @@ impl StorageClient {
                         Err(e) => Err(KallimaError::Storage(e.to_string())),
                     }
                 })
-                .await
+                .await?;
+            self.invalidate_kenc_entry(path);
+            Ok(res)
         }
         .instrument(span)
         .await
@@ -911,37 +1202,101 @@ impl StorageClient {
             let upload_res: Result<u64> = async {
                 let mut file = tokio::fs::File::open(file_path).await?;
                 let mut uploaded_bytes = 0u64;
-                // Read in 256 KiB increments so Tokio's internal fs pool never allocates multi-MiB
-                // per-thread glibc buffers while assembling each `part_size` (5 MiB) upload part.
-                const READ_CHUNK: usize = 256 * 1024;
-                loop {
-                    crate::runtime::context::check_current_interrupt_now()?;
-                    let mut buf = vec![0u8; part_size];
-                    let mut filled = 0usize;
-                    while filled < part_size {
-                        let step = (part_size - filled).min(READ_CHUNK);
-                        let n = file.read(&mut buf[filled..filled + step]).await?;
-                        if n == 0 {
+
+                if let Some(ref provider) = self.key_provider {
+                    // Streaming KENC v1 block-by-block encryption into bounded `part_size` multipart buffers!
+                    let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+                    let (mut enc, hdr_bytes) = crypto::KencStreamEncryptor::start(
+                        provider.as_ref(),
+                        &ns_id,
+                        &rel_key,
+                        file_len,
+                    )?;
+                    let mut part_buf = Vec::with_capacity(part_size + crypto::KENC_BLOCK_SIZE + 64);
+                    part_buf.extend_from_slice(&hdr_bytes);
+                    let mut plain_blk = vec![0u8; crypto::KENC_BLOCK_SIZE];
+                    loop {
+                        crate::runtime::context::check_current_interrupt_now()?;
+                        let mut filled = 0usize;
+                        while filled < crypto::KENC_BLOCK_SIZE {
+                            let n = file.read(&mut plain_blk[filled..]).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        if filled == 0 {
                             break;
                         }
-                        filled += n;
+                        enc.encrypt_next_block(&plain_blk[..filled], &mut part_buf)?;
+                        if part_buf.len() >= part_size {
+                            let chunk = std::mem::take(&mut part_buf);
+                            let chunk_len = chunk.len() as u64;
+                            let _permit = self.io.acquire(priority).await?;
+                            self.io
+                                .throttle_background_bytes(priority, chunk_len)
+                                .await?;
+                            upload
+                                .put_part(PutPayload::from_bytes(Bytes::from(chunk)))
+                                .await
+                                .map_err(|e| {
+                                    KallimaError::Storage(format!(
+                                        "multipart encrypted put_part failed: {e}"
+                                    ))
+                                })?;
+                            uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
+                            part_buf = Vec::with_capacity(part_size + crypto::KENC_BLOCK_SIZE + 64);
+                        }
                     }
-                    if filled == 0 {
-                        break;
+                    if !part_buf.is_empty() {
+                        let chunk_len = part_buf.len() as u64;
+                        let _permit = self.io.acquire(priority).await?;
+                        self.io
+                            .throttle_background_bytes(priority, chunk_len)
+                            .await?;
+                        upload
+                            .put_part(PutPayload::from_bytes(Bytes::from(part_buf)))
+                            .await
+                            .map_err(|e| {
+                                KallimaError::Storage(format!(
+                                    "multipart encrypted final put_part failed: {e}"
+                                ))
+                            })?;
+                        uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
                     }
-                    buf.truncate(filled);
-                    let chunk_len = buf.len() as u64;
-                    let _permit = self.io.acquire(priority).await?;
-                    self.io
-                        .throttle_background_bytes(priority, chunk_len)
-                        .await?;
-                    upload
-                        .put_part(PutPayload::from_bytes(Bytes::from(buf)))
-                        .await
-                        .map_err(|e| {
-                            KallimaError::Storage(format!("multipart put_part failed: {e}"))
-                        })?;
-                    uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
+                } else {
+                    // Read in 256 KiB increments so Tokio's internal fs pool never allocates multi-MiB
+                    // per-thread glibc buffers while assembling each `part_size` (5 MiB) upload part.
+                    const READ_CHUNK: usize = 256 * 1024;
+                    loop {
+                        crate::runtime::context::check_current_interrupt_now()?;
+                        let mut buf = vec![0u8; part_size];
+                        let mut filled = 0usize;
+                        while filled < part_size {
+                            let step = (part_size - filled).min(READ_CHUNK);
+                            let n = file.read(&mut buf[filled..filled + step]).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        if filled == 0 {
+                            break;
+                        }
+                        buf.truncate(filled);
+                        let chunk_len = buf.len() as u64;
+                        let _permit = self.io.acquire(priority).await?;
+                        self.io
+                            .throttle_background_bytes(priority, chunk_len)
+                            .await?;
+                        upload
+                            .put_part(PutPayload::from_bytes(Bytes::from(buf)))
+                            .await
+                            .map_err(|e| {
+                                KallimaError::Storage(format!("multipart put_part failed: {e}"))
+                            })?;
+                        uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
+                    }
                 }
 
                 crate::runtime::context::check_current_interrupt_now()?;
@@ -957,6 +1312,7 @@ impl StorageClient {
                 Ok(bytes) => {
                     self.puts.fetch_add(1, Ordering::Relaxed);
                     self.multipart_uploads.fetch_add(1, Ordering::Relaxed);
+                    self.invalidate_kenc_entry(path);
                     Ok(bytes)
                 }
                 Err(err) => {
@@ -1019,14 +1375,17 @@ impl StorageClient {
 
     pub async fn delete_key(&self, path: &ObjPath) -> Result<()> {
         self.deletes.fetch_add(1, Ordering::Relaxed);
-        self.io
+        let res = self
+            .io
             .execute(current_io_priority(), || async {
                 match self.store.delete(path).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                     Err(e) => Err(KallimaError::Storage(e.to_string())),
                 }
             })
-            .await
+            .await;
+        self.invalidate_kenc_entry(path);
+        res
     }
 
     /// Lists all active namespaces visible under `ns/` (having manifests or WALs and no tombstone).

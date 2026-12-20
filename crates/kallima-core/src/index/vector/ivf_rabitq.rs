@@ -33,15 +33,27 @@ use crate::types::{AttrValue, DistanceMetric, Filter, VectorHit, VectorRecord};
 
 pub const KRBQ_MAGIC: &[u8; 4] = b"KRBQ";
 pub const KRBQ_VERSION: u16 = 1;
+pub const KRBQ_VERSION_2: u16 = 2;
 pub const KRBQ_HEADER_SIZE: usize = 80;
 
 pub const KRBQ_FLAG_F16_CENTROIDS: u32 = 1 << 0;
 pub const KRBQ_FLAG_HAS_DOC_IDS: u32 = 1 << 1;
 pub const KRBQ_FLAG_HAS_SLOT_MAP: u32 = 1 << 2;
-/// Indicates `nlist` fixed 80-byte [`KrbqPartitionSummary`] records follow `directory` before `partitions_off`.
+/// Indicates `nlist` fixed 80-byte [`KrbqPartitionSummary`] records follow `directory` before `partitions_off`
+/// (and in `KRBQ v2`, `n_l1` aggregated L1 summaries follow `l1_groups` plus per-leaf summaries inside L2 blocks).
 pub const KRBQ_FLAG_HAS_FILTER_SUMMARIES: u32 = 1 << 3;
+/// Indicates 2-level hierarchical `KRBQ v2` (`L1 super-centroids <= 128 -> L2 sub-centroid blocks -> leaves`).
+pub const KRBQ_FLAG_HIERARCHICAL_L1: u32 = 1 << 4;
 /// Exact on-disk byte size of one [`KrbqPartitionSummary`] (`64B` Bloom + `8B` min_ts + `8B` max_ts).
 pub const KRBQ_SUMMARY_BYTES: usize = 80;
+/// Exact on-disk byte size of one [`L1GroupEntry`] inside a `KRBQ v2` L1 coarse prefix.
+pub const KRBQ_L1_GROUP_ENTRY_BYTES: usize = 28;
+/// Auto-activation threshold for 2-level hierarchical `KRBQ v2` (`num_vecs > 500_000`).
+pub const DEFAULT_HIERARCHICAL_THRESHOLD: usize = 500_000;
+/// Upper bound on total leaf partitions in 2-level `KRBQ v2` (`10M`-scale cold search).
+pub const MAX_HIERARCHICAL_NLIST: usize = 16_384;
+/// Upper bound on L1 super-centroids so the `KRBQ v2` cold header stays `< 512 KiB` even at `10M x 768d`.
+pub const MAX_L1_SUPER_CENTROIDS: usize = 128;
 
 /// High-confidence RaBitQ concentration multiplier (~99.86% two-sided Gaussian bound).
 const RABITQ_ERROR_T_CONF: f32 = 3.2;
@@ -83,10 +95,12 @@ impl RabitqBits {
     }
 }
 
-/// Pure-Rust IVF-RaBitQ vector backend supporting 4-bit FastScan SIMD (default) and 1-bit POPCNT.
+/// Pure-Rust IVF-RaBitQ vector backend supporting 4-bit FastScan SIMD (default), 1-bit POPCNT
+/// (with AVX-512 VPOPCNTDQ), multi-thread Pass 2, and automatic 2-level hierarchical `KRBQ v2`.
 pub struct IvfRabitqVectorBackend {
     bits: RabitqBits,
     nprobe_ratio: f32,
+    hierarchical_threshold: usize,
 }
 
 impl Default for IvfRabitqVectorBackend {
@@ -100,6 +114,7 @@ impl IvfRabitqVectorBackend {
         Self {
             bits,
             nprobe_ratio: nprobe_ratio.clamp(0.02, 1.0),
+            hierarchical_threshold: DEFAULT_HIERARCHICAL_THRESHOLD,
         }
     }
 
@@ -110,9 +125,16 @@ impl IvfRabitqVectorBackend {
     pub fn new_1bit() -> Self {
         Self::new(RabitqBits::Bits1, 0.18)
     }
+
+    /// Overrides the vector count threshold above which 2-level hierarchical `KRBQ v2` activates
+    /// (default `500_000`; useful for deterministic integration tests & benchmarks at small `N`).
+    pub fn with_hierarchical_threshold(mut self, threshold: usize) -> Self {
+        self.hierarchical_threshold = threshold;
+        self
+    }
 }
 
-/// Parsed 80-byte `KRBQ` v1 file header.
+/// Parsed 80-byte `KRBQ` v1/v2 file header.
 #[derive(Debug, Clone, Copy)]
 pub struct KrbqHeader {
     pub version: u16,
@@ -137,7 +159,7 @@ impl KrbqHeader {
             return Err(KallimaError::CorruptArtifact("invalid KRBQ header".into()));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != KRBQ_VERSION {
+        if version != KRBQ_VERSION && version != KRBQ_VERSION_2 {
             return Err(KallimaError::CorruptArtifact(format!(
                 "unsupported KRBQ version: {version}"
             )));
@@ -189,12 +211,24 @@ impl KrbqHeader {
     }
 
     #[inline]
+    pub fn is_hierarchical(&self) -> bool {
+        self.version == KRBQ_VERSION_2 && (self.flags & KRBQ_FLAG_HIERARCHICAL_L1) != 0
+    }
+
+    /// Number of leading bytes of `vec.idx` required for Layer 3 cold `vec_header.bin`:
+    /// - `KRBQ v1` (flat): `[0 .. partitions_off]`
+    /// - `KRBQ v2` (hierarchical): `[0 .. dir_off]` (L1 super-centroids only, ALWAYS `< 512 KiB`!).
+    #[inline]
     pub fn coarse_prefix_bytes(&self) -> usize {
-        self.partitions_off as usize
+        if self.is_hierarchical() {
+            self.dir_off as usize
+        } else {
+            self.partitions_off as usize
+        }
     }
 }
 
-/// Partition directory entry describing a contiguous byte-addressable partition inside `KRBQ`.
+/// Partition directory entry describing a contiguous byte-addressable leaf partition inside `KRBQ`.
 #[derive(Debug, Clone, Copy)]
 pub struct KrbqPartitionDirEntry {
     /// Byte offset from the start of the `KRBQ` file.
@@ -203,6 +237,42 @@ pub struct KrbqPartitionDirEntry {
     pub byte_len: u32,
     /// Number of vectors stored inside this partition.
     pub count: u32,
+}
+
+/// L1 super-centroid group descriptor stored in the `KRBQ v2` `< 512 KiB` coarse prefix (`28B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L1GroupEntry {
+    /// First global leaf partition index owned by this L1 group.
+    pub leaf_start: u32,
+    /// Number of contiguous leaf partitions owned by this L1 group.
+    pub leaf_count: u32,
+    /// Byte offset of this group's L2 sub-centroid block from the start of `vec.idx`.
+    pub l2_block_off: u64,
+    /// Byte length of this group's L2 sub-centroid block.
+    pub l2_block_len: u32,
+    /// Total vectors across all leaves in this L1 group.
+    pub total_vecs: u32,
+}
+
+/// Decoded L2 sub-centroid block for a single L1 super-centroid group in `KRBQ v2`.
+#[derive(Debug, Clone)]
+pub struct KrbqL2Block {
+    pub group_idx: usize,
+    pub leaf_start: usize,
+    pub leaf_count: usize,
+    pub rot_centroids_f16: Vec<u8>,
+    pub centroid_norm_sq: Vec<f32>,
+    pub directory: Vec<KrbqPartitionDirEntry>,
+    pub summaries: Vec<KrbqPartitionSummary>,
+}
+
+/// Unified ranked leaf partition entry produced by both flat `KRBQ v1` and 2-level `KRBQ v2`.
+#[derive(Debug, Clone, Copy)]
+pub struct RankedLeafPartition {
+    pub leaf_id: usize,
+    pub dir: KrbqPartitionDirEntry,
+    pub c_base: f32,
+    pub q_res_norm: f32,
 }
 
 /// Candidate produced by Stage-1 RaBitQ scan with theoretical upper/lower error bounds.
@@ -343,6 +413,20 @@ impl KrbqPartitionSummary {
         for (field_key, value_tag) in &rec.tokens {
             self.insert_token(field_key, value_tag);
         }
+    }
+
+    /// Merges another partition summary into `self` (bitwise-OR Bloom filter + min/max timestamps),
+    /// preserving the zero-false-negative invariant for L1 super-centroid rollups in `KRBQ v2`.
+    #[inline]
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        for i in 0..8 {
+            self.bloom_words[i] |= other.bloom_words[i];
+        }
+        self.observe_created_at(other.min_created_at_ms);
+        self.observe_created_at(other.max_created_at_ms);
     }
 
     #[inline]
@@ -618,27 +702,41 @@ impl KrbqPartitionSummary {
     }
 }
 
-/// Self-contained coarse index (`[Header + f16 Rotated Centroids + Partition Directory + Optional Summaries]`),
-/// shared by BOTH local `mmap` [`IvfRabitqVectorReader`] AND Layer 3 lazy partition-level
-/// HTTP `Range` cold vector queries!
+/// Self-contained coarse index shared by BOTH local `mmap` [`IvfRabitqVectorReader`] AND
+/// Layer 3 lazy partition-level HTTP `Range` cold vector queries!
+///
+/// - For `KRBQ v1` (flat): holds all `nlist` centroids, directory entries, and optional summaries.
+/// - For `KRBQ v2` (hierarchical): always holds the `< 512 KiB` L1 super-centroids (`<= 128`),
+///   `l1_groups`, and optional `l1_summaries`; when parsed from a full local `mmap`, also
+///   hydrates all L2 blocks into `rot_centroids_f16` / `directory` / `summaries` automatically.
 #[derive(Debug, Clone)]
 pub struct KrbqCoarseIndex {
     pub header: KrbqHeader,
-    /// Raw little-endian `f16` rotated centroids (`nlist * padded_dim * 2` bytes).
+    /// Raw little-endian `f16` rotated leaf centroids (`nlist * padded_dim * 2` bytes; empty in lazy `KRBQ v2`).
     pub rot_centroids_f16: Vec<u8>,
-    /// Squared L2 norm of each rotated centroid (`nlist` `f32`s).
+    /// Squared L2 norm of each rotated leaf centroid (`nlist` `f32`s; empty in lazy `KRBQ v2`).
     pub centroid_norm_sq: Vec<f32>,
-    /// Partition directory (`nlist` entries).
+    /// Leaf partition directory (`nlist` entries; empty in lazy `KRBQ v2`).
     pub directory: Vec<KrbqPartitionDirEntry>,
-    /// Optional per-partition 80-byte filter & time-range summaries (`nlist` entries when
-    /// `KRBQ_FLAG_HAS_FILTER_SUMMARIES` is set; empty for legacy pre-Slice-16 `KRBQ` files).
+    /// Optional per-leaf 80-byte filter & time-range summaries (`nlist` entries when present).
     pub summaries: Vec<KrbqPartitionSummary>,
+    /// `KRBQ v2` L1 super-centroid rotated `f16` vectors (`n_l1 * padded_dim * 2` bytes; empty in v1).
+    pub l1_rot_centroids_f16: Vec<u8>,
+    /// `KRBQ v2` L1 super-centroid squared norms (`n_l1` `f32`s; empty in v1).
+    pub l1_centroid_norm_sq: Vec<f32>,
+    /// `KRBQ v2` L1 group descriptors (`n_l1` entries; empty in v1).
+    pub l1_groups: Vec<L1GroupEntry>,
+    /// `KRBQ v2` optional rolled-up L1 filter summaries (`n_l1` entries when present; empty in v1).
+    pub l1_summaries: Vec<KrbqPartitionSummary>,
 }
 
 impl KrbqCoarseIndex {
-    /// Parses `[0 .. header.partitions_off]` (from a cached `vec_header.bin` or full `mmap`).
+    /// Parses `[0 .. header.coarse_prefix_bytes()]` (from a cached `vec_header.bin` or full `mmap`).
     pub fn from_prefix_bytes(bytes: &[u8]) -> Result<Self> {
         let header = KrbqHeader::parse(bytes)?;
+        if header.is_hierarchical() {
+            return Self::from_hierarchical_bytes(header, bytes);
+        }
         let c_off = header.centroids_off as usize;
         let d_off = header.dir_off as usize;
         let p_off = header.partitions_off as usize;
@@ -735,12 +833,208 @@ impl KrbqCoarseIndex {
             centroid_norm_sq,
             directory,
             summaries,
+            l1_rot_centroids_f16: Vec::new(),
+            l1_centroid_norm_sq: Vec::new(),
+            l1_groups: Vec::new(),
+            l1_summaries: Vec::new(),
         })
+    }
+
+    fn from_hierarchical_bytes(header: KrbqHeader, bytes: &[u8]) -> Result<Self> {
+        let c_off = header.centroids_off as usize;
+        let d_off = header.dir_off as usize;
+        let p_off = header.partitions_off as usize;
+        if bytes.len() < d_off || c_off + 8 > d_off {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "truncated KRBQ v2 L1 coarse prefix: need {d_off}, got {}",
+                bytes.len()
+            )));
+        }
+
+        let n_l1 = le_u32(bytes, c_off) as usize;
+        if n_l1 == 0 || n_l1 > MAX_L1_SUPER_CENTROIDS {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "invalid KRBQ v2 n_l1={n_l1}"
+            )));
+        }
+        let l1_cent_start = c_off + 8;
+        let l1_cent_bytes = n_l1
+            .checked_mul(header.padded_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L1 centroids overflow".into()))?;
+        let l1_norms_start = l1_cent_start
+            .checked_add(l1_cent_bytes)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L1 norms overflow".into()))?;
+        let l1_groups_start = l1_norms_start
+            .checked_add(n_l1 * 4)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L1 groups overflow".into()))?;
+        let l1_groups_end = l1_groups_start
+            .checked_add(n_l1 * KRBQ_L1_GROUP_ENTRY_BYTES)
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact("KRBQ v2 L1 groups end overflow".into())
+            })?;
+        if l1_groups_end > d_off {
+            return Err(KallimaError::CorruptArtifact(
+                "KRBQ v2 L1 prefix exceeds dir_off".into(),
+            ));
+        }
+
+        let l1_rot_centroids_f16 = bytes[l1_cent_start..l1_cent_start + l1_cent_bytes].to_vec();
+        let mut l1_centroid_norm_sq = Vec::with_capacity(n_l1);
+        for g in 0..n_l1 {
+            l1_centroid_norm_sq.push(le_f32(bytes, l1_norms_start + g * 4));
+        }
+
+        let mut l1_groups = Vec::with_capacity(n_l1);
+        for g in 0..n_l1 {
+            let base = l1_groups_start + g * KRBQ_L1_GROUP_ENTRY_BYTES;
+            let leaf_start = le_u32(bytes, base);
+            let leaf_count = le_u32(bytes, base + 4);
+            let l2_block_off = le_u64(bytes, base + 8);
+            let l2_block_len = le_u32(bytes, base + 16);
+            let total_vecs = le_u32(bytes, base + 20);
+            if (leaf_start as usize)
+                .checked_add(leaf_count as usize)
+                .is_none_or(|end| end > header.nlist)
+            {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "KRBQ v2 L1 group {g} leaf range {leaf_start}+{leaf_count} > nlist {}",
+                    header.nlist
+                )));
+            }
+            let expected_l2_len = l2_block_byte_len(
+                leaf_count as usize,
+                header.padded_dim,
+                (header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0,
+            )?;
+            if l2_block_len as usize != expected_l2_len {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "KRBQ v2 L1 group {g} l2_block_len mismatch: header={l2_block_len}, expected={expected_l2_len}"
+                )));
+            }
+            if l2_block_off < header.dir_off
+                || l2_block_off
+                    .checked_add(l2_block_len as u64)
+                    .is_none_or(|end| end > header.partitions_off)
+            {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "KRBQ v2 L1 group {g} l2_block out of bounds"
+                )));
+            }
+            l1_groups.push(L1GroupEntry {
+                leaf_start,
+                leaf_count,
+                l2_block_off,
+                l2_block_len,
+                total_vecs,
+            });
+        }
+
+        let has_summaries = (header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0;
+        let l1_summaries = if has_summaries {
+            let sum_end = l1_groups_end
+                .checked_add(n_l1 * KRBQ_SUMMARY_BYTES)
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact("KRBQ v2 L1 summaries overflow".into())
+                })?;
+            if sum_end > d_off {
+                return Err(KallimaError::CorruptArtifact(
+                    "KRBQ v2 L1 summaries exceed dir_off".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(n_l1);
+            for g in 0..n_l1 {
+                let s = l1_groups_end + g * KRBQ_SUMMARY_BYTES;
+                out.push(KrbqPartitionSummary::decode_from(
+                    &bytes[s..s + KRBQ_SUMMARY_BYTES],
+                ));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let mut coarse = Self {
+            header,
+            rot_centroids_f16: Vec::new(),
+            centroid_norm_sq: Vec::new(),
+            directory: Vec::new(),
+            summaries: Vec::new(),
+            l1_rot_centroids_f16,
+            l1_centroid_norm_sq,
+            l1_groups,
+            l1_summaries,
+        };
+
+        // If full L2 blocks are present in `bytes` (e.g., local mmap `IvfRabitqVectorReader::open`),
+        // hydrate the flat leaf arrays so local search works transparently on KRBQ v2 files too!
+        if bytes.len() >= p_off {
+            let stride = header.padded_dim * 2;
+            let mut rot_centroids_f16 = vec![0u8; header.nlist * stride];
+            let mut centroid_norm_sq = vec![0.0f32; header.nlist];
+            let mut directory = vec![
+                KrbqPartitionDirEntry {
+                    offset: 0,
+                    byte_len: 0,
+                    count: 0,
+                };
+                header.nlist
+            ];
+            let mut summaries = if has_summaries {
+                vec![KrbqPartitionSummary::empty(); header.nlist]
+            } else {
+                Vec::new()
+            };
+
+            for g in 0..n_l1 {
+                let ge = coarse.l1_groups[g];
+                let bs = ge.l2_block_off as usize;
+                let be = bs + ge.l2_block_len as usize;
+                let blk = coarse.parse_l2_block(g, &bytes[bs..be])?;
+                let ls = blk.leaf_start;
+                let lc = blk.leaf_count;
+                rot_centroids_f16[ls * stride..(ls + lc) * stride]
+                    .copy_from_slice(&blk.rot_centroids_f16);
+                centroid_norm_sq[ls..ls + lc].copy_from_slice(&blk.centroid_norm_sq);
+                directory[ls..ls + lc].copy_from_slice(&blk.directory);
+                if has_summaries {
+                    summaries[ls..ls + lc].copy_from_slice(&blk.summaries);
+                }
+            }
+            coarse.rot_centroids_f16 = rot_centroids_f16;
+            coarse.centroid_norm_sq = centroid_norm_sq;
+            coarse.directory = directory;
+            coarse.summaries = summaries;
+        }
+
+        Ok(coarse)
+    }
+
+    #[inline]
+    pub fn is_hierarchical(&self) -> bool {
+        self.header.is_hierarchical()
     }
 
     #[inline]
     pub fn has_filter_summaries(&self) -> bool {
         !self.summaries.is_empty() && self.summaries.len() == self.directory.len()
+    }
+
+    #[inline]
+    pub fn has_l1_summaries(&self) -> bool {
+        !self.l1_summaries.is_empty() && self.l1_summaries.len() == self.l1_groups.len()
+    }
+
+    /// Recommended number of L1 super-centroid groups to fetch in Wave 1 of 2-level `KRBQ v2`.
+    #[inline]
+    pub fn default_l1_probe(&self) -> usize {
+        let n_l1 = self.l1_groups.len();
+        if n_l1 <= 4 {
+            return n_l1;
+        }
+        (((n_l1 as f64).sqrt() * 2.0).ceil() as usize)
+            .clamp(4, 16)
+            .min(n_l1)
     }
 
     /// Prepares a query vector (optional Cosine L2-normalization, FWHT rotation, FastScan LUT).
@@ -837,14 +1131,14 @@ impl KrbqCoarseIndex {
         }
     }
 
-    /// Computes `(c_base, q_res_norm)` for partition `part_id` using hardware F16C/scalar SIMD.
     #[inline]
-    pub fn partition_query_terms(&self, part_id: usize, pq: &RabitqPreparedQuery) -> (f32, f32) {
-        let stride = self.header.padded_dim * 2;
-        let base = part_id * stride;
-        let c_bytes = &self.rot_centroids_f16[base..base + stride];
+    fn centroid_query_terms_raw(
+        &self,
+        c_bytes: &[u8],
+        c_norm_sq: f32,
+        pq: &RabitqPreparedQuery,
+    ) -> (f32, f32) {
         let dot_qc = dot_f16_bytes(&pq.q_rot, c_bytes);
-        let c_norm_sq = self.centroid_norm_sq[part_id];
         let l2_sq = (pq.q_norm_sq + c_norm_sq - 2.0 * dot_qc).max(0.0);
         let c_base = match self.header.metric {
             DistanceMetric::Cosine | DistanceMetric::Dot => dot_qc,
@@ -853,11 +1147,20 @@ impl KrbqCoarseIndex {
         (c_base, l2_sq.sqrt())
     }
 
+    /// Computes `(c_base, q_res_norm)` for partition `part_id` using hardware F16C/scalar SIMD.
+    #[inline]
+    pub fn partition_query_terms(&self, part_id: usize, pq: &RabitqPreparedQuery) -> (f32, f32) {
+        let stride = self.header.padded_dim * 2;
+        let base = part_id * stride;
+        let c_bytes = &self.rot_centroids_f16[base..base + stride];
+        self.centroid_query_terms_raw(c_bytes, self.centroid_norm_sq[part_id], pq)
+    }
+
     /// Ranks all `nlist` partitions by query-to-centroid proximity (descending) using SIMD `dot_f16_bytes`.
     /// Returns `(part_id, c_base, q_res_norm)` for every non-empty partition.
     pub fn rank_partitions(&self, pq: &RabitqPreparedQuery) -> Vec<(usize, f32, f32)> {
-        let mut out = Vec::with_capacity(self.header.nlist);
-        for c in 0..self.header.nlist {
+        let mut out = Vec::with_capacity(self.directory.len());
+        for c in 0..self.directory.len() {
             if self.directory[c].count == 0 {
                 continue;
             }
@@ -870,17 +1173,15 @@ impl KrbqCoarseIndex {
 
     /// Ranks all non-empty partitions while pruning partitions whose [`KrbqPartitionSummary`]
     /// mathematically cannot satisfy `pred`. Returns `(surviving_ranked, pruned_count)`.
-    /// When `KRBQ_FLAG_HAS_FILTER_SUMMARIES` is absent (pre-Slice-16 indexes), returns all
-    /// non-empty partitions with `pruned_count == 0`.
     pub fn rank_partitions_filtered(
         &self,
         pq: &RabitqPreparedQuery,
         mut pred: impl FnMut(&KrbqPartitionSummary) -> bool,
     ) -> (Vec<(usize, f32, f32)>, usize) {
         let has_summaries = self.has_filter_summaries();
-        let mut out = Vec::with_capacity(self.header.nlist);
+        let mut out = Vec::with_capacity(self.directory.len());
         let mut pruned = 0usize;
-        for c in 0..self.header.nlist {
+        for c in 0..self.directory.len() {
             if self.directory[c].count == 0 {
                 continue;
             }
@@ -892,6 +1193,155 @@ impl KrbqCoarseIndex {
             out.push((c, c_base, q_res_norm));
         }
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (out, pruned)
+    }
+
+    /// Ranks all non-empty `KRBQ v2` L1 super-centroid groups by proximity (descending),
+    /// applying zero-false-negative L1 Bloom pruning when `pred` is supplied.
+    /// Returns `(surviving_groups: Vec<(group_idx, l1_score)>, pruned_leaf_count)`.
+    pub fn rank_l1_groups_filtered(
+        &self,
+        pq: &RabitqPreparedQuery,
+        pred: Option<&dyn Fn(&KrbqPartitionSummary) -> bool>,
+    ) -> (Vec<(usize, f32)>, usize) {
+        let stride = self.header.padded_dim * 2;
+        let has_l1_sum = self.has_l1_summaries();
+        let mut out = Vec::with_capacity(self.l1_groups.len());
+        let mut pruned_leaves = 0usize;
+        for (g, ge) in self.l1_groups.iter().enumerate() {
+            if ge.total_vecs == 0 || ge.leaf_count == 0 {
+                continue;
+            }
+            if has_l1_sum {
+                if let Some(p) = pred {
+                    if !p(&self.l1_summaries[g]) {
+                        pruned_leaves = pruned_leaves.saturating_add(ge.leaf_count as usize);
+                        continue;
+                    }
+                }
+            }
+            let c_bytes = &self.l1_rot_centroids_f16[g * stride..(g + 1) * stride];
+            let (c_base, _) =
+                self.centroid_query_terms_raw(c_bytes, self.l1_centroid_norm_sq[g], pq);
+            out.push((g, c_base));
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (out, pruned_leaves)
+    }
+
+    /// Parses one fetched L2 sub-centroid block (`[l2_centroids_f16 | l2_norms | l2_dir | optional l2_summaries]`).
+    pub fn parse_l2_block(&self, group_idx: usize, block_bytes: &[u8]) -> Result<KrbqL2Block> {
+        let ge = *self.l1_groups.get(group_idx).ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!("KRBQ v2 L1 group {group_idx} out of bounds"))
+        })?;
+        let lc = ge.leaf_count as usize;
+        let has_summaries = (self.header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0;
+        let expected_len = l2_block_byte_len(lc, self.header.padded_dim, has_summaries)?;
+        if block_bytes.len() != expected_len {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "KRBQ v2 L2 block {group_idx} len mismatch: got {}, expected {expected_len}",
+                block_bytes.len()
+            )));
+        }
+
+        let cent_bytes = lc * self.header.padded_dim * 2;
+        let norms_start = cent_bytes;
+        let dir_start = norms_start + lc * 4;
+        let sum_start = dir_start + lc * 16;
+
+        let rot_centroids_f16 = block_bytes[..cent_bytes].to_vec();
+        let mut centroid_norm_sq = Vec::with_capacity(lc);
+        for i in 0..lc {
+            centroid_norm_sq.push(le_f32(block_bytes, norms_start + i * 4));
+        }
+        let mut directory = Vec::with_capacity(lc);
+        for i in 0..lc {
+            let base = dir_start + i * 16;
+            let offset = le_u64(block_bytes, base);
+            let byte_len = le_u32(block_bytes, base + 8);
+            let count = le_u32(block_bytes, base + 12);
+            let exp_part =
+                partition_byte_len(self.header.bits, self.header.padded_dim, count as usize)?;
+            if byte_len as usize != exp_part {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "KRBQ v2 leaf {} byte_len mismatch: header={byte_len}, expected={exp_part}",
+                    ge.leaf_start as usize + i
+                )));
+            }
+            directory.push(KrbqPartitionDirEntry {
+                offset,
+                byte_len,
+                count,
+            });
+        }
+        let summaries = if has_summaries {
+            let mut out = Vec::with_capacity(lc);
+            for i in 0..lc {
+                let s = sum_start + i * KRBQ_SUMMARY_BYTES;
+                out.push(KrbqPartitionSummary::decode_from(
+                    &block_bytes[s..s + KRBQ_SUMMARY_BYTES],
+                ));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        Ok(KrbqL2Block {
+            group_idx,
+            leaf_start: ge.leaf_start as usize,
+            leaf_count: lc,
+            rot_centroids_f16,
+            centroid_norm_sq,
+            directory,
+            summaries,
+        })
+    }
+
+    /// Ranks all non-empty leaves across one or more fetched [`KrbqL2Block`]s, applying optional
+    /// leaf-level zero-FN Bloom pruning. Returns `(ranked_leaves, leaf_bloom_pruned)`.
+    pub fn rank_l2_leaves_filtered(
+        &self,
+        pq: &RabitqPreparedQuery,
+        blocks: &[KrbqL2Block],
+        pred: Option<&dyn Fn(&KrbqPartitionSummary) -> bool>,
+    ) -> (Vec<RankedLeafPartition>, usize) {
+        let stride = self.header.padded_dim * 2;
+        let total_leaves: usize = blocks.iter().map(|b| b.leaf_count).sum();
+        let mut out = Vec::with_capacity(total_leaves);
+        let mut pruned = 0usize;
+
+        for blk in blocks {
+            let has_sum = blk.summaries.len() == blk.leaf_count;
+            for local_i in 0..blk.leaf_count {
+                let dir = blk.directory[local_i];
+                if dir.count == 0 {
+                    continue;
+                }
+                if has_sum {
+                    if let Some(p) = pred {
+                        if !p(&blk.summaries[local_i]) {
+                            pruned += 1;
+                            continue;
+                        }
+                    }
+                }
+                let c_bytes = &blk.rot_centroids_f16[local_i * stride..(local_i + 1) * stride];
+                let (c_base, q_res_norm) =
+                    self.centroid_query_terms_raw(c_bytes, blk.centroid_norm_sq[local_i], pq);
+                out.push(RankedLeafPartition {
+                    leaf_id: blk.leaf_start + local_i,
+                    dir,
+                    c_base,
+                    q_res_norm,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.c_base
+                .total_cmp(&a.c_base)
+                .then_with(|| a.leaf_id.cmp(&b.leaf_id))
+        });
         (out, pruned)
     }
 
@@ -1357,11 +1807,34 @@ impl VectorBackend for IvfRabitqVectorBackend {
             });
         }
 
-        let nlist = choose_nlist(n);
-        let centroids = train_kmeans_pp_samples(&reservoir, reservoir_len, dim, metric, nlist, 10);
+        let use_hierarchical = n > self.hierarchical_threshold && n >= 64;
+        let (nlist, centroids, hier_plan): (usize, Vec<f32>, Option<HierarchicalPlan>) =
+            if use_hierarchical {
+                let target_nlist = choose_hierarchical_nlist(n);
+                let (l1_cents, l2_cents, groups) = train_hierarchical_centroids(
+                    &reservoir,
+                    reservoir_len,
+                    dim,
+                    metric,
+                    target_nlist,
+                );
+                let actual_nlist: usize = groups.iter().map(|g| g.leaf_count).sum();
+                (
+                    actual_nlist,
+                    l2_cents,
+                    Some(HierarchicalPlan {
+                        l1_centroids: l1_cents,
+                        groups,
+                    }),
+                )
+            } else {
+                let nl = choose_nlist(n);
+                let c = train_kmeans_pp_samples(&reservoir, reservoir_len, dim, metric, nl, 10);
+                (nl, c, None)
+            };
         drop(reservoir);
 
-        // Rotate all centroids into FWHT domain, quantize to f16, and keep exact f16-dequantized
+        // Rotate all leaf centroids into FWHT domain, quantize to f16, and keep exact f16-dequantized
         // `rot_centroids_dequant` so residual quantization absorbs any f16 centroid rounding error!
         let mut rot_centroids_f16 = Vec::with_capacity(nlist * padded_dim * 2);
         let mut rot_centroids_dequant = vec![0.0f32; nlist * padded_dim];
@@ -1380,8 +1853,30 @@ impl VectorBackend for IvfRabitqVectorBackend {
             centroid_norm_sq.push(norm_sq_f32(dst_deq));
         }
 
+        // Rotate L1 super-centroids (when hierarchical KRBQ v2 is active).
+        let (l1_rot_centroids_f16, l1_centroid_norm_sq) = if let Some(ref plan) = hier_plan {
+            let n_l1 = plan.groups.len();
+            let mut l1_f16 = Vec::with_capacity(n_l1 * padded_dim * 2);
+            let mut l1_norms = Vec::with_capacity(n_l1);
+            let mut l1_deq = vec![0.0f32; padded_dim];
+            for g in 0..n_l1 {
+                let src = &plan.l1_centroids[g * dim..(g + 1) * dim];
+                fwht_rotate_f32(src, &mut tmp_rot, seed_lo, seed_hi);
+                for d in 0..padded_dim {
+                    let h = f16::from_f32(tmp_rot[d]);
+                    l1_f16.extend_from_slice(&h.to_le_bytes());
+                    l1_deq[d] = h.to_f32();
+                }
+                l1_norms.push(norm_sq_f32(&l1_deq));
+            }
+            (l1_f16, l1_norms)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         // =====================================================================
-        // Pass 2: Stream vectors -> quantize RaBitQ -> memory-bounded partition spills
+        // Pass 2: Stream vectors -> quantize RaBitQ (multi-thread when `budget.num_threads > 1`,
+        //         100% byte-identical to single-thread!) -> memory-bounded partition spills
         // =====================================================================
         let spill_dir = output_path.with_extension(format!("krbq_spill_{}", Ulid::new()));
         fs::create_dir_all(&spill_dir)?;
@@ -1411,76 +1906,31 @@ impl VectorBackend for IvfRabitqVectorBackend {
         id_off_writer.write_all(&0u32.to_le_bytes())?;
         let mut id_bytes_cursor: u32 = 0;
 
-        let mut v_rot = vec![0.0f32; padded_dim];
-        let mut residual = vec![0.0f32; padded_dim];
-        let mut raw_code_buf = vec![0u8; spill_code_bytes];
-        let mut slot_idx = 0usize;
+        let pass2_threads = budget.num_threads.max(1);
+        let bits = self.bits;
+        let hier_ref = hier_plan.as_ref();
+        let centroids_ref = &centroids;
+        let rot_deq_ref = &rot_centroids_dequant;
 
-        for item in stream_factory()? {
-            let rec = item?;
-            if rec.vector.len() != dim {
-                return Err(KallimaError::DimensionMismatch {
-                    expected: dim,
-                    actual: rec.vector.len(),
-                });
-            }
-
-            // Stream doc_id metadata directly to spill files (zero RAM growth for 1M IDs).
-            let id_b = rec.doc_id.as_bytes();
-            id_bytes_writer.write_all(id_b)?;
-            id_bytes_cursor = id_bytes_cursor
-                .checked_add(id_b.len() as u32)
-                .ok_or_else(|| {
-                    KallimaError::InvalidArgument("total doc_id bytes exceed u32::MAX".into())
-                })?;
-            id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
-
-            let v = prepare_vec(&rec.vector, metric, &mut scratch);
-            let best_c = nearest_centroid(v, &centroids, dim, metric);
-            if let (Some(summary_fn), Some(ref mut sums)) =
-                (summary_for_slot, part_summaries.as_mut())
-            {
-                let summary_rec = summary_fn(slot_idx);
-                sums[best_c].observe_record(&summary_rec);
-            }
-
-            fwht_rotate_f32(v, &mut v_rot, seed_lo, seed_hi);
-            let c_rot = &rot_centroids_dequant[best_c * padded_dim..(best_c + 1) * padded_dim];
-            for d in 0..padded_dim {
-                residual[d] = v_rot[d] - c_rot[d];
-            }
-
-            let (f_add, f_rescale, f_error) = match self.bits {
-                RabitqBits::Bits4 => quantize_rabitq4(&residual, c_rot, metric, &mut raw_code_buf),
-                RabitqBits::Bits1 => quantize_rabitq1(&residual, c_rot, metric, &mut raw_code_buf),
-            };
-
-            let buf = &mut spill_bufs[best_c];
-            buf.extend_from_slice(&(slot_idx as u32).to_le_bytes());
-            buf.extend_from_slice(&f_add.to_le_bytes());
-            buf.extend_from_slice(&f_rescale.to_le_bytes());
-            buf.extend_from_slice(&f_error.to_le_bytes());
-            buf.extend_from_slice(&raw_code_buf);
-            part_counts[best_c] += 1;
-            total_buffered_bytes += spill_rec_bytes;
-
-            // Spill buffered partitions to disk whenever memory hits `budget.writer_memory_bytes`!
-            if total_buffered_bytes >= spill_mem_budget {
+        let flush_spill_if_needed = |spill_bufs: &mut [Vec<u8>],
+                                     part_spilled: &mut [bool],
+                                     total_buffered_bytes: &mut usize|
+         -> Result<()> {
+            if *total_buffered_bytes >= spill_mem_budget {
                 for p in 0..nlist {
                     if spill_bufs[p].len() >= 4096 {
                         append_spill_file(&spill_dir, p, &spill_bufs[p])?;
-                        total_buffered_bytes -= spill_bufs[p].len();
+                        *total_buffered_bytes -= spill_bufs[p].len();
                         spill_bufs[p].clear();
                         spill_bufs[p].shrink_to_fit();
                         part_spilled[p] = true;
                     }
                 }
-                // If still above budget (e.g., many tiny partitions), flush ALL non-empty buffers.
-                if total_buffered_bytes >= spill_mem_budget {
+                if *total_buffered_bytes >= spill_mem_budget {
                     for p in 0..nlist {
                         if !spill_bufs[p].is_empty() {
                             append_spill_file(&spill_dir, p, &spill_bufs[p])?;
-                            total_buffered_bytes -= spill_bufs[p].len();
+                            *total_buffered_bytes -= spill_bufs[p].len();
                             spill_bufs[p].clear();
                             spill_bufs[p].shrink_to_fit();
                             part_spilled[p] = true;
@@ -1488,9 +1938,183 @@ impl VectorBackend for IvfRabitqVectorBackend {
                     }
                 }
             }
+            Ok(())
+        };
 
-            slot_idx += 1;
+        let mut slot_idx = 0usize;
+        if pass2_threads <= 1 {
+            let mut v_rot = vec![0.0f32; padded_dim];
+            let mut residual = vec![0.0f32; padded_dim];
+            let mut raw_code_buf = vec![0u8; spill_code_bytes];
+
+            for item in stream_factory()? {
+                let rec = item?;
+                if rec.vector.len() != dim {
+                    return Err(KallimaError::DimensionMismatch {
+                        expected: dim,
+                        actual: rec.vector.len(),
+                    });
+                }
+                let id_b = rec.doc_id.as_bytes();
+                id_bytes_writer.write_all(id_b)?;
+                id_bytes_cursor =
+                    id_bytes_cursor
+                        .checked_add(id_b.len() as u32)
+                        .ok_or_else(|| {
+                            KallimaError::InvalidArgument(
+                                "total doc_id bytes exceed u32::MAX".into(),
+                            )
+                        })?;
+                id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
+
+                let (best_c, f_add, f_rescale, f_error) = quantize_single_vector_into(
+                    &rec.vector,
+                    dim,
+                    padded_dim,
+                    metric,
+                    bits,
+                    seed_lo,
+                    seed_hi,
+                    centroids_ref,
+                    rot_deq_ref,
+                    hier_ref,
+                    &mut scratch,
+                    &mut v_rot,
+                    &mut residual,
+                    &mut raw_code_buf,
+                );
+                if let (Some(summary_fn), Some(ref mut sums)) =
+                    (summary_for_slot, part_summaries.as_mut())
+                {
+                    let summary_rec = summary_fn(slot_idx);
+                    sums[best_c].observe_record(&summary_rec);
+                }
+                let buf = &mut spill_bufs[best_c];
+                buf.extend_from_slice(&(slot_idx as u32).to_le_bytes());
+                buf.extend_from_slice(&f_add.to_le_bytes());
+                buf.extend_from_slice(&f_rescale.to_le_bytes());
+                buf.extend_from_slice(&f_error.to_le_bytes());
+                buf.extend_from_slice(&raw_code_buf);
+                part_counts[best_c] += 1;
+                total_buffered_bytes += spill_rec_bytes;
+
+                flush_spill_if_needed(
+                    &mut spill_bufs,
+                    &mut part_spilled,
+                    &mut total_buffered_bytes,
+                )?;
+                slot_idx += 1;
+            }
+        } else {
+            let batch_cap = (512 * pass2_threads).clamp(512, 4096);
+            let mut batch: Vec<(usize, Vec<f32>)> = Vec::with_capacity(batch_cap);
+
+            let commit_batch = |batch: &mut Vec<(usize, Vec<f32>)>,
+                                spill_bufs: &mut [Vec<u8>],
+                                part_counts: &mut [u32],
+                                part_spilled: &mut [bool],
+                                part_summaries: &mut Option<Vec<KrbqPartitionSummary>>,
+                                total_buffered_bytes: &mut usize|
+             -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                type EncodedSpillRow = (usize, usize, f32, f32, f32, Vec<u8>);
+                let encoded = crate::runtime::parallel_map_chunks(
+                    batch,
+                    pass2_threads,
+                    |chunk| -> Result<Vec<EncodedSpillRow>> {
+                        let mut l_scratch = vec![0.0f32; dim];
+                        let mut l_v_rot = vec![0.0f32; padded_dim];
+                        let mut l_residual = vec![0.0f32; padded_dim];
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &(s_idx, ref vec_data) in chunk {
+                            let mut code = vec![0u8; spill_code_bytes];
+                            let (best_c, f_add, f_rescale, f_error) = quantize_single_vector_into(
+                                vec_data,
+                                dim,
+                                padded_dim,
+                                metric,
+                                bits,
+                                seed_lo,
+                                seed_hi,
+                                centroids_ref,
+                                rot_deq_ref,
+                                hier_ref,
+                                &mut l_scratch,
+                                &mut l_v_rot,
+                                &mut l_residual,
+                                &mut code,
+                            );
+                            out.push((s_idx, best_c, f_add, f_rescale, f_error, code));
+                        }
+                        Ok(out)
+                    },
+                )?;
+                for (s_idx, best_c, f_add, f_rescale, f_error, code) in encoded {
+                    if let (Some(summary_fn), Some(ref mut sums)) =
+                        (summary_for_slot, part_summaries.as_mut())
+                    {
+                        let summary_rec = summary_fn(s_idx);
+                        sums[best_c].observe_record(&summary_rec);
+                    }
+                    let buf = &mut spill_bufs[best_c];
+                    buf.extend_from_slice(&(s_idx as u32).to_le_bytes());
+                    buf.extend_from_slice(&f_add.to_le_bytes());
+                    buf.extend_from_slice(&f_rescale.to_le_bytes());
+                    buf.extend_from_slice(&f_error.to_le_bytes());
+                    buf.extend_from_slice(&code);
+                    part_counts[best_c] += 1;
+                    *total_buffered_bytes += spill_rec_bytes;
+                    flush_spill_if_needed(spill_bufs, part_spilled, total_buffered_bytes)?;
+                }
+                batch.clear();
+                Ok(())
+            };
+
+            for item in stream_factory()? {
+                let rec = item?;
+                if rec.vector.len() != dim {
+                    return Err(KallimaError::DimensionMismatch {
+                        expected: dim,
+                        actual: rec.vector.len(),
+                    });
+                }
+                let id_b = rec.doc_id.as_bytes();
+                id_bytes_writer.write_all(id_b)?;
+                id_bytes_cursor =
+                    id_bytes_cursor
+                        .checked_add(id_b.len() as u32)
+                        .ok_or_else(|| {
+                            KallimaError::InvalidArgument(
+                                "total doc_id bytes exceed u32::MAX".into(),
+                            )
+                        })?;
+                id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
+
+                batch.push((slot_idx, rec.vector));
+                slot_idx += 1;
+                if batch.len() >= batch_cap {
+                    commit_batch(
+                        &mut batch,
+                        &mut spill_bufs,
+                        &mut part_counts,
+                        &mut part_spilled,
+                        &mut part_summaries,
+                        &mut total_buffered_bytes,
+                    )?;
+                }
+            }
+            commit_batch(
+                &mut batch,
+                &mut spill_bufs,
+                &mut part_counts,
+                &mut part_spilled,
+                &mut part_summaries,
+                &mut total_buffered_bytes,
+            )?;
         }
+
         id_off_writer.flush()?;
         id_bytes_writer.flush()?;
         drop(id_off_writer);
@@ -1505,73 +2129,206 @@ impl VectorBackend for IvfRabitqVectorBackend {
         }
 
         // =====================================================================
-        // Pass 3: Assemble final self-describing `KRBQ` v1 file
+        // Pass 3: Assemble final self-describing `KRBQ` v1 (flat) or v2 (2-level hierarchical) file
         // =====================================================================
         let centroids_off = KRBQ_HEADER_SIZE as u64;
-        let centroids_bytes = (rot_centroids_f16.len() + centroid_norm_sq.len() * 4) as u64;
-        let dir_off = centroids_off + centroids_bytes;
-        let summaries_bytes = if part_summaries.is_some() {
-            (nlist as u64).saturating_mul(KRBQ_SUMMARY_BYTES as u64)
-        } else {
-            0
-        };
-        let partitions_off = dir_off + (nlist as u64) * 16 + summaries_bytes;
-
-        let mut dir_entries = Vec::with_capacity(nlist);
-        let mut cursor = partitions_off;
-        for &cnt in &part_counts {
-            let blen = partition_byte_len(self.bits, padded_dim, cnt as usize)?;
-            let blen_u32 = u32::try_from(blen).map_err(|_| {
-                KallimaError::InvalidArgument("single KRBQ partition exceeds 4 GiB".into())
-            })?;
-            dir_entries.push(KrbqPartitionDirEntry {
-                offset: cursor,
-                byte_len: blen_u32,
-                count: cnt,
-            });
-            cursor = cursor.saturating_add(blen as u64);
-        }
-        let doc_ids_off = cursor;
-
+        let has_summaries = part_summaries.is_some();
         let mut flags = KRBQ_FLAG_F16_CENTROIDS | KRBQ_FLAG_HAS_DOC_IDS | KRBQ_FLAG_HAS_SLOT_MAP;
-        if part_summaries.is_some() {
+        if has_summaries {
             flags |= KRBQ_FLAG_HAS_FILTER_SUMMARIES;
         }
 
-        let header = KrbqHeader {
-            version: KRBQ_VERSION,
-            bits: self.bits,
-            metric,
-            dim,
-            padded_dim,
-            num_vecs: n,
-            nlist,
-            seed_lo,
-            seed_hi,
-            centroids_off,
-            dir_off,
-            partitions_off,
-            doc_ids_off,
-            flags,
-        };
-
         let out_file = File::create(output_path)?;
         let mut w = BufWriter::with_capacity(128 * 1024, out_file);
-        write_krbq_header(&mut w, &header)?;
-        w.write_all(&rot_centroids_f16)?;
-        for &nsq in &centroid_norm_sq {
-            w.write_all(&nsq.to_le_bytes())?;
-        }
-        for entry in &dir_entries {
-            w.write_all(&entry.offset.to_le_bytes())?;
-            w.write_all(&entry.byte_len.to_le_bytes())?;
-            w.write_all(&entry.count.to_le_bytes())?;
-        }
-        if let Some(ref sums) = part_summaries {
-            let mut sum_buf = [0u8; KRBQ_SUMMARY_BYTES];
-            for s in sums {
-                s.encode_into(&mut sum_buf);
-                w.write_all(&sum_buf)?;
+
+        if let Some(ref plan) = hier_plan {
+            flags |= KRBQ_FLAG_HIERARCHICAL_L1;
+            let n_l1 = plan.groups.len();
+            let l1_sum_bytes = if has_summaries {
+                (n_l1 as u64).saturating_mul(KRBQ_SUMMARY_BYTES as u64)
+            } else {
+                0
+            };
+            let dir_off = centroids_off
+                + 8
+                + (l1_rot_centroids_f16.len() as u64)
+                + (n_l1 as u64) * 4
+                + (n_l1 as u64) * (KRBQ_L1_GROUP_ENTRY_BYTES as u64)
+                + l1_sum_bytes;
+
+            // Compute L2 block layout (`[dir_off .. partitions_off]`) and rolled-up L1 summaries.
+            let mut l1_entries = Vec::with_capacity(n_l1);
+            let mut l1_summaries_out = if has_summaries {
+                Vec::with_capacity(n_l1)
+            } else {
+                Vec::new()
+            };
+            let mut l2_cursor = dir_off;
+            for gplan in &plan.groups {
+                let l2_len = l2_block_byte_len(gplan.leaf_count, padded_dim, has_summaries)?;
+                let l2_len_u32 = u32::try_from(l2_len).map_err(|_| {
+                    KallimaError::InvalidArgument("single KRBQ v2 L2 block exceeds 4 GiB".into())
+                })?;
+                let mut total_vecs = 0u32;
+                let mut l1_sum = KrbqPartitionSummary::empty();
+                for leaf in gplan.leaf_start..gplan.leaf_start + gplan.leaf_count {
+                    total_vecs = total_vecs.saturating_add(part_counts[leaf]);
+                    if let Some(ref sums) = part_summaries {
+                        l1_sum.merge_from(&sums[leaf]);
+                    }
+                }
+                if has_summaries {
+                    l1_summaries_out.push(l1_sum);
+                }
+                l1_entries.push(L1GroupEntry {
+                    leaf_start: gplan.leaf_start as u32,
+                    leaf_count: gplan.leaf_count as u32,
+                    l2_block_off: l2_cursor,
+                    l2_block_len: l2_len_u32,
+                    total_vecs,
+                });
+                l2_cursor = l2_cursor.saturating_add(l2_len as u64);
+            }
+            let partitions_off = l2_cursor;
+
+            let mut dir_entries = Vec::with_capacity(nlist);
+            let mut cursor = partitions_off;
+            for &cnt in &part_counts {
+                let blen = partition_byte_len(self.bits, padded_dim, cnt as usize)?;
+                let blen_u32 = u32::try_from(blen).map_err(|_| {
+                    KallimaError::InvalidArgument("single KRBQ partition exceeds 4 GiB".into())
+                })?;
+                dir_entries.push(KrbqPartitionDirEntry {
+                    offset: cursor,
+                    byte_len: blen_u32,
+                    count: cnt,
+                });
+                cursor = cursor.saturating_add(blen as u64);
+            }
+            let doc_ids_off = cursor;
+
+            let header = KrbqHeader {
+                version: KRBQ_VERSION_2,
+                bits: self.bits,
+                metric,
+                dim,
+                padded_dim,
+                num_vecs: n,
+                nlist,
+                seed_lo,
+                seed_hi,
+                centroids_off,
+                dir_off,
+                partitions_off,
+                doc_ids_off,
+                flags,
+            };
+
+            // 1. Write 80B Header + L1 Coarse Prefix (`< 512 KiB` even at 10M x 768d!)
+            write_krbq_header(&mut w, &header)?;
+            w.write_all(&(n_l1 as u32).to_le_bytes())?;
+            w.write_all(&0u32.to_le_bytes())?;
+            w.write_all(&l1_rot_centroids_f16)?;
+            for &nsq in &l1_centroid_norm_sq {
+                w.write_all(&nsq.to_le_bytes())?;
+            }
+            for ge in &l1_entries {
+                w.write_all(&ge.leaf_start.to_le_bytes())?;
+                w.write_all(&ge.leaf_count.to_le_bytes())?;
+                w.write_all(&ge.l2_block_off.to_le_bytes())?;
+                w.write_all(&ge.l2_block_len.to_le_bytes())?;
+                w.write_all(&ge.total_vecs.to_le_bytes())?;
+                w.write_all(&0u32.to_le_bytes())?;
+            }
+            if has_summaries {
+                let mut sum_buf = [0u8; KRBQ_SUMMARY_BYTES];
+                for s in &l1_summaries_out {
+                    s.encode_into(&mut sum_buf);
+                    w.write_all(&sum_buf)?;
+                }
+            }
+
+            // 2. Write contiguous L2 Sub-Centroid Blocks (`[dir_off .. partitions_off]`)
+            let stride = padded_dim * 2;
+            for ge in &l1_entries {
+                let ls = ge.leaf_start as usize;
+                let lc = ge.leaf_count as usize;
+                w.write_all(&rot_centroids_f16[ls * stride..(ls + lc) * stride])?;
+                for &nsq in &centroid_norm_sq[ls..ls + lc] {
+                    w.write_all(&nsq.to_le_bytes())?;
+                }
+                for entry in &dir_entries[ls..ls + lc] {
+                    w.write_all(&entry.offset.to_le_bytes())?;
+                    w.write_all(&entry.byte_len.to_le_bytes())?;
+                    w.write_all(&entry.count.to_le_bytes())?;
+                }
+                if let Some(ref sums) = part_summaries {
+                    let mut sum_buf = [0u8; KRBQ_SUMMARY_BYTES];
+                    for s in &sums[ls..ls + lc] {
+                        s.encode_into(&mut sum_buf);
+                        w.write_all(&sum_buf)?;
+                    }
+                }
+            }
+        } else {
+            let centroids_bytes = (rot_centroids_f16.len() + centroid_norm_sq.len() * 4) as u64;
+            let dir_off = centroids_off + centroids_bytes;
+            let summaries_bytes = if has_summaries {
+                (nlist as u64).saturating_mul(KRBQ_SUMMARY_BYTES as u64)
+            } else {
+                0
+            };
+            let partitions_off = dir_off + (nlist as u64) * 16 + summaries_bytes;
+
+            let mut dir_entries = Vec::with_capacity(nlist);
+            let mut cursor = partitions_off;
+            for &cnt in &part_counts {
+                let blen = partition_byte_len(self.bits, padded_dim, cnt as usize)?;
+                let blen_u32 = u32::try_from(blen).map_err(|_| {
+                    KallimaError::InvalidArgument("single KRBQ partition exceeds 4 GiB".into())
+                })?;
+                dir_entries.push(KrbqPartitionDirEntry {
+                    offset: cursor,
+                    byte_len: blen_u32,
+                    count: cnt,
+                });
+                cursor = cursor.saturating_add(blen as u64);
+            }
+            let doc_ids_off = cursor;
+
+            let header = KrbqHeader {
+                version: KRBQ_VERSION,
+                bits: self.bits,
+                metric,
+                dim,
+                padded_dim,
+                num_vecs: n,
+                nlist,
+                seed_lo,
+                seed_hi,
+                centroids_off,
+                dir_off,
+                partitions_off,
+                doc_ids_off,
+                flags,
+            };
+
+            write_krbq_header(&mut w, &header)?;
+            w.write_all(&rot_centroids_f16)?;
+            for &nsq in &centroid_norm_sq {
+                w.write_all(&nsq.to_le_bytes())?;
+            }
+            for entry in &dir_entries {
+                w.write_all(&entry.offset.to_le_bytes())?;
+                w.write_all(&entry.byte_len.to_le_bytes())?;
+                w.write_all(&entry.count.to_le_bytes())?;
+            }
+            if let Some(ref sums) = part_summaries {
+                let mut sum_buf = [0u8; KRBQ_SUMMARY_BYTES];
+                for s in sums {
+                    s.encode_into(&mut sum_buf);
+                    w.write_all(&sum_buf)?;
+                }
             }
         }
 
@@ -2490,4 +3247,439 @@ fn train_kmeans_pp_samples(
     }
 
     centroids
+}
+
+// ============================================================================
+// KRBQ v2 2-Level Hierarchical Helpers & Local Partition Split/Merge
+// ============================================================================
+
+struct HierarchicalGroupPlan {
+    leaf_start: usize,
+    leaf_count: usize,
+}
+
+struct HierarchicalPlan {
+    l1_centroids: Vec<f32>,
+    groups: Vec<HierarchicalGroupPlan>,
+}
+
+/// Exact byte length of one `KRBQ v2` L2 sub-centroid block (`leaf_count` contiguous leaves).
+pub fn l2_block_byte_len(
+    leaf_count: usize,
+    padded_dim: usize,
+    has_summaries: bool,
+) -> Result<usize> {
+    let cent_bytes = leaf_count
+        .checked_mul(padded_dim)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L2 centroids overflow".into()))?;
+    let norms_bytes = leaf_count
+        .checked_mul(4)
+        .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L2 norms overflow".into()))?;
+    let dir_bytes = leaf_count
+        .checked_mul(16)
+        .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L2 dir overflow".into()))?;
+    let sum_bytes = if has_summaries {
+        leaf_count
+            .checked_mul(KRBQ_SUMMARY_BYTES)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L2 summaries overflow".into()))?
+    } else {
+        0
+    };
+    cent_bytes
+        .checked_add(norms_bytes)
+        .and_then(|v| v.checked_add(dir_bytes))
+        .and_then(|v| v.checked_add(sum_bytes))
+        .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ v2 L2 block size overflow".into()))
+}
+
+#[inline]
+fn choose_hierarchical_nlist(n: usize) -> usize {
+    let scaled = ((n as f64).sqrt() * 2.0).round() as usize;
+    let upper = (n / 8).clamp(16, MAX_HIERARCHICAL_NLIST);
+    scaled.clamp(16, upper)
+}
+
+/// Deterministic 2-level hierarchical K-Means++ training:
+/// 1. Trains `n_l1 <= 128` L1 super-centroids (`< 512 KiB` cold header even at `10M x 768d`).
+/// 2. Partitions reservoir samples to nearest L1 super-centroid and allocates `leaf_count[g] >= 1`
+///    proportionally across groups summing up to `target_nlist`.
+/// 3. Trains `leaf_count[g]` L2 leaf centroids per L1 group in contiguous `[leaf_start..+leaf_count)` order.
+fn train_hierarchical_centroids(
+    samples: &[f32],
+    m: usize,
+    dim: usize,
+    metric: DistanceMetric,
+    target_nlist: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<HierarchicalGroupPlan>) {
+    let eff_target = target_nlist.min(m.max(1)).clamp(4, MAX_HIERARCHICAL_NLIST);
+    let n_l1 = ((eff_target as f64).sqrt().round() as usize)
+        .clamp(4, MAX_L1_SUPER_CENTROIDS)
+        .min(eff_target);
+
+    let l1_centroids = train_kmeans_pp_samples(samples, m, dim, metric, n_l1, 8);
+
+    let mut group_samples: Vec<Vec<f32>> = (0..n_l1).map(|_| Vec::new()).collect();
+    let mut group_counts: Vec<usize> = vec![0usize; n_l1];
+    for si in 0..m {
+        let v = &samples[si * dim..(si + 1) * dim];
+        let g = nearest_centroid(v, &l1_centroids, dim, metric);
+        group_samples[g].extend_from_slice(v);
+        group_counts[g] += 1;
+    }
+
+    // Proportional leaf allocation with >= 1 leaf per L1 group and <= group sample count (when > 0).
+    let mut leaf_counts = vec![1usize; n_l1];
+    let mut assigned = n_l1;
+    if eff_target > n_l1 && m > 0 {
+        let remaining = eff_target - n_l1;
+        for g in 0..n_l1 {
+            if group_counts[g] > 1 {
+                let extra = ((group_counts[g] as u64 * remaining as u64) / (m as u64)) as usize;
+                let max_extra = group_counts[g] - 1;
+                let take = extra.min(max_extra);
+                leaf_counts[g] += take;
+                assigned += take;
+            }
+        }
+        // Distribute any rounding leftovers deterministically to the largest eligible groups.
+        while assigned < eff_target {
+            let mut best_g = None;
+            let mut best_slack = 0usize;
+            for g in 0..n_l1 {
+                let slack = group_counts[g].saturating_sub(leaf_counts[g]);
+                if slack > best_slack {
+                    best_slack = slack;
+                    best_g = Some(g);
+                }
+            }
+            match best_g {
+                Some(g) => {
+                    leaf_counts[g] += 1;
+                    assigned += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    let mut l2_centroids = Vec::with_capacity(assigned * dim);
+    let mut groups = Vec::with_capacity(n_l1);
+    let mut leaf_cursor = 0usize;
+    for g in 0..n_l1 {
+        let lc = leaf_counts[g].max(1);
+        let gs = &group_samples[g];
+        let gm = group_counts[g];
+        if gm == 0 {
+            l2_centroids.extend_from_slice(&l1_centroids[g * dim..(g + 1) * dim]);
+            groups.push(HierarchicalGroupPlan {
+                leaf_start: leaf_cursor,
+                leaf_count: 1,
+            });
+            leaf_cursor += 1;
+        } else {
+            let sub_cents = train_kmeans_pp_samples(gs, gm, dim, metric, lc, 8);
+            l2_centroids.extend_from_slice(&sub_cents);
+            groups.push(HierarchicalGroupPlan {
+                leaf_start: leaf_cursor,
+                leaf_count: lc,
+            });
+            leaf_cursor += lc;
+        }
+    }
+
+    (l1_centroids, l2_centroids, groups)
+}
+
+/// Fast 2-level centroid assignment for Pass 2 when `KRBQ v2` is active:
+/// picks the top-2 nearest L1 super-centroids and scans ONLY their child L2 leaves.
+#[inline]
+fn nearest_centroid_hierarchical(
+    v: &[f32],
+    plan: &HierarchicalPlan,
+    l2_centroids: &[f32],
+    dim: usize,
+    metric: DistanceMetric,
+) -> usize {
+    let n_l1 = plan.groups.len();
+    let mut top1_g = 0usize;
+    let mut top1_s = f32::NEG_INFINITY;
+    let mut top2_g = usize::MAX;
+    let mut top2_s = f32::NEG_INFINITY;
+
+    for g in 0..n_l1 {
+        let cent = &plan.l1_centroids[g * dim..(g + 1) * dim];
+        let s = match metric {
+            DistanceMetric::Cosine | DistanceMetric::Dot => dot_f32(v, cent),
+            DistanceMetric::L2 => -l2_sq_f32(v, cent),
+        };
+        if s > top1_s {
+            top2_s = top1_s;
+            top2_g = top1_g;
+            top1_s = s;
+            top1_g = g;
+        } else if s > top2_s {
+            top2_s = s;
+            top2_g = g;
+        }
+    }
+
+    let mut best_leaf = plan.groups[top1_g].leaf_start;
+    let mut best_score = f32::NEG_INFINITY;
+    let probe_groups = if top2_g != usize::MAX && top2_g != top1_g {
+        [Some(top1_g), Some(top2_g)]
+    } else {
+        [Some(top1_g), None]
+    };
+    for g in probe_groups.into_iter().flatten() {
+        let gp = &plan.groups[g];
+        for leaf in gp.leaf_start..gp.leaf_start + gp.leaf_count {
+            let cent = &l2_centroids[leaf * dim..(leaf + 1) * dim];
+            let s = match metric {
+                DistanceMetric::Cosine | DistanceMetric::Dot => dot_f32(v, cent),
+                DistanceMetric::L2 => -l2_sq_f32(v, cent),
+            };
+            if s > best_score {
+                best_score = s;
+                best_leaf = leaf;
+            }
+        }
+    }
+    best_leaf
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn quantize_single_vector_into(
+    raw_vec: &[f32],
+    dim: usize,
+    padded_dim: usize,
+    metric: DistanceMetric,
+    bits: RabitqBits,
+    seed_lo: u64,
+    seed_hi: u64,
+    centroids: &[f32],
+    rot_centroids_dequant: &[f32],
+    hier_plan: Option<&HierarchicalPlan>,
+    scratch: &mut [f32],
+    v_rot: &mut [f32],
+    residual: &mut [f32],
+    raw_code_buf: &mut [u8],
+) -> (usize, f32, f32, f32) {
+    let v = prepare_vec(raw_vec, metric, scratch);
+    let best_c = match hier_plan {
+        Some(plan) => nearest_centroid_hierarchical(v, plan, centroids, dim, metric),
+        None => nearest_centroid(v, centroids, dim, metric),
+    };
+    fwht_rotate_f32(v, v_rot, seed_lo, seed_hi);
+    let c_rot = &rot_centroids_dequant[best_c * padded_dim..(best_c + 1) * padded_dim];
+    for d in 0..padded_dim {
+        residual[d] = v_rot[d] - c_rot[d];
+    }
+    let (f_add, f_rescale, f_error) = match bits {
+        RabitqBits::Bits4 => quantize_rabitq4(residual, c_rot, metric, raw_code_buf),
+        RabitqBits::Bits1 => quantize_rabitq1(residual, c_rot, metric, raw_code_buf),
+    };
+    (best_c, f_add, f_rescale, f_error)
+}
+
+/// Telemetry returned by [`rebalance_krbq_partitions`] after local split/merge rebalancing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartitionRebalanceStats {
+    pub initial_partitions: usize,
+    pub final_partitions: usize,
+    pub splits_performed: usize,
+    pub merges_performed: usize,
+    pub vectors_reassigned: usize,
+}
+
+/// Deterministic local IVF partition split/merge rebalancing helper (zero global re-training!):
+/// - Splits any skewed partition with `count > max_part_size` (and `count >= 2`) via local 2-means++.
+/// - Merges any tiny partition with `count < min_part_size` into its nearest neighbor centroid and
+///   updates the target centroid to the exact weighted mean (L2-normalized for `Cosine`).
+/// - Compacts surviving partitions into dense `0..final_partitions` indices.
+pub fn rebalance_krbq_partitions(
+    vectors: &[f32],
+    dim: usize,
+    metric: DistanceMetric,
+    centroids: &[f32],
+    assignments: &[usize],
+    min_part_size: usize,
+    max_part_size: usize,
+) -> Result<(Vec<f32>, Vec<usize>, PartitionRebalanceStats)> {
+    if dim == 0 || !vectors.len().is_multiple_of(dim) || !centroids.len().is_multiple_of(dim) {
+        return Err(KallimaError::InvalidArgument(
+            "rebalance_krbq_partitions: vectors/centroids length must be a multiple of dim > 0"
+                .into(),
+        ));
+    }
+    let n = vectors.len() / dim;
+    let initial_k = centroids.len() / dim;
+    if assignments.len() != n {
+        return Err(KallimaError::InvalidArgument(format!(
+            "rebalance_krbq_partitions: assignments len {} != num_vecs {n}",
+            assignments.len()
+        )));
+    }
+    if initial_k == 0 || n == 0 {
+        return Ok((
+            centroids.to_vec(),
+            assignments.to_vec(),
+            PartitionRebalanceStats {
+                initial_partitions: initial_k,
+                final_partitions: initial_k,
+                ..PartitionRebalanceStats::default()
+            },
+        ));
+    }
+    if assignments.iter().any(|&a| a >= initial_k) {
+        return Err(KallimaError::InvalidArgument(
+            "rebalance_krbq_partitions: assignment index out of bounds".into(),
+        ));
+    }
+
+    let mut cur_centroids = centroids.to_vec();
+    let mut cur_assign = assignments.to_vec();
+    let mut members: Vec<Vec<usize>> = (0..initial_k).map(|_| Vec::new()).collect();
+    for (vi, &p) in cur_assign.iter().enumerate() {
+        members[p].push(vi);
+    }
+
+    let mut splits_performed = 0usize;
+    let mut merges_performed = 0usize;
+    let mut vectors_reassigned = 0usize;
+
+    // 1. Local split pass: split oversized partitions (> max_part_size) using local 2-means++.
+    if max_part_size >= 2 {
+        let mut p = 0usize;
+        let max_iters = initial_k.saturating_mul(8).max(32);
+        let mut guard = 0usize;
+        while p < members.len() && guard < max_iters {
+            if members[p].len() > max_part_size && members[p].len() >= 2 {
+                guard += 1;
+                let m = members[p].len();
+                let mut sub_vecs = Vec::with_capacity(m * dim);
+                for &vi in &members[p] {
+                    sub_vecs.extend_from_slice(&vectors[vi * dim..(vi + 1) * dim]);
+                }
+                let two = train_kmeans_pp_samples(&sub_vecs, m, dim, metric, 2, 6);
+                let mut left_m = Vec::with_capacity(m / 2 + 1);
+                let mut right_m = Vec::with_capacity(m / 2 + 1);
+                for &vi in &members[p] {
+                    let v = &vectors[vi * dim..(vi + 1) * dim];
+                    let side = nearest_centroid(v, &two, dim, metric);
+                    if side == 0 {
+                        left_m.push(vi);
+                    } else {
+                        right_m.push(vi);
+                    }
+                }
+                // Guard against degenerate duplicate vectors collapsing into 1 side.
+                if left_m.is_empty() || right_m.is_empty() {
+                    let mid = m / 2;
+                    left_m = members[p][..mid].to_vec();
+                    right_m = members[p][mid..].to_vec();
+                }
+                let new_p = members.len();
+                cur_centroids[p * dim..(p + 1) * dim].copy_from_slice(&two[0..dim]);
+                cur_centroids.extend_from_slice(&two[dim..2 * dim]);
+                for &vi in &right_m {
+                    cur_assign[vi] = new_p;
+                }
+                vectors_reassigned = vectors_reassigned.saturating_add(right_m.len());
+                members[p] = left_m;
+                members.push(right_m);
+                splits_performed += 1;
+                // Re-check `p` in case it is STILL > max_part_size.
+                continue;
+            }
+            p += 1;
+        }
+    }
+
+    // 2. Local merge pass: merge underfilled partitions (< min_part_size) into nearest neighbor.
+    if min_part_size > 0 {
+        let mut active_count = members.iter().filter(|m| !m.is_empty()).count();
+        for p in 0..members.len() {
+            if active_count <= 1 {
+                break;
+            }
+            if members[p].is_empty() || members[p].len() >= min_part_size {
+                continue;
+            }
+            let p_cent = &cur_centroids[p * dim..(p + 1) * dim];
+            let mut best_nb = None;
+            let mut best_dist = f32::INFINITY;
+            for (q, qm) in members.iter().enumerate() {
+                if q == p || qm.is_empty() {
+                    continue;
+                }
+                let q_cent = &cur_centroids[q * dim..(q + 1) * dim];
+                let d = distance_for_seeding(p_cent, q_cent, metric);
+                if d < best_dist {
+                    best_dist = d;
+                    best_nb = Some(q);
+                }
+            }
+            if let Some(q) = best_nb {
+                let moved = std::mem::take(&mut members[p]);
+                let moved_len = moved.len();
+                for vi in moved {
+                    cur_assign[vi] = q;
+                    members[q].push(vi);
+                }
+                vectors_reassigned = vectors_reassigned.saturating_add(moved_len);
+                // Recompute exact mean centroid for merged partition `q`.
+                let q_len = members[q].len() as f32;
+                let dst = &mut cur_centroids[q * dim..(q + 1) * dim];
+                dst.fill(0.0);
+                for &vi in &members[q] {
+                    let v = &vectors[vi * dim..(vi + 1) * dim];
+                    for d in 0..dim {
+                        dst[d] += v[d];
+                    }
+                }
+                for x in dst.iter_mut() {
+                    *x /= q_len;
+                }
+                if metric == DistanceMetric::Cosine {
+                    let norm = norm_sq_f32(dst).sqrt();
+                    if norm > 0.0 {
+                        for x in dst.iter_mut() {
+                            *x /= norm;
+                        }
+                    }
+                }
+                merges_performed += 1;
+                active_count -= 1;
+            }
+        }
+    }
+
+    // 3. Compact non-empty partitions into dense `0..final_partitions` IDs.
+    let mut remap: Vec<usize> = vec![usize::MAX; members.len()];
+    let mut final_centroids = Vec::new();
+    let mut next_id = 0usize;
+    for (p, pm) in members.iter().enumerate() {
+        if !pm.is_empty() {
+            remap[p] = next_id;
+            final_centroids.extend_from_slice(&cur_centroids[p * dim..(p + 1) * dim]);
+            next_id += 1;
+        }
+    }
+    for a in &mut cur_assign {
+        *a = remap[*a];
+    }
+
+    Ok((
+        final_centroids,
+        cur_assign,
+        PartitionRebalanceStats {
+            initial_partitions: initial_k,
+            final_partitions: next_id,
+            splits_performed,
+            merges_performed,
+            vectors_reassigned,
+        },
+    ))
 }

@@ -601,12 +601,17 @@ pub fn pack_kseg_from_staged_files_extended(
         }
     }
     if let Some(ft_path) = ft_artifact {
+        let ft_zstd = if v2_meta.fulltext_engine == "tantivy-split-v2" {
+            0
+        } else {
+            3
+        };
         append_v2_path(
             &mut out,
             &mut cursor,
             FT_ARTIFACT_FILE,
             ft_path,
-            3,
+            ft_zstd,
             &mut entries,
         )?;
     }

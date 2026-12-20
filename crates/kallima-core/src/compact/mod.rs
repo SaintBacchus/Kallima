@@ -1431,6 +1431,10 @@ impl Compactor {
                 writer_memory_bytes: self.cfg.writer_memory_bytes,
                 num_threads: 1,
             };
+            let vec_budget = BuildBudget {
+                writer_memory_bytes: self.cfg.writer_memory_bytes,
+                num_threads: self.executor.stats().bg_threads.max(1),
+            };
             let ft_id = self.ft_engine_id.clone();
             let vec_id = self.vec_engine_id.clone();
             let tok_id = self.tokenizer_id.clone();
@@ -1708,7 +1712,7 @@ impl Compactor {
                             dim,
                             metric,
                             &vec_out,
-                            &budget,
+                            &vec_budget,
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;
@@ -1765,7 +1769,7 @@ impl Compactor {
                             sp.dim,
                             metric,
                             &sp.vec_idx_path,
-                            &budget,
+                            &vec_budget,
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;

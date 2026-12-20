@@ -337,3 +337,50 @@ impl Drop for RuntimeExecutor {
         self.shutdown();
     }
 }
+
+/// Deterministically processes `items` in contiguous chunks across up to `num_threads` scoped
+/// worker threads and returns results in **exact input order** (zero non-determinism).
+///
+/// Centralized inside `runtime/executor.rs` so all thread creation respects `AGENTS.md` executor
+/// discipline. Falls back to inline execution when `num_threads <= 1` or `items.len() < 32`.
+pub fn parallel_map_chunks<T, R, F>(items: &[T], num_threads: usize, worker_fn: F) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&[T]) -> Result<Vec<R>> + Sync,
+{
+    let n = items.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let threads = num_threads.clamp(1, 32).min(n);
+    if threads <= 1 || n < 32 {
+        return worker_fn(items);
+    }
+
+    let chunk_size = n.div_ceil(threads);
+    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
+    let chunk_results: Vec<Result<Vec<R>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let f_ref = &worker_fn;
+            handles.push(s.spawn(move || f_ref(chunk)));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.join() {
+                Ok(res) => out.push(res),
+                Err(_) => out.push(Err(KallimaError::Cancelled(
+                    "scoped background worker panicked".into(),
+                ))),
+            }
+        }
+        out
+    });
+
+    let mut merged = Vec::with_capacity(n);
+    for res in chunk_results {
+        merged.extend(res?);
+    }
+    Ok(merged)
+}
