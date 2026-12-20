@@ -148,6 +148,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 rerank_exact: true,
                 fulltext_options: Default::default(),
                 as_of: None,
+                ..Default::default()
             },
         )
         .await

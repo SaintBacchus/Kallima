@@ -134,6 +134,7 @@ pub struct MaintenanceScheduler {
     touch_seq: AtomicU64,
     list_calls: Mutex<VecDeque<i64>>,
     counters: Mutex<Counters>,
+    jitter_state: AtomicU64,
 }
 
 impl MaintenanceScheduler {
@@ -153,6 +154,7 @@ impl MaintenanceScheduler {
                 cas_surrenders: 0,
                 transient_backoffs: 0,
             }),
+            jitter_state: AtomicU64::new(0xD1B5_4A32_D192_ED03),
         }
     }
 
@@ -167,6 +169,22 @@ impl MaintenanceScheduler {
 
     pub fn tick_interval_ms(&self) -> u64 {
         self.cfg.tick_interval_ms.max(1)
+    }
+
+    /// Returns `tick_interval_ms + [0, jitter_max_ms]` to desynchronize multi-namespace
+    /// background compaction loops and prevent compaction storms.
+    pub fn next_tick_sleep_ms(&self) -> u64 {
+        let base = self.tick_interval_ms();
+        let jmax = self.cfg.jitter_max_ms;
+        if jmax == 0 {
+            return base;
+        }
+        let s = self
+            .jitter_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        let mixed = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let jitter = (mixed >> 33) % (jmax + 1);
+        base.saturating_add(jitter)
     }
 
     /// Urgency score of a snapshot; `>= 1.0` makes the namespace eligible for auto-compaction.

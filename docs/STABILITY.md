@@ -38,7 +38,7 @@
 - **请求与配置严格校验（`1.0` 目标）**：`config.toml` 及配置结构对未知键使用 `deny_unknown_fields`——拼写错误必须报错而不是静默生效；应用自定义设置放在 `[custom.<name>]` 下。**现状**：尚未启用，属于 `1.0` 前的待办（见 §6）。
 - **响应宽松解析**：客户端必须忽略响应 / 指标 JSON 中的未知字段；已有字段名与类型在 `1.x` 内不变。
 - **字节单位**：配置中同时接受十进制 SI（`KB/MB/GB` = 10³/10⁶/10⁹）与二进制 IEC（`KiB/MiB/GiB` = 2¹⁰/2²⁰/2³⁰），**不得把 `MB` 当作 `MiB`**；内部默认值与文档一律使用 IEC。
-- **错误契约**：每个 `KallimaError` 变体有稳定的机器可读码 `code()`（`KLM-Exxxx`，千位表示 `ErrorKind`：`1` 非法输入、`2` 不存在、`3` 冲突、`4` 配额、`5` 已关闭、`6` 数据损坏、`7` 存储）、粗粒度 `kind()` 与 `is_retryable()`。**码只增不改、永不复用**；`ErrorKind` 只追加变体。Python 侧异常均继承 `kallima.KallimaError`（`RuntimeError` 子类，`InvalidArgument` / `DimensionMismatch` 为兼容保持 `ValueError`），并带 `.code` 与 `.retryable` 属性。人类可读消息不属于契约。
+- **错误契约**：每个 `KallimaError` 变体有稳定的机器可读码 `code()`（`KLM-Exxxx`，千位表示 `ErrorKind`：`1` 非法输入、`2` 不存在、`3` 冲突、`4` 配额、`5` 已关闭、`6` 数据损坏、`7` 存储、`8` 资源池耗尽、`9` 取消/超时）、粗粒度 `kind()` 与 `is_retryable()`。**码只增不改、永不复用**；`ErrorKind` 只追加变体。Python 侧异常均继承 `kallima.KallimaError`（`RuntimeError` 子类，`InvalidArgument` / `DimensionMismatch` 为兼容保持 `ValueError`），并带 `.code` 与 `.retryable` 属性。人类可读消息不属于契约。
 - **指标契约**：Prometheus 导出的核心指标名属于 Tier 2，升级 Tier 1 前需经历至少一个次版本。
 
 ## 5. 弃用流程

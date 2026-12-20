@@ -69,6 +69,19 @@ create_exception!(
     "Object-store, filesystem or index-backend failure."
 );
 
+create_exception!(
+    _kallima,
+    ResourceExhaustedError,
+    KallimaBaseError,
+    "Raised when a unified MemoryManager pool or bounded CPU queue budget is exhausted."
+);
+create_exception!(
+    _kallima,
+    DeadlineExceededError,
+    KallimaBaseError,
+    "Raised when an operation exceeds its cooperative execution deadline (`timeout_ms`)."
+);
+
 /// Maps a core error onto the Python exception hierarchy and attaches the stable machine-readable
 /// `.code` (e.g. `KLM-E4001`) and `.retryable` attributes (see `docs/STABILITY.md`).
 /// `InvalidArgument` / `DimensionMismatch` stay plain `ValueError` for backward compatibility.
@@ -76,6 +89,7 @@ fn to_py_err(err: KallimaError) -> PyErr {
     let code = err.code();
     let retryable = err.is_retryable();
     let is_precondition = matches!(err, KallimaError::PreconditionFailed(_));
+    let is_deadline = matches!(err, KallimaError::DeadlineExceeded { .. });
     let msg = match &err {
         KallimaError::DimensionMismatch { expected, actual } => {
             format!("vector dimension mismatch: expected {expected}, got {actual}")
@@ -92,6 +106,10 @@ fn to_py_err(err: KallimaError) -> PyErr {
         ErrorKind::Corrupt => CorruptArtifactError::new_err(msg),
         ErrorKind::Closed => EngineClosedError::new_err(msg),
         ErrorKind::Storage => StorageError::new_err(msg),
+        ErrorKind::ResourceExhausted => ResourceExhaustedError::new_err(msg),
+        ErrorKind::Interrupted if is_deadline => DeadlineExceededError::new_err(msg),
+        // Explicit cancellation: surfaced as the base class (code `KLM-E9001`).
+        ErrorKind::Interrupted => KallimaBaseError::new_err(msg),
     };
     Python::with_gil(|py| {
         let value = py_err.value(py);
@@ -700,6 +718,14 @@ impl PyQueryResponse {
             .collect()
     }
 
+    #[getter]
+    fn profile(&self, py: Python<'_>) -> PyResult<PyObject> {
+        match &self.inner.profile {
+            Some(p) => serde_to_py_obj(py, p),
+            None => Ok(py.None()),
+        }
+    }
+
     fn __len__(&self) -> usize {
         self.inner.results.len()
     }
@@ -771,6 +797,7 @@ impl PyQueryResponse {
             items.append(sd.to_dict(py)?)?;
         }
         d.set_item("results", items)?;
+        d.set_item("profile", self.profile(py)?)?;
         Ok(d)
     }
 
@@ -1736,6 +1763,8 @@ impl NativeEngine {
         include_snippets = false,
         snippet_max_chars = 160,
         as_of = None,
+        profile = false,
+        timeout_ms = None,
     ))]
     fn query(
         &self,
@@ -1761,6 +1790,8 @@ impl NativeEngine {
         include_snippets: bool,
         snippet_max_chars: usize,
         as_of: Option<&Bound<'_, PyAny>>,
+        profile: bool,
+        timeout_ms: Option<u64>,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
@@ -1807,6 +1838,8 @@ impl NativeEngine {
                 snippet_max_chars,
             },
             as_of: snap,
+            profile,
+            timeout_ms,
         };
 
         let ns = namespace.to_string();
@@ -1920,6 +1953,7 @@ impl NativeEngine {
         cache.set_item("hits_cold", m.cache.hits_cold)?;
         cache.set_item("hot_evictions", m.cache.hot_evictions)?;
         cache.set_item("disk_evictions", m.cache.disk_evictions)?;
+        cache.set_item("disk_block_evictions", m.cache.disk_block_evictions)?;
 
         let storage = PyDict::new(py);
         storage.set_item("gets", m.storage.gets)?;
@@ -1931,6 +1965,9 @@ impl NativeEngine {
         storage.set_item("conditional_conflicts", m.storage.conditional_conflicts)?;
         storage.set_item("retries", m.storage.retries)?;
         storage.set_item("bg_io_ops", m.storage.bg_io_ops)?;
+        storage.set_item("range_dedup_hits", m.storage.range_dedup_hits)?;
+        storage.set_item("hedged_reads", m.storage.hedged_reads)?;
+        storage.set_item("bg_throttled_us", m.storage.bg_throttled_us)?;
 
         root.set_item("simd_isa", kallima_core::simd::active_simd_isa())?;
         root.set_item("cache", cache)?;
@@ -1950,11 +1987,74 @@ impl NativeEngine {
         root.set_item("pending_group_commit_writes", m.pending_group_commit_writes)?;
         root.set_item("quota_rejections", m.quota_rejections)?;
         root.set_item("usage_tracked_namespaces", m.usage_tracked_namespaces)?;
+        root.set_item("io_range_dedup_hits", m.io_range_dedup_hits)?;
+        root.set_item("io_hedged_reads", m.io_hedged_reads)?;
+        root.set_item("memory_used_bytes", m.memory_used_bytes)?;
+        root.set_item("memory_budget_bytes", m.memory_budget_bytes)?;
+        root.set_item("memory_evictions", m.memory_evictions)?;
+        root.set_item("block_cache_hits", m.block_cache_hits)?;
+        root.set_item("block_cache_misses", m.block_cache_misses)?;
+        root.set_item("disk_block_evictions", m.disk_block_evictions)?;
         Ok(root)
     }
 
     fn render_prometheus_text(&self) -> String {
         self.engine.render_prometheus_text()
+    }
+
+    fn memory_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let stats = self.engine.memory_stats();
+        serde_to_py_obj(py, &stats)
+    }
+
+    fn executor_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let stats = self.engine.executor_stats();
+        serde_to_py_obj(py, &stats)
+    }
+
+    fn block_cache_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let stats = self.engine.block_cache_stats();
+        serde_to_py_obj(py, &stats)
+    }
+
+    fn slow_queries(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let queries = self.engine.slow_queries();
+        serde_to_py_obj(py, &queries)
+    }
+
+    fn heatmap_metrics(&self) -> Vec<String> {
+        self.engine
+            .heatmap_metrics()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[pyo3(signature = (metric = "query_e2e_hot", format = "json"))]
+    fn latency_heatmap(&self, py: Python<'_>, metric: &str, format: &str) -> PyResult<PyObject> {
+        match format.to_ascii_lowercase().as_str() {
+            "json" | "dict" => {
+                let snap = self.engine.latency_heatmap(metric).ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown latency heatmap metric '{metric}'"))
+                })?;
+                serde_to_py_obj(py, &snap)
+            }
+            "ascii" => {
+                let s = self.engine.latency_heatmap_ascii(metric).ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown latency heatmap metric '{metric}'"))
+                })?;
+                Ok(s.into_pyobject(py)?.into_any().unbind())
+            }
+            "html" => {
+                let s = self.engine.latency_heatmap_html(metric).ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown latency heatmap metric '{metric}'"))
+                })?;
+                Ok(s.into_pyobject(py)?.into_any().unbind())
+            }
+            other => Err(PyValueError::new_err(format!(
+                "latency_heatmap format must be 'json', 'ascii', or 'html', got '{other}'"
+            ))),
+        }
     }
 
     #[pyo3(signature = (
@@ -2238,6 +2338,12 @@ impl NativeEngine {
     }
 }
 
+fn serde_to_py_obj<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<PyObject> {
+    let raw = serde_json::to_string(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let json_mod = py.import("json")?;
+    Ok(json_mod.call_method1("loads", (raw,))?.unbind())
+}
+
 fn usage_to_py_dict<'py>(
     py: Python<'py>,
     u: &NamespaceUsageSnapshot,
@@ -2276,6 +2382,14 @@ fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "PreconditionFailedError",
         m.py().get_type::<PreconditionFailedError>(),
+    )?;
+    m.add(
+        "ResourceExhaustedError",
+        m.py().get_type::<ResourceExhaustedError>(),
+    )?;
+    m.add(
+        "DeadlineExceededError",
+        m.py().get_type::<DeadlineExceededError>(),
     )?;
     m.add_class::<NativeEngine>()?;
     m.add_class::<PyDocument>()?;

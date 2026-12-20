@@ -1,38 +1,66 @@
-//! Layer 1 async IO scheduler: priority isolation, transient-error retry, and Range coalescing.
-//!
-//! - `IoPriority::Foreground` (queries, WAL writes, cold hydration) and `IoPriority::Background`
-//!   (compaction uploads, GC deletes, orphan listing) draw from **separate** `tokio::sync::Semaphore`
-//!   pools, so heavy background `.kseg` uploads can never starve foreground query P99.
-//! - The priority is carried by a task-local scope ([`with_io_priority`]); every `StorageClient`
-//!   operation reads it, so no storage signature needs an explicit priority parameter.
-//! - [`IoScheduler::execute`] retries ONLY transient storage failures (`429/500/502/503/504`,
-//!   timeouts, connection resets, broken pipes) with exponential backoff + jitter. OCC outcomes
-//!   (`AlreadyExists`, `PreconditionFailed`, `NotFound`) are classified as permanent and returned
-//!   on the first attempt, preserving exact `PutMode::Create` semantics.
+//! Layer 1 async IO scheduler v2 (Slice 11):
+//! - **4-Tier Priority Isolation**: `Critical` (P0: WAL/Manifest CAS) > `Foreground` (P1: queries,
+//!   cold Range / hydration) > `Prewarm` (P2) > `Background` (P3: compaction, GC, orphan sweeps).
+//! - **In-Flight Byte Budget + Background Token-Bucket Bandwidth Limiter**: bounds total in-flight
+//!   payload memory (`io.max_inflight_bytes`) and smoothly throttles background transfer bandwidth
+//!   (`io.max_bg_bytes_per_sec`) without ever impacting `Critical` or `Foreground` latency.
+//! - **Range-Level Single-Flight Dedup**: collapses concurrent identical `(object_key, Range<u64>)`
+//!   reads into 1 upstream object-store GET (cancellation-safe).
+//! - **Optional Hedged Reads**: issues at most 1 hedged replica for small `< 256 KiB` `Foreground`
+//!   Range GETs exceeding `io.hedged_read_delay_ms`, strictly capped at a `<= 5%` token budget.
+//! - **Cooperative Cancellation & Observability**: honors [`ExecutionContext`] cancel/deadline
+//!   and records `io_queue_wait_us` + per-priority latency histograms into [`ObservabilityHub`].
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::IoConfig;
 use crate::error::{KallimaError, Result};
+use crate::observability::ObservabilityHub;
+use crate::runtime::context::{check_current_interrupt_now, current_exec_context, current_profile};
+use crate::runtime::{MemoryManager, MemoryPoolKind, MemoryReservation};
 
 tokio::task_local! {
     static CURRENT_IO_PRIORITY: IoPriority;
 }
 
-/// Latency class of a storage operation (see module docs).
+/// 4-tier latency priority class of a storage operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IoPriority {
+    /// P0: WAL Conditional Put, Manifest CAS, Namespace Tombstones.
+    Critical,
+    /// P1: Online queries, cold Range reads, metadata hydration (default).
     #[default]
     Foreground,
+    /// P2: Background cache prefetch / prewarming.
+    Prewarm,
+    /// P3: Compaction segment uploads, GC deletes, orphan sweeps.
     Background,
+}
+
+impl IoPriority {
+    #[inline]
+    pub fn is_background_class(self) -> bool {
+        matches!(self, IoPriority::Prewarm | IoPriority::Background)
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IoPriority::Critical => "critical",
+            IoPriority::Foreground => "foreground",
+            IoPriority::Prewarm => "prewarm",
+            IoPriority::Background => "background",
+        }
+    }
 }
 
 /// Runs `fut` so that every storage operation awaited inside it uses `priority`.
@@ -84,10 +112,6 @@ const TRANSIENT_PHRASES: [&str; 19] = [
 ];
 
 /// Classifies a `KallimaError` as a transient storage failure worth retrying.
-///
-/// Every non-`Storage` variant (`AlreadyExists`, `PreconditionFailed`, `ConflictExhausted`,
-/// `NamespaceNotFound`, `CorruptArtifact`, ...) is permanent by construction; `NotFound` on reads
-/// is mapped to `Ok(None)` upstream and never reaches this point.
 pub fn is_transient_storage_error(err: &KallimaError) -> bool {
     let KallimaError::Storage(msg) = err else {
         return false;
@@ -96,8 +120,6 @@ pub fn is_transient_storage_error(err: &KallimaError) -> bool {
     if PERMANENT_MARKERS.iter().any(|m| lower.contains(m)) {
         return false;
     }
-    // NOTE: collect first — `Iterator::any` consumes the iterator, so a second `any` over the same
-    // iterator would silently see nothing and never detect transient status codes.
     let statuses: Vec<&str> = status_tokens(&lower).collect();
     if statuses.iter().any(|t| PERMANENT_STATUS_CODES.contains(t)) {
         return false;
@@ -108,8 +130,6 @@ pub fn is_transient_storage_error(err: &KallimaError) -> bool {
     TRANSIENT_PHRASES.iter().any(|p| lower.contains(p))
 }
 
-/// Splits `msg` into maximal runs of ASCII digits so HTTP status codes are matched as whole tokens
-/// (a namespace id like `ns500` never matches code `500` by accident).
 fn status_tokens(msg: &str) -> impl Iterator<Item = &str> {
     msg.split(|c: char| !c.is_ascii_digit())
         .filter(|t| !t.is_empty())
@@ -149,18 +169,109 @@ impl Drop for IoPermit {
     }
 }
 
-/// Per-`StorageClient` scheduler state. Cloned handles are not needed: it lives inside the
-/// `Arc<StorageClient>` shared by the engine.
+/// Token-bucket bandwidth rate limiter for background/prewarm transfers.
+struct TokenBucketLimiter {
+    bytes_per_sec: u64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl TokenBucketLimiter {
+    fn new(bytes_per_sec: u64) -> Self {
+        let cap = (bytes_per_sec as f64).max(1.0);
+        Self {
+            bytes_per_sec,
+            state: Mutex::new((cap, Instant::now())),
+        }
+    }
+
+    /// Computes wait duration to transfer `bytes` without mutating tokens across await points.
+    fn reserve_wait(&self, bytes: u64) -> Duration {
+        if self.bytes_per_sec == 0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let rate = self.bytes_per_sec as f64;
+        // Cap initial burst at 0.25s of bandwidth (at least 64 KiB) so rate limiting engages smoothly.
+        let burst = (rate * 0.25).max(65_536.0);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = now.saturating_duration_since(st.1).as_secs_f64();
+        st.0 = (st.0 + elapsed * rate).min(burst);
+        st.1 = now;
+        let cost = bytes as f64;
+        st.0 -= cost;
+        if st.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            let deficit = -st.0;
+            Duration::from_secs_f64((deficit / rate).min(30.0))
+        }
+    }
+}
+
+type RangeDedupKey = (String, u64, u64);
+type SharedRangeResult = std::result::Result<Option<Bytes>, String>;
+
+struct InflightRangeEntry {
+    tx: watch::Sender<Option<SharedRangeResult>>,
+    rx: watch::Receiver<Option<SharedRangeResult>>,
+}
+
+struct RangeLeaderGuard<'a> {
+    map: &'a Mutex<HashMap<RangeDedupKey, Arc<InflightRangeEntry>>>,
+    key: RangeDedupKey,
+    entry: Arc<InflightRangeEntry>,
+    completed: bool,
+}
+
+impl Drop for RangeLeaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = g.get(&self.key) {
+            if Arc::ptr_eq(cur, &self.entry) {
+                g.remove(&self.key);
+            }
+        }
+        // If the leader was dropped/cancelled before completing, leave the watch value as `None`;
+        // once `entry` drops, followers observe `changed() -> Err(RecvError)` and cleanly retry!
+        let _ = self.completed;
+    }
+}
+
+struct RuntimeHooks {
+    memory: Arc<MemoryManager>,
+    observability: Arc<ObservabilityHub>,
+}
+
+const MAX_BACKOFF_MS: u64 = 10_000;
+const INFLIGHT_BYTE_UNIT: u64 = 4096;
+const HEDGED_MAX_RANGE_BYTES: u64 = 256 * 1024;
+const HEDGE_TOKEN_COST: i64 = 20; // <= 5% steady-state overhead
+const HEDGE_TOKEN_MAX: i64 = 100;
+
+/// Per-`StorageClient` scheduler v2.
 pub struct IoScheduler {
     cfg: IoConfig,
+    crit: Arc<Semaphore>,
     fg: Arc<Semaphore>,
+    prewarm: Arc<Semaphore>,
     bg: Arc<Semaphore>,
+    crit_inflight: Arc<AtomicU64>,
     fg_inflight: Arc<AtomicU64>,
+    prewarm_inflight: Arc<AtomicU64>,
     bg_inflight: Arc<AtomicU64>,
+    inflight_byte_sem: Arc<Semaphore>,
+    inflight_byte_max_permits: u32,
+    bg_limiter: TokenBucketLimiter,
+    range_dedup: Mutex<HashMap<RangeDedupKey, Arc<InflightRangeEntry>>>,
+    hedge_credits: AtomicI64,
     retries: AtomicU64,
     bg_io_ops: AtomicU64,
+    range_dedup_hits: AtomicU64,
+    hedged_reads: AtomicU64,
+    bg_throttled_us: AtomicU64,
     injected_transient_failures: AtomicU64,
     jitter_state: AtomicU64,
+    runtime_hooks: RwLock<Option<RuntimeHooks>>,
 }
 
 impl std::fmt::Debug for IoScheduler {
@@ -169,27 +280,74 @@ impl std::fmt::Debug for IoScheduler {
             .field("cfg", &self.cfg)
             .field("retries", &self.retries.load(Ordering::Relaxed))
             .field("bg_io_ops", &self.bg_io_ops.load(Ordering::Relaxed))
+            .field(
+                "range_dedup_hits",
+                &self.range_dedup_hits.load(Ordering::Relaxed),
+            )
+            .field("hedged_reads", &self.hedged_reads.load(Ordering::Relaxed))
             .finish()
     }
 }
 
-const MAX_BACKOFF_MS: u64 = 10_000;
-
 impl IoScheduler {
     pub fn new(cfg: IoConfig) -> Self {
-        let fg_inflight = Arc::new(AtomicU64::new(0));
-        let bg_inflight = Arc::new(AtomicU64::new(0));
+        let fg_conc = cfg.max_foreground_concurrency.max(1);
+        let crit_conc = fg_conc.saturating_mul(2).max(32);
+        let prewarm_conc = cfg.max_prewarm_concurrency.max(1);
+        let bg_conc = cfg.max_background_concurrency.max(1);
+
+        let max_permits = if cfg.max_inflight_bytes == 0 {
+            (u32::MAX / 2) as usize
+        } else {
+            (cfg.max_inflight_bytes.div_ceil(INFLIGHT_BYTE_UNIT) as usize)
+                .clamp(1, (u32::MAX / 2) as usize)
+        };
+
         Self {
-            fg: Arc::new(Semaphore::new(cfg.max_foreground_concurrency.max(1))),
-            bg: Arc::new(Semaphore::new(cfg.max_background_concurrency.max(1))),
-            fg_inflight,
-            bg_inflight,
+            crit: Arc::new(Semaphore::new(crit_conc)),
+            fg: Arc::new(Semaphore::new(fg_conc)),
+            prewarm: Arc::new(Semaphore::new(prewarm_conc)),
+            bg: Arc::new(Semaphore::new(bg_conc)),
+            crit_inflight: Arc::new(AtomicU64::new(0)),
+            fg_inflight: Arc::new(AtomicU64::new(0)),
+            prewarm_inflight: Arc::new(AtomicU64::new(0)),
+            bg_inflight: Arc::new(AtomicU64::new(0)),
+            inflight_byte_sem: Arc::new(Semaphore::new(max_permits)),
+            inflight_byte_max_permits: max_permits as u32,
+            bg_limiter: TokenBucketLimiter::new(cfg.max_bg_bytes_per_sec),
+            range_dedup: Mutex::new(HashMap::new()),
+            // Start with 1 hedge credit (= 20 units) so the first slow tail read can hedge while
+            // enforcing <= 5% steady-state overhead thereafter (+1 per fg range, -20 per hedge).
+            hedge_credits: AtomicI64::new(HEDGE_TOKEN_COST),
             cfg,
             retries: AtomicU64::new(0),
             bg_io_ops: AtomicU64::new(0),
+            range_dedup_hits: AtomicU64::new(0),
+            hedged_reads: AtomicU64::new(0),
+            bg_throttled_us: AtomicU64::new(0),
             injected_transient_failures: AtomicU64::new(0),
             jitter_state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            runtime_hooks: RwLock::new(None),
         }
+    }
+
+    /// Attaches [`MemoryManager`] (`InflightIo` pool) and [`ObservabilityHub`] (storage & queue-wait histograms).
+    pub fn attach_runtime(&self, memory: Arc<MemoryManager>, observability: Arc<ObservabilityHub>) {
+        let mut guard = self
+            .runtime_hooks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(RuntimeHooks {
+            memory,
+            observability,
+        });
+    }
+
+    fn runtime_hooks(&self) -> Option<(Arc<MemoryManager>, Arc<ObservabilityHub>)> {
+        let guard = self.runtime_hooks.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|h| (h.memory.clone(), h.observability.clone()))
     }
 
     pub fn config(&self) -> &IoConfig {
@@ -204,16 +362,30 @@ impl IoScheduler {
         self.bg_io_ops.load(Ordering::Relaxed)
     }
 
+    pub fn range_dedup_hits(&self) -> u64 {
+        self.range_dedup_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn hedged_reads(&self) -> u64 {
+        self.hedged_reads.load(Ordering::Relaxed)
+    }
+
+    pub fn bg_throttled_us(&self) -> u64 {
+        self.bg_throttled_us.load(Ordering::Relaxed)
+    }
+
     /// Number of operations currently holding a permit in `priority`'s pool.
     pub fn inflight(&self, priority: IoPriority) -> u64 {
         match priority {
+            IoPriority::Critical => self.crit_inflight.load(Ordering::Relaxed),
             IoPriority::Foreground => self.fg_inflight.load(Ordering::Relaxed),
+            IoPriority::Prewarm => self.prewarm_inflight.load(Ordering::Relaxed),
             IoPriority::Background => self.bg_inflight.load(Ordering::Relaxed),
         }
     }
 
     /// Deterministic fault injection: the next `n` storage operations each fail once with a
-    /// transient `503` before their real work runs (consumed by the retry loop, never by OCC paths).
+    /// transient `503` before their real work runs.
     pub fn inject_transient_failures(&self, n: u64) {
         self.injected_transient_failures
             .fetch_add(n, Ordering::Relaxed);
@@ -242,15 +414,31 @@ impl IoScheduler {
     }
 
     pub async fn acquire(&self, priority: IoPriority) -> Result<IoPermit> {
+        check_current_interrupt_now()?;
         let (sem, gauge) = match priority {
+            IoPriority::Critical => (&self.crit, &self.crit_inflight),
             IoPriority::Foreground => (&self.fg, &self.fg_inflight),
+            IoPriority::Prewarm => (&self.prewarm, &self.prewarm_inflight),
             IoPriority::Background => (&self.bg, &self.bg_inflight),
         };
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| KallimaError::Storage("io scheduler semaphore closed".into()))?;
+        let t_wait = Instant::now();
+        let permit = if let Some(ctx) = current_exec_context() {
+            tokio::select! {
+                res = sem.clone().acquire_owned() => {
+                    res.map_err(|_| KallimaError::Storage("io scheduler semaphore closed".into()))?
+                }
+                _ = ctx.cancel_token.cancelled() => {
+                    return Err(KallimaError::Cancelled(format!("io acquire cancelled (trace_id={})", ctx.trace_id)));
+                }
+            }
+        } else {
+            sem.clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| KallimaError::Storage("io scheduler semaphore closed".into()))?
+        };
+        let wait_us = t_wait.elapsed().as_micros() as u64;
+        self.record_io_queue_wait(wait_us);
         gauge.fetch_add(1, Ordering::Relaxed);
         Ok(IoPermit {
             _permit: permit,
@@ -258,8 +446,90 @@ impl IoScheduler {
         })
     }
 
-    /// Sleeps `retry_base_ms * 2^attempt` (capped at 10 s) plus `[0, 50%]` decorrelating jitter.
-    async fn backoff(&self, attempt: usize) {
+    async fn acquire_inflight_bytes(
+        &self,
+        est_bytes: u64,
+    ) -> Result<(Option<OwnedSemaphorePermit>, Option<MemoryReservation>)> {
+        if est_bytes == 0 {
+            return Ok((None, None));
+        }
+        let byte_permit = if self.cfg.max_inflight_bytes > 0 {
+            let units = (est_bytes.div_ceil(INFLIGHT_BYTE_UNIT) as u32)
+                .clamp(1, self.inflight_byte_max_permits);
+            let t_wait = Instant::now();
+            let p = if let Some(ctx) = current_exec_context() {
+                tokio::select! {
+                    res = self.inflight_byte_sem.clone().acquire_many_owned(units) => {
+                        res.map_err(|_| KallimaError::Storage("inflight byte semaphore closed".into()))?
+                    }
+                    _ = ctx.cancel_token.cancelled() => {
+                        return Err(KallimaError::Cancelled(format!("io byte budget wait cancelled (trace_id={})", ctx.trace_id)));
+                    }
+                }
+            } else {
+                self.inflight_byte_sem
+                    .clone()
+                    .acquire_many_owned(units)
+                    .await
+                    .map_err(|_| KallimaError::Storage("inflight byte semaphore closed".into()))?
+            };
+            self.record_io_queue_wait(t_wait.elapsed().as_micros() as u64);
+            Some(p)
+        } else {
+            None
+        };
+
+        let mem_res = if let Some((mem, _)) = self.runtime_hooks() {
+            let cap = if self.cfg.max_inflight_bytes > 0 {
+                est_bytes.min(self.cfg.max_inflight_bytes)
+            } else {
+                est_bytes
+            };
+            let reserve_bytes = cap.min(mem.budget_bytes() / 2);
+            if reserve_bytes > 0 {
+                // Best-effort reservation for InflightIo so accounting is accurate; falls back if oversized.
+                mem.try_reserve(MemoryPoolKind::InflightIo, reserve_bytes)
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((byte_permit, mem_res))
+    }
+
+    /// Smoothly paces background/prewarm transfer bandwidth according to `io.max_bg_bytes_per_sec`.
+    pub async fn throttle_background_bytes(&self, priority: IoPriority, bytes: u64) -> Result<()> {
+        if !priority.is_background_class() || self.cfg.max_bg_bytes_per_sec == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let wait = self.bg_limiter.reserve_wait(bytes);
+        if !wait.is_zero() {
+            let wait_us = wait.as_micros() as u64;
+            self.bg_throttled_us.fetch_add(wait_us, Ordering::Relaxed);
+            self.record_io_queue_wait(wait_us);
+            self.sleep_cancellable(wait).await?;
+        }
+        Ok(())
+    }
+
+    async fn sleep_cancellable(&self, dur: Duration) -> Result<()> {
+        if let Some(ctx) = current_exec_context() {
+            ctx.check_interrupt_now()?;
+            tokio::select! {
+                _ = tokio::time::sleep(dur) => ctx.check_interrupt_now(),
+                _ = ctx.cancel_token.cancelled() => {
+                    Err(KallimaError::Cancelled(format!("io sleep cancelled (trace_id={})", ctx.trace_id)))
+                }
+            }
+        } else {
+            tokio::time::sleep(dur).await;
+            Ok(())
+        }
+    }
+
+    async fn backoff(&self, attempt: usize) -> Result<()> {
         let exp = 1u64.checked_shl(attempt.min(16) as u32).unwrap_or(u64::MAX);
         let base = self
             .cfg
@@ -275,29 +545,283 @@ impl IoScheduler {
         } else {
             0
         };
-        tokio::time::sleep(Duration::from_millis(base.saturating_add(jitter))).await;
+        self.sleep_cancellable(Duration::from_millis(base.saturating_add(jitter)))
+            .await
     }
 
-    /// Runs `op` under one permit of `priority`'s pool, retrying transient failures up to
-    /// `max_retries` times. Permanent errors (and the final transient error) are returned verbatim.
-    pub async fn execute<T, F, Fut>(&self, priority: IoPriority, mut op: F) -> Result<T>
+    fn record_io_queue_wait(&self, wait_us: u64) {
+        if let Some((_, obs)) = self.runtime_hooks() {
+            obs.record_latency_us("io_queue_wait", wait_us);
+        }
+        if let Some(prof) = current_profile() {
+            prof.add_io_queue_wait_us(wait_us);
+        }
+    }
+
+    fn record_storage_latency(&self, priority: IoPriority, elapsed_us: u64) {
+        if let Some((_, obs)) = self.runtime_hooks() {
+            let metric = if priority.is_background_class() {
+                "storage_bg"
+            } else {
+                "storage_fg"
+            };
+            obs.record_latency_us(metric, elapsed_us);
+        }
+    }
+
+    /// Runs `op` under one permit of `priority`'s pool with transient-error retries and cancellation.
+    pub async fn execute<T, F, Fut>(&self, priority: IoPriority, op: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        self.execute_with_bytes(priority, 0, op).await
+    }
+
+    /// Runs `op` with an estimated payload byte footprint (honoring `max_inflight_bytes` and
+    /// `max_bg_bytes_per_sec` bandwidth pacing for background/prewarm traffic).
+    pub async fn execute_with_bytes<T, F, Fut>(
+        &self,
+        priority: IoPriority,
+        est_bytes: u64,
+        mut op: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        check_current_interrupt_now()?;
+        let t0 = Instant::now();
         let _permit = self.acquire(priority).await?;
+        let (_byte_permit, _mem_res) = self.acquire_inflight_bytes(est_bytes).await?;
+        self.throttle_background_bytes(priority, est_bytes).await?;
+
         if priority == IoPriority::Background {
             self.bg_io_ops.fetch_add(1, Ordering::Relaxed);
         }
+
+        let max_retries = self.cfg.max_retries;
+        let mut attempt = 0usize;
+        let result = loop {
+            check_current_interrupt_now()?;
+            if self.take_injected_failure() {
+                if attempt >= max_retries {
+                    break Err(injected_transient_error());
+                }
+                self.retries.fetch_add(1, Ordering::Relaxed);
+                self.backoff(attempt).await?;
+                attempt += 1;
+                continue;
+            }
+            match op().await {
+                Ok(v) => break Ok(v),
+                Err(e) if attempt < max_retries && is_transient_storage_error(&e) => {
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    self.backoff(attempt).await?;
+                    attempt += 1;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+
+        self.record_storage_latency(priority, t0.elapsed().as_micros() as u64);
+        result
+    }
+
+    fn try_consume_hedge_credit(&self) -> bool {
+        let mut cur = self.hedge_credits.load(Ordering::Acquire);
+        loop {
+            if cur < HEDGE_TOKEN_COST {
+                return false;
+            }
+            match self.hedge_credits.compare_exchange_weak(
+                cur,
+                cur - HEDGE_TOKEN_COST,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn earn_hedge_credit(&self) {
+        let mut cur = self.hedge_credits.load(Ordering::Relaxed);
+        loop {
+            if cur >= HEDGE_TOKEN_MAX {
+                return;
+            }
+            match self.hedge_credits.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Executes a Range GET with:
+    /// 1. **Range-Level Single-Flight Dedup**: concurrent identical `(path, start, end)` callers
+    ///    collapse into 1 upstream call (cancellation-safe).
+    /// 2. **Optional Hedged Read**: small `< 256 KiB` `Foreground` reads exceeding
+    ///    `hedged_read_delay_ms` race at most 1 replica under a strict `<= 5%` budget.
+    pub async fn execute_range_dedup<F, Fut>(
+        &self,
+        path_key: String,
+        range: Range<u64>,
+        priority: IoPriority,
+        op: F,
+    ) -> Result<Option<Bytes>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<Bytes>>>,
+    {
+        check_current_interrupt_now()?;
+        let dedup_key = (path_key, range.start, range.end);
+
+        loop {
+            enum Role {
+                Leader(Arc<InflightRangeEntry>),
+                Follower(watch::Receiver<Option<SharedRangeResult>>),
+            }
+
+            let role = {
+                let mut map = self.range_dedup.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&dedup_key) {
+                    Role::Follower(existing.rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    let entry = Arc::new(InflightRangeEntry { tx, rx });
+                    map.insert(dedup_key.clone(), entry.clone());
+                    Role::Leader(entry)
+                }
+            };
+
+            match role {
+                Role::Follower(mut rx) => {
+                    let wait_res = if let Some(ctx) = current_exec_context() {
+                        tokio::select! {
+                            r = rx.wait_for(|v| v.is_some()) => Some(r),
+                            _ = ctx.cancel_token.cancelled() => None,
+                        }
+                    } else {
+                        Some(rx.wait_for(|v| v.is_some()).await)
+                    };
+
+                    match wait_res {
+                        None => {
+                            return Err(KallimaError::Cancelled(
+                                "range dedup follower cancelled".into(),
+                            ));
+                        }
+                        Some(Ok(guard)) => {
+                            self.range_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                            if let Some(res) = guard.as_ref() {
+                                return match res {
+                                    Ok(b) => Ok(b.clone()),
+                                    Err(msg) => Err(KallimaError::Storage(msg.clone())),
+                                };
+                            }
+                            continue;
+                        }
+                        Some(Err(_)) => {
+                            // Leader was cancelled/dropped before publishing; retry cleanly.
+                            continue;
+                        }
+                    }
+                }
+                Role::Leader(entry) => {
+                    let mut guard = RangeLeaderGuard {
+                        map: &self.range_dedup,
+                        key: dedup_key.clone(),
+                        entry: entry.clone(),
+                        completed: false,
+                    };
+                    let est_bytes = range.end.saturating_sub(range.start);
+                    let res = self
+                        .execute_range_maybe_hedged(priority, est_bytes, &op)
+                        .await;
+                    let shared: SharedRangeResult = match &res {
+                        Ok(b) => Ok(b.clone()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = entry.tx.send(Some(shared));
+                    guard.completed = true;
+                    return res;
+                }
+            }
+        }
+    }
+
+    async fn execute_range_maybe_hedged<F, Fut>(
+        &self,
+        priority: IoPriority,
+        est_bytes: u64,
+        op: &F,
+    ) -> Result<Option<Bytes>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Option<Bytes>>>,
+    {
+        let hedge_delay = self.cfg.hedged_read_delay_ms;
+        let can_hedge = hedge_delay > 0
+            && priority == IoPriority::Foreground
+            && est_bytes > 0
+            && est_bytes < HEDGED_MAX_RANGE_BYTES;
+
+        if !can_hedge {
+            return self.execute_with_bytes(priority, est_bytes, op).await;
+        }
+
+        self.earn_hedge_credit();
+        check_current_interrupt_now()?;
+        let t0 = Instant::now();
+        let _permit = self.acquire(priority).await?;
+        let (_byte_permit, _mem_res) = self.acquire_inflight_bytes(est_bytes).await?;
+
+        let fut1 = self.run_with_retries(op);
+        tokio::pin!(fut1);
+
+        let res = tokio::select! {
+            r1 = &mut fut1 => r1,
+            _ = tokio::time::sleep(Duration::from_millis(hedge_delay)) => {
+                if self.try_consume_hedge_credit() {
+                    self.hedged_reads.fetch_add(1, Ordering::Relaxed);
+                    let fut2 = self.run_with_retries(op);
+                    tokio::pin!(fut2);
+                    tokio::select! {
+                        r1 = &mut fut1 => r1,
+                        r2 = &mut fut2 => r2,
+                    }
+                } else {
+                    fut1.await
+                }
+            }
+        };
+
+        self.record_storage_latency(priority, t0.elapsed().as_micros() as u64);
+        res
+    }
+
+    async fn run_with_retries<T, F, Fut>(&self, op: &F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let max_retries = self.cfg.max_retries;
         let mut attempt = 0usize;
         loop {
+            check_current_interrupt_now()?;
             if self.take_injected_failure() {
                 if attempt >= max_retries {
                     return Err(injected_transient_error());
                 }
                 self.retries.fetch_add(1, Ordering::Relaxed);
-                self.backoff(attempt).await;
+                self.backoff(attempt).await?;
                 attempt += 1;
                 continue;
             }
@@ -305,7 +829,7 @@ impl IoScheduler {
                 Ok(v) => return Ok(v),
                 Err(e) if attempt < max_retries && is_transient_storage_error(&e) => {
                     self.retries.fetch_add(1, Ordering::Relaxed);
-                    self.backoff(attempt).await;
+                    self.backoff(attempt).await?;
                     attempt += 1;
                 }
                 Err(e) => return Err(e),
@@ -351,7 +875,6 @@ mod tests {
         assert!(!is_transient_storage_error(&KallimaError::Storage(
             "Object at location ns/ns500/segments/x.kseg already exists: 409".into()
         )));
-        // Namespace ids containing digits must never be mistaken for HTTP status codes.
         assert!(!is_transient_storage_error(&KallimaError::Storage(
             "Generic Unexpected error: permission denied at ns/ns503/segments/x.kseg".into()
         )));

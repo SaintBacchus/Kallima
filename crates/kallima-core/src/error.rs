@@ -39,6 +39,19 @@ pub enum KallimaError {
         limit: u64,
     },
 
+    #[error("resource exhausted in pool '{pool}': requested={requested}B, available={available}B")]
+    ResourceExhausted {
+        pool: &'static str,
+        requested: u64,
+        available: u64,
+    },
+
+    #[error("operation cancelled: {0}")]
+    Cancelled(String),
+
+    #[error("operation deadline exceeded (deadline_ms={deadline_ms})")]
+    DeadlineExceeded { deadline_ms: i64 },
+
     #[error("unsupported engine id: {0}")]
     UnsupportedEngine(String),
 
@@ -83,6 +96,10 @@ pub enum ErrorKind {
     Corrupt,
     /// Object-store / filesystem / backend failure.
     Storage,
+    /// A unified memory pool or bounded CPU queue budget is exhausted (transient back-pressure).
+    ResourceExhausted,
+    /// The operation was cancelled or exceeded its cooperative deadline.
+    Interrupted,
 }
 
 impl ErrorKind {
@@ -96,6 +113,8 @@ impl ErrorKind {
             ErrorKind::Closed => "closed",
             ErrorKind::Corrupt => "corrupt",
             ErrorKind::Storage => "storage",
+            ErrorKind::ResourceExhausted => "resource_exhausted",
+            ErrorKind::Interrupted => "interrupted",
         }
     }
 }
@@ -122,6 +141,9 @@ impl KallimaError {
             KallimaError::Storage(_) => "KLM-E7001",
             KallimaError::Io(_) => "KLM-E7002",
             KallimaError::Backend { .. } => "KLM-E7003",
+            KallimaError::ResourceExhausted { .. } => "KLM-E8001",
+            KallimaError::Cancelled(_) => "KLM-E9001",
+            KallimaError::DeadlineExceeded { .. } => "KLM-E9002",
         }
     }
 
@@ -143,15 +165,28 @@ impl KallimaError {
             KallimaError::Storage(_) | KallimaError::Io(_) | KallimaError::Backend { .. } => {
                 ErrorKind::Storage
             }
+            KallimaError::ResourceExhausted { .. } => ErrorKind::ResourceExhausted,
+            KallimaError::Cancelled(_) | KallimaError::DeadlineExceeded { .. } => {
+                ErrorKind::Interrupted
+            }
         }
     }
 
     /// Whether the *same* operation may reasonably succeed if simply retried (possibly after
-    /// a backoff). Conflicts and transient storage failures are retryable; invalid input,
-    /// corruption, quota and shutdown are not.
+    /// a backoff). Conflicts, transient storage failures, pool exhaustion and deadline expiry are
+    /// retryable; invalid input, corruption, quota, explicit cancellation and shutdown are not.
     pub fn is_retryable(&self) -> bool {
-        matches!(self.kind(), ErrorKind::Conflict | ErrorKind::Storage)
-            && !matches!(self, KallimaError::AlreadyExists(_))
+        match self {
+            KallimaError::AlreadyExists(_) | KallimaError::Cancelled(_) => false,
+            // A deadline / pool exhaustion is transient: the same call may fit next time.
+            _ => matches!(
+                self.kind(),
+                ErrorKind::Conflict
+                    | ErrorKind::Storage
+                    | ErrorKind::ResourceExhausted
+                    | ErrorKind::Interrupted
+            ),
+        }
     }
 }
 
@@ -178,6 +213,13 @@ mod tests {
                 current: 2,
                 limit: 1,
             },
+            KallimaError::ResourceExhausted {
+                pool: "p",
+                requested: 2,
+                available: 1,
+            },
+            KallimaError::Cancelled("c".into()),
+            KallimaError::DeadlineExceeded { deadline_ms: 1 },
             KallimaError::UnsupportedEngine("e".into()),
             KallimaError::CorruptArtifact("c".into()),
             KallimaError::Storage("s".into()),
@@ -206,6 +248,8 @@ mod tests {
                 ErrorKind::Closed => 5,
                 ErrorKind::Corrupt => 6,
                 ErrorKind::Storage => 7,
+                ErrorKind::ResourceExhausted => 8,
+                ErrorKind::Interrupted => 9,
             };
             assert_eq!(range, expected, "{code} is outside its kind's range");
         }
@@ -220,5 +264,7 @@ mod tests {
         assert!(!KallimaError::InvalidArgument("x".into()).is_retryable());
         assert!(!KallimaError::CorruptArtifact("x".into()).is_retryable());
         assert!(!KallimaError::EngineClosed.is_retryable());
+        assert!(KallimaError::DeadlineExceeded { deadline_ms: 1 }.is_retryable());
+        assert!(!KallimaError::Cancelled("x".into()).is_retryable());
     }
 }

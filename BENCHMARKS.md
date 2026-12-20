@@ -418,3 +418,27 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **温分区缓存 P50 / P99（含精确 `f32` 重排）** | **`26.61 ms` / `32.68 ms`** | 10% / 1% 过滤态 P99 **`19.71 ms`**（`R@10 = 0.960`）/ **`24.37 ms`** |
 | **本地 `mmap` 全索引检索 All P50 / P99** | **`9.15 ms` / `13.68 ms`** | 百万级单机热检索稳定在 10 ms 级 |
 
+---
+
+## 10. Phase 3A（Slice 11）验证基线：运行时底座、非功能韧性与 2C2G 零回退回归
+
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **2C2G `--profile lite` 峰值内存（`VmHWM`）** | **`323.8 MiB`**（较 Slice 10 `339.0 MiB` 下降 `15.2 MiB`，严守 `< 512 MiB`） | 引入统一 5 池 `MemoryManager`、隔离线程池、`SegmentedBlockCache` 与 9 条热力图零内存回退 |
+| **热路径零回退（`50k × 768d`, `avx2+fma+f16c`）** | `ivf-rabitq-v1` All P99 **`1.02 ms`** / 10% Flt P99 **`1.50 ms`**；`tantivy-split-v1` 50k EN/ZH P99 **`1.77 / 1.76 ms`** | Per-2048 摊还中断检查与 `ObservabilityHub` 原子直方图对查询热路径零可见开销 |
+| **统一内存 5 池 + 协作驱逐 + OOM 故障注入** | `runtime_foundation_and_observability` 6/6 全过（RAII 零泄漏、`BlockCache -> HotReaders -> ResourceExhausted` 严格逐级驱逐） | 任意路径受控返回 `ResourceExhausted`，无隐式进程级 OOM |
+| **防扫描污染缓存 + 块级 Disk LRU（Metadata 高优）** | `bypass_cache=true` 顺序扫描 `0` 污染 Protected 热点；磁盘压力下仅驱逐冷 `partitions/p_*.bin`、`vec_header.bin`/`docs.kcol` 100% 留存 | 解决单大租户冷扫描冲垮全局热点与热表元数据反复重拉问题 |
+| **`IoScheduler v2` 与 CPU 池物理隔离** | 16 路重复 Range 折叠为 `1` 次上游 GET（`15` 次去重命中）；后台令牌桶限速与 `< 5%` 对冲读通过；后台 CPU 100% 饱和时前台查询零排队且取消 `< 50 ms` | 前台 P99 与后台 Compaction / GC 彻底解耦 |
+| **全链路可观测性与跨语言门禁** | Rust **81/81** + Python **16/16** 通过；Query/Fetch `QueryProfile`、慢查询环、9 条 64 桶热力图（JSON/ASCII/HTML）与单调 Prometheus `_bucket` 全绿 | 零外部部署一键定位 IO/CPU/缓存/重排瓶颈 |
+
+

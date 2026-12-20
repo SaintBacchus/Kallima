@@ -17,6 +17,10 @@ pub struct EngineConfig {
     pub io: IoConfig,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
     #[serde(default = "default_fulltext_engine")]
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
@@ -52,6 +56,8 @@ impl Default for EngineConfig {
             write: WriteConfig::default(),
             io: IoConfig::default(),
             scheduler: SchedulerConfig::default(),
+            runtime: RuntimeConfig::default(),
+            observability: ObservabilityConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             default_tokenizer: crate::types::default_tokenizer_id(),
@@ -73,6 +79,48 @@ impl EngineConfig {
             },
             ..Self::default()
         }
+    }
+
+    /// Container-aware zero-config sizing (reads Linux `cgroup v2`/`v1` memory & CPU limits
+    /// before host `/proc/meminfo` & `available_parallelism()`).
+    pub fn auto_detect() -> Self {
+        let limits = crate::runtime::env::detect_container_limits();
+        Self::from_container_limits(&limits)
+    }
+
+    /// Derives safe memory, thread, cache, and background bandwidth settings from detected limits.
+    /// On a 2C2G container, preserves the exact 2C2G red-line defaults.
+    pub fn from_container_limits(limits: &crate::runtime::env::ContainerLimits) -> Self {
+        let mut cfg = Self::default();
+        let mem = limits.effective_memory_bytes;
+        let cpus = limits.effective_cpus.max(1);
+
+        // 2C2G and smaller containers stay strictly within AGENTS.md low-resource red lines.
+        let two_gib = 2u64 * 1024 * 1024 * 1024;
+        if mem <= two_gib + (512 * 1024 * 1024) && cpus <= 2 {
+            // 70% of container RAM capped at 512 MiB for 2C2G, floor 128 MiB for tiny 256-512 MiB pods.
+            let budget = ((mem as f64) * 0.70) as u64;
+            cfg.runtime.memory_budget_bytes = budget.clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+            cfg.runtime.query_cpu_threads = cpus.min(2);
+            cfg.runtime.bg_cpu_threads = 1;
+            cfg.runtime.block_cache_bytes =
+                (cfg.runtime.memory_budget_bytes / 8).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
+            return cfg;
+        }
+
+        // Larger nodes scale proportionally (~70% memory budget, bounded CPU & IO pools).
+        let budget = (((mem as f64) * 0.70) as u64).max(128 * 1024 * 1024);
+        cfg.runtime.memory_budget_bytes = budget;
+        cfg.runtime.query_cpu_threads = cpus.clamp(2, 16);
+        cfg.runtime.bg_cpu_threads = (cpus / 4).clamp(1, 4);
+        cfg.runtime.block_cache_bytes =
+            (budget / 4).clamp(64 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        cfg.cache.max_hot_namespaces = ((mem / (32 * 1024 * 1024)) as usize).clamp(64, 512);
+        cfg.compaction.concurrency = (cpus / 4).clamp(1, 4);
+        cfg.io.max_bg_bytes_per_sec =
+            ((cpus as u64) * 16 * 1024 * 1024).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
+        cfg.io.max_inflight_bytes = (budget / 8).clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
+        cfg
     }
 
     pub fn from_toml_str(s: &str) -> crate::error::Result<Self> {
@@ -316,6 +364,9 @@ pub struct IoConfig {
     /// Max concurrent foreground read/metadata calls (default: 16).
     #[serde(default = "default_fg_io_concurrency")]
     pub max_foreground_concurrency: usize,
+    /// Max concurrent prewarm/prefetch calls (default: 4).
+    #[serde(default = "default_prewarm_io_concurrency")]
+    pub max_prewarm_concurrency: usize,
     /// Max concurrent background compaction/GC IO calls (default: 2 on 2C2G).
     #[serde(default = "default_bg_io_concurrency")]
     pub max_background_concurrency: usize,
@@ -331,10 +382,23 @@ pub struct IoConfig {
     /// Initial retry backoff in milliseconds (exponential with jitter, default: 25 ms).
     #[serde(default = "default_io_retry_base_ms")]
     pub retry_base_ms: u64,
+    /// Hard cap on total in-flight object-store payload bytes (2C2G default: 64 MiB).
+    #[serde(default = "default_max_inflight_bytes")]
+    pub max_inflight_bytes: u64,
+    /// Token-bucket bandwidth limit for background compaction/GC transfers in bytes/sec (2C2G default: 32 MiB/s; 0 = unlimited).
+    #[serde(default = "default_max_bg_bytes_per_sec")]
+    pub max_bg_bytes_per_sec: u64,
+    /// Optional hedged-read tail-latency delay in ms for small (< 256 KiB) Foreground Range GETs (0 = disabled).
+    #[serde(default)]
+    pub hedged_read_delay_ms: u64,
 }
 
 fn default_fg_io_concurrency() -> usize {
     16
+}
+
+fn default_prewarm_io_concurrency() -> usize {
+    4
 }
 
 fn default_bg_io_concurrency() -> usize {
@@ -357,15 +421,27 @@ fn default_io_retry_base_ms() -> u64 {
     25
 }
 
+fn default_max_inflight_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_max_bg_bytes_per_sec() -> u64 {
+    32 * 1024 * 1024
+}
+
 impl Default for IoConfig {
     fn default() -> Self {
         Self {
             max_foreground_concurrency: default_fg_io_concurrency(),
+            max_prewarm_concurrency: default_prewarm_io_concurrency(),
             max_background_concurrency: default_bg_io_concurrency(),
             max_parallel_ranges: default_max_parallel_ranges(),
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
             max_retries: default_io_max_retries(),
             retry_base_ms: default_io_retry_base_ms(),
+            max_inflight_bytes: default_max_inflight_bytes(),
+            max_bg_bytes_per_sec: default_max_bg_bytes_per_sec(),
+            hedged_read_delay_ms: 0,
         }
     }
 }
@@ -395,6 +471,9 @@ pub struct SchedulerConfig {
     /// Tombstone ratio triggering proactive major compaction (default: 0.25).
     #[serde(default = "default_tombstone_trigger_ratio")]
     pub tombstone_trigger_ratio: f64,
+    /// Bounded random jitter in ms added to background maintenance ticks to avoid compaction storms (default: 250 ms).
+    #[serde(default = "default_scheduler_jitter_max_ms")]
+    pub jitter_max_ms: u64,
 }
 
 fn default_scheduler_tick_ms() -> u64 {
@@ -413,6 +492,10 @@ fn default_tombstone_trigger_ratio() -> f64 {
     0.25
 }
 
+fn default_scheduler_jitter_max_ms() -> u64 {
+    250
+}
+
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
@@ -422,6 +505,119 @@ impl Default for SchedulerConfig {
             orphan_sweep_interval_secs: default_orphan_sweep_interval_secs(),
             max_orphan_list_per_min: default_max_orphan_list_per_min(),
             tombstone_trigger_ratio: default_tombstone_trigger_ratio(),
+            jitter_max_ms: default_scheduler_jitter_max_ms(),
+        }
+    }
+}
+
+/// Unified memory budget, CPU/IO isolation thread pools, and scan-resistant cache knobs (Slice 11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    /// Global heap budget across all 5 memory pools (2C2G default: 512 MiB).
+    #[serde(default = "default_memory_budget_bytes")]
+    pub memory_budget_bytes: u64,
+    /// Dedicated foreground Query CPU pool threads (2C2G default: 2).
+    #[serde(default = "default_query_cpu_threads")]
+    pub query_cpu_threads: usize,
+    /// Dedicated background Compaction/Build CPU pool threads (2C2G default: 1).
+    #[serde(default = "default_bg_cpu_threads")]
+    pub bg_cpu_threads: usize,
+    /// Bounded queue depth for foreground Query CPU tasks (default: 256).
+    #[serde(default = "default_max_query_cpu_queue")]
+    pub max_query_cpu_queue: usize,
+    /// In-memory scan-resistant `SegmentedBlockCache` budget for KRBQ partitions/headers (2C2G default: 64 MiB).
+    #[serde(default = "default_block_cache_bytes")]
+    pub block_cache_bytes: u64,
+    /// Soft backpressure ratio (`0.0..1.0`) for `DeltaOverlay` heap (default: 0.75 wakes async compaction + gentle pacing).
+    #[serde(default = "default_delta_soft_ratio")]
+    pub delta_soft_ratio: f64,
+    /// Fraction of local disk cache budget reserved for high-priority Metadata artifacts (default: 0.15).
+    #[serde(default = "default_metadata_disk_reserve_ratio")]
+    pub metadata_disk_reserve_ratio: f64,
+}
+
+fn default_memory_budget_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+fn default_query_cpu_threads() -> usize {
+    2
+}
+
+fn default_bg_cpu_threads() -> usize {
+    1
+}
+
+fn default_max_query_cpu_queue() -> usize {
+    256
+}
+
+fn default_block_cache_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_delta_soft_ratio() -> f64 {
+    0.75
+}
+
+fn default_metadata_disk_reserve_ratio() -> f64 {
+    0.15
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            memory_budget_bytes: default_memory_budget_bytes(),
+            query_cpu_threads: default_query_cpu_threads(),
+            bg_cpu_threads: default_bg_cpu_threads(),
+            max_query_cpu_queue: default_max_query_cpu_queue(),
+            block_cache_bytes: default_block_cache_bytes(),
+            delta_soft_ratio: default_delta_soft_ratio(),
+            metadata_disk_reserve_ratio: default_metadata_disk_reserve_ratio(),
+        }
+    }
+}
+
+/// Full-stack latency heatmaps and slow-query ring observability knobs (Slice 11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    /// Queries exceeding this wall-clock duration in ms are recorded in the bounded slow-query ring (default: 250 ms).
+    #[serde(default = "default_slow_query_threshold_ms")]
+    pub slow_query_threshold_ms: u64,
+    /// Maximum slow queries retained in memory (default: 64).
+    #[serde(default = "default_max_slow_queries")]
+    pub max_slow_queries: usize,
+    /// Duration of each time column in rolling latency heatmaps in seconds (default: 10 s).
+    #[serde(default = "default_heatmap_slot_secs")]
+    pub heatmap_slot_secs: u64,
+    /// Number of rolling time columns retained in latency heatmaps (default: 60 slots = 10 min).
+    #[serde(default = "default_heatmap_slots")]
+    pub heatmap_slots: usize,
+}
+
+fn default_slow_query_threshold_ms() -> u64 {
+    250
+}
+
+fn default_max_slow_queries() -> usize {
+    64
+}
+
+fn default_heatmap_slot_secs() -> u64 {
+    10
+}
+
+fn default_heatmap_slots() -> usize {
+    60
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            slow_query_threshold_ms: default_slow_query_threshold_ms(),
+            max_slow_queries: default_max_slow_queries(),
+            heatmap_slot_secs: default_heatmap_slot_secs(),
+            heatmap_slots: default_heatmap_slots(),
         }
     }
 }

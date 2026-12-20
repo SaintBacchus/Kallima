@@ -6,9 +6,10 @@
 //! 1. Fetches ONLY `KRBQ` `[Header + f16 Centroids + Partition Directory]` -> cached in `vec_header.bin`
 //! 2. Selects top `nprobe` partitions (or fast-paths ultra-selective `<= 256` filters directly to
 //!    `docs_vec.bin` row Range GETs!)
-//! 3. Fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced` -> cached in
-//!    `partitions/p_{id:05}.bin`
-//! 4. Scores candidates with AVX2/NEON FastScan + RaBitQ error-bound pruning
+//! 3. Checks scan-resistant in-memory [`SegmentedBlockCache`], then local `partitions/p_{id:05}.bin`,
+//!    and fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced`
+//! 4. Scores candidates with AVX2/NEON FastScan + RaBitQ error-bound pruning (with cooperative
+//!    per-2048-row cancellation checks)
 //! 5. Fetches ONLY surviving top candidates' exact `f32` rows from `docs_vec.bin` via coalesced
 //!    bounded HTTP `Range` GETs for bit-exact `f32` reranking!
 
@@ -17,16 +18,21 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use object_store::path::Path as ObjPath;
 use tokio::sync::OnceCell;
 use ulid::Ulid;
 
+use crate::cache::block_cache::{BlockCacheKey, SegmentedBlockCache};
 use crate::cache::doc_store::MmapDocStore;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::DocIdPredicate;
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
 use crate::index::vector::ivf_rabitq::{KrbqCoarseIndex, KrbqHeader, RabitqBits, RabitqCandidate};
+use crate::runtime::context::{
+    check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
+};
 use crate::storage::kseg::{
     docs_vec_row_byte_range, EntryEncoding, KsegEntrySpec, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
 };
@@ -123,6 +129,7 @@ pub struct LazyRabitqHandle {
     seg_dir: PathBuf,
     seg_key: ObjPath,
     storage: Arc<StorageClient>,
+    block_cache: Option<Arc<SegmentedBlockCache>>,
     coarse: KrbqCoarseIndex,
     vec_entry: KsegEntrySpec,
     docs_vec_entry: Option<KsegEntrySpec>,
@@ -145,6 +152,31 @@ impl LazyRabitqHandle {
         vector_count: usize,
         vector_dim: usize,
     ) -> Result<Self> {
+        Self::open_from_cached_header_with_cache(
+            seg_dir,
+            seg_key,
+            storage,
+            None,
+            vec_entry,
+            docs_vec_entry,
+            doc_count,
+            vector_count,
+            vector_dim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_from_cached_header_with_cache(
+        seg_dir: PathBuf,
+        seg_key: ObjPath,
+        storage: Arc<StorageClient>,
+        block_cache: Option<Arc<SegmentedBlockCache>>,
+        vec_entry: KsegEntrySpec,
+        docs_vec_entry: Option<KsegEntrySpec>,
+        doc_count: usize,
+        vector_count: usize,
+        vector_dim: usize,
+    ) -> Result<Self> {
         let header_path = seg_dir.join(VEC_HEADER_CACHE_FILE);
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
@@ -158,6 +190,7 @@ impl LazyRabitqHandle {
             seg_dir,
             seg_key,
             storage,
+            block_cache,
             coarse,
             vec_entry,
             docs_vec_entry: raw_docs_vec,
@@ -240,6 +273,7 @@ impl LazyRabitqHandle {
         docs: &MmapDocStore,
         pred: &dyn DocIdPredicate,
     ) -> Result<(Vec<VectorHit>, bool)> {
+        check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
                 expected: self.coarse.header.dim,
@@ -256,6 +290,7 @@ impl LazyRabitqHandle {
             ));
         };
 
+        let profile = current_profile();
         let mut wrote_cache = false;
         let slots_map = self.ensure_slots_map(&mut wrote_cache).await?;
 
@@ -267,8 +302,12 @@ impl LazyRabitqHandle {
             if allow_set.len() <= DIRECT_ROW_RANGE_MAX_ALLOW
                 && (docs.has_lossless_vectors() || self.docs_vec_entry.is_some())
             {
+                if let Some(ref p) = profile {
+                    p.add_partitions_pruned(self.coarse.directory.len() as u64);
+                }
                 let mut rows: Vec<(String, usize)> = Vec::with_capacity(allow_set.len());
-                for id in allow_set {
+                for (i, id) in allow_set.iter().enumerate() {
+                    check_current_interrupt(i)?;
                     if !pred.allows(id) {
                         continue;
                     }
@@ -295,6 +334,7 @@ impl LazyRabitqHandle {
                 }
 
                 let mut scored = if docs.has_lossless_vectors() {
+                    let t_cpu = Instant::now();
                     let mut out = Vec::with_capacity(rows.len());
                     for (id, _) in rows {
                         if let Some(s) = docs.score_doc_exact(&id, q_prepared, metric) {
@@ -303,6 +343,10 @@ impl LazyRabitqHandle {
                                 score: s,
                             });
                         }
+                    }
+                    if let Some(ref p) = profile {
+                        p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
+                        p.add_reranked_exact(out.len() as u64);
                     }
                     out
                 } else {
@@ -321,8 +365,12 @@ impl LazyRabitqHandle {
         // =====================================================================
         // Step 2: Rank coarse centroids (in RAM via f16 SIMD) & fetch ONLY missing partitions!
         // =====================================================================
+        let t_coarse = Instant::now();
         let pq = self.coarse.prepare_query(q_vec)?;
         let ranked = self.coarse.rank_partitions(&pq);
+        if let Some(ref p) = profile {
+            p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
+        }
         if ranked.is_empty() {
             return Ok((Vec::new(), wrote_cache));
         }
@@ -339,11 +387,18 @@ impl LazyRabitqHandle {
         let mut wave_size = self.nprobe.min(ranked.len());
 
         while probed < ranked.len() {
+            check_current_interrupt_now()?;
             let end = (probed + wave_size).min(ranked.len());
             let wave = &ranked[probed..end];
+            let t_io = Instant::now();
             let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+            if let Some(ref p) = profile {
+                p.add_vec_part_io_us(t_io.elapsed().as_micros() as u64);
+            }
 
+            let t_fs = Instant::now();
             for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
+                check_current_interrupt_now()?;
                 let count = self.coarse.directory[pid].count as usize;
                 self.coarse.score_partition_bytes(
                     bytes,
@@ -361,6 +416,9 @@ impl LazyRabitqHandle {
                     &mut candidates,
                 )?;
             }
+            if let Some(ref p) = profile {
+                p.add_vec_fastscan_us(t_fs.elapsed().as_micros() as u64);
+            }
 
             probed = end;
             if !is_filtered || candidates.len() >= min_filtered_hits {
@@ -372,11 +430,16 @@ impl LazyRabitqHandle {
             }
         }
 
+        if let Some(ref p) = profile {
+            p.add_partitions_probed(probed as u64);
+            p.add_partitions_pruned(ranked.len().saturating_sub(probed) as u64);
+            p.add_candidates_stage1(candidates.len() as u64);
+        }
+
         if candidates.is_empty() {
             return Ok((Vec::new(), wrote_cache));
         }
 
-        // Sort Stage-1 candidates by RaBitQ unbiased estimated score descending.
         candidates.sort_by(|a, b| {
             b.est_score
                 .total_cmp(&a.est_score)
@@ -408,8 +471,11 @@ impl LazyRabitqHandle {
 
         // Subcase 3a: Local `docs_vec.bin` already mmap'd -> online error-bound pruning!
         if docs.has_lossless_vectors() {
+            let t_cpu = Instant::now();
             let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(candidate_k + 1);
+            let mut reranked = 0u64;
             for (idx, cand) in candidates.iter().enumerate() {
+                check_current_interrupt(idx)?;
                 if heap.len() >= candidate_k {
                     if let Some(min_top) = heap.peek() {
                         if cand.upper_bound < min_top.score {
@@ -417,11 +483,16 @@ impl LazyRabitqHandle {
                         }
                     }
                 }
+                reranked += 1;
                 let doc_id = slot_to_doc_id(cand.vec_slot);
                 let exact = docs
                     .score_doc_exact(&doc_id, q_prepared, metric)
                     .unwrap_or(cand.est_score);
                 push_top_k(&mut heap, candidate_k, exact, idx);
+            }
+            if let Some(ref p) = profile {
+                p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
+                p.add_reranked_exact(reranked);
             }
             let hits = finalize_heap(heap, |idx| slot_to_doc_id(candidates[idx].vec_slot));
             return Ok((hits, wrote_cache));
@@ -487,6 +558,7 @@ impl LazyRabitqHandle {
         is_filtered: bool,
         slot_filter: impl Fn(u32) -> bool,
     ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
+        check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
                 expected: self.coarse.header.dim,
@@ -514,6 +586,7 @@ impl LazyRabitqHandle {
         let mut wave_size = self.nprobe.min(ranked.len());
 
         while probed < ranked.len() {
+            check_current_interrupt_now()?;
             let end = (probed + wave_size).min(ranked.len());
             let wave = &ranked[probed..end];
             let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
@@ -615,31 +688,55 @@ impl LazyRabitqHandle {
         ))
     }
 
-    /// Loads cached local partitions and fetches ONLY missing partitions in parallel via
-    /// `StorageClient::get_ranges_coalesced`.
+    /// Loads partitions from (1) scan-resistant RAM [`SegmentedBlockCache`], (2) local NVMe disk
+    /// `partitions/p_{id:05}.bin`, and (3) fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced`.
     async fn fetch_partitions_batch(
         &self,
         wave: &[(usize, f32, f32)],
         wrote_cache: &mut bool,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Arc<[u8]>>> {
         let parts_dir = self.seg_dir.join(PARTITIONS_CACHE_DIR);
-        let mut results: Vec<Option<Vec<u8>>> = vec![None; wave.len()];
+        let seg_key_str = self.seg_key.as_ref();
+        let bypass = current_bypass_cache();
+        let profile = current_profile();
+        let mut results: Vec<Option<Arc<[u8]>>> = vec![None; wave.len()];
         let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
+        let mut cache_hits = 0u64;
 
         for (i, &(pid, _, _)) in wave.iter().enumerate() {
-            let p_path = partition_cache_path(&parts_dir, pid);
-            if p_path.exists() {
-                let bytes = fs::read(&p_path)?;
-                let dir = self.coarse.directory[pid];
-                if bytes.len() == dir.byte_len as usize {
-                    results[i] = Some(bytes);
-                    continue;
+            let dir = self.coarse.directory[pid];
+            let block_key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}"));
+            if let Some(ref bc) = self.block_cache {
+                if let Some(bytes) = bc.get(&block_key, bypass) {
+                    if bytes.len() == dir.byte_len as usize {
+                        results[i] = Some(bytes);
+                        cache_hits += 1;
+                        continue;
+                    }
                 }
             }
-            let dir = self.coarse.directory[pid];
+            let p_path = partition_cache_path(&parts_dir, pid);
+            if p_path.exists() {
+                if let Ok(bytes) = fs::read(&p_path) {
+                    if bytes.len() == dir.byte_len as usize {
+                        let shared: Arc<[u8]> = Arc::from(bytes);
+                        if let Some(ref bc) = self.block_cache {
+                            bc.insert(block_key, shared.clone(), bypass);
+                        }
+                        results[i] = Some(shared);
+                        cache_hits += 1;
+                        continue;
+                    }
+                }
+            }
             let start = self.vec_entry.offset.saturating_add(dir.offset);
             let end = start.saturating_add(dir.byte_len as u64);
             missing.push((i, pid, start..end));
+        }
+
+        if let Some(ref p) = profile {
+            p.add_partitions_cache_hit(cache_hits);
+            p.add_partitions_fetched(missing.len() as u64);
         }
 
         if !missing.is_empty() {
@@ -676,13 +773,21 @@ impl LazyRabitqHandle {
                 let p_path = partition_cache_path(&parts_dir, pid);
                 write_atomic_file(&p_path, slice)?;
                 *wrote_cache = true;
-                results[slot_i] = Some(slice.to_vec());
+                let shared: Arc<[u8]> = Arc::from(slice);
+                if let Some(ref bc) = self.block_cache {
+                    bc.insert(
+                        BlockCacheKey::new(seg_key_str, format!("p_{pid:05}")),
+                        shared.clone(),
+                        bypass,
+                    );
+                }
+                results[slot_i] = Some(shared);
             }
         }
 
         let mut out = Vec::with_capacity(wave.len());
         for opt in results {
-            out.push(opt.unwrap_or_default());
+            out.push(opt.unwrap_or_else(|| Arc::from(&[][..])));
         }
         Ok(out)
     }
@@ -704,6 +809,7 @@ impl LazyRabitqHandle {
             ));
         };
 
+        let profile = current_profile();
         let mut ranges: Vec<Range<u64>> = Vec::with_capacity(rows.len());
         for &(_, vec_slot) in rows {
             ranges.push(docs_vec_row_byte_range(
@@ -713,14 +819,20 @@ impl LazyRabitqHandle {
                 vec_slot,
             ));
         }
+        let t_io = Instant::now();
         let spans = self
             .storage
             .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
             .await?;
+        if let Some(ref p) = profile {
+            p.add_rerank_io_us(t_io.elapsed().as_micros() as u64);
+        }
 
+        let t_cpu = Instant::now();
         let mut hits = Vec::with_capacity(rows.len());
         let mut seen: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
-        for ((doc_id, _), range) in rows.iter().zip(ranges.iter()) {
+        for (i, ((doc_id, _), range)) in rows.iter().zip(ranges.iter()).enumerate() {
+            check_current_interrupt(i)?;
             if seen.insert(doc_id.as_str(), 1).is_some() {
                 continue;
             }
@@ -758,6 +870,10 @@ impl LazyRabitqHandle {
                 doc_id: doc_id.clone(),
                 score,
             });
+        }
+        if let Some(ref p) = profile {
+            p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
+            p.add_reranked_exact(hits.len() as u64);
         }
         Ok(hits)
     }

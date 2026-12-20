@@ -1,3 +1,4 @@
+pub mod block_cache;
 pub mod delta;
 pub mod doc_store;
 pub mod lazy_rabitq;
@@ -7,11 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+pub use crate::cache::block_cache::{BlockCacheKey, BlockCacheStats, SegmentedBlockCache};
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 use crate::cache::lazy_rabitq::{
@@ -21,10 +24,12 @@ use crate::clock::Clock;
 use crate::config::CacheConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{EngineRegistry, FullTextReader, VectorReader};
+use crate::runtime::context::current_profile;
+use crate::runtime::{MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryReservation};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{
-    dir_size_bytes, extract_kseg_v2_entry_atomic, ft_artifact_path, parse_kseg_v2_footer,
-    parse_kseg_v2_trailer, read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
+    extract_kseg_v2_entry_atomic, ft_artifact_path, parse_kseg_v2_footer, parse_kseg_v2_trailer,
+    read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
     write_cached_kseg_v2_footer_atomic, EntryEncoding, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE,
     DOCS_VEC_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE, VEC_ARTIFACT_FILE,
 };
@@ -271,11 +276,18 @@ pub struct HotNamespace {
     pub last_access_ms: AtomicI64,
     /// Set once `delete_namespace` acquires `write_lock` so in-flight writers abort immediately.
     pub deleted: AtomicBool,
+    /// RAII reservation in `MemoryPoolKind::HotReaders`, released automatically on eviction/drop.
+    pub(crate) _mem_res: Option<MemoryReservation>,
 }
 
 impl HotNamespace {
     pub fn touch(&self, now_ms: i64) {
         self.last_access_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn reserved_mem_bytes(&self) -> u64 {
+        self._mem_res.as_ref().map_or(0, MemoryReservation::bytes)
     }
 }
 
@@ -296,6 +308,26 @@ impl SnapshotHandle {
     }
 }
 
+/// Priority tier for block-level local NVMe/disk cache eviction (RocksDB / ES Searchable Snapshots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskBlockTier {
+    /// Small critical metadata (`kseg_v2_footer.json`, `seg_meta.json`, `vec_header.bin`, `docs.kcol`, `.del`).
+    Metadata,
+    /// Large evictable data blocks (`partitions/p_*.bin`, `vec.idx`, `ft.idx`, `docs_vec.bin`).
+    Data,
+}
+
+#[derive(Debug, Clone)]
+struct DiskBlockEntry {
+    ns: String,
+    size_bytes: u64,
+    last_access_ms: i64,
+    tier: DiskBlockTier,
+    /// `true` for lazy KRBQ partition blobs (`partitions/p_*.bin`), which can be evicted independently
+    /// even while the namespace is Hot without wiping the segment directory or breaking open mmaps.
+    evictable_while_hot: bool,
+}
+
 #[derive(Debug, Clone)]
 struct DiskCacheEntry {
     size_bytes: u64,
@@ -313,6 +345,8 @@ pub struct CacheMetrics {
     pub hits_cold: u64,
     pub hot_evictions: u64,
     pub disk_evictions: u64,
+    #[serde(default)]
+    pub disk_block_evictions: u64,
 }
 
 /// Layer 3 Scale-to-Zero Cache & Namespace Lifecycle Manager:
@@ -320,26 +354,34 @@ pub struct CacheMetrics {
 /// - Cancellation-safe Per-Namespace Single-Flight prevents cold-start stampedes
 /// - Hot Handle LRU bounds open readers (`max_hot_namespaces`, default 64 on 2C2G)
 /// - Bounded read-only Snapshot Handle LRU (`max_snapshot_handles`, default 16) isolates `as_of` queries
-/// - Local Disk LRU bounds unpacked segment directories (`max_disk_bytes`, default 2 GiB on 2C2G)
+/// - Block-Level Local Disk LRU with High-Priority Metadata Tier (`max_disk_bytes`, default 2 GiB)
 type SnapshotInflightMap = Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>;
+
+const HOT_HANDLE_ESTIMATED_BYTES: u64 = 16 * 1024;
+const HOT_SEGMENT_ESTIMATED_BYTES: u64 = 16 * 1024;
 
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
     storage: Arc<StorageClient>,
     registry: Arc<EngineRegistry>,
     clock: Arc<dyn Clock>,
+    memory: Arc<MemoryManager>,
+    block_cache: Arc<SegmentedBlockCache>,
+    metadata_disk_reserve_ratio: f64,
 
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
     snapshot_inflight: SnapshotInflightMap,
     disk_lru: Mutex<HashMap<String, DiskCacheEntry>>,
+    disk_blocks: Mutex<HashMap<PathBuf, DiskBlockEntry>>,
 
     hits_hot: AtomicU64,
     hits_warm: AtomicU64,
     hits_cold: AtomicU64,
     hot_evictions: AtomicU64,
     disk_evictions: AtomicU64,
+    disk_block_evictions: AtomicU64,
 }
 
 impl NamespaceCacheManager {
@@ -349,25 +391,52 @@ impl NamespaceCacheManager {
         registry: Arc<EngineRegistry>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
+        let memory = MemoryManager::new(512 * 1024 * 1024);
+        let block_cache = SegmentedBlockCache::new(64 * 1024 * 1024, memory.clone());
+        Self::new_with_runtime(cfg, storage, registry, clock, memory, block_cache, 0.15)
+    }
+
+    pub fn new_with_runtime(
+        cfg: CacheConfig,
+        storage: Arc<StorageClient>,
+        registry: Arc<EngineRegistry>,
+        clock: Arc<dyn Clock>,
+        memory: Arc<MemoryManager>,
+        block_cache: Arc<SegmentedBlockCache>,
+        metadata_disk_reserve_ratio: f64,
+    ) -> Result<Self> {
         fs::create_dir_all(&cfg.dir)?;
         let mgr = Self {
             cfg,
             storage,
             registry,
             clock,
+            memory,
+            block_cache,
+            metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
             hot: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             snapshot_inflight: Mutex::new(HashMap::new()),
             disk_lru: Mutex::new(HashMap::new()),
+            disk_blocks: Mutex::new(HashMap::new()),
             hits_hot: AtomicU64::new(0),
             hits_warm: AtomicU64::new(0),
             hits_cold: AtomicU64::new(0),
             hot_evictions: AtomicU64::new(0),
             disk_evictions: AtomicU64::new(0),
+            disk_block_evictions: AtomicU64::new(0),
         };
         mgr.scan_existing_disk_cache();
         Ok(mgr)
+    }
+
+    pub fn block_cache(&self) -> &Arc<SegmentedBlockCache> {
+        &self.block_cache
+    }
+
+    pub fn block_cache_stats(&self) -> BlockCacheStats {
+        self.block_cache.stats()
     }
 
     /// Scans `{cache.dir}/ns/` on startup so pre-existing unpacked segments enter Warm Disk LRU.
@@ -378,16 +447,33 @@ impl NamespaceCacheManager {
         };
         let now = self.clock.now_ms();
         let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(ns) = path.file_name().and_then(|s| s.to_str()) {
-                    let sz = dir_size_bytes(&path);
-                    if sz > 0 {
+                    let mut files = Vec::new();
+                    collect_files_recursive(&path, &mut files);
+                    let mut ns_total = 0u64;
+                    for (fpath, fsz) in files {
+                        ns_total = ns_total.saturating_add(fsz);
+                        let (tier, evictable_while_hot) = classify_disk_block(&fpath);
+                        blocks.insert(
+                            fpath,
+                            DiskBlockEntry {
+                                ns: ns.to_string(),
+                                size_bytes: fsz,
+                                last_access_ms: now,
+                                tier,
+                                evictable_while_hot,
+                            },
+                        );
+                    }
+                    if ns_total > 0 {
                         disk.insert(
                             ns.to_string(),
                             DiskCacheEntry {
-                                size_bytes: sz,
+                                size_bytes: ns_total,
                                 last_access_ms: now,
                             },
                         );
@@ -458,6 +544,7 @@ impl NamespaceCacheManager {
             hits_cold: self.hits_cold.load(Ordering::Relaxed),
             hot_evictions: self.hot_evictions.load(Ordering::Relaxed),
             disk_evictions: self.disk_evictions.load(Ordering::Relaxed),
+            disk_block_evictions: self.disk_block_evictions.load(Ordering::Relaxed),
         }
     }
 
@@ -537,6 +624,7 @@ impl NamespaceCacheManager {
         }
 
         // 4. Inspect remote namespace state in a SINGLE `LIST` call.
+        let t_manifest = Instant::now();
         let listing = self.storage.inspect_namespace(ns).await?;
         if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
@@ -547,6 +635,10 @@ impl NamespaceCacheManager {
                 return Ok(None);
             }
             let manifest = Manifest::new_empty(ns, now);
+            let mem_res = self
+                .memory
+                .try_reserve(MemoryPoolKind::HotReaders, HOT_HANDLE_ESTIMATED_BYTES)
+                .ok();
             let handle = Arc::new(HotNamespace {
                 namespace_id: ns.to_string(),
                 write_lock: tokio::sync::Mutex::new(()),
@@ -558,6 +650,7 @@ impl NamespaceCacheManager {
                 }),
                 last_access_ms: AtomicI64::new(now),
                 deleted: AtomicBool::new(false),
+                _mem_res: mem_res,
             });
             self.insert_hot_with_lru(ns, handle.clone());
             self.hits_cold.fetch_add(1, Ordering::Relaxed);
@@ -571,9 +664,13 @@ impl NamespaceCacheManager {
                 .unwrap_or_else(|| Manifest::new_empty(ns, now)),
             None => Manifest::new_empty(ns, now),
         };
+        if let Some(prof) = current_profile() {
+            prof.add_manifest_us(t_manifest.elapsed().as_micros() as u64);
+        }
 
         // 6. Fetch uncompacted WALs (`seq > manifest.compacted_wal_seq`); if any `WalOp::Patch` is present,
         //    include `lossless_vec` so patched documents preserve their original vectors in `DeltaOverlay`.
+        let t_wal = Instant::now();
         let mut pending_wals = Vec::new();
         let mut has_patch = false;
         for &seq in &listing.wal_seqs {
@@ -610,6 +707,9 @@ impl NamespaceCacheManager {
         for (batch, len, crc) in pending_wals {
             delta.apply_wal_batch(&batch, len, crc, &segments);
         }
+        if let Some(prof) = current_profile() {
+            prof.add_wal_replay_us(t_wal.elapsed().as_micros() as u64);
+        }
         if manifest.vector_dim.is_none() {
             manifest.vector_dim = delta
                 .upserts
@@ -626,6 +726,13 @@ impl NamespaceCacheManager {
             }
         }
 
+        let est_mem = HOT_HANDLE_ESTIMATED_BYTES
+            .saturating_add((segments.len() as u64).saturating_mul(HOT_SEGMENT_ESTIMATED_BYTES));
+        let mem_res = self
+            .memory
+            .try_reserve(MemoryPoolKind::HotReaders, est_mem)
+            .ok();
+
         let handle = Arc::new(HotNamespace {
             namespace_id: ns.to_string(),
             write_lock: tokio::sync::Mutex::new(()),
@@ -637,6 +744,7 @@ impl NamespaceCacheManager {
             }),
             last_access_ms: AtomicI64::new(now),
             deleted: AtomicBool::new(false),
+            _mem_res: mem_res,
         });
 
         self.insert_hot_with_lru(ns, handle.clone());
@@ -1345,10 +1453,11 @@ impl NamespaceCacheManager {
                     if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
                         if vec_entry.encoding == EntryEncoding::Raw {
                             let seg_key = self.storage.segment_key(ns, seg_id);
-                            let handle = LazyRabitqHandle::open_from_cached_header(
+                            let handle = LazyRabitqHandle::open_from_cached_header_with_cache(
                                 seg_dir.to_path_buf(),
                                 seg_key,
                                 self.storage.clone(),
+                                Some(self.block_cache.clone()),
                                 vec_entry.clone(),
                                 footer.entry(DOCS_VEC_FILE).cloned(),
                                 footer.meta.doc_count,
@@ -1641,19 +1750,58 @@ impl NamespaceCacheManager {
         {
             entry.last_access_ms = now_ms;
         }
+        let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        for b in blocks.values_mut() {
+            if b.ns == ns && b.tier == DiskBlockTier::Metadata {
+                b.last_access_ms = now_ms;
+            }
+        }
     }
 
     pub fn record_disk_usage(&self, ns: &str) {
         let ns_dir = self.ns_cache_dir(ns);
-        let sz = dir_size_bytes(&ns_dir);
         let now = self.clock.now_ms();
+        let mut files = Vec::new();
+        collect_files_recursive(&ns_dir, &mut files);
+        let mut total_sz = 0u64;
+        let present: HashSet<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+
+        {
+            let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
+            blocks.retain(|p, e| e.ns != ns || present.contains(p));
+            for (fpath, fsz) in files {
+                total_sz = total_sz.saturating_add(fsz);
+                let (tier, evictable_while_hot) = classify_disk_block(&fpath);
+                match blocks.get_mut(&fpath) {
+                    Some(existing) => {
+                        if existing.size_bytes != fsz {
+                            existing.size_bytes = fsz;
+                            existing.last_access_ms = now;
+                        }
+                    }
+                    None => {
+                        blocks.insert(
+                            fpath,
+                            DiskBlockEntry {
+                                ns: ns.to_string(),
+                                size_bytes: fsz,
+                                last_access_ms: now,
+                                tier,
+                                evictable_while_hot,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         {
             let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-            if sz > 0 {
+            if total_sz > 0 {
                 disk.insert(
                     ns.to_string(),
                     DiskCacheEntry {
-                        size_bytes: sz,
+                        size_bytes: total_sz,
                         last_access_ms: now,
                     },
                 );
@@ -1706,36 +1854,99 @@ impl NamespaceCacheManager {
         self.record_disk_usage(ns);
     }
 
+    /// Block-level local disk LRU eviction with High-Priority Metadata Tier:
+    /// 1. Evicts coldest `Data` blocks first (including `partitions/p_*.bin` independently without
+    ///    wiping the surrounding segment directory or `kseg_v2_footer.json` / `vec_header.bin` / `docs.kcol`).
+    /// 2. Preserves high-priority `Metadata` blocks up to `metadata_disk_reserve_ratio`, evicting
+    ///    cold non-Hot namespace `Metadata` only when no evictable `Data` blocks remain.
     pub fn enforce_disk_budget(&self, protected_ns: Option<&str>) {
         loop {
-            let victim = {
+            let victim: Option<(PathBuf, String, u64)> = {
                 let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
                 let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-                let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-                let total: u64 = disk.values().map(|e| e.size_bytes).sum();
+                let blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
+                let total: u64 = blocks.values().map(|e| e.size_bytes).sum();
                 if total <= self.cfg.max_disk_bytes {
                     None
                 } else {
-                    disk.iter()
-                        .filter(|(k, _)| {
-                            !hot.contains_key(*k)
-                                && !snaps.keys().any(|(s_ns, _)| s_ns == *k)
-                                && protected_ns != Some(k.as_str())
-                        })
-                        .min_by_key(|(_, e)| e.last_access_ms)
-                        .map(|(k, _)| k.clone())
+                    let is_cold_ns = |ns: &str| {
+                        !hot.contains_key(ns)
+                            && !snaps.keys().any(|(s_ns, _)| s_ns == ns)
+                            && protected_ns != Some(ns)
+                    };
+
+                    // Pass 1a: Evict coldest `Data` block belonging to a cold/non-protected namespace.
+                    let data_cold = blocks
+                        .iter()
+                        .filter(|(_, e)| e.tier == DiskBlockTier::Data && is_cold_ns(&e.ns))
+                        .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
+                        .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes));
+
+                    // Pass 1b: Evict coldest `evictable_while_hot` `Data` block (e.g. `partitions/p_*.bin`)
+                    // so a 2 GiB NVMe cache gracefully pages out cold partitions of a 3.5 GiB segment
+                    // while keeping `kseg_v2_footer.json`, `vec_header.bin`, and `docs.kcol` pinned!
+                    let data_hot_part = if data_cold.is_none() {
+                        blocks
+                            .iter()
+                            .filter(|(_, e)| e.tier == DiskBlockTier::Data && e.evictable_while_hot)
+                            .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
+                            .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes))
+                    } else {
+                        None
+                    };
+
+                    // Pass 2: Only if no evictable `Data` block remains, evict coldest cold-namespace `Metadata`.
+                    data_cold.or(data_hot_part).or_else(|| {
+                        let meta_total: u64 = blocks
+                            .values()
+                            .filter(|e| e.tier == DiskBlockTier::Metadata)
+                            .map(|e| e.size_bytes)
+                            .sum();
+                        let meta_reserve = ((self.cfg.max_disk_bytes as f64)
+                            * self.metadata_disk_reserve_ratio)
+                            as u64;
+                        let any_cold_meta = blocks
+                            .iter()
+                            .filter(|(_, e)| e.tier == DiskBlockTier::Metadata && is_cold_ns(&e.ns))
+                            .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
+                            .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes));
+                        if meta_total > meta_reserve || any_cold_meta.is_some() {
+                            any_cold_meta
+                        } else {
+                            None
+                        }
+                    })
                 }
             };
 
-            let Some(v_ns) = victim else {
+            let Some((victim_path, v_ns, v_sz)) = victim else {
                 break;
             };
-            let _ = fs::remove_dir_all(self.ns_cache_dir(&v_ns));
-            self.disk_lru
+            let _ = fs::remove_file(&victim_path);
+            self.disk_blocks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&v_ns);
-            self.disk_evictions.fetch_add(1, Ordering::Relaxed);
+                .remove(&victim_path);
+            self.disk_block_evictions.fetch_add(1, Ordering::Relaxed);
+
+            let ns_became_empty = {
+                let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = disk.get_mut(&v_ns) {
+                    entry.size_bytes = entry.size_bytes.saturating_sub(v_sz);
+                    if entry.size_bytes == 0 {
+                        disk.remove(&v_ns);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if ns_became_empty {
+                let _ = fs::remove_dir_all(self.ns_cache_dir(&v_ns));
+                self.disk_evictions.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1752,7 +1963,108 @@ impl NamespaceCacheManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(ns);
+        self.disk_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| e.ns != ns);
+        self.block_cache.invalidate_prefix(&format!("ns/{ns}/"));
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
+    }
+
+    /// Returns a snapshot of currently tracked disk blocks `(path, size_bytes, tier)` for diagnostics & tests.
+    pub fn disk_blocks_snapshot(&self) -> Vec<(PathBuf, u64, DiskBlockTier)> {
+        self.disk_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(p, e)| (p.clone(), e.size_bytes, e.tier))
+            .collect()
+    }
+}
+
+impl MemoryEvictor for NamespaceCacheManager {
+    fn pool(&self) -> MemoryPoolKind {
+        MemoryPoolKind::HotReaders
+    }
+
+    fn evict_bytes(&self, target_bytes: u64) -> u64 {
+        let mut freed = 0u64;
+        // 1. Evict coldest historical snapshot handles first.
+        {
+            let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            while freed < target_bytes {
+                let victim = snaps
+                    .iter()
+                    .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                let Some(k) = victim else {
+                    break;
+                };
+                if snaps.remove(&k).is_some() {
+                    freed = freed.saturating_add(HOT_HANDLE_ESTIMATED_BYTES);
+                }
+            }
+        }
+        // 2. Evict coldest Hot namespace handles (releasing their RAII MemoryReservation on drop).
+        while freed < target_bytes {
+            let removed = {
+                let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+                let victim = hot
+                    .iter()
+                    .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                victim.and_then(|k| hot.remove(&k))
+            };
+            let Some(handle) = removed else {
+                break;
+            };
+            let bytes = handle.reserved_mem_bytes().max(HOT_HANDLE_ESTIMATED_BYTES);
+            drop(handle);
+            self.hot_evictions.fetch_add(1, Ordering::Relaxed);
+            freed = freed.saturating_add(bytes);
+        }
+        freed
+    }
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                out.push((path, meta.len()));
+            }
+        }
+    }
+}
+
+fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
+    let in_partitions_dir = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some(crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR);
+    if in_partitions_dir {
+        return (DiskBlockTier::Data, true);
+    }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let is_meta = matches!(
+        fname,
+        "kseg_v2_footer.json"
+            | SEG_META_FILE
+            | VEC_HEADER_CACHE_FILE
+            | DOCS_KCOL_FILE
+            | crate::cache::lazy_rabitq::DOCS_VEC_SLOTS_CACHE_FILE
+    ) || fname.starts_with("del_");
+    if is_meta {
+        (DiskBlockTier::Metadata, false)
+    } else {
+        (DiskBlockTier::Data, false)
     }
 }
 

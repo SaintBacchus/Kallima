@@ -10,7 +10,7 @@
 - 工程治理：`CONTRIBUTING.md`（验证闸门 / 评审清单 / 工程宪章）、`docs/STABILITY.md`（稳定性分级与磁盘格式演进规则）、`docs/TESTING.md`（Oracle 与模式矩阵）、`scripts/policy.sh`（AGENTS.md 红线机械化检查）、`scripts/demo-30s.sh`、`tests/corrupt_formats.rs`、`deny.toml`、GitHub CI / PR / Issue 模板。
 
 - `KallimaEngine::inspect_namespace`（Python：`db.inspect_namespace(ns)`）：只读布局快照（Manifest epoch、各段文档数/删除数/大小/引擎、待回放 WAL、待 GC 对象、配额），**1 次 LIST + 1 次 GET**，不水合命名空间、不下载段体；WAL-only 命名空间同样可检视。
-- 稳定错误契约：`KallimaError::code()`（`KLM-Exxxx`）、`kind()`（`ErrorKind`）、`is_retryable()`；Python 异常层级 `KallimaError` → `QuotaExceededError` / `NamespaceNotFoundError` / `ConflictError` / `CorruptArtifactError` / `EngineClosedError` / `StorageError`，均带 `.code` 与 `.retryable`。
+- 稳定错误契约：`KallimaError::code()`（`KLM-Exxxx`）、`kind()`（`ErrorKind`）、`is_retryable()`；Python 异常层级 `KallimaError` → `QuotaExceededError` / `NamespaceNotFoundError` / `ConflictError` / `CorruptArtifactError` / `EngineClosedError` / `StorageError` / `ResourceExhaustedError` / `DeadlineExceededError`，均带 `.code` 与 `.retryable`。
 - 机械化 lint：`kallima-core` 库代码 `#![deny(clippy::unwrap_used, clippy::expect_used)]`（测试豁免）；根 `Cargo.toml` 新增 `[workspace.lints]`。
 
 ### Fixed

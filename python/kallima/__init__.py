@@ -48,6 +48,7 @@ from ._kallima import (
     CompactionReport,
     ConflictError,
     CorruptArtifactError,
+    DeadlineExceededError,
     Document,
     EngineClosedError,
     KallimaError,
@@ -57,6 +58,7 @@ from ._kallima import (
     PreconditionFailedError,
     QueryResponse,
     QuotaExceededError,
+    ResourceExhaustedError,
     ScanResponse,
     ScoredDoc,
     WriteResult,
@@ -77,6 +79,8 @@ __all__ = [
     "CorruptArtifactError",
     "EngineClosedError",
     "StorageError",
+    "ResourceExhaustedError",
+    "DeadlineExceededError",
     "Document",
     "ScoredDoc",
     "QueryResponse",
@@ -839,6 +843,8 @@ class KallimaClient:
         include_snippets: bool = False,
         snippet_max_chars: int = 160,
         as_of: int | str | Mapping[str, Any] | None = None,
+        profile: bool = False,
+        timeout_ms: int | None = None,
     ) -> QueryResponse:
         """Executes Hybrid Search (BM25 + Vector + Scalar Filter + Score-Calibrated RRF + Time-Decay + TTL).
 
@@ -850,6 +856,8 @@ class KallimaClient:
         - `field_boosts`: optional per-attribute BM25 weights, e.g. `{"title": 3.0}`.
         - `include_snippets=True`: returns UTF-8 safe `<em>...</em>` snippets in `ScoredDoc.snippet`.
         - `as_of`: optional point-in-time snapshot (`epoch: int`, `tag: str`, or `{"epoch"|"timestamp_ms"|"tag": ...}`).
+        - `profile=True`: attaches ES-style Query Phase vs Fetch Phase timing & IO bill in `response.profile`.
+        - `timeout_ms`: optional cooperative execution deadline in ms (raises `DeadlineExceededError`).
         - `rerank_exact=True` (default): rescores quantized Stage-1 vector hits losslessly against
           `mmap`-ed `docs_vec.bin` IEEE-754 `f32` vectors via SIMD (`AVX2+FMA` / `NEON`).
         """
@@ -897,6 +905,8 @@ class KallimaClient:
             include_snippets=bool(include_snippets),
             snippet_max_chars=int(snippet_max_chars),
             as_of=as_of,
+            profile=bool(profile),
+            timeout_ms=int(timeout_ms) if timeout_ms is not None else None,
         )
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
@@ -928,12 +938,41 @@ class KallimaClient:
         return self._native.unload_all_hot_namespaces()
 
     def metrics(self) -> dict[str, Any]:
-        """Returns live Cache, Storage, Compaction, and Governance metrics."""
+        """Returns live Cache, Storage, Compaction, Runtime, and Governance metrics."""
         return self._native.metrics()
 
     def prometheus_metrics(self) -> str:
-        """Renders live engine metrics in Prometheus text exposition format (0.0.4)."""
+        """Renders live engine metrics, memory pools, and Prometheus Histograms (format 0.0.4)."""
         return self._native.render_prometheus_text()
+
+    def memory_stats(self) -> dict[str, Any]:
+        """Returns per-pool and global unified MemoryManager accounting stats."""
+        return self._native.memory_stats()
+
+    def executor_stats(self) -> dict[str, Any]:
+        """Returns Query CPU Pool and Background CPU Pool execution stats."""
+        return self._native.executor_stats()
+
+    def block_cache_stats(self) -> dict[str, Any]:
+        """Returns scan-resistant SegmentedBlockCache (Probation / Protected LRU) stats."""
+        return self._native.block_cache_stats()
+
+    def slow_queries(self) -> list[dict[str, Any]]:
+        """Returns recent slow-query profiles exceeding `slow_query_threshold_ms`."""
+        return self._native.slow_queries()
+
+    def heatmap_metrics(self) -> list[str]:
+        """Lists all rolling latency heatmap metric series tracked by the engine."""
+        return self._native.heatmap_metrics()
+
+    def latency_heatmap(
+        self,
+        metric: str = "query_e2e_hot",
+        *,
+        format: Literal["json", "ascii", "html"] = "json",
+    ) -> dict[str, Any] | str:
+        """Exports the 60-slot rolling latency heatmap for `metric` as JSON dict, ASCII text, or standalone HTML."""
+        return self._native.latency_heatmap(metric, format=format)
 
     def set_quota(
         self,
@@ -1200,6 +1239,11 @@ def open(
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
     io_max_retries: int = 3,
+    max_bg_bytes_per_sec: int = 32 * 1024 * 1024,
+    hedged_read_delay_ms: int = 0,
+    memory_budget_bytes: int = 512 * 1024 * 1024,
+    block_cache_bytes: int = 64 * 1024 * 1024,
+    slow_query_threshold_ms: int = 250,
     worker_threads: int = 2,
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
@@ -1318,11 +1362,20 @@ def open(
         "io": {
             "max_parallel_ranges": int(max_parallel_ranges),
             "max_retries": int(io_max_retries),
+            "max_bg_bytes_per_sec": int(max_bg_bytes_per_sec),
+            "hedged_read_delay_ms": int(hedged_read_delay_ms),
         },
         "scheduler": {
             "auto_compact": bool(auto_compact),
             "auto_orphan_sweep": bool(auto_orphan_sweep),
             "tick_interval_ms": int(tick_interval_ms),
+        },
+        "runtime": {
+            "memory_budget_bytes": int(memory_budget_bytes),
+            "block_cache_bytes": int(block_cache_bytes),
+        },
+        "observability": {
+            "slow_query_threshold_ms": int(slow_query_threshold_ms),
         },
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,

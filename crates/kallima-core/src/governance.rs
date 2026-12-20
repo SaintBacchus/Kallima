@@ -1253,6 +1253,122 @@ pub fn render_prometheus_text(m: &EngineMetrics) -> String {
         m.usage_tracked_namespaces
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_range_dedup_hits_total Total concurrent identical Range GETs collapsed."
+    );
+    let _ = writeln!(out, "# TYPE kallima_storage_range_dedup_hits_total counter");
+    let _ = writeln!(
+        out,
+        "kallima_storage_range_dedup_hits_total {}",
+        m.io_range_dedup_hits
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_hedged_reads_total Total hedged replica Range GETs issued."
+    );
+    let _ = writeln!(out, "# TYPE kallima_storage_hedged_reads_total counter");
+    let _ = writeln!(
+        out,
+        "kallima_storage_hedged_reads_total {}",
+        m.io_hedged_reads
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_disk_block_evictions_total Total block-level local disk evictions."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE kallima_cache_disk_block_evictions_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "kallima_cache_disk_block_evictions_total {}",
+        m.disk_block_evictions
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_block_cache_requests_total Total in-memory SegmentedBlockCache lookups."
+    );
+    let _ = writeln!(out, "# TYPE kallima_block_cache_requests_total counter");
+    let _ = writeln!(
+        out,
+        "kallima_block_cache_requests_total{{outcome=\"hit\"}} {}",
+        m.block_cache_hits
+    );
+    let _ = writeln!(
+        out,
+        "kallima_block_cache_requests_total{{outcome=\"miss\"}} {}",
+        m.block_cache_misses
+    );
+
+    out
+}
+
+/// Renders live `EngineMetrics` plus per-pool [`crate::runtime::MemoryStats`] gauges and all
+/// cumulative Prometheus Histograms (`_bucket`/`_sum`/`_count`) from [`crate::observability::ObservabilityHub`].
+pub fn render_prometheus_text_full(
+    m: &EngineMetrics,
+    mem: &crate::runtime::MemoryStats,
+    obs: &crate::observability::ObservabilityHub,
+) -> String {
+    let mut out = render_prometheus_text(m);
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_memory_budget_bytes Configured global unified memory budget in bytes."
+    );
+    let _ = writeln!(out, "# TYPE kallima_memory_budget_bytes gauge");
+    let _ = writeln!(out, "kallima_memory_budget_bytes {}", mem.budget_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_memory_used_bytes Current global reserved memory bytes across all pools."
+    );
+    let _ = writeln!(out, "# TYPE kallima_memory_used_bytes gauge");
+    let _ = writeln!(out, "kallima_memory_used_bytes {}", mem.used_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_memory_evictions_total Total cooperative memory eviction passes triggered."
+    );
+    let _ = writeln!(out, "# TYPE kallima_memory_evictions_total counter");
+    let _ = writeln!(
+        out,
+        "kallima_memory_evictions_total {}",
+        mem.total_evictions
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_memory_pool_bytes Current reserved bytes per unified memory pool."
+    );
+    let _ = writeln!(out, "# TYPE kallima_memory_pool_bytes gauge");
+    for p in &mem.pools {
+        let _ = writeln!(
+            out,
+            "kallima_memory_pool_bytes{{pool=\"{}\"}} {}",
+            p.pool, p.current_bytes
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP kallima_memory_pool_peak_bytes Peak reserved bytes observed per unified memory pool."
+    );
+    let _ = writeln!(out, "# TYPE kallima_memory_pool_peak_bytes gauge");
+    for p in &mem.pools {
+        let _ = writeln!(
+            out,
+            "kallima_memory_pool_peak_bytes{{pool=\"{}\"}} {}",
+            p.pool, p.peak_bytes
+        );
+    }
+
+    obs.append_prometheus_histograms(&mut out);
     out
 }
 
