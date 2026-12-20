@@ -419,7 +419,15 @@ def test_simd_ivf_and_lossless_rerank_python_sdk(tmp_path):
             gc_grace_period_secs=0,
         )
         isa = db.metrics()["simd_isa"]
-        assert isa in ("avx2+fma+f16c", "avx2+fma", "neon", "scalar")
+        assert isa in (
+            "avx512+vpopcntdq+avx2+fma+f16c",
+            "avx512+vpopcntdq+avx2+fma",
+            "avx512+vpopcntdq",
+            "avx2+fma+f16c",
+            "avx2+fma",
+            "neon",
+            "scalar",
+        )
 
         db.upsert("ns_vec", docs)
         db.compact("ns_vec")
