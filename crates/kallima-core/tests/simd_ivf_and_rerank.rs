@@ -289,10 +289,10 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
                 storage: StorageConfig::Local {
                     local_root: store_dir.clone(),
                 },
-                ..EngineConfig::default()
+                default_vector_engine: vector_engine.to_string(),
+                ..Default::default()
             };
             cfg.cache.dir = c_dir.to_path_buf();
-            cfg.default_vector_engine = vector_engine.to_string();
             cfg.compaction.wal_count_threshold = 999; // manual compact control
             cfg.compaction.gc_grace_period_secs = 0;
             let storage = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
@@ -535,10 +535,10 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
             storage: StorageConfig::Local {
                 local_root: root.path().join("store"),
             },
-            ..EngineConfig::default()
+            default_vector_engine: engine_id.to_string(),
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join("cache");
-        cfg.default_vector_engine = engine_id.to_string();
         cfg.compaction.gc_grace_period_secs = 0;
 
         let eng = KallimaEngine::open(cfg).unwrap();

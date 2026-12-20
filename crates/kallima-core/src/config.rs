@@ -190,10 +190,17 @@ pub struct CacheConfig {
     /// Eventual-consistency freshness window in milliseconds (default: 5000 ms).
     #[serde(default = "default_eventual_window_ms")]
     pub eventual_window_ms: i64,
+    /// Max concurrently open read-only historical snapshot handles for `as_of` queries (default: 16).
+    #[serde(default = "default_max_snapshot_handles")]
+    pub max_snapshot_handles: usize,
 }
 
 fn default_eventual_window_ms() -> i64 {
     5_000
+}
+
+fn default_max_snapshot_handles() -> usize {
+    16
 }
 
 impl Default for CacheConfig {
@@ -204,6 +211,7 @@ impl Default for CacheConfig {
             max_hot_namespaces: 64,
             idle_unload_secs: 45,
             eventual_window_ms: default_eventual_window_ms(),
+            max_snapshot_handles: default_max_snapshot_handles(),
         }
     }
 }

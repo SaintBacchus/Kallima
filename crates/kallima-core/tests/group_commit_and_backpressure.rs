@@ -29,6 +29,7 @@ async fn test_group_commit_coalesces_heterogeneous_writes_isolates_errors_and_ha
                 max_hot_namespaces: 16,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,
@@ -395,6 +396,7 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                 max_hot_namespaces: 16,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,
@@ -488,6 +490,7 @@ async fn test_delta_overlay_per_ns_and_global_memory_backpressure() {
                 max_hot_namespaces: 32,
                 idle_unload_secs: 0,
                 eventual_window_ms: 0,
+                ..CacheConfig::default()
             },
             compaction: CompactionConfig {
                 concurrency: 1,

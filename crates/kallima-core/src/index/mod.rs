@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use spi::EngineRegistry;
 use vector::flat::{FlatQuant, FlatVectorBackend};
+use vector::ivf_rabitq::IvfRabitqVectorBackend;
 use vector::ivf_sq8::IvfSq8VectorBackend;
 
 /// Builds a default `EngineRegistry` pre-populated with all compiled-in backends.
@@ -32,6 +33,8 @@ pub fn default_registry() -> EngineRegistry {
     reg.register_vector(Arc::new(FlatVectorBackend::new(FlatQuant::F16)));
     reg.register_vector(Arc::new(FlatVectorBackend::new(FlatQuant::Sq8)));
     reg.register_vector(Arc::new(IvfSq8VectorBackend::default()));
+    reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_4bit()));
+    reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_1bit()));
 
     #[cfg(feature = "ann-usearch")]
     {

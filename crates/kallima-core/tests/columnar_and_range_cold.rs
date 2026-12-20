@@ -54,9 +54,11 @@ async fn test_kseg_v2_http_range_partial_cold_queries_cut_egress_over_90_percent
     let total_docs = 500usize;
 
     let open_engine = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: store_dir.clone(),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: store_dir.clone(),
+            },
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join(cache_sub);
         cfg.compaction.wal_count_threshold = 999;
@@ -594,9 +596,11 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
 
     // 2. Open fresh KallimaEngine cold against the legacy `.kseg v1` -> all reads work seamlessly!
     let open_eng = |cache_sub: &str| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = StorageConfig::Local {
-            local_root: store_dir.clone(),
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: store_dir.clone(),
+            },
+            ..Default::default()
         };
         cfg.cache.dir = root.path().join(cache_sub);
         cfg.compaction.gc_grace_period_secs = 0;
@@ -713,8 +717,10 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
 
     let tmp = tempdir().unwrap();
     let make_cfg = |sub: &str, group_commit_ms: u64| {
-        let mut cfg = EngineConfig::default();
-        cfg.storage = oss_storage.clone();
+        let mut cfg = EngineConfig {
+            storage: oss_storage.clone(),
+            ..Default::default()
+        };
         cfg.cache.dir = tmp.path().join(sub);
         cfg.compaction.wal_count_threshold = 999;
         cfg.compaction.wal_bytes_threshold = 0;

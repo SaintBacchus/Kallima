@@ -789,14 +789,13 @@ impl StreamSource {
                 }
                 *emitted = true;
                 let len = docs.len();
-                let mut cols = vec![encode_utf8_col(
-                    docs.iter().map(|d| Some(d.id.as_str())),
-                    len,
-                )];
-                cols.push(encode_f32_col(docs.iter().map(|d| Some(d.score)), len));
-                cols.push(encode_f32_col(docs.iter().map(|d| d.bm25_score), len));
-                cols.push(encode_f32_col(docs.iter().map(|d| d.vector_score), len));
-                cols.push(encode_utf8_col(docs.iter().map(|d| d.text.as_deref()), len));
+                let mut cols = vec![
+                    encode_utf8_col(docs.iter().map(|d| Some(d.id.as_str())), len),
+                    encode_f32_col(docs.iter().map(|d| Some(d.score)), len),
+                    encode_f32_col(docs.iter().map(|d| d.bm25_score), len),
+                    encode_f32_col(docs.iter().map(|d| d.vector_score), len),
+                    encode_utf8_col(docs.iter().map(|d| d.text.as_deref()), len),
+                ];
                 if *include_vectors {
                     cols.push(encode_f32_list_col(
                         docs.iter().map(|d| d.vector.as_deref()),
@@ -858,6 +857,7 @@ impl StreamSource {
                         include_attributes: true,
                         attribute_projection: attr_projection.clone(),
                         consistency: *consistency,
+                        as_of: None,
                     };
                     let resp = rt
                         .block_on(engine.scan(namespace, req))
@@ -1157,6 +1157,7 @@ impl PyArrowStream {
                     include_attributes: true,
                     attribute_projection: columns.clone(),
                     consistency: *consistency,
+                    as_of: None,
                 };
                 let first_resp = py
                     .allow_threads(move || rt_cl.block_on(eng_cl.scan(&ns_cl, req)))

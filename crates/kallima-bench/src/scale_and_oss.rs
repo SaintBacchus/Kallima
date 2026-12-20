@@ -160,7 +160,7 @@ pub async fn run_scale_suite(
     sim_s3_ttfb_ms: u64,
 ) -> Result<ScaleBenchReport, Box<dyn std::error::Error>> {
     let total_ns = namespaces_override.unwrap_or(match profile {
-        Profile::Lite => 10_000,
+        Profile::Lite | Profile::Large100k | Profile::OneMillion => 10_000,
         Profile::Full => 50_000,
     });
     let compacted_head = 256usize.min(total_ns);
@@ -195,6 +195,7 @@ pub async fn run_scale_suite(
             max_hot_namespaces: max_hot,
             idle_unload_secs: 30,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -345,7 +346,7 @@ pub async fn run_scale_suite(
     // Phase 3D: Zipf(s = 1.2) Mixed Multi-Tenant Workload across all `total_ns` namespaces
     let zipf_cdf = build_zipf_cdf(total_ns, 1.2);
     let total_ops = match profile {
-        Profile::Lite => 2_000usize,
+        Profile::Lite | Profile::Large100k | Profile::OneMillion => 2_000usize,
         Profile::Full => 5_000usize,
     };
 
@@ -604,6 +605,7 @@ pub async fn run_oss_smoke_suite(
             max_hot_namespaces: 32,
             idle_unload_secs: 45,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,

@@ -1,0 +1,840 @@
+//! Layer 3 Partition-Level HTTP `Range` Cold Vector Query & Random-Row `docs_vec.bin` Rerank.
+//!
+//! For large `.kseg v2` segments built with `ivf-rabitq-v1` / `ivf-rabitq-1bit-v1` (where `vec.idx`
+//! and `docs_vec.bin` are stored `EntryEncoding::Raw`), this module avoids downloading the full
+//! `vec.idx` or multi-GiB `docs_vec.bin` on cold vector wakeup:
+//! 1. Fetches ONLY `KRBQ` `[Header + f16 Centroids + Partition Directory]` -> cached in `vec_header.bin`
+//! 2. Selects top `nprobe` partitions (or fast-paths ultra-selective `<= 256` filters directly to
+//!    `docs_vec.bin` row Range GETs!)
+//! 3. Fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced` -> cached in
+//!    `partitions/p_{id:05}.bin`
+//! 4. Scores candidates with AVX2/NEON FastScan + RaBitQ error-bound pruning
+//! 5. Fetches ONLY surviving top candidates' exact `f32` rows from `docs_vec.bin` via coalesced
+//!    bounded HTTP `Range` GETs for bit-exact `f32` reranking!
+
+use std::collections::{BinaryHeap, HashMap};
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use object_store::path::Path as ObjPath;
+use tokio::sync::OnceCell;
+use ulid::Ulid;
+
+use crate::cache::doc_store::MmapDocStore;
+use crate::error::{KallimaError, Result};
+use crate::index::spi::DocIdPredicate;
+use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
+use crate::index::vector::ivf_rabitq::{KrbqCoarseIndex, KrbqHeader, RabitqBits, RabitqCandidate};
+use crate::storage::kseg::{
+    docs_vec_row_byte_range, EntryEncoding, KsegEntrySpec, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
+};
+use crate::storage::{current_io_priority, StorageClient};
+use crate::types::{DistanceMetric, VectorHit};
+
+pub const VEC_HEADER_CACHE_FILE: &str = "vec_header.bin";
+pub const DOCS_VEC_SLOTS_CACHE_FILE: &str = "docs_vec_slots.bin";
+pub const PARTITIONS_CACHE_DIR: &str = "partitions";
+
+/// Initial speculative Range read for `KRBQ` coarse prefix (covers Header + Centroids + Dir in 1 RTT
+/// for typical segments up to `nlist <= 250, dim = 512` or `nlist <= 125, dim = 1024`).
+const INITIAL_HEADER_PROBE_BYTES: u64 = 256 * 1024;
+
+/// Maximum allow-set size for ultra-selective direct `docs_vec.bin` row-Range fast-path.
+const DIRECT_ROW_RANGE_MAX_ALLOW: usize = 256;
+
+#[derive(Debug, Clone)]
+struct VecSlotsMapping {
+    slot_to_doc_idx: Vec<u32>,
+    doc_idx_to_slot: Vec<i32>,
+}
+
+/// Ensures `seg_dir/vec_header.bin` exists locally (fetching ONLY `[0..partitions_off]` of `vec.idx`
+/// via bounded HTTP `Range` if cold) and parses [`KrbqCoarseIndex`].
+/// Returns `(coarse, was_warm)`.
+pub async fn ensure_krbq_coarse_header(
+    storage: &StorageClient,
+    seg_key: &ObjPath,
+    vec_entry: &KsegEntrySpec,
+    seg_dir: &Path,
+) -> Result<(KrbqCoarseIndex, bool)> {
+    if vec_entry.encoding != EntryEncoding::Raw {
+        return Err(KallimaError::CorruptArtifact(
+            "lazy KRBQ partition range requires Raw vec.idx entry".into(),
+        ));
+    }
+    let header_path = seg_dir.join(VEC_HEADER_CACHE_FILE);
+    if header_path.exists() {
+        let bytes = fs::read(&header_path)?;
+        let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
+        return Ok((coarse, true));
+    }
+
+    let probe_len = vec_entry.raw_len.min(INITIAL_HEADER_PROBE_BYTES);
+    let probe = storage
+        .get_range(seg_key, vec_entry.offset..vec_entry.offset + probe_len)
+        .await?
+        .ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!("missing segment {seg_key} for KRBQ header"))
+        })?;
+    let hdr = KrbqHeader::parse(&probe)?;
+    let need = hdr.coarse_prefix_bytes();
+    if need as u64 > vec_entry.raw_len {
+        return Err(KallimaError::CorruptArtifact(
+            "KRBQ coarse prefix exceeds vec.idx entry length".into(),
+        ));
+    }
+
+    let full_prefix = if probe.len() >= need {
+        probe[..need].to_vec()
+    } else {
+        let rem_start = vec_entry.offset + probe.len() as u64;
+        let rem_end = vec_entry.offset + need as u64;
+        let rem = storage
+            .get_range(seg_key, rem_start..rem_end)
+            .await?
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing KRBQ coarse prefix remainder in {seg_key}"
+                ))
+            })?;
+        let mut combined = Vec::with_capacity(need);
+        combined.extend_from_slice(&probe);
+        combined.extend_from_slice(&rem);
+        combined
+    };
+
+    let coarse = KrbqCoarseIndex::from_prefix_bytes(&full_prefix)?;
+    write_atomic_file(&header_path, &full_prefix)?;
+    Ok((coarse, false))
+}
+
+/// Per-query telemetry returned by [`LazyRabitqHandle::search_dense_slots_async`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LazyRabitqQueryStats {
+    pub partitions_probed: usize,
+    pub stage1_candidates: usize,
+    pub exact_reranked: usize,
+}
+
+/// Partition-addressable lazy reader for a large `ivf-rabitq-*` `.kseg v2` segment.
+pub struct LazyRabitqHandle {
+    seg_dir: PathBuf,
+    seg_key: ObjPath,
+    storage: Arc<StorageClient>,
+    coarse: KrbqCoarseIndex,
+    vec_entry: KsegEntrySpec,
+    docs_vec_entry: Option<KsegEntrySpec>,
+    doc_count: usize,
+    vector_count: usize,
+    vector_dim: usize,
+    nprobe: usize,
+    slots_map: OnceCell<VecSlotsMapping>,
+}
+
+impl LazyRabitqHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_from_cached_header(
+        seg_dir: PathBuf,
+        seg_key: ObjPath,
+        storage: Arc<StorageClient>,
+        vec_entry: KsegEntrySpec,
+        docs_vec_entry: Option<KsegEntrySpec>,
+        doc_count: usize,
+        vector_count: usize,
+        vector_dim: usize,
+    ) -> Result<Self> {
+        let header_path = seg_dir.join(VEC_HEADER_CACHE_FILE);
+        let bytes = fs::read(&header_path)?;
+        let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
+        let ratio = match coarse.header.bits {
+            RabitqBits::Bits4 => 0.16,
+            RabitqBits::Bits1 => 0.18,
+        };
+        let nprobe = coarse.default_nprobe(ratio);
+        let raw_docs_vec = docs_vec_entry.filter(|e| e.encoding == EntryEncoding::Raw);
+        Ok(Self {
+            seg_dir,
+            seg_key,
+            storage,
+            coarse,
+            vec_entry,
+            docs_vec_entry: raw_docs_vec,
+            doc_count,
+            vector_count,
+            vector_dim,
+            nprobe,
+            slots_map: OnceCell::new(),
+        })
+    }
+
+    #[inline]
+    pub fn engine_id(&self) -> &'static str {
+        self.coarse.header.bits.engine_id()
+    }
+
+    #[inline]
+    pub fn can_range_rerank(&self) -> bool {
+        self.docs_vec_entry.is_some()
+    }
+
+    #[inline]
+    fn is_dense_vectors(&self) -> bool {
+        self.vector_count == self.doc_count
+    }
+
+    /// Loads (or lazily fetches via 1 Range GET) `docs_vec.bin` header+slot table ONLY when
+    /// `vector_count < doc_count` (sparse vectors). When every doc has a vector, `vec_slot == doc_idx`
+    /// with ZERO extra bytes fetched!
+    async fn ensure_slots_map(&self, wrote_cache: &mut bool) -> Result<Option<&VecSlotsMapping>> {
+        if self.is_dense_vectors() {
+            return Ok(None);
+        }
+        let Some(ref dv_entry) = self.docs_vec_entry else {
+            return Err(KallimaError::CorruptArtifact(
+                "sparse vector segment requires Raw docs_vec.bin for lazy partition query".into(),
+            ));
+        };
+        let map = self
+            .slots_map
+            .get_or_try_init(|| async {
+                let cache_path = self.seg_dir.join(DOCS_VEC_SLOTS_CACHE_FILE);
+                let raw = if cache_path.exists() {
+                    fs::read(&cache_path)?
+                } else {
+                    let hdr_len = (DOCS_VEC_HEADER_SIZE + self.doc_count * 4) as u64;
+                    let bytes = self
+                        .storage
+                        .get_range(&self.seg_key, dv_entry.offset..dv_entry.offset + hdr_len)
+                        .await?
+                        .ok_or_else(|| {
+                            KallimaError::CorruptArtifact(format!(
+                                "missing docs_vec.bin slots header in {}",
+                                self.seg_key
+                            ))
+                        })?;
+                    write_atomic_file(&cache_path, &bytes)?;
+                    *wrote_cache = true;
+                    bytes.to_vec()
+                };
+                parse_vec_slots_mapping(&raw, self.doc_count, self.vector_count)
+            })
+            .await?;
+        Ok(Some(map))
+    }
+
+    /// Executes partition-level HTTP `Range` vector search + optional error-bound-pruned exact `f32`
+    /// random-row `docs_vec.bin` Range rerank.
+    ///
+    /// Returns `(hits, wrote_local_cache)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async(
+        &self,
+        q_vec: &[f32],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        candidate_k: usize,
+        top_k: usize,
+        rerank_exact: bool,
+        docs: &MmapDocStore,
+        pred: &dyn DocIdPredicate,
+    ) -> Result<(Vec<VectorHit>, bool)> {
+        if q_vec.len() != self.coarse.header.dim {
+            return Err(KallimaError::DimensionMismatch {
+                expected: self.coarse.header.dim,
+                actual: q_vec.len(),
+            });
+        }
+        if candidate_k == 0 || self.coarse.header.num_vecs == 0 {
+            return Ok((Vec::new(), false));
+        }
+
+        let Some(kcol) = docs.kcol() else {
+            return Err(KallimaError::CorruptArtifact(
+                "lazy partition range requires docs.kcol".into(),
+            ));
+        };
+
+        let mut wrote_cache = false;
+        let slots_map = self.ensure_slots_map(&mut wrote_cache).await?;
+
+        // =====================================================================
+        // Step 1: Ultra-selective filter fast-path (<= 256 docs) -> skip ALL partitions,
+        //         fetch ONLY the allowed rows directly from `docs_vec.bin` via Range!
+        // =====================================================================
+        if let Some(allow_set) = pred.exact_allow_set() {
+            if allow_set.len() <= DIRECT_ROW_RANGE_MAX_ALLOW
+                && (docs.has_lossless_vectors() || self.docs_vec_entry.is_some())
+            {
+                let mut rows: Vec<(String, usize)> = Vec::with_capacity(allow_set.len());
+                for id in allow_set {
+                    if !pred.allows(id) {
+                        continue;
+                    }
+                    let Some(doc_idx) = kcol.get_idx(id) else {
+                        continue;
+                    };
+                    let vec_slot_opt = match slots_map {
+                        None => Some(doc_idx as usize),
+                        Some(m) => {
+                            let s = m.doc_idx_to_slot[doc_idx as usize];
+                            if s >= 0 {
+                                Some(s as usize)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(slot) = vec_slot_opt {
+                        rows.push((id.clone(), slot));
+                    }
+                }
+                if rows.is_empty() {
+                    return Ok((Vec::new(), wrote_cache));
+                }
+
+                let mut scored = if docs.has_lossless_vectors() {
+                    let mut out = Vec::with_capacity(rows.len());
+                    for (id, _) in rows {
+                        if let Some(s) = docs.score_doc_exact(&id, q_prepared, metric) {
+                            out.push(VectorHit {
+                                doc_id: id,
+                                score: s,
+                            });
+                        }
+                    }
+                    out
+                } else {
+                    self.score_rows_via_range(&rows, q_prepared, metric).await?
+                };
+                scored.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.doc_id.cmp(&b.doc_id))
+                });
+                scored.truncate(candidate_k);
+                return Ok((scored, wrote_cache));
+            }
+        }
+
+        // =====================================================================
+        // Step 2: Rank coarse centroids (in RAM via f16 SIMD) & fetch ONLY missing partitions!
+        // =====================================================================
+        let pq = self.coarse.prepare_query(q_vec)?;
+        let ranked = self.coarse.rank_partitions(&pq);
+        if ranked.is_empty() {
+            return Ok((Vec::new(), wrote_cache));
+        }
+
+        let is_filtered = pred.exact_allow_set().is_some();
+        let min_filtered_hits = if is_filtered {
+            (top_k.saturating_mul(6)).max(48)
+        } else {
+            0
+        };
+
+        let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
+        let mut probed = 0usize;
+        let mut wave_size = self.nprobe.min(ranked.len());
+
+        while probed < ranked.len() {
+            let end = (probed + wave_size).min(ranked.len());
+            let wave = &ranked[probed..end];
+            let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+
+            for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
+                let count = self.coarse.directory[pid].count as usize;
+                self.coarse.score_partition_bytes(
+                    bytes,
+                    count,
+                    &pq,
+                    c_base,
+                    q_res_norm,
+                    |vec_slot| {
+                        let doc_idx = match slots_map {
+                            None => vec_slot,
+                            Some(m) => m.slot_to_doc_idx[vec_slot as usize],
+                        };
+                        pred.allows(kcol.doc_id(doc_idx))
+                    },
+                    &mut candidates,
+                )?;
+            }
+
+            probed = end;
+            if !is_filtered || candidates.len() >= min_filtered_hits {
+                break;
+            }
+            wave_size = (wave_size * 2).min(ranked.len().saturating_sub(probed));
+            if wave_size == 0 {
+                break;
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok((Vec::new(), wrote_cache));
+        }
+
+        // Sort Stage-1 candidates by RaBitQ unbiased estimated score descending.
+        candidates.sort_by(|a, b| {
+            b.est_score
+                .total_cmp(&a.est_score)
+                .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+        });
+
+        let slot_to_doc_id = |vec_slot: u32| -> String {
+            let doc_idx = match slots_map {
+                None => vec_slot,
+                Some(m) => m.slot_to_doc_idx[vec_slot as usize],
+            };
+            kcol.doc_id(doc_idx).to_string()
+        };
+
+        // =====================================================================
+        // Step 3: Optional Exact `f32` Rerank with RaBitQ Error-Bound Pruning
+        // =====================================================================
+        if !rerank_exact {
+            let hits = candidates
+                .into_iter()
+                .take(candidate_k)
+                .map(|c| VectorHit {
+                    doc_id: slot_to_doc_id(c.vec_slot),
+                    score: c.est_score,
+                })
+                .collect();
+            return Ok((hits, wrote_cache));
+        }
+
+        // Subcase 3a: Local `docs_vec.bin` already mmap'd -> online error-bound pruning!
+        if docs.has_lossless_vectors() {
+            let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(candidate_k + 1);
+            for (idx, cand) in candidates.iter().enumerate() {
+                if heap.len() >= candidate_k {
+                    if let Some(min_top) = heap.peek() {
+                        if cand.upper_bound < min_top.score {
+                            continue;
+                        }
+                    }
+                }
+                let doc_id = slot_to_doc_id(cand.vec_slot);
+                let exact = docs
+                    .score_doc_exact(&doc_id, q_prepared, metric)
+                    .unwrap_or(cand.est_score);
+                push_top_k(&mut heap, candidate_k, exact, idx);
+            }
+            let hits = finalize_heap(heap, |idx| slot_to_doc_id(candidates[idx].vec_slot));
+            return Ok((hits, wrote_cache));
+        }
+
+        // Subcase 3b: Remote `Raw` `docs_vec.bin` -> error-bound prune + ONE coalesced row-Range batch!
+        if self.docs_vec_entry.is_some() {
+            let eval_k = top_k.max(1).min(candidates.len());
+            let mut lower_bounds: Vec<f32> = candidates.iter().map(|c| c.lower_bound).collect();
+            lower_bounds.sort_by(|a, b| b.total_cmp(a));
+            let kth_lower = lower_bounds[eval_k - 1];
+
+            let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
+            let max_rerank = (candidate_k.max(top_k.saturating_mul(6)))
+                .min(64.max(top_k.saturating_mul(4)))
+                .min(candidates.len());
+
+            let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
+            for (idx, cand) in candidates.iter().enumerate() {
+                if survivors.len() >= max_rerank {
+                    break;
+                }
+                if idx < min_rerank || cand.upper_bound >= kth_lower {
+                    survivors.push((slot_to_doc_id(cand.vec_slot), cand.vec_slot as usize));
+                }
+            }
+
+            let mut exact_hits = self
+                .score_rows_via_range(&survivors, q_prepared, metric)
+                .await?;
+            exact_hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            exact_hits.truncate(candidate_k);
+            return Ok((exact_hits, wrote_cache));
+        }
+
+        // Fallback if `docs_vec.bin` is missing/non-Raw: return Stage-1 RaBitQ scores.
+        let hits = candidates
+            .into_iter()
+            .take(candidate_k)
+            .map(|c| VectorHit {
+                doc_id: slot_to_doc_id(c.vec_slot),
+                score: c.est_score,
+            })
+            .collect();
+        Ok((hits, wrote_cache))
+    }
+
+    /// Executes partition-level HTTP `Range` search + RaBitQ error-bound exact `f32` random-row
+    /// reranking directly on dense vector slots (`doc_idx == vec_slot`), returning `(vec_slot, score)`
+    /// pairs and per-query pruning telemetry without requiring a `docs.kcol` table.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_dense_slots_async(
+        &self,
+        q_vec: &[f32],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        top_k: usize,
+        rerank_exact: bool,
+        is_filtered: bool,
+        slot_filter: impl Fn(u32) -> bool,
+    ) -> Result<(Vec<(u32, f32)>, LazyRabitqQueryStats)> {
+        if q_vec.len() != self.coarse.header.dim {
+            return Err(KallimaError::DimensionMismatch {
+                expected: self.coarse.header.dim,
+                actual: q_vec.len(),
+            });
+        }
+        if top_k == 0 || self.coarse.header.num_vecs == 0 {
+            return Ok((Vec::new(), LazyRabitqQueryStats::default()));
+        }
+
+        let pq = self.coarse.prepare_query(q_vec)?;
+        let ranked = self.coarse.rank_partitions(&pq);
+        if ranked.is_empty() {
+            return Ok((Vec::new(), LazyRabitqQueryStats::default()));
+        }
+
+        let mut wrote_cache = false;
+        let min_filtered_hits = if is_filtered {
+            (top_k.saturating_mul(6)).max(48)
+        } else {
+            0
+        };
+        let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
+        let mut probed = 0usize;
+        let mut wave_size = self.nprobe.min(ranked.len());
+
+        while probed < ranked.len() {
+            let end = (probed + wave_size).min(ranked.len());
+            let wave = &ranked[probed..end];
+            let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+            for (&(pid, c_base, q_res_norm), bytes) in wave.iter().zip(part_blobs.iter()) {
+                let count = self.coarse.directory[pid].count as usize;
+                self.coarse.score_partition_bytes(
+                    bytes,
+                    count,
+                    &pq,
+                    c_base,
+                    q_res_norm,
+                    &slot_filter,
+                    &mut candidates,
+                )?;
+            }
+            probed = end;
+            if !is_filtered || candidates.len() >= min_filtered_hits {
+                break;
+            }
+            wave_size = (wave_size * 2).min(ranked.len().saturating_sub(probed));
+            if wave_size == 0 {
+                break;
+            }
+        }
+
+        let stage1_candidates = candidates.len();
+        if candidates.is_empty() {
+            return Ok((
+                Vec::new(),
+                LazyRabitqQueryStats {
+                    partitions_probed: probed,
+                    stage1_candidates: 0,
+                    exact_reranked: 0,
+                },
+            ));
+        }
+
+        candidates.sort_by(|a, b| {
+            b.est_score
+                .total_cmp(&a.est_score)
+                .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+        });
+
+        if !rerank_exact || self.docs_vec_entry.is_none() {
+            let out = candidates
+                .into_iter()
+                .take(top_k)
+                .map(|c| (c.vec_slot, c.est_score))
+                .collect();
+            return Ok((
+                out,
+                LazyRabitqQueryStats {
+                    partitions_probed: probed,
+                    stage1_candidates,
+                    exact_reranked: 0,
+                },
+            ));
+        }
+
+        let eval_k = top_k.max(1).min(candidates.len());
+        let mut lower_bounds: Vec<f32> = candidates.iter().map(|c| c.lower_bound).collect();
+        lower_bounds.sort_by(|a, b| b.total_cmp(a));
+        let kth_lower = lower_bounds[eval_k - 1];
+
+        let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
+        let max_rerank = (top_k.saturating_mul(6))
+            .min(64.max(top_k.saturating_mul(4)))
+            .min(candidates.len());
+
+        let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
+        for (idx, cand) in candidates.iter().enumerate() {
+            if survivors.len() >= max_rerank {
+                break;
+            }
+            if idx < min_rerank || cand.upper_bound >= kth_lower {
+                survivors.push((cand.vec_slot.to_string(), cand.vec_slot as usize));
+            }
+        }
+        let exact_reranked = survivors.len();
+
+        let exact_hits = self
+            .score_rows_via_range(&survivors, q_prepared, metric)
+            .await?;
+        let mut out: Vec<(u32, f32)> = Vec::with_capacity(exact_hits.len());
+        for hit in exact_hits {
+            if let Ok(slot) = hit.doc_id.parse::<u32>() {
+                out.push((slot, hit.score));
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(top_k);
+        Ok((
+            out,
+            LazyRabitqQueryStats {
+                partitions_probed: probed,
+                stage1_candidates,
+                exact_reranked,
+            },
+        ))
+    }
+
+    /// Loads cached local partitions and fetches ONLY missing partitions in parallel via
+    /// `StorageClient::get_ranges_coalesced`.
+    async fn fetch_partitions_batch(
+        &self,
+        wave: &[(usize, f32, f32)],
+        wrote_cache: &mut bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let parts_dir = self.seg_dir.join(PARTITIONS_CACHE_DIR);
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; wave.len()];
+        let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
+
+        for (i, &(pid, _, _)) in wave.iter().enumerate() {
+            let p_path = partition_cache_path(&parts_dir, pid);
+            if p_path.exists() {
+                let bytes = fs::read(&p_path)?;
+                let dir = self.coarse.directory[pid];
+                if bytes.len() == dir.byte_len as usize {
+                    results[i] = Some(bytes);
+                    continue;
+                }
+            }
+            let dir = self.coarse.directory[pid];
+            let start = self.vec_entry.offset.saturating_add(dir.offset);
+            let end = start.saturating_add(dir.byte_len as u64);
+            missing.push((i, pid, start..end));
+        }
+
+        if !missing.is_empty() {
+            fs::create_dir_all(&parts_dir)?;
+            let ranges: Vec<Range<u64>> = missing.iter().map(|(_, _, r)| r.clone()).collect();
+            let spans = self
+                .storage
+                .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
+                .await?;
+            for (slot_i, pid, range) in missing {
+                let span = spans
+                    .iter()
+                    .find(|f| range.start >= f.span.start && range.end <= f.span.end)
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "missing coalesced range for KRBQ partition {pid} in {}",
+                            self.seg_key
+                        ))
+                    })?;
+                let buf = span.data.as_ref().ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing KRBQ partition {pid} bytes in {}",
+                        self.seg_key
+                    ))
+                })?;
+                let s = (range.start - span.span.start) as usize;
+                let e = (range.end - span.span.start) as usize;
+                if e > buf.len() {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "truncated range response for KRBQ partition {pid}"
+                    )));
+                }
+                let slice = &buf[s..e];
+                let p_path = partition_cache_path(&parts_dir, pid);
+                write_atomic_file(&p_path, slice)?;
+                *wrote_cache = true;
+                results[slot_i] = Some(slice.to_vec());
+            }
+        }
+
+        let mut out = Vec::with_capacity(wave.len());
+        for opt in results {
+            out.push(opt.unwrap_or_default());
+        }
+        Ok(out)
+    }
+
+    /// Fetches exact `f32` vector rows for `rows: &[(doc_id, vec_slot)]` from `Raw` `docs_vec.bin`
+    /// via a single coalesced parallel HTTP `Range` call and scores them via SIMD.
+    async fn score_rows_via_range(
+        &self,
+        rows: &[(String, usize)],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+    ) -> Result<Vec<VectorHit>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ref dv_entry) = self.docs_vec_entry else {
+            return Err(KallimaError::CorruptArtifact(
+                "missing Raw docs_vec.bin entry for row-range rerank".into(),
+            ));
+        };
+
+        let mut ranges: Vec<Range<u64>> = Vec::with_capacity(rows.len());
+        for &(_, vec_slot) in rows {
+            ranges.push(docs_vec_row_byte_range(
+                dv_entry.offset,
+                self.doc_count,
+                self.vector_dim,
+                vec_slot,
+            ));
+        }
+        let spans = self
+            .storage
+            .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
+            .await?;
+
+        let mut hits = Vec::with_capacity(rows.len());
+        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
+        for ((doc_id, _), range) in rows.iter().zip(ranges.iter()) {
+            if seen.insert(doc_id.as_str(), 1).is_some() {
+                continue;
+            }
+            let span = spans
+                .iter()
+                .find(|f| range.start >= f.span.start && range.end <= f.span.end)
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact(format!(
+                        "missing coalesced docs_vec.bin row range in {}",
+                        self.seg_key
+                    ))
+                })?;
+            let buf = span.data.as_ref().ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing docs_vec.bin row bytes in {}",
+                    self.seg_key
+                ))
+            })?;
+            let s = (range.start - span.span.start) as usize;
+            let e = (range.end - span.span.start) as usize;
+            if e > buf.len() {
+                return Err(KallimaError::CorruptArtifact(
+                    "truncated docs_vec.bin row range response".into(),
+                ));
+            }
+            let raw_bytes = &buf[s..e];
+            let score = match metric {
+                DistanceMetric::Cosine => {
+                    crate::simd::cosine_unit_q_f32_bytes(q_prepared, raw_bytes)
+                }
+                DistanceMetric::Dot => crate::simd::dot_f32_bytes(q_prepared, raw_bytes),
+                DistanceMetric::L2 => -crate::simd::l2_sq_f32_bytes(q_prepared, raw_bytes),
+            };
+            hits.push(VectorHit {
+                doc_id: doc_id.clone(),
+                score,
+            });
+        }
+        Ok(hits)
+    }
+}
+
+#[inline]
+fn partition_cache_path(parts_dir: &Path, pid: usize) -> PathBuf {
+    parts_dir.join(format!("p_{pid:05}.bin"))
+}
+
+fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("part");
+    let tmp = target.with_file_name(format!(".tmp_{name}_{}", Ulid::new()));
+    fs::write(&tmp, bytes)?;
+    match fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            if target.exists() {
+                Ok(())
+            } else {
+                Err(KallimaError::Io(e))
+            }
+        }
+    }
+}
+
+fn parse_vec_slots_mapping(
+    raw: &[u8],
+    expected_docs: usize,
+    expected_vecs: usize,
+) -> Result<VecSlotsMapping> {
+    if raw.len() < DOCS_VEC_HEADER_SIZE || &raw[0..4] != DOCS_VEC_MAGIC {
+        return Err(KallimaError::CorruptArtifact(
+            "invalid docs_vec.bin magic in slots header".into(),
+        ));
+    }
+    let num_docs = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    let num_vecs = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+    if num_docs != expected_docs || num_vecs != expected_vecs {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "docs_vec.bin header counts mismatch: got ({num_docs}, {num_vecs}), expected ({expected_docs}, {expected_vecs})"
+        )));
+    }
+    let slots_end = DOCS_VEC_HEADER_SIZE + num_docs * 4;
+    if raw.len() < slots_end {
+        return Err(KallimaError::CorruptArtifact(
+            "truncated docs_vec.bin slots array".into(),
+        ));
+    }
+    let mut doc_idx_to_slot = Vec::with_capacity(num_docs);
+    let mut slot_to_doc_idx = vec![0u32; num_vecs];
+    for doc_idx in 0..num_docs {
+        let off = DOCS_VEC_HEADER_SIZE + doc_idx * 4;
+        let slot = i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        doc_idx_to_slot.push(slot);
+        if slot >= 0 {
+            let s = slot as usize;
+            if s >= num_vecs {
+                return Err(KallimaError::CorruptArtifact(
+                    "docs_vec.bin slot index out of bounds".into(),
+                ));
+            }
+            slot_to_doc_idx[s] = doc_idx as u32;
+        }
+    }
+    Ok(VecSlotsMapping {
+        slot_to_doc_idx,
+        doc_idx_to_slot,
+    })
+}

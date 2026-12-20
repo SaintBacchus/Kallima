@@ -1,5 +1,6 @@
 pub mod delta;
 pub mod doc_store;
+pub mod lazy_rabitq;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -13,6 +14,9 @@ use ulid::Ulid;
 
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
+use crate::cache::lazy_rabitq::{
+    ensure_krbq_coarse_header, LazyRabitqHandle, VEC_HEADER_CACHE_FILE,
+};
 use crate::clock::Clock;
 use crate::config::CacheConfig;
 use crate::error::{KallimaError, Result};
@@ -21,8 +25,8 @@ use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{
     dir_size_bytes, extract_kseg_v2_entry_atomic, ft_artifact_path, parse_kseg_v2_footer,
     parse_kseg_v2_trailer, read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
-    write_cached_kseg_v2_footer_atomic, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE, DOCS_VEC_FILE,
-    FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE, VEC_ARTIFACT_FILE,
+    write_cached_kseg_v2_footer_atomic, EntryEncoding, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE,
+    DOCS_VEC_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE, VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
 use crate::storage::wal::read_wal_batch;
@@ -31,12 +35,16 @@ use crate::types::Document;
 
 /// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
 /// Allows cold `get` / `count` / `aggregate` / `scan` / pure-filter / pure-BM25 / quantized-vector
-/// queries to download ONLY the exact components they need via coalesced byte ranges!
+/// and `ivf-rabitq-v1` partition-level cold queries to download ONLY the exact bytes they need!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentNeeds {
     pub fulltext: bool,
     pub vector: bool,
     pub lossless_vec: bool,
+    /// When true, large `ivf-rabitq*` `.kseg v2` segments satisfy `vector` + `lossless_vec`
+    /// via partition-level HTTP `Range` (`vec_header.bin` + `partitions/` + random-row
+    /// `docs_vec.bin` Range rerank) without downloading full `vec.idx` or `docs_vec.bin`.
+    pub lazy_vec_ok: bool,
 }
 
 impl SegmentNeeds {
@@ -44,41 +52,48 @@ impl SegmentNeeds {
         fulltext: false,
         vector: false,
         lossless_vec: false,
+        lazy_vec_ok: false,
     };
     pub const BM25: Self = Self {
         fulltext: true,
         vector: false,
         lossless_vec: false,
+        lazy_vec_ok: false,
     };
     pub const VECTOR_QUANTIZED: Self = Self {
         fulltext: false,
         vector: true,
         lossless_vec: false,
+        lazy_vec_ok: false,
     };
     pub const VECTOR_EXACT: Self = Self {
         fulltext: false,
         vector: true,
         lossless_vec: true,
+        lazy_vec_ok: false,
     };
     pub const HYBRID_QUANTIZED: Self = Self {
         fulltext: true,
         vector: true,
         lossless_vec: false,
+        lazy_vec_ok: false,
     };
     pub const DOCS_AND_LOSSLESS_VEC: Self = Self {
         fulltext: false,
         vector: false,
         lossless_vec: true,
+        lazy_vec_ok: false,
     };
     pub const ALL: Self = Self {
         fulltext: true,
         vector: true,
         lossless_vec: true,
+        lazy_vec_ok: false,
     };
 
     #[inline]
     pub fn is_all(self) -> bool {
-        self.fulltext && self.vector && self.lossless_vec
+        self.fulltext && self.vector && self.lossless_vec && !self.lazy_vec_ok
     }
 
     #[inline]
@@ -87,6 +102,9 @@ impl SegmentNeeds {
             fulltext: self.fulltext || other.fulltext,
             vector: self.vector || other.vector,
             lossless_vec: self.lossless_vec || other.lossless_vec,
+            lazy_vec_ok: (self.lazy_vec_ok || !self.lossless_vec)
+                && (other.lazy_vec_ok || !other.lossless_vec)
+                && (self.lazy_vec_ok || other.lazy_vec_ok),
         }
     }
 }
@@ -110,6 +128,8 @@ pub struct OpenedSegment {
     pub docs: MmapDocStore,
     pub ft_reader: Option<Box<dyn FullTextReader>>,
     pub vec_reader: Option<Box<dyn VectorReader>>,
+    /// Lazy partition-addressable `ivf-rabitq-*` handle for large `.kseg v2` segments (zero full `vec.idx` / `docs_vec.bin` download).
+    pub lazy_rabitq: Option<Arc<LazyRabitqHandle>>,
     pub has_remote_ft: bool,
     pub has_remote_vec: bool,
     pub has_remote_lossless_vec: bool,
@@ -122,11 +142,22 @@ impl OpenedSegment {
         if needs.fulltext && self.has_remote_ft && self.ft_reader.is_none() {
             return false;
         }
-        if needs.vector && self.has_remote_vec && self.vec_reader.is_none() {
-            return false;
+        if needs.vector && self.has_remote_vec {
+            let ok = self.vec_reader.is_some() || (needs.lazy_vec_ok && self.lazy_rabitq.is_some());
+            if !ok {
+                return false;
+            }
         }
-        if needs.lossless_vec && self.has_remote_lossless_vec && !self.docs.has_lossless_vectors() {
-            return false;
+        if needs.lossless_vec && self.has_remote_lossless_vec {
+            let ok = self.docs.has_lossless_vectors()
+                || (needs.lazy_vec_ok
+                    && self
+                        .lazy_rabitq
+                        .as_ref()
+                        .is_some_and(|l| l.can_range_rerank()));
+            if !ok {
+                return false;
+            }
         }
         true
     }
@@ -135,8 +166,9 @@ impl OpenedSegment {
     pub fn loaded_needs(&self) -> SegmentNeeds {
         SegmentNeeds {
             fulltext: self.ft_reader.is_some(),
-            vector: self.vec_reader.is_some(),
+            vector: self.vec_reader.is_some() || self.lazy_rabitq.is_some(),
             lossless_vec: self.docs.has_lossless_vectors(),
+            lazy_vec_ok: self.vec_reader.is_none() && self.lazy_rabitq.is_some(),
         }
     }
 }
@@ -247,6 +279,23 @@ impl HotNamespace {
     }
 }
 
+/// Read-only immutable historical snapshot handle cached separately from live Hot namespaces
+/// so `as_of` time-travel queries never pollute or evict live `DeltaOverlay` state.
+pub struct SnapshotHandle {
+    pub namespace_id: String,
+    pub epoch: u64,
+    pub manifest: Manifest,
+    /// Ordered OLDEST -> NEWEST, paired with each segment's historical `.del` bitmap.
+    pub segments: RwLock<Vec<ActiveSegment>>,
+    pub last_access_ms: AtomicI64,
+}
+
+impl SnapshotHandle {
+    pub fn touch(&self, now_ms: i64) {
+        self.last_access_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiskCacheEntry {
     size_bytes: u64,
@@ -270,7 +319,10 @@ pub struct CacheMetrics {
 /// - Dormant namespaces consume **0 bytes** in RAM and **0 bytes** on local disk
 /// - Cancellation-safe Per-Namespace Single-Flight prevents cold-start stampedes
 /// - Hot Handle LRU bounds open readers (`max_hot_namespaces`, default 64 on 2C2G)
+/// - Bounded read-only Snapshot Handle LRU (`max_snapshot_handles`, default 16) isolates `as_of` queries
 /// - Local Disk LRU bounds unpacked segment directories (`max_disk_bytes`, default 2 GiB on 2C2G)
+type SnapshotInflightMap = Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>;
+
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
     storage: Arc<StorageClient>,
@@ -279,6 +331,8 @@ pub struct NamespaceCacheManager {
 
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
+    snapshot_inflight: SnapshotInflightMap,
     disk_lru: Mutex<HashMap<String, DiskCacheEntry>>,
 
     hits_hot: AtomicU64,
@@ -303,6 +357,8 @@ impl NamespaceCacheManager {
             clock,
             hot: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+            snapshot_inflight: Mutex::new(HashMap::new()),
             disk_lru: Mutex::new(HashMap::new()),
             hits_hot: AtomicU64::new(0),
             hits_warm: AtomicU64::new(0),
@@ -1013,17 +1069,34 @@ impl NamespaceCacheManager {
     ) -> Result<bool> {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let key = self.storage.segment_key(ns, &seg_ref.seg_id);
+        let wants_lazy_rabitq = needs.lazy_vec_ok
+            && needs.vector
+            && seg_ref.vector_engine.starts_with("ivf-rabitq")
+            && !seg_dir.join(VEC_ARTIFACT_FILE).exists();
 
         // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
         if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
-            let missing = missing_entries_for_needs(&footer, &seg_dir, needs);
-            if missing.is_empty() {
-                return Ok(true);
+            let use_lazy = can_footer_use_lazy_rabitq(&footer, wants_lazy_rabitq, needs);
+            let missing = missing_entries_for_needs(&footer, &seg_dir, needs, use_lazy);
+            let mut all_warm = true;
+            if !missing.is_empty() {
+                self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
+                    .await?;
+                all_warm = false;
             }
-            self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
-                .await?;
-            self.record_disk_usage(ns);
-            return Ok(false);
+            if use_lazy {
+                if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
+                    let (_, hdr_warm) =
+                        ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
+                    if !hdr_warm {
+                        all_warm = false;
+                    }
+                }
+            }
+            if !all_warm {
+                self.record_disk_usage(ns);
+            }
+            return Ok(all_warm);
         }
 
         // Case B: Legacy `.kseg v1` completely unpacked on disk (no `kseg_v2_footer.json`).
@@ -1031,8 +1104,8 @@ impl NamespaceCacheManager {
             return Ok(true);
         }
 
-        // Case C: Pure Cold segment — full GET when caller needs ALL entries (1 RTT Single-Flight!).
-        if needs.is_all() {
+        // Case C: Pure Cold segment — full GET when caller needs ALL entries and is NOT using lazy RaBitQ!
+        if needs.fulltext && needs.vector && needs.lossless_vec && !wants_lazy_rabitq {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
                     "missing segment object {} for namespace {ns}",
@@ -1044,8 +1117,8 @@ impl NamespaceCacheManager {
             return Ok(false);
         }
 
-        // Case D: Pure Cold segment with partial `needs` -> use `.kseg v2` HTTP `Range` partial fetch
-        // for segments > 64 KiB (tiny <= 64 KiB segments download in a single full-GET RTT with zero extra latency!).
+        // Case D: Pure Cold segment with partial `needs` (or lazy `ivf-rabitq-*`) -> use `.kseg v2`
+        // HTTP `Range` partial fetch for segments > 64 KiB (tiny <= 64 KiB segments download in 1 RTT).
         const PARTIAL_RANGE_MIN_SEG_BYTES: u64 = 64 * 1024;
         let total_size = if seg_ref.size_bytes > 0 {
             seg_ref.size_bytes
@@ -1109,9 +1182,11 @@ impl NamespaceCacheManager {
             parse_kseg_v2_footer(&f_bytes, footer_crc)?
         };
 
-        // Extract requested entries directly from `tail` if the entire segment fit inside the 4 KiB tail,
+        let use_lazy = can_footer_use_lazy_rabitq(&footer, wants_lazy_rabitq, needs);
+
+        // Extract requested entries directly from `tail` if they fit inside the 4 KiB tail,
         // otherwise fetch ONLY the requested entries via coalesced HTTP Range GETs!
-        let wanted = missing_entries_for_needs(&footer, &seg_dir, needs);
+        let wanted = missing_entries_for_needs(&footer, &seg_dir, needs, use_lazy);
         let mut remote_needed = Vec::new();
         for entry in wanted {
             if entry.offset >= tail_start && entry.end() <= total_size {
@@ -1125,6 +1200,11 @@ impl NamespaceCacheManager {
         if !remote_needed.is_empty() {
             self.fetch_kseg_v2_entries_coalesced(&key, &remote_needed, &seg_dir)
                 .await?;
+        }
+        if use_lazy {
+            if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
+                let _ = ensure_krbq_coarse_header(&self.storage, &key, vec_entry, &seg_dir).await?;
+            }
         }
         write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
         self.record_disk_usage(ns);
@@ -1198,7 +1278,13 @@ impl NamespaceCacheManager {
             .materialize_segment_components(ns, seg_ref, needs)
             .await?;
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
-        let opened = self.open_local_segment_dir_with(&seg_ref.seg_id, &seg_dir, seg_ref, needs)?;
+        let opened = self.open_local_segment_dir_for_ns(
+            Some(ns),
+            &seg_ref.seg_id,
+            &seg_dir,
+            seg_ref,
+            needs,
+        )?;
         self.record_disk_usage(ns);
         Ok((opened, is_warm))
     }
@@ -1209,11 +1295,22 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         seg_ref: &SegmentRef,
     ) -> Result<OpenedSegment> {
-        self.open_local_segment_dir_with(seg_id, seg_dir, seg_ref, SegmentNeeds::ALL)
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, SegmentNeeds::ALL)
     }
 
     pub fn open_local_segment_dir_with(
         &self,
+        seg_id: &str,
+        seg_dir: &Path,
+        seg_ref: &SegmentRef,
+        needs: SegmentNeeds,
+    ) -> Result<OpenedSegment> {
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, needs)
+    }
+
+    fn open_local_segment_dir_for_ns(
+        &self,
+        ns_opt: Option<&str>,
         seg_id: &str,
         seg_dir: &Path,
         seg_ref: &SegmentRef,
@@ -1237,8 +1334,43 @@ impl NamespaceCacheManager {
             None
         };
 
+        let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
+        let lazy_rabitq = if vec_reader.is_none()
+            && needs.vector
+            && seg_ref.vector_engine.starts_with("ivf-rabitq")
+            && seg_dir.join(VEC_HEADER_CACHE_FILE).exists()
+        {
+            match (ns_opt, cached_footer.as_ref()) {
+                (Some(ns), Some(footer)) => {
+                    if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
+                        if vec_entry.encoding == EntryEncoding::Raw {
+                            let seg_key = self.storage.segment_key(ns, seg_id);
+                            let handle = LazyRabitqHandle::open_from_cached_header(
+                                seg_dir.to_path_buf(),
+                                seg_key,
+                                self.storage.clone(),
+                                vec_entry.clone(),
+                                footer.entry(DOCS_VEC_FILE).cloned(),
+                                footer.meta.doc_count,
+                                footer.meta.vector_count,
+                                footer.meta.vector_dim.unwrap_or(0),
+                            )?;
+                            Some(Arc::new(handle))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let (has_remote_ft, has_remote_vec, has_remote_lossless_vec) =
-            if let Some(footer) = read_cached_kseg_v2_footer(seg_dir)? {
+            if let Some(footer) = cached_footer {
                 (
                     footer.has_entry(FT_ARTIFACT_FILE),
                     footer.has_entry(VEC_ARTIFACT_FILE),
@@ -1258,10 +1390,187 @@ impl NamespaceCacheManager {
             docs,
             ft_reader,
             vec_reader,
+            lazy_rabitq,
             has_remote_ft,
             has_remote_vec,
             has_remote_lossless_vec,
         })
+    }
+
+    /// Opens (or retrieves from the bounded read-only snapshot LRU) an immutable historical snapshot
+    /// for `(ns, manifest.epoch)` without polluting or evicting live Hot `DeltaOverlay` handles.
+    pub async fn get_or_open_snapshot(
+        &self,
+        ns: &str,
+        manifest: Manifest,
+        needs: SegmentNeeds,
+    ) -> Result<(Arc<SnapshotHandle>, CacheStatus)> {
+        let key = (ns.to_string(), manifest.epoch);
+        let now = self.clock.now_ms();
+
+        // 1. Fast path: already open in bounded snapshot LRU with all requested components.
+        let fast_hit = {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        if let Some(handle) = fast_hit {
+            let satisfied = {
+                let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
+                segs.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok((handle, CacheStatus::Hot));
+            }
+        }
+
+        // 2. Per-(ns, epoch) Single-Flight hydration lock.
+        let flight_lock = {
+            let mut map = self
+                .snapshot_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, w| w.strong_count() > 0);
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _guard = flight_lock.lock().await;
+
+        let now = self.clock.now_ms();
+        let locked_hit = {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        if let Some(handle) = locked_hit {
+            let satisfied = {
+                let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
+                segs.iter().all(|s| s.reader.satisfies(needs))
+            };
+            if satisfied {
+                handle.touch(now);
+                self.touch_disk_lru(ns, now);
+                self.hits_hot.fetch_add(1, Ordering::Relaxed);
+                return Ok((handle, CacheStatus::Hot));
+            }
+            let all_warm = self.upgrade_snapshot_segments(&handle, needs).await?;
+            handle.touch(now);
+            self.touch_disk_lru(ns, now);
+            let tier = if all_warm {
+                self.hits_warm.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Warm
+            } else {
+                self.hits_cold.fetch_add(1, Ordering::Relaxed);
+                CacheStatus::Cold
+            };
+            return Ok((handle, tier));
+        }
+
+        // 3. Reuse immutable `Arc<OpenedSegment>` handles already open in live Hot state (if any).
+        let reuse_pool: Vec<ActiveSegment> = self
+            .peek_hot(ns)
+            .map(|h| {
+                h.state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .segments
+                    .clone()
+            })
+            .unwrap_or_default();
+
+        let (segments, all_warm) = self
+            .open_manifest_segments_with(ns, &manifest.segments, &reuse_pool, needs)
+            .await?;
+        let tier = if !segments.is_empty() && all_warm {
+            self.hits_warm.fetch_add(1, Ordering::Relaxed);
+            CacheStatus::Warm
+        } else {
+            self.hits_cold.fetch_add(1, Ordering::Relaxed);
+            CacheStatus::Cold
+        };
+
+        let handle = Arc::new(SnapshotHandle {
+            namespace_id: ns.to_string(),
+            epoch: manifest.epoch,
+            manifest,
+            segments: RwLock::new(segments),
+            last_access_ms: AtomicI64::new(now),
+        });
+        self.insert_snapshot_with_lru(key, handle.clone());
+        Ok((handle, tier))
+    }
+
+    async fn upgrade_snapshot_segments(
+        &self,
+        handle: &SnapshotHandle,
+        needs: SegmentNeeds,
+    ) -> Result<bool> {
+        let ns = &handle.namespace_id;
+        let cur_segs = handle
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let mut upgraded_map: HashMap<String, Arc<OpenedSegment>> = HashMap::new();
+        let mut all_warm = true;
+
+        for seg_ref in &handle.manifest.segments {
+            let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
+            let combined_needs = match existing {
+                Some(a) if a.reader.satisfies(needs) => continue,
+                Some(a) => a.reader.loaded_needs().union(needs),
+                None => needs,
+            };
+            let (opened, w) = self
+                .load_or_open_segment_with(ns, seg_ref, combined_needs)
+                .await?;
+            if !w {
+                all_warm = false;
+            }
+            upgraded_map.insert(seg_ref.seg_id.clone(), Arc::new(opened));
+        }
+
+        if !upgraded_map.is_empty() {
+            let mut segs = handle.segments.write().unwrap_or_else(|e| e.into_inner());
+            for active in segs.iter_mut() {
+                if let Some(new_reader) = upgraded_map.get(&active.reader.seg_id) {
+                    active.reader = new_reader.clone();
+                }
+            }
+        }
+        Ok(all_warm)
+    }
+
+    fn insert_snapshot_with_lru(&self, key: (String, u64), handle: Arc<SnapshotHandle>) {
+        let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        snaps.insert(key.clone(), handle);
+
+        let cap = self.cfg.max_snapshot_handles.max(1);
+        while snaps.len() > cap {
+            let victim = snaps
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            if let Some(v) = victim {
+                snaps.remove(&v);
+            } else {
+                break;
+            }
+        }
     }
 
     fn insert_hot_with_lru(&self, ns: &str, handle: Arc<HotNamespace>) {
@@ -1287,26 +1596,39 @@ impl NamespaceCacheManager {
     pub fn evict_idle_hot(&self) -> usize {
         let now = self.clock.now_ms();
         let idle_ms = (self.cfg.idle_unload_secs as i64) * 1000;
-        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-        let victims: Vec<String> = hot
-            .iter()
-            .filter(|(_, h)| now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let count = victims.len();
-        for v in victims {
-            hot.remove(&v);
-            self.hot_evictions.fetch_add(1, Ordering::Relaxed);
+        let count = {
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let victims: Vec<String> = hot
+                .iter()
+                .filter(|(_, h)| now - h.last_access_ms.load(Ordering::Relaxed) >= idle_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let c = victims.len();
+            for v in victims {
+                hot.remove(&v);
+                self.hot_evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            c
+        };
+        {
+            let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            snaps.retain(|_, h| now - h.last_access_ms.load(Ordering::Relaxed) < idle_ms);
         }
         count
     }
 
     pub fn unload_all_hot(&self) -> usize {
-        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-        let count = hot.len();
-        hot.clear();
-        self.hot_evictions
-            .fetch_add(count as u64, Ordering::Relaxed);
+        let count = {
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let c = hot.len();
+            hot.clear();
+            self.hot_evictions.fetch_add(c as u64, Ordering::Relaxed);
+            c
+        };
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         count
     }
 
@@ -1343,17 +1665,32 @@ impl NamespaceCacheManager {
     }
 
     /// Cleans up obsolete unpacked `seg_*` directories and old `del_*` bitmap files under `{cache.dir}/ns/{ns}/`.
+    /// Preserves any segment or deletion bitmap currently open in the bounded snapshot cache for `ns`.
     pub fn prune_local_old_segments(&self, ns: &str, keep_segs: &[SegmentRef]) {
         let ns_dir = self.ns_cache_dir(ns);
-        let keep_dirs: HashSet<String> = keep_segs
+        let mut keep_dirs: HashSet<String> = keep_segs
             .iter()
             .map(|s| format!("seg_{}", s.seg_id))
             .collect();
-        let keep_dels: HashSet<String> = keep_segs
+        let mut keep_dels: HashSet<String> = keep_segs
             .iter()
             .filter(|s| s.del_gen > 0)
             .map(|s| format!("del_{}_{:06}.bin", s.seg_id, s.del_gen))
             .collect();
+
+        {
+            let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            for ((snap_ns, _), handle) in snaps.iter() {
+                if snap_ns == ns {
+                    for s in &handle.manifest.segments {
+                        keep_dirs.insert(format!("seg_{}", s.seg_id));
+                        if s.del_gen > 0 {
+                            keep_dels.insert(format!("del_{}_{:06}.bin", s.seg_id, s.del_gen));
+                        }
+                    }
+                }
+            }
+        }
 
         if let Ok(entries) = fs::read_dir(&ns_dir) {
             for entry in entries.flatten() {
@@ -1373,13 +1710,18 @@ impl NamespaceCacheManager {
         loop {
             let victim = {
                 let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+                let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
                 let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
                 let total: u64 = disk.values().map(|e| e.size_bytes).sum();
                 if total <= self.cfg.max_disk_bytes {
                     None
                 } else {
                     disk.iter()
-                        .filter(|(k, _)| !hot.contains_key(*k) && protected_ns != Some(k.as_str()))
+                        .filter(|(k, _)| {
+                            !hot.contains_key(*k)
+                                && !snaps.keys().any(|(s_ns, _)| s_ns == *k)
+                                && protected_ns != Some(k.as_str())
+                        })
                         .min_by_key(|(_, e)| e.last_access_ms)
                         .map(|(k, _)| k.clone())
                 }
@@ -1402,6 +1744,10 @@ impl NamespaceCacheManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(ns);
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s_ns, _), _| s_ns != ns);
         self.disk_lru
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1410,10 +1756,35 @@ impl NamespaceCacheManager {
     }
 }
 
+fn can_footer_use_lazy_rabitq(
+    footer: &KsegV2Footer,
+    wants_lazy_rabitq: bool,
+    needs: SegmentNeeds,
+) -> bool {
+    if !wants_lazy_rabitq || !footer.has_entry(DOCS_KCOL_FILE) {
+        return false;
+    }
+    let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) else {
+        return false;
+    };
+    if vec_entry.encoding != EntryEncoding::Raw {
+        return false;
+    }
+    if needs.lossless_vec {
+        if let Some(dv_entry) = footer.entry(DOCS_VEC_FILE) {
+            if dv_entry.encoding != EntryEncoding::Raw {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn missing_entries_for_needs(
     footer: &KsegV2Footer,
     seg_dir: &Path,
     needs: SegmentNeeds,
+    use_lazy_rabitq: bool,
 ) -> Vec<KsegEntrySpec> {
     let mut missing = Vec::new();
     let mut check = |name: &str| {
@@ -1428,10 +1799,10 @@ fn missing_entries_for_needs(
     if needs.fulltext {
         check(FT_ARTIFACT_FILE);
     }
-    if needs.vector {
+    if needs.vector && !use_lazy_rabitq {
         check(VEC_ARTIFACT_FILE);
     }
-    if needs.lossless_vec {
+    if needs.lossless_vec && !use_lazy_rabitq {
         check(DOCS_VEC_FILE);
     }
     missing

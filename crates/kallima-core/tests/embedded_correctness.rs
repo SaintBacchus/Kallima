@@ -24,6 +24,7 @@ fn test_config(obj_dir: &std::path::Path, cache_dir: &std::path::Path) -> Engine
             max_hot_namespaces: 16,
             idle_unload_secs: 30,
             eventual_window_ms: 5_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -146,6 +147,7 @@ async fn test_hybrid_search_all_modes_bilingual_lww_and_time_decay() {
                 include_vectors: false,
                 rerank_exact: true,
                 fulltext_options: Default::default(),
+                as_of: None,
             },
         )
         .await

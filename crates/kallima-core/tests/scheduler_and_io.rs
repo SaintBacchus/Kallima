@@ -89,6 +89,7 @@ fn engine_cfg(obj_root: PathBuf, cache_dir: PathBuf) -> EngineConfig {
             max_hot_namespaces: 32,
             idle_unload_secs: 0,
             eventual_window_ms: 0,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -566,6 +567,7 @@ async fn test_autonomous_scheduler_urgency_auto_compaction_and_graceful_shutdown
                     max_hot_namespaces: 16,
                     idle_unload_secs: 0,
                     eventual_window_ms: 0,
+                    ..CacheConfig::default()
                 },
                 storage.clone(),
                 registry.clone(),

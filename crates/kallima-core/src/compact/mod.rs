@@ -17,8 +17,8 @@ use crate::index::spi::{BuildBudget, EngineRegistry};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{pack_kseg, unpack_kseg_atomic, SegmentMeta, KSEG_SCHEMA_VERSION};
 use crate::storage::manifest::{
-    commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, SegmentRef,
-    MANIFEST_SCHEMA_VERSION,
+    commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
+    SegmentRef, MANIFEST_SCHEMA_VERSION,
 };
 use crate::storage::wal::{read_wal_batch, Setsum, WalOp};
 pub mod scheduler;
@@ -353,7 +353,12 @@ impl Compactor {
             }
         }
 
-        // 4. Check No-Op vs Pure Grace-Period GC Fast Path.
+        // 4. Compute pinned-snapshot reachability union so no live pinned manifest, `.kseg`,
+        //    or `.del` can ever be deleted by GC even when `gc_grace_period_secs == 0`.
+        let (pinned_protected, active_pins) =
+            collect_pinned_protected_keys(&self.storage, ns, &base_manifest, now_ms).await?;
+
+        // Check No-Op vs Pure Grace-Period GC Fast Path.
         let any_del_changed = working_segs
             .iter()
             .any(|w| w.working_del.len() != w.orig_del.len());
@@ -367,7 +372,7 @@ impl Compactor {
         let has_due_gc = base_manifest
             .pending_gc
             .iter()
-            .any(|g| g.delete_after_ms <= now_ms);
+            .any(|g| g.delete_after_ms <= now_ms && !pinned_protected.contains(&g.rel_key));
 
         let needs_data_work = !uncompacted_seqs.is_empty()
             || any_del_changed
@@ -387,23 +392,30 @@ impl Compactor {
             });
         }
 
-        let grace_ms = (self.cfg.gc_grace_period_secs as i64) * 1000;
-        let delete_after_ms = now_ms + grace_ms;
+        let cfg_grace_ms = (self.cfg.gc_grace_period_secs as i64).saturating_mul(1000);
+        let effective_grace_ms = cfg_grace_ms.max(base_manifest.retention_ms.unwrap_or(0).max(0));
+        let delete_after_ms = now_ms.saturating_add(effective_grace_ms);
         let mut due_gc_keys: Vec<String> = Vec::new();
+        let mut due_gc_seen: HashSet<String> = HashSet::new();
         let mut next_pending_gc: Vec<PendingGcObject> = Vec::new();
+        let mut pending_seen: HashSet<String> = HashSet::new();
 
         for item in &base_manifest.pending_gc {
-            if item.delete_after_ms <= now_ms {
-                due_gc_keys.push(item.rel_key.clone());
-            } else {
+            if item.delete_after_ms <= now_ms && !pinned_protected.contains(&item.rel_key) {
+                if due_gc_seen.insert(item.rel_key.clone()) {
+                    due_gc_keys.push(item.rel_key.clone());
+                }
+            } else if pending_seen.insert(item.rel_key.clone()) {
                 next_pending_gc.push(item.clone());
             }
         }
 
         let mut schedule_gc = |rel_key: String| {
-            if grace_ms == 0 {
-                due_gc_keys.push(rel_key);
-            } else {
+            if effective_grace_ms == 0 && !pinned_protected.contains(&rel_key) {
+                if due_gc_seen.insert(rel_key.clone()) {
+                    due_gc_keys.push(rel_key);
+                }
+            } else if pending_seen.insert(rel_key.clone()) {
                 next_pending_gc.push(PendingGcObject {
                     rel_key,
                     delete_after_ms,
@@ -419,12 +431,15 @@ impl Compactor {
                     base_manifest.epoch,
                 ));
             }
+            let live_keys = manifest_segment_rel_keys(ns, &base_manifest.segments);
+            next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
             let new_epoch = base_manifest.epoch + 1;
             let next_manifest = Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 epoch: new_epoch,
                 active_segment: None,
                 pending_gc: next_pending_gc,
+                pinned_snapshots: active_pins,
                 updated_at_ms: now_ms,
                 ..base_manifest.clone()
             };
@@ -438,6 +453,9 @@ impl Compactor {
             }
             let mut gc_deleted = 0usize;
             for rel_key in &due_gc_keys {
+                if pinned_protected.contains(rel_key) || live_keys.contains(rel_key) {
+                    continue;
+                }
                 let obj_path = self.storage.key(rel_key);
                 if self.storage.delete_key(&obj_path).await.is_ok() {
                     gc_deleted += 1;
@@ -606,19 +624,37 @@ impl Compactor {
 
                 ft_backend.build_with_tokenizer(&suffix_live_docs, &ft_out, &budget, &tok_id)?;
 
-                let vec_records: Vec<VectorRecord> = suffix_live_docs
+                let vector_count = suffix_live_docs
                     .iter()
-                    .filter_map(|d| {
-                        d.vector.as_ref().map(|v| VectorRecord {
-                            doc_id: d.id.clone(),
-                            vector: v.clone(),
-                        })
-                    })
-                    .collect();
+                    .filter(|d| d.vector.is_some())
+                    .count();
 
-                let vec_path_opt = if !vec_records.is_empty() {
-                    let dim = inferred_dim.unwrap_or_else(|| vec_records[0].vector.len());
-                    vec_backend.build(&vec_records, dim, metric, &vec_out, &budget)?;
+                let vec_path_opt = if vector_count > 0 {
+                    let dim = inferred_dim.unwrap_or_else(|| {
+                        suffix_live_docs
+                            .iter()
+                            .find_map(|d| d.vector.as_ref().map(Vec::len))
+                            .unwrap_or(0)
+                    });
+                    let stream_factory =
+                        || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
+                            Ok(Box::new(suffix_live_docs.iter().filter_map(|d| {
+                                d.vector.as_ref().map(|v| {
+                                    Ok(VectorRecord {
+                                        doc_id: d.id.clone(),
+                                        vector: v.clone(),
+                                    })
+                                })
+                            })))
+                        };
+                    vec_backend.build_streaming(
+                        vector_count,
+                        dim,
+                        metric,
+                        &vec_out,
+                        &budget,
+                        &stream_factory,
+                    )?;
                     Some(vec_out.as_path())
                 } else {
                     None
@@ -631,7 +667,7 @@ impl Compactor {
                     vector_engine: vec_id,
                     tokenizer_id: tok_id,
                     doc_count: suffix_live_docs.len(),
-                    vector_count: vec_records.len(),
+                    vector_count,
                     vector_dim: inferred_dim,
                     distance_metric: metric,
                     wal_seq: target_wal_seq,
@@ -706,8 +742,8 @@ impl Compactor {
             }
 
             // Schedule merged suffix segments (`split_idx..k`) and their old `.del` sidecars for GC.
-            for old in working_segs.iter().take(k).skip(split_idx) {
-                let old_seg = &old.seg_ref;
+            for seg in &working_segs[split_idx..k] {
+                let old_seg = &seg.seg_ref;
                 schedule_gc(StorageClient::segment_rel_key(ns, &old_seg.seg_id));
                 if old_seg.del_gen > 0 {
                     schedule_gc(StorageClient::del_bitmap_rel_key(
@@ -769,6 +805,9 @@ impl Compactor {
         let mut next_setsum = base_manifest.compacted_setsum;
         next_setsum.insert(delta_setsum);
 
+        let live_keys = manifest_segment_rel_keys(ns, &next_segments);
+        next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
+
         let new_epoch = base_manifest.epoch + 1;
         let next_manifest = Manifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -782,6 +821,9 @@ impl Compactor {
             compacted_setsum: next_setsum,
             pending_gc: next_pending_gc,
             quota: base_manifest.quota.clone(),
+            retention_ms: base_manifest.retention_ms,
+            pinned_snapshots: active_pins,
+            schema: base_manifest.schema.clone(),
             created_at_ms: base_manifest.created_at_ms,
             updated_at_ms: now_ms,
         };
@@ -807,9 +849,13 @@ impl Compactor {
         // Release working segment mmaps before pruning obsolete local segment directories.
         drop(working_segs);
 
-        // 10. Execute due GC deletions ONLY after new Manifest epoch is durably committed!
+        // 10. Execute due GC deletions ONLY after new Manifest epoch is durably committed,
+        //     and NEVER delete anything reachable from active pinned snapshots or `next_manifest`!
         let mut gc_deleted = 0usize;
         for rel_key in &due_gc_keys {
+            if pinned_protected.contains(rel_key) || live_keys.contains(rel_key) {
+                continue;
+            }
             let obj_path = self.storage.key(rel_key);
             if self.storage.delete_key(&obj_path).await.is_ok() {
                 gc_deleted += 1;
@@ -946,6 +992,15 @@ impl Compactor {
                 .min()
                 .unwrap_or(0);
 
+            let (pinned_keys, _) = collect_pinned_protected_keys(
+                &self.storage,
+                ns,
+                &active_manifests[0],
+                self.clock.now_ms(),
+            )
+            .await?;
+            reachable.extend(pinned_keys);
+
             for m in &active_manifests {
                 reachable.insert(StorageClient::manifest_epoch_rel_key(ns, m.epoch));
                 for s in &m.segments {
@@ -1003,6 +1058,48 @@ impl Compactor {
             orphan_bytes_reclaimed: reclaimed,
         })
     }
+}
+
+/// Collects relative storage keys for every `.kseg` and active `.del` bitmap in `segments`.
+pub(crate) fn manifest_segment_rel_keys(ns: &str, segments: &[SegmentRef]) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(segments.len() * 2);
+    for s in segments {
+        keys.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
+        if s.del_gen > 0 {
+            keys.insert(StorageClient::del_bitmap_rel_key(ns, &s.seg_id, s.del_gen));
+        }
+    }
+    keys
+}
+
+/// Computes the exact reachability proof union across all unexpired `pinned_snapshots` in `manifest`,
+/// returning `(protected_rel_keys, active_pinned_snapshots)`.
+pub(crate) async fn collect_pinned_protected_keys(
+    storage: &StorageClient,
+    ns: &str,
+    manifest: &Manifest,
+    now_ms: i64,
+) -> Result<(HashSet<String>, BTreeMap<String, PinnedSnapshot>)> {
+    let mut protected = HashSet::new();
+    let mut active_pins = BTreeMap::new();
+    let mut visited_epochs = HashSet::new();
+
+    for (name, snap) in &manifest.pinned_snapshots {
+        if !snap.is_active(now_ms) {
+            continue;
+        }
+        active_pins.insert(name.clone(), snap.clone());
+        protected.insert(StorageClient::manifest_epoch_rel_key(ns, snap.epoch));
+        if !visited_epochs.insert(snap.epoch) {
+            continue;
+        }
+        if snap.epoch == manifest.epoch {
+            protected.extend(manifest_segment_rel_keys(ns, &manifest.segments));
+        } else if let Some(pinned_m) = load_manifest_epoch(storage, ns, snap.epoch).await? {
+            protected.extend(manifest_segment_rel_keys(ns, &pinned_m.segments));
+        }
+    }
+    Ok((protected, active_pins))
 }
 
 struct ScopedBuildDir {

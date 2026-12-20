@@ -1,0 +1,72 @@
+# Kallima Roadmap & Backlog (`docs/ROADMAP.md`)
+
+> 本文档追踪 Kallima 从核心原型（Phase 1–2）、工业级通用数据内核深化（Phase 3：Slices 11–21）到发布流水线与生态拓展（Phase 4）的优先级排期与任务状态。
+> 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md)、[SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md) 与 [SLICE_11_TO_21_DESIGN.md](SLICE_11_TO_21_DESIGN.md)。
+
+---
+
+## 已完成（Completed）
+
+### Phase 1（v0.1）与 Phase 2 内核深化（Slices 1–10）
+- [x] **v0.1 核心基础**：纯嵌入式 5 层架构、`PutMode::Create` WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + Arrow C Stream）。
+- [x] **Slice 1**：`get` / 保向量 `patch` / `StringList` 多标签数组过滤 / `count` / `aggregate` / 游标 `scan` / 零重建 `branch_namespace` / NumPy·PyArrow·Polars·DuckDB 零拷贝互操作。
+- [x] **Slice 2**：多段分层 LSM + `KDEL` 稀疏/稠密删除位图（写放大降低 `50×–750×`）+ 孤儿对象巡检 `sweep_orphans`。
+- [x] **Slice 3**：异构 Group Commit 合并写 + `DeltaOverlay` 精确堆内存计量与同步背压。
+- [x] **Slice 4**：Layer 0 运行时硬件 SIMD（`AVX2+FMA+F16C` / `NEON`）+ K-Means++ `ivf-sq8-v1` + `docs_vec.bin` 两阶段无损 `f32` 重排。
+- [x] **Slice 5**：自研检索列存 `docs.kcol`（字典 + Bitmap + ZoneMap）+ `.kseg v2` 合并 HTTP `Range` 冷查（真实 OSS 流量节省 `99.0%–99.45%`）。
+- [x] **Slice 6**：Layer 1 前后台隔离异步 IO 调度器 + Layer 4 自治维护调度器 + 优雅停机 `shutdown()`。
+- [x] **Slice 7**：高级中英全文检索（Phrase/slop、Prefix、Fuzzy、多字段加权 BM25、UTF-8 摘要高亮、可插拔分词器 + 可选 `jieba-v1`）+ `Exists`/`IsNull`/`Prefix`/`Regex` `docs.kcol` 加速过滤。
+- [x] **Slice 8**：Per-Namespace 配额（持久化在 Manifest）+ 有界 `UsageLedger` 与 OSS 下行流量精确归因 + `fsck`（`verify_namespace`）+ 零守护进程 Prometheus 文本导出。
+- [x] **Slice 9**：Time Travel（`as_of` Epoch/Timestamp/Tag）、命名快照与 GC 可达集保护、O(1) 零重建 `restore_namespace`、文档/Manifest 细粒度条件写 OCC、可选零重写 `NamespaceSchema`。
+- [x] **Slice 10**：`ivf-rabitq-v1`（4-bit FastScan SIMD）+ `ivf-rabitq-1bit-v1`（32× POPCNT）、分区级 HTTP `Range` 冷查 + 随机行 `docs_vec.bin` 重排、2C2G 3 遍有界内存流式外排构建与 `100k` / `1M × 768d`（构建峰值 `41.8 MiB`、冷查仅下载 `0.90%`、`Recall@10 = 1.000`）实测。
+
+### 工程基础设施（PR 代码准入）
+- [x] **PR 代码准入流水线**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) + [`scripts/check_invariants.py`](../scripts/check_invariants.py)）：每次 PR / `push main` 自动校验 `AGENTS.md` 架构与安全红线、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 Python `maturin` + `pytest` 门禁（GitHub Actions 全绿通过）。
+
+---
+
+## P0：Phase 3 工业级通用数据内核计划（Slices 11–21，已终审定稿）
+
+完整实现级设计见 [SLICE_11_TO_21_DESIGN.md](SLICE_11_TO_21_DESIGN.md)：
+
+### Phase 3A：工业级运行时底座与长期演进架构（Slices 11–15）
+- [ ] **Slice 11（内核运行时底座 + 非功能韧性 + 延迟热力图）**：`cgroup v1/v2` 容器自适应默认档、统一 `MemoryManager`（RAII 预留 + 5 池协作驱逐）、分段防污染缓存（Probation/Protected + `bypass_cache` + 元数据高优驻留）、**块级 Disk LRU**、`IoScheduler v2`（4 级优先级 + 字节背压 + 后台带宽令牌桶 + Range 去重 + 对冲读）、三池 `ComputeExecutor` + 每 `2048` 行 `Interrupt()`、渐进式写背压 + Compaction 抖动、64-bucket `LogHistogram` 滚动延迟热力图（Grafana Prometheus `_bucket` + 内置 JSON/ASCII/HTML）、Query/Fetch 拆分 `QueryProfile`、慢查询环与全链路 `tracing` Span。
+- [ ] **Slice 12（Vortex 式可扩展存储与前端无关统一查询 IR）**：逻辑 `DType` 与物理 `Encoding` 解耦（100% 兼容 `AttrValue`）、`kcol v2` 自描述可组合 `Layout Tree` + 采样自适应压缩 + `min_reader_edition` + Late Materialization + 块级 CRC、极薄前端无关 `Expr` / `LogicalPlan` / `ColumnBatch`（零外部 SQL 解析依赖，支持 `ORDER BY`、`SUM/AVG/MIN/MAX`、Kleene 三值 `NULL`、`ReadSnapshot`、`Catalog/TableId`）、结构化错误码 `KLM-xxxx` + `"Did you mean?"` 友好提示 + `open(":memory:")` 极简 DX。
+- [ ] **Slice 13（单查询资源防爆护栏 + ES 式分级熔断器 + 系统自省虚表 `__sys_*`）**：分配前熔断器（词项展开/正则 DFA/`top_k`/扇出/剩余内存预检）、单查询硬护栏（`max_memory_per_query`/`max_rows_to_read`/`max_bytes_to_read`/`max_execution_ms`）、只读虚拟表 `__sys_namespaces` / `__sys_segments` / `__sys_memory_pools` / `__sys_slow_queries` / `__sys_usage` / `__sys_heatmap`。
+- [ ] **Slice 14（轻量列统计 HLL NDV + MCV + 代价引导物理规划器 + `EXPLAIN [ANALYZE]`）**：`kcol v2` Footer 内嵌 ~1 KiB HLL NDV + Top-16 MCV；Binder → Logical Optimizer → Cost-Guided Physical Planner 三段式解耦（取代散落魔数阈值）；`EXPLAIN` / `EXPLAIN ANALYZE` 树状估算 vs 实际行数与 IO 剖析。
+- [ ] **Slice 15（不可变 `ColumnId: u32` 与在线安全 Schema 演进）**：WAL 保持按列名无锁写入、`ColumnId` 仅在 Manifest CAS/Compaction 分配、上限 `256` 高频提升列 + `_overflow` 动态列，历史 `as_of` 按 epoch 映射安全隔离，彻底杜绝 `RENAME` / `DROP+ADD` 错读。
+
+### Phase 3B：百万/千万级冷查性能与 Agent 长期记忆护城河（Slices 16–19）
+- [ ] **Slice 16（端到端 2C2G 全流式 Compaction + `KRBQ` 分区 Bloom 剪枝 + `warm`/`pin`/`multi_query`）**：全链路流式合并 + 限速 Multipart 上传（`100k×768d` `VmHWM < 256 MiB`）；`KRBQ` 80B/分区 Bloom + 时间摘要将 `1M` `1%` 过滤召回拉至 `>= 0.96` 并节省 `>= 50%` 过滤流量；新增 `warm_namespace`、`pin_namespace`、`multi_query`。
+- [ ] **Slice 17（Agent 双时间轴 + 原子 `supersede` + 条件批量 DML + ACT-R 衰减）**：`valid_from_ms`/`valid_until_ms` 与 `as_of` 构成真 2D 双时间轴、原子 `WalOp::Supersede` + `lineage` + 可选 `idempotency_key`、`delete_where`/`patch_where` 条件批操作、ACT-R 访问强化衰减（读热路径 `0` 额外 OSS PUT）。
+- [ ] **Slice 18（嵌入式轻量图记忆 `edges.kcol` + 命名多向量空间）**：可选列式 CSR 边表支持双时间轴 1–2 跳子图扩展与 BM25-Vector-Graph 三路 RRF（无图 `0 B` 开销）；异构命名多向量列（`FixedSizeList<F32, D>`）与独立 HTTP `Range` 冷查。
+- [ ] **Slice 19（千万级冷查：`tantivy-split-v2` `Hotcache` + 两级 `KRBQ v2`/`AVX-512` + 分块 AEAD BYOK 加密）**：Quickwit 式冷态 BM25（`< 5%` `ft.idx` 下载）；两级分层聚类突破 `nlist = 1024` + 多核 Pass 2（`~40s` `1M` 构建）+ `AVX-512 VPOPCNTDQ`；`KENC v1` 64 KiB 分块 AEAD 保留完整 HTTP `Range` 冷查与租户加密销毁。
+
+### Phase 3C：零守护进程运维工具与 ClickHouse 级回归堡垒（Slices 20–21）
+- [ ] **Slice 20（零守护进程诊断运维工具 `kallima-cli`）**：单静态二进制直连 `local/oss/s3/cos`，支持 HBase `hbck2` 式 `--dry-run` 安全预演、`inspect`、`fsck`、`compact`、`sweep-orphans`、`snapshots`、`restore`、`query --profile`、`explain`、`heatmap`、`slow-queries` 与 `__sys_*` 查询。
+- [ ] **Slice 21（ClickHouse 式声明式回归套件 + SQLancer/OOM Fuzz + Failpoints + Golden 矩阵 + 公网横评）**：数据驱动 `tests/regression/`（`150+` `.ktest`/`.reference` 多后端差分矩阵接入 PR CI）、SQLancer 逻辑重言式 Fuzz + 逐点 OOM 拒绝注入、确定性 `Failpoint` 混沌回归、`tests/fixtures/golden/` 全历史版本永久兼容门禁，以及 `Cohere-1M` + `LoCoMo` 公开标准横评。
+
+---
+
+## P1：后续按需安排（进阶能力、发布流水线与重度回归）
+
+- [ ] **可选 Namespace 级 `cluster_by` 段内聚簇排序**：按自定义低基数+时间键物理重排 `.kseg`（带 PK 二级映射与多段 `HeapMerge`，显式 opt-in，默认仍按 `doc_id` 零开销）。
+- [ ] **自动化发布流水线（`.github/workflows/release.yml`）**：Tag 触发多平台 Python wheel（`manylinux_2_28 x86_64/aarch64`、`macOS arm64`、`sdist`）PyPI OIDC 发布 + `kallima-core` crates.io 发布 + 静态 `kallima-cli` Release。
+- [ ] **定时 / 手动重度回归与性能防退化流水线（`.github/workflows/nightly-regression.yml`）**：全量 `tests/regression/1_matrix/`、`2_chaos/`、`--profile large-100k`/`1m`、热力图趋势防退化与阿里云 OSS 真云定时回归。
+- [ ] **可选查询前端（基于 Slice 12 `LogicalPlan`/`Expr`，零内核重构）**：按需挂载轻量 SQL 前端、自定义高阶检索 DSL 或 DataFusion `TableProvider`。
+
+---
+
+## P2：优先级靠后（Phase 4 生态拓展）
+
+- [ ] **零守护进程 stdio MCP Server**：直接链接 `kallima-core` 挂载至 Claude Desktop / Cursor / IDE Agent。
+- [ ] **TypeScript / Node.js 原生绑定（`napi-rs`）**：进程内调用 `KallimaEngine`。
+- [ ] **Web Playground 与 Egress / 热力图交互看板** & **OpenAI 兼容 Agent 记忆抽取插件**。
+
+---
+
+## 明确暂不做 / 架构边界（Non-Goals）
+
+- ❌ 多步跨操作 OCC 读写事务（单 Namespace 单步原子 `upsert`/`patch`/`supersede`/`WriteCondition` 已覆盖核心诉求）
+- ❌ 查询算子外存溢写（外存流式化优先聚焦 Compaction 构建路径）
+- ❌ 独立常驻数据库 Server / Raft / Etcd / 悲观行级 2PL 锁 / 多表分布式 JOIN / 内核存储过程虚拟机

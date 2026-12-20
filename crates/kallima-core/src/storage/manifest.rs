@@ -1,13 +1,16 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KallimaError, Result};
 use crate::governance::NamespaceQuota;
+pub use crate::schema::{NamespaceSchema, PinnedSnapshot};
 use crate::storage::wal::Setsum;
 use crate::storage::StorageClient;
 use crate::types::DistanceMetric;
 
-pub const MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
 
 /// Reference to an immutable `.kseg` bundle (and optional `.del` bitmap sidecar) in a namespace's LSM stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +78,15 @@ pub struct Manifest {
     /// Optional per-namespace multi-tenant quota persisted durably (0 RAM when namespace is dormant).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<NamespaceQuota>,
+    /// Optional per-namespace time-travel history retention window in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<i64>,
+    /// Named snapshot pins (`tag -> PinnedSnapshot`) protected from GC and orphan sweeping.
+    #[serde(default)]
+    pub pinned_snapshots: BTreeMap<String, PinnedSnapshot>,
+    /// Optional per-namespace attribute schema (`Flexible` / `Strict` + zero-rewrite defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<NamespaceSchema>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -93,6 +105,9 @@ impl Manifest {
             compacted_setsum: Setsum::default(),
             pending_gc: Vec::new(),
             quota: None,
+            retention_ms: None,
+            pinned_snapshots: BTreeMap::new(),
+            schema: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }

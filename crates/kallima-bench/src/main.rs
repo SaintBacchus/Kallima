@@ -1,3 +1,4 @@
+mod bench_1m;
 mod dataset;
 mod real_cloud;
 mod scale_and_oss;
@@ -12,18 +13,25 @@ use kallima_core::index::spi::{BuildBudget, DocFilterSet, FullTextBackend, Vecto
 use kallima_core::types::{AttrValue, DistanceMetric, Filter};
 use serde::Serialize;
 
+use bench_1m::run_1m_streaming_bench;
 use dataset::{generate_clustered_vectors, generate_documents, BASE_NOW_MS};
 use real_cloud::{run_real_cloud_suite, RealCloudOptions};
 use scale_and_oss::{run_oss_smoke_suite, run_scale_suite, ScaleBenchReport};
 
 pub(crate) const SEED: u64 = 2026_1219;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Profile {
     /// 2C2G dev-safe profile (peak RSS < 512 MiB)
     Lite,
     /// Larger workstation / CI profile
     Full,
+    /// Single-namespace large 100k x 768d vector profile (streaming IVF-RaBitQ / IVF-SQ8)
+    #[value(name = "large-100k")]
+    Large100k,
+    /// Single-namespace 1,000,000 x 768d 2C2G streaming out-of-core + Partition-Range profile
+    #[value(name = "1m")]
+    OneMillion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -169,6 +177,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if args.profile == Profile::OneMillion && args.suite == Suite::Component {
+        let rep = run_1m_streaming_bench().await?;
+        if let Some(ref path) = args.json_out {
+            fs::write(path, serde_json::to_string_pretty(&rep)?)?;
+            println!("Saved JSON report to {path}");
+        }
+        return Ok(());
+    }
+
     let mut ft_rows = Vec::new();
     let mut vec_rows = Vec::new();
     if matches!(args.suite, Suite::Component | Suite::All) {
@@ -224,6 +241,7 @@ fn run_component_suite(
     let ft_scales: &[usize] = match profile {
         Profile::Lite => &[1_000, 10_000, 50_000],
         Profile::Full => &[1_000, 10_000, 50_000, 100_000],
+        Profile::Large100k | Profile::OneMillion => &[],
     };
 
     let vec_scales: &[(usize, usize)] = match profile {
@@ -235,6 +253,7 @@ fn run_component_suite(
             (100_000, 768),
             (10_000, 1536),
         ],
+        Profile::Large100k | Profile::OneMillion => &[(100_000, 768)],
     };
 
     let mut ft_rows = Vec::new();
@@ -265,6 +284,11 @@ fn run_component_suite(
         let gt_sel1 = exact_ground_truth(&records, &queries, Some(&sel1), 10);
 
         for engine_id in registry.vector_ids() {
+            if matches!(profile, Profile::Large100k)
+                && matches!(engine_id, "flat-f32-v1" | "flat-f16-v1")
+            {
+                continue;
+            }
             let backend = registry.get_vector(engine_id)?;
             let row = bench_vector(
                 backend.as_ref(),
@@ -284,8 +308,10 @@ fn run_component_suite(
         drop(queries);
     }
 
-    print_fulltext_table(&ft_rows);
-    println!();
+    if !ft_rows.is_empty() {
+        print_fulltext_table(&ft_rows);
+        println!();
+    }
     print_vector_table(&vec_rows);
 
     let peak_hwm = read_hwm_mib();
@@ -584,7 +610,7 @@ fn print_fulltext_table(rows: &[FullTextBenchRow]) {
 fn print_vector_table(rows: &[VectorBenchRow]) {
     println!("### Suite 1B: Vector Backends (Cosine, Top-10)");
     println!(
-        "| {:<14} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
+        "| {:<18} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
         "Engine",
         "Scale",
         "Build ms",
@@ -597,13 +623,13 @@ fn print_vector_table(rows: &[VectorBenchRow]) {
         "RSS MiB"
     );
     println!(
-        "|{:-<16}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",
+        "|{:-<20}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",
         "", "", "", "", "", "", "", "", "", ""
     );
     for r in rows {
         let scale = format!("{}x{}", r.docs, r.dim);
         println!(
-            "| {:<14} | {:>10} | {:>8.1} | {:>8.2} | {:>8.2} | {:>7.2}ms | {:>8.3} | {:>5.2}/{:.2} | {:>5.2}/{:.2} | {:>8.1} |",
+            "| {:<18} | {:>10} | {:>8.1} | {:>8.2} | {:>8.2} | {:>7.2}ms | {:>8.3} | {:>5.2}/{:.2} | {:>5.2}/{:.2} | {:>8.1} |",
             r.engine_id,
             scale,
             r.build_ms,

@@ -661,6 +661,7 @@ async fn run_retrieval_relevance_bench(
             max_hot_namespaces: 16,
             idle_unload_secs: 60,
             eventual_window_ms: 60_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -738,6 +739,7 @@ async fn run_retrieval_relevance_bench(
                             include_vectors: false,
                             rerank_exact: true,
                             fulltext_options: Default::default(),
+                            as_of: None,
                         },
                     )
                     .await?;
@@ -801,6 +803,7 @@ async fn run_live_oss_scale_bench(
             max_hot_namespaces: 32,
             idle_unload_secs: 60,
             eventual_window_ms: 10_000,
+            ..CacheConfig::default()
         },
         compaction: CompactionConfig {
             concurrency: 1,
@@ -1033,10 +1036,10 @@ async fn run_live_oss_scale_bench(
     // 3. 4-Instance Concurrent Multi-Writer OCC Contention (40 WAL commits) on live OSS
     let t_occ = Instant::now();
     let mut occ_tasks = Vec::new();
-    for (w, v) in fixture.doc_vectors.iter().enumerate().take(4) {
+    for (w, v_src) in fixture.doc_vectors.iter().enumerate().take(4) {
         let eng = KallimaEngine::open(make_cfg(&format!("occ_w{w}")))?;
         let ns_c = ns_occ.clone();
-        let v_ref = v.clone();
+        let v_ref = v_src.clone();
         occ_tasks.push(tokio::spawn(async move {
             for i in 0..10usize {
                 eng.upsert(

@@ -65,7 +65,8 @@ pub fn generate_snippet(
 
     // Prefer the highest-priority candidate that actually contains at least one match span.
     // Tie-break `doc.text` first when weights are equal by keeping insertion order via stable sort.
-    let mut best: Option<ScoredSnippet<'_>> = None;
+    type HighlightCandidate<'a> = (f32, &'a str, Vec<(usize, usize)>);
+    let mut best: Option<HighlightCandidate<'_>> = None;
     for (weight, text) in &candidates {
         let spans = find_highlight_char_spans(text, &q_tokens, options.mode, tokenizer_id);
         if !spans.is_empty() {
@@ -91,9 +92,6 @@ pub fn generate_snippet(
 
 /// Finds sorted, non-overlapping, merged highlight ranges expressed in **Unicode char indices**
 /// (`[char_start, char_end)`), guaranteeing every slice is 100% UTF-8 char-boundary safe.
-/// Best-so-far candidate: (weight, source text, highlight char spans).
-type ScoredSnippet<'a> = (f32, &'a str, Vec<(usize, usize)>);
-
 fn find_highlight_char_spans(
     text: &str,
     q_tokens: &[String],

@@ -262,14 +262,27 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
     )
     .unwrap();
 
-    // Populate and compact two namespaces
+    // Populate and compact two namespaces with > 64 KiB `.kseg v2` segments so
+    // `DOCS_ONLY` count deterministically exercises HTTP `Range` partial hydration
+    // instead of the `<= 64 KiB` tiny-segment 1-RTT full-GET fast path.
+    let make_vec = |seed: usize| -> Vec<f32> {
+        let mut v = Vec::with_capacity(256);
+        let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+        for _ in 0..256 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.push(((x >> 40) as f32) / ((1u32 << 24) as f32) - 0.5);
+        }
+        v
+    };
     for ns in ["ns_a", "ns_b"] {
-        let docs: Vec<UpsertDoc> = (0..12)
+        let docs: Vec<UpsertDoc> = (0..80)
             .map(|i| {
                 mk_doc(
                     &format!("doc_{i}"),
                     &format!("Document {i} for namespace {ns} with searchable text"),
-                    vec![(i as f32 + 1.0) / 12.0, 0.5, 0.25, 0.1],
+                    make_vec(i + 1),
                 )
             })
             .collect();
@@ -297,13 +310,13 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
         .count("ns_a", None, ConsistencyLevel::Strong)
         .await
         .unwrap();
-    assert_eq!(cnt_a, 12);
+    assert_eq!(cnt_a, 80);
     let q_b = cold_eng
         .query(
             "ns_b",
             QueryRequest {
                 text: Some("searchable".into()),
-                vector: Some(vec![0.8, 0.5, 0.25, 0.1]),
+                vector: Some(make_vec(1)),
                 top_k: 5,
                 ..Default::default()
             },
@@ -317,14 +330,9 @@ async fn test_usage_ledger_tracks_per_ns_egress_and_bounded_lru() {
     assert!(ua.oss_egress_bytes > 0, "ns_a egress must be attributed");
     assert!(ub.oss_egress_bytes > 0, "ns_b egress must be attributed");
     // ns_b hydrated ft+vec+docs_vec while ns_a only hydrated docs.kcol via Range!
-    // At this 12-doc scale each `.kseg` is a single ~4.4 KiB object that both paths
-    // fetch essentially whole, so the two egress totals are equal up to a few bytes of
-    // run-to-run metadata jitter (measured ±8 B; the original strict `>` failed ~40% of
-    // runs, also on the pre-hardening baseline). Assert "not meaningfully smaller" instead;
-    // the strict ordering needs a segment large enough for Range reads to matter.
     assert!(
-        ub.oss_egress_bytes + 64 >= ua.oss_egress_bytes,
-        "full hybrid query egress ({}) should not be meaningfully below DOCS_ONLY count egress ({})",
+        ub.oss_egress_bytes > ua.oss_egress_bytes * 2,
+        "full hybrid query egress ({}) should significantly exceed DOCS_ONLY count egress ({})",
         ub.oss_egress_bytes,
         ua.oss_egress_bytes
     );

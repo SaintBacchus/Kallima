@@ -9,9 +9,10 @@ use kallima_core::compact::{CompactionReport, OrphanSweepReport};
 use kallima_core::query::{RrfConfig, TimeDecayConfig};
 use kallima_core::{
     AggregateRequest, AggregateResponse, AttrValue, BranchReport, ConsistencyLevel, Document,
-    EngineConfig, ErrorKind, Filter, FullTextOptions, KallimaEngine, KallimaError, NamespaceQuota,
-    NamespaceUsageSnapshot, PatchDoc, PatchTtl, QueryRequest, QueryResponse, ScanRequest,
-    ScanResponse, ScoredDoc, TextMatchMode, UpsertDoc, VerifyOptions, WriteResult,
+    EngineConfig, ErrorKind, FieldSpec, FieldType, Filter, FullTextOptions, KallimaEngine,
+    KallimaError, NamespaceQuota, NamespaceSchema, NamespaceUsageSnapshot, PatchDoc, PatchTtl,
+    QueryRequest, QueryResponse, ScanRequest, ScanResponse, SchemaMode, ScoredDoc, SnapshotRef,
+    TextMatchMode, UpsertDoc, VerifyOptions, WriteCondition, WriteResult,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -45,6 +46,12 @@ create_exception!(
 );
 create_exception!(
     _kallima,
+    PreconditionFailedError,
+    ConflictError,
+    "Raised when a conditional write OCC precondition (IfDocUpdatedAtEq / IfManifestEpochEq) fails."
+);
+create_exception!(
+    _kallima,
     CorruptArtifactError,
     KallimaBaseError,
     "Persistent data failed validation (checksum, bounds, version)."
@@ -68,11 +75,19 @@ create_exception!(
 fn to_py_err(err: KallimaError) -> PyErr {
     let code = err.code();
     let retryable = err.is_retryable();
-    let msg = err.to_string();
+    let is_precondition = matches!(err, KallimaError::PreconditionFailed(_));
+    let msg = match &err {
+        KallimaError::DimensionMismatch { expected, actual } => {
+            format!("vector dimension mismatch: expected {expected}, got {actual}")
+        }
+        KallimaError::PreconditionFailed(m) => m.clone(),
+        other => other.to_string(),
+    };
     let py_err = match err.kind() {
         ErrorKind::InvalidInput => PyValueError::new_err(msg),
         ErrorKind::QuotaExceeded => QuotaExceededError::new_err(msg),
         ErrorKind::NotFound => NamespaceNotFoundError::new_err(msg),
+        ErrorKind::Conflict if is_precondition => PreconditionFailedError::new_err(msg),
         ErrorKind::Conflict => ConflictError::new_err(msg),
         ErrorKind::Corrupt => CorruptArtifactError::new_err(msg),
         ErrorKind::Closed => EngineClosedError::new_err(msg),
@@ -86,6 +101,200 @@ fn to_py_err(err: KallimaError) -> PyErr {
         let _ = value.setattr("retryable", retryable);
     });
     py_err
+}
+
+fn parse_snapshot_ref(as_of: Option<&Bound<'_, PyAny>>) -> PyResult<Option<SnapshotRef>> {
+    let Some(val) = as_of else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "as_of must be an int (epoch), str (tag), or dict ({'epoch'|'timestamp_ms'|'tag': ...})",
+        ));
+    }
+    if let Ok(ep) = val.extract::<u64>() {
+        return Ok(Some(SnapshotRef::Epoch(ep)));
+    }
+    if let Ok(tag) = val.extract::<String>() {
+        return Ok(Some(SnapshotRef::Tag(tag)));
+    }
+    if let Ok(d) = val.downcast::<PyDict>() {
+        if let Some(v) = d.get_item("epoch")? {
+            if !v.is_none() {
+                return Ok(Some(SnapshotRef::Epoch(v.extract::<u64>()?)));
+            }
+        }
+        if let Some(v) = d.get_item("timestamp_ms")? {
+            if !v.is_none() {
+                return Ok(Some(SnapshotRef::TimestampMs(v.extract::<i64>()?)));
+            }
+        }
+        if let Some(v) = d.get_item("tag")? {
+            if !v.is_none() {
+                return Ok(Some(SnapshotRef::Tag(v.extract::<String>()?)));
+            }
+        }
+        return Err(PyValueError::new_err(
+            "as_of dict must contain one of 'epoch', 'timestamp_ms', or 'tag'",
+        ));
+    }
+    Err(PyTypeError::new_err(
+        "as_of must be an int (epoch), str (tag), or dict ({'epoch'|'timestamp_ms'|'tag': ...})",
+    ))
+}
+
+fn parse_write_condition(
+    if_manifest_epoch: Option<u64>,
+    if_doc_id: Option<String>,
+    if_updated_at_ms: Option<i64>,
+    if_absent: bool,
+    default_doc_id: Option<&str>,
+) -> PyResult<WriteCondition> {
+    if if_manifest_epoch.is_some() && (if_updated_at_ms.is_some() || if_absent) {
+        return Err(PyValueError::new_err(
+            "cannot combine if_manifest_epoch with if_updated_at_ms / if_absent",
+        ));
+    }
+    if if_absent && if_updated_at_ms.is_some() {
+        return Err(PyValueError::new_err(
+            "cannot specify both if_absent=True and if_updated_at_ms",
+        ));
+    }
+    if let Some(epoch) = if_manifest_epoch {
+        return Ok(WriteCondition::IfManifestEpochEq { epoch });
+    }
+    if if_absent || if_updated_at_ms.is_some() {
+        let id = if_doc_id
+            .or_else(|| default_doc_id.map(str::to_string))
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "if_updated_at_ms / if_absent on a multi-doc batch requires explicit if_doc_id",
+                )
+            })?;
+        return Ok(WriteCondition::IfDocUpdatedAtEq {
+            id,
+            expected_updated_at_ms: if if_absent { None } else { if_updated_at_ms },
+        });
+    }
+    Ok(WriteCondition::None)
+}
+
+fn parse_field_type_str(s: &str) -> PyResult<FieldType> {
+    match s.to_ascii_lowercase().as_str() {
+        "bool" | "boolean" => Ok(FieldType::Bool),
+        "i64" | "int" | "int64" | "integer" => Ok(FieldType::I64),
+        "f64" | "float" | "float64" | "double" => Ok(FieldType::F64),
+        "str" | "string" => Ok(FieldType::String),
+        "string_list" | "list[str]" | "tags" => Ok(FieldType::StringList),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported schema field type '{other}'; expected bool, i64, f64, string, or string_list"
+        ))),
+    }
+}
+
+fn parse_schema_dict(schema: Option<&Bound<'_, PyAny>>) -> PyResult<Option<NamespaceSchema>> {
+    let Some(val) = schema else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    let d = val
+        .downcast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("schema must be a dict or None"))?;
+    let mode = match d.get_item("mode")? {
+        Some(v) if !v.is_none() => match v.extract::<String>()?.to_ascii_lowercase().as_str() {
+            "flexible" => SchemaMode::Flexible,
+            "strict" => SchemaMode::Strict,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "schema mode must be 'flexible' or 'strict', got '{other}'"
+                )));
+            }
+        },
+        _ => SchemaMode::Flexible,
+    };
+    let mut fields = BTreeMap::new();
+    if let Some(fields_any) = d.get_item("fields")? {
+        if !fields_any.is_none() {
+            let fd = fields_any
+                .downcast::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("schema 'fields' must be a dict"))?;
+            for (k_any, spec_any) in fd.iter() {
+                let fname: String = k_any.extract()?;
+                if let Ok(type_str) = spec_any.extract::<String>() {
+                    fields.insert(
+                        fname,
+                        FieldSpec {
+                            field_type: parse_field_type_str(&type_str)?,
+                            nullable: true,
+                            default_value: None,
+                        },
+                    );
+                } else if let Ok(sd) = spec_any.downcast::<PyDict>() {
+                    let ft_any = sd
+                        .get_item("field_type")?
+                        .or(sd.get_item("type")?)
+                        .ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "schema field '{fname}' missing required key 'type' / 'field_type'"
+                            ))
+                        })?;
+                    let ft_str: String = ft_any.extract()?;
+                    let field_type = parse_field_type_str(&ft_str)?;
+                    let nullable: bool = match sd.get_item("nullable")? {
+                        Some(v) if !v.is_none() => v.extract()?,
+                        _ => true,
+                    };
+                    let def_any = sd.get_item("default_value")?.or(sd.get_item("default")?);
+                    let default_value = match def_any {
+                        Some(v) if !v.is_none() => Some(extract_attr_value(&v)?),
+                        _ => None,
+                    };
+                    fields.insert(
+                        fname,
+                        FieldSpec {
+                            field_type,
+                            nullable,
+                            default_value,
+                        },
+                    );
+                } else {
+                    return Err(PyTypeError::new_err(format!(
+                        "schema spec for field '{fname}' must be a type string or dict"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(Some(NamespaceSchema { mode, fields }))
+}
+
+fn schema_to_py_dict<'py>(py: Python<'py>, s: &NamespaceSchema) -> PyResult<Bound<'py, PyDict>> {
+    let root = PyDict::new(py);
+    root.set_item(
+        "mode",
+        match s.mode {
+            SchemaMode::Flexible => "flexible",
+            SchemaMode::Strict => "strict",
+        },
+    )?;
+    let fields = PyDict::new(py);
+    for (k, spec) in &s.fields {
+        let fd = PyDict::new(py);
+        fd.set_item("field_type", spec.field_type.name())?;
+        fd.set_item("nullable", spec.nullable)?;
+        match &spec.default_value {
+            Some(v) => fd.set_item("default_value", attr_to_py_obj(py, v)?)?,
+            None => fd.set_item("default_value", py.None())?,
+        }
+        fields.set_item(k, fd)?;
+    }
+    root.set_item("fields", fields)?;
+    Ok(root)
 }
 
 fn parse_consistency(consistency: &str) -> PyResult<ConsistencyLevel> {
@@ -991,11 +1200,24 @@ impl NativeEngine {
         Self::from_engine_config(cfg, worker_threads)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        docs,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
     fn upsert(
         &self,
         py: Python<'_>,
         namespace: &str,
         docs: &Bound<'_, PyAny>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
     ) -> PyResult<PyWriteResult> {
         let seq = docs
             .try_iter()
@@ -1005,12 +1227,24 @@ impl NativeEngine {
             let item = item_res?;
             parsed_docs.push(extract_upsert_doc(&item)?);
         }
+        let default_id = if parsed_docs.len() == 1 {
+            Some(parsed_docs[0].id.as_str())
+        } else {
+            None
+        };
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            default_id,
+        )?;
 
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
         let res = py
-            .allow_threads(move || rt.block_on(eng.upsert(&ns, parsed_docs)))
+            .allow_threads(move || rt.block_on(eng.upsert_if(&ns, parsed_docs, cond)))
             .map_err(to_py_err)?;
         Ok(PyWriteResult { inner: res })
     }
@@ -1179,8 +1413,6 @@ impl NativeEngine {
         ttl_col = None,
         created_at_col = None,
     ))]
-    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
-    // mirrors the documented Python API rather than an internal design smell.
     #[allow(clippy::too_many_arguments)]
     fn upsert_arrow(
         &self,
@@ -1210,11 +1442,24 @@ impl NativeEngine {
         Ok(PyWriteResult { inner: res })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        patches,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
     fn patch(
         &self,
         py: Python<'_>,
         namespace: &str,
         patches: &Bound<'_, PyAny>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
     ) -> PyResult<PyWriteResult> {
         let seq = patches
             .try_iter()
@@ -1224,27 +1469,69 @@ impl NativeEngine {
             let item = item_res?;
             parsed_patches.push(extract_patch_doc(&item)?);
         }
+        let default_id = if parsed_patches.len() == 1 {
+            Some(parsed_patches[0].id.as_str())
+        } else {
+            None
+        };
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            default_id,
+        )?;
 
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
         let res = py
-            .allow_threads(move || rt.block_on(eng.patch(&ns, parsed_patches)))
+            .allow_threads(move || rt.block_on(eng.patch_if(&ns, parsed_patches, cond)))
             .map_err(to_py_err)?;
         Ok(PyWriteResult { inner: res })
     }
 
-    fn delete(&self, py: Python<'_>, namespace: &str, ids: Vec<String>) -> PyResult<PyWriteResult> {
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        namespace,
+        ids,
+        if_manifest_epoch = None,
+        if_doc_id = None,
+        if_updated_at_ms = None,
+        if_absent = false,
+    ))]
+    fn delete(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        ids: Vec<String>,
+        if_manifest_epoch: Option<u64>,
+        if_doc_id: Option<String>,
+        if_updated_at_ms: Option<i64>,
+        if_absent: bool,
+    ) -> PyResult<PyWriteResult> {
+        let default_id = if ids.len() == 1 {
+            Some(ids[0].as_str())
+        } else {
+            None
+        };
+        let cond = parse_write_condition(
+            if_manifest_epoch,
+            if_doc_id,
+            if_updated_at_ms,
+            if_absent,
+            default_id,
+        )?;
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
         let res = py
-            .allow_threads(move || rt.block_on(eng.delete(&ns, ids)))
+            .allow_threads(move || rt.block_on(eng.delete_if(&ns, ids, cond)))
             .map_err(to_py_err)?;
         Ok(PyWriteResult { inner: res })
     }
 
-    #[pyo3(signature = (namespace, ids, include_vectors = false, consistency = "strong"))]
+    #[pyo3(signature = (namespace, ids, include_vectors = false, consistency = "strong", as_of = None))]
     fn get(
         &self,
         py: Python<'_>,
@@ -1252,34 +1539,39 @@ impl NativeEngine {
         ids: Vec<String>,
         include_vectors: bool,
         consistency: &str,
+        as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyDocument>> {
         let cons = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
         let docs = py
-            .allow_threads(move || rt.block_on(eng.get(&ns, &ids, include_vectors, cons)))
+            .allow_threads(move || rt.block_on(eng.get_at(&ns, &ids, snap, include_vectors, cons)))
             .map_err(to_py_err)?;
         Ok(docs.into_iter().map(|inner| PyDocument { inner }).collect())
     }
 
-    #[pyo3(signature = (namespace, filter_json = None, consistency = "strong"))]
+    #[pyo3(signature = (namespace, filter_json = None, consistency = "strong", as_of = None))]
     fn count(
         &self,
         py: Python<'_>,
         namespace: &str,
         filter_json: Option<&str>,
         consistency: &str,
+        as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<usize> {
         let filter = parse_filter_json(filter_json)?;
         let cons = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
         let ns = namespace.to_string();
         let eng = self.engine.clone();
         let rt = self.rt.clone();
-        py.allow_threads(move || rt.block_on(eng.count(&ns, filter, cons)))
+        py.allow_threads(move || rt.block_on(eng.count_at(&ns, filter, snap, cons)))
             .map_err(to_py_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         namespace,
         filter_json = None,
@@ -1287,10 +1579,8 @@ impl NativeEngine {
         unwind_list = false,
         limit = 100,
         consistency = "strong",
+        as_of = None,
     ))]
-    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
-    // mirrors the documented Python API rather than an internal design smell.
-    #[allow(clippy::too_many_arguments)]
     fn aggregate(
         &self,
         py: Python<'_>,
@@ -1300,15 +1590,18 @@ impl NativeEngine {
         unwind_list: bool,
         limit: usize,
         consistency: &str,
+        as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyAggregateResponse> {
         let filter = parse_filter_json(filter_json)?;
         let cons = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
         let req = AggregateRequest {
             filter,
             group_by,
             unwind_list,
             limit,
             consistency: cons,
+            as_of: snap,
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -1330,6 +1623,7 @@ impl NativeEngine {
         include_attributes = true,
         columns = None,
         consistency = "strong",
+        as_of = None,
     ))]
     fn scan(
         &self,
@@ -1343,9 +1637,11 @@ impl NativeEngine {
         include_attributes: bool,
         columns: Option<Vec<String>>,
         consistency: &str,
+        as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyScanResponse> {
         let filter = parse_filter_json(filter_json)?;
         let cons = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
         let req = ScanRequest {
             filter,
             after_id,
@@ -1355,6 +1651,7 @@ impl NativeEngine {
             include_attributes,
             attribute_projection: columns,
             consistency: cons,
+            as_of: snap,
         };
         let ns = namespace.to_string();
         let eng = self.engine.clone();
@@ -1438,6 +1735,7 @@ impl NativeEngine {
         field_boosts = None,
         include_snippets = false,
         snippet_max_chars = 160,
+        as_of = None,
     ))]
     fn query(
         &self,
@@ -1462,9 +1760,11 @@ impl NativeEngine {
         field_boosts: Option<BTreeMap<String, f32>>,
         include_snippets: bool,
         snippet_max_chars: usize,
+        as_of: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyQueryResponse> {
         let filter = parse_filter_json(filter_json)?;
         let consistency_level = parse_consistency(consistency)?;
+        let snap = parse_snapshot_ref(as_of)?;
 
         let ft_mode = match fulltext_mode.to_ascii_lowercase().as_str() {
             "standard" => TextMatchMode::Standard,
@@ -1506,6 +1806,7 @@ impl NativeEngine {
                 include_snippets,
                 snippet_max_chars,
             },
+            as_of: snap,
         };
 
         let ns = namespace.to_string();
@@ -1664,8 +1965,6 @@ impl NativeEngine {
         max_qps = None,
         max_egress_bytes_per_min = None,
     ))]
-    // Python keyword-argument surface: each parameter is a public, named kwarg, so the count
-    // mirrors the documented Python API rather than an internal design smell.
     #[allow(clippy::too_many_arguments)]
     fn set_namespace_quota(
         &self,
@@ -1801,6 +2100,142 @@ impl NativeEngine {
         d.set_item("issues", issues_obj)?;
         Ok(d)
     }
+
+    #[pyo3(signature = (namespace, name, ttl_secs = None))]
+    fn pin_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        name: &str,
+        ttl_secs: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ns = namespace.to_string();
+        let tag = name.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let snap = py
+            .allow_threads(move || rt.block_on(eng.pin_snapshot(&ns, &tag, ttl_secs)))
+            .map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        d.set_item("name", &snap.name)?;
+        d.set_item("epoch", snap.epoch)?;
+        d.set_item("created_at_ms", snap.created_at_ms)?;
+        d.set_item("expires_at_ms", snap.expires_at_ms)?;
+        Ok(d)
+    }
+
+    fn unpin_snapshot(&self, py: Python<'_>, namespace: &str, name: &str) -> PyResult<bool> {
+        let ns = namespace.to_string();
+        let tag = name.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.unpin_snapshot(&ns, &tag)))
+            .map_err(to_py_err)
+    }
+
+    fn list_snapshots<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let snaps = py
+            .allow_threads(move || rt.block_on(eng.list_snapshots(&ns)))
+            .map_err(to_py_err)?;
+        let list = PyList::empty(py);
+        for s in snaps {
+            let d = PyDict::new(py);
+            d.set_item("epoch", s.epoch)?;
+            d.set_item("updated_at_ms", s.updated_at_ms)?;
+            d.set_item("live_docs", s.live_docs)?;
+            d.set_item("segment_count", s.segment_count)?;
+            d.set_item("total_segment_bytes", s.total_segment_bytes)?;
+            d.set_item("pinned_names", &s.pinned_names)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    fn restore_namespace<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        target: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let snap = parse_snapshot_ref(Some(target))?.ok_or_else(|| {
+            PyValueError::new_err("restore target cannot be None; pass epoch int, tag str, or dict")
+        })?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let m = py
+            .allow_threads(move || rt.block_on(eng.restore_namespace(&ns, snap)))
+            .map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        d.set_item("namespace", &m.namespace_id)?;
+        d.set_item("epoch", m.epoch)?;
+        d.set_item("compacted_wal_seq", m.compacted_wal_seq)?;
+        d.set_item("live_docs", m.total_live_docs())?;
+        d.set_item("segment_count", m.segments.len())?;
+        d.set_item("updated_at_ms", m.updated_at_ms)?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (namespace, retention_ms = None))]
+    fn set_namespace_retention(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        retention_ms: Option<i64>,
+    ) -> PyResult<u64> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.set_namespace_retention(&ns, retention_ms)))
+            .map_err(to_py_err)
+    }
+
+    fn get_namespace_retention(&self, py: Python<'_>, namespace: &str) -> PyResult<Option<i64>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.get_namespace_retention(&ns)))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (namespace, schema = None))]
+    fn set_namespace_schema(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        schema: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<u64> {
+        let parsed = parse_schema_dict(schema)?;
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        py.allow_threads(move || rt.block_on(eng.set_namespace_schema(&ns, parsed)))
+            .map_err(to_py_err)
+    }
+
+    fn get_namespace_schema<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let opt = py
+            .allow_threads(move || rt.block_on(eng.get_namespace_schema(&ns)))
+            .map_err(to_py_err)?;
+        match opt {
+            None => Ok(None),
+            Some(s) => Ok(Some(schema_to_py_dict(py, &s)?)),
+        }
+    }
 }
 
 fn usage_to_py_dict<'py>(
@@ -1837,6 +2272,10 @@ fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "QuotaExceededError",
         m.py().get_type::<QuotaExceededError>(),
+    )?;
+    m.add(
+        "PreconditionFailedError",
+        m.py().get_type::<PreconditionFailedError>(),
     )?;
     m.add_class::<NativeEngine>()?;
     m.add_class::<PyDocument>()?;
