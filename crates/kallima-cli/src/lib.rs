@@ -5,6 +5,10 @@
 
 pub mod cli;
 pub mod format;
+pub mod hooks;
+pub mod install;
+pub mod mcp;
+pub mod memory;
 pub mod ops;
 pub mod xray;
 
@@ -14,7 +18,7 @@ use kallima_core::{
     StorageUriOptions,
 };
 
-use crate::cli::{Cli, Commands, OutputFormat};
+use crate::cli::{Cli, Commands, HookEventArg, McpAction, OutputFormat};
 
 /// Exit code: command succeeded (and `fsck` healthy).
 pub const EXIT_OK: i32 = 0;
@@ -160,11 +164,25 @@ fn env_non_empty(key: &str) -> Option<String> {
 fn build_engine_config(
     cli: &Cli,
 ) -> Result<(EngineConfig, Option<tempfile::TempDir>), KallimaError> {
+    build_engine_config_with_mode(cli, false)
+}
+
+/// Builds an `EngineConfig` from CLI flags/env. When `agent_memory_mode` is `true`,
+/// defaults missing `--uri` to `local://<HOME>/.kallima/memory` (expanding `~/`),
+/// enables bounded WAL-count synchronous compaction (`32`), and keeps zero background daemons.
+fn build_engine_config_with_mode(
+    cli: &Cli,
+    agent_memory_mode: bool,
+) -> Result<(EngineConfig, Option<tempfile::TempDir>), KallimaError> {
     let config_path = cli
         .config
         .clone()
         .or_else(|| env_non_empty("KALLIMA_CONFIG").map(std::path::PathBuf::from));
-    let uri = cli.uri.clone().or_else(|| env_non_empty("KALLIMA_URI"));
+    let mut uri = cli.uri.clone().or_else(|| env_non_empty("KALLIMA_URI"));
+    if agent_memory_mode && uri.is_none() && config_path.is_none() {
+        uri = Some(memory::default_memory_uri());
+    }
+    let uri = uri.map(|u| memory::expand_tilde_uri(&u));
     let cache_dir = cli
         .cache_dir
         .clone()
@@ -225,13 +243,20 @@ fn build_engine_config(
         cfg.observability.slow_query_threshold_ms = thresh;
     }
 
-    // Hard CLI safety invariant: NEVER run background auto-compaction or auto-orphan sweeps
-    // behind the operator's back during read-only inspection or `--dry-run` invocations!
+    // Hard CLI safety invariant: NEVER spawn autonomous background daemons!
     cfg.scheduler.auto_compact = false;
     cfg.scheduler.auto_orphan_sweep = false;
-    cfg.compaction.wal_count_threshold = 0;
-    cfg.compaction.wal_bytes_threshold = 0;
     cfg.cache.idle_unload_secs = 0;
+    if agent_memory_mode {
+        // Keep agent memory child processes lightweight (2C2G-friendly) with bounded WAL depth.
+        cfg.cache.max_hot_namespaces = cfg.cache.max_hot_namespaces.min(16);
+        cfg.cache.max_disk_bytes = cfg.cache.max_disk_bytes.min(256 * 1024 * 1024);
+        cfg.compaction.wal_count_threshold = 32;
+        cfg.compaction.wal_bytes_threshold = 8 * 1024 * 1024;
+    } else {
+        cfg.compaction.wal_count_threshold = 0;
+        cfg.compaction.wal_bytes_threshold = 0;
+    }
 
     Ok((cfg, temp_cache))
 }
@@ -253,6 +278,20 @@ fn parse_tenant_key_spec(spec: &str) -> Result<(String, String, [u8; 32]), Kalli
 /// Executes a parsed [`Cli`] command end-to-end and guarantees clean engine shutdown.
 pub async fn execute_cli(cli: Cli) -> CliResult {
     let fmt = cli.effective_format();
+
+    // 1. Handle `kallima mcp` (install subcommand OR zero-daemon stdio MCP server).
+    if let Commands::Mcp(ref mcp_args) = cli.command {
+        if let Some(McpAction::Install(ref install_args)) = mcp_args.action {
+            return install::cmd_install(install_args, cli.uri.as_deref(), fmt);
+        }
+        return run_mcp_stdio_command(&cli, mcp_args).await;
+    }
+
+    // 2. Handle `kallima hook <event>` with 100% strict fail-open protojson guarantees.
+    if let Commands::Hook(ref hook_args) = cli.command {
+        return run_hook_command(&cli, hook_args).await;
+    }
+
     let (cfg, _temp_cache) = match build_engine_config(&cli) {
         Ok(pair) => pair,
         Err(e) => return format_error_output(&e, fmt),
@@ -282,6 +321,116 @@ pub async fn execute_cli(cli: Cli) -> CliResult {
         Ok(out) => out,
         Err(e) => format_error_output(&e, fmt),
     }
+}
+
+async fn run_mcp_stdio_command(cli: &Cli, args: &cli::McpArgs) -> CliResult {
+    let default_ns = args
+        .default_namespace
+        .clone()
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(memory::workspace_to_namespace))
+        })
+        .unwrap_or_else(|| "default".to_string());
+
+    let embed_cfg = memory::EmbeddingConfig::from_flags_and_env(
+        args.embed_url.clone(),
+        args.embed_model.clone(),
+        args.embed_api_key_env.clone(),
+        args.embed_timeout_ms,
+    );
+    let embedder = memory::EmbeddingClient::new(embed_cfg);
+
+    let (engine_res, _temp_cache) = match build_engine_config_with_mode(cli, true) {
+        Ok((cfg, tc)) => match KallimaEngine::open(cfg) {
+            Ok(eng) => {
+                let mut key_err: Option<String> = None;
+                for spec in &cli.tenant_keys {
+                    if let Err(e) = parse_tenant_key_spec(spec)
+                        .and_then(|(ns, kid, key)| eng.set_tenant_key(&ns, &kid, key))
+                    {
+                        key_err = Some(e.to_string());
+                        break;
+                    }
+                }
+                if let Some(err) = key_err {
+                    eng.shutdown().await;
+                    (Err(err), tc)
+                } else {
+                    (Ok(eng), tc)
+                }
+            }
+            Err(e) => (Err(e.to_string()), tc),
+        },
+        Err(e) => (Err(e.to_string()), None),
+    };
+
+    if let Err(ref e) = engine_res {
+        if args.debug {
+            eprintln!("[kallima-mcp] starting in fail-open degraded mode: {e}");
+        }
+    }
+
+    let opts = mcp::McpServerOptions {
+        default_namespace: default_ns,
+        tool_timeout_ms: args.tool_timeout_ms,
+        strict_tool_errors: args.strict_tool_errors,
+        debug: args.debug,
+    };
+
+    // MCP writes directly to stdout line-by-line; never emit anything else via CliResult.
+    mcp::serve_stdio(engine_res, embedder, opts).await;
+    CliResult::ok(String::new())
+}
+
+async fn run_hook_command(cli: &Cli, args: &cli::HookArgs) -> CliResult {
+    use tokio::io::AsyncReadExt;
+
+    let event = match args.event {
+        HookEventArg::SessionStart => hooks::HookEvent::SessionStart,
+        HookEventArg::PreInvocation => hooks::HookEvent::PreInvocation,
+        HookEventArg::Stop => hooks::HookEvent::Stop,
+    };
+    let mut opts = hooks::HookOptions::default_for(event);
+    opts.namespace_override = args.namespace.clone();
+    opts.include_global = !args.no_global;
+    opts.top_k = args.top_k;
+    opts.max_chars = args.max_chars;
+    if let Some(ms) = args.timeout_ms {
+        opts.timeout_ms = ms;
+    }
+    opts.capture_episodes = !args.no_capture_episodes;
+    opts.debug = args.debug;
+
+    // Bounded stdin read (256 KiB cap) with fail-open timeout so malformed pipes never hang.
+    let mut stdin_buf = Vec::new();
+    let mut limited = tokio::io::stdin().take(256 * 1024);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        limited.read_to_end(&mut stdin_buf),
+    )
+    .await;
+    let stdin_str = String::from_utf8_lossy(&stdin_buf).to_string();
+
+    let embed_cfg = memory::EmbeddingConfig::from_flags_and_env(
+        args.embed_url.clone(),
+        args.embed_model.clone(),
+        args.embed_api_key_env.clone(),
+        1_000,
+    );
+    let embedder = memory::EmbeddingClient::new(embed_cfg);
+
+    let out_json = hooks::run_hook_fail_open(
+        &stdin_str,
+        || build_engine_config_with_mode(cli, true).map_err(|e| e.to_string()),
+        embedder,
+        opts,
+    )
+    .await;
+
+    // Hard fail-open contract: ALWAYS exit 0 with valid protojson on stdout.
+    CliResult::ok(out_json)
 }
 
 async fn dispatch(
@@ -401,5 +550,6 @@ async fn dispatch(
             .await
         }
         Commands::Prometheus => xray::cmd_prometheus(engine, fmt),
+        Commands::Mcp(_) | Commands::Hook(_) => Ok(CliResult::ok(String::new())),
     }
 }

@@ -803,11 +803,15 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 新增 ClickHouse 风格声明式 `.ktest` + `.reference` 回归执行器 [`regression_runner.rs`](crates/kallima-core/tests/regression_runner.rs) 与 **`182`** 条分层回归套件 [`tests/regression/`](tests/regression/README.md)（`0_fast` `160` 条 + `1_matrix` `10` 套多引擎×多缓存档笛卡尔零分歧对比 + `2_chaos` `12` 套确定性故障/OOM 恢复，全量运行仅 **`30.28 s`**）；
     - 新增无外部依赖确定性 [`sqlancer_fuzz_and_oom.rs`](crates/kallima-core/tests/sqlancer_fuzz_and_oom.rs)：120 轮 SQLancer Kleene 三值逻辑恒等式与 ZoneMap/Bitmap/Bloom 零假阴性差分 Fuzz、写/Compaction/冷查全路径逐分配 `inject_oom_after(n)` OOM 扫荡（同步捕获并修复 `EngineInner::drop` 与 `sync_scheduler_after_compaction` 中 `DeltaOverlay` 外部统计清零缺陷，实证 **0 字节 `MemoryReservation` 泄漏与 0 FD 泄漏**）以及明文/`KENC v1` Multipart 中断零残片 + 1-bit 翻转 100% 捕获验证；
     - 新增公开标准横评脚本 [`benchmarks/public/`](benchmarks/public/README.md)（`bench_cohere_vector.py` 复现 `cohere-768d` `20k` 冷查下行 **`3.17%`**、`Recall@10 = 1.0000`；`bench_locomo_memory.py` 5 类 60 题 Agent 记忆消融实证 Kallima Full 达 **`Hit@5 = 96.7%`**、`MRR = 0.8603`、过时事实泄漏 **`0.0%`**，远胜纯向量 `56.7%` / `40.0%` 泄漏）。
+  - **Slice 22（零守护进程 Agent 记忆 MCP Server `kallima mcp`、Fail-Open 生命周期 Hooks `kallima hook` 与 Antigravity/Claude Code/Codex 插件套件，已交付，零新增外部 crate 依赖）**：
+    - 在 [`crates/kallima-cli`](crates/kallima-cli/Cargo.toml) 内置纯 Rust JSON-RPC 2.0 `stdio` MCP Server（[`mcp.rs`](crates/kallima-cli/src/mcp.rs) + [`memory.rs`](crates/kallima-cli/src/memory.rs)，仅复用 workspace 已有 `reqwest`/`ulid`/`tokio`，保持 `kallima-core` 零网络/模型依赖，静态二进制体积维持 **`24 MiB`**）：由宿主按需拉起、EOF 优雅停机、零常驻端口；提供 `10` 个高语义记忆工具（`memory_remember`/`memory_recall`/`memory_supersede`/`memory_lineage`/`memory_relate`/`memory_graph`/`memory_forget`/`memory_namespaces`/`memory_snapshot`/`memory_stats`）、MCP Resources/Prompts 与可选 Fail-Open OpenAI/百炼/Ollama Embedding 桥接（断网/超时自动降级至 `BM25 + edges.kcol Graph + Bi-Temporal + ACT-R`）；
+    - 新增严格 Fail-Open 生命周期钩子 [`hooks.rs`](crates/kallima-cli/src/hooks.rs)（`kallima hook session-start|pre-invocation|stop`）：完整对齐 Antigravity protojson 契约，`PreInvocation` 严格门控 `invocationNum == 0` 并按会话去抖，`Stop` 仅读取受限 `64 KiB` transcript 尾部记录 30 天 TTL 轻量 episode 且永不阻塞回合结束；任何存储异常、损坏 URI、超时或非法 JSON 均内部捕获并返回精确 `{}` 与退出码 `0`（绝不破坏宿主主任务）；
+    - 新增一键插件安装器 [`install.rs`](crates/kallima-cli/src/install.rs)（`kallima mcp install --target antigravity|claude|codex`）与便携模板 [`integrations/`](integrations/README.md)，并在本机真实 Antigravity 工作区完成端到端联调（MCP 冷启握手 **`7.10 ms`**、`SessionStart` **`16.62 ms`**、`PreInvocation` 召回 **`23.94 ms`**、去抖 **`10.94 ms`**、`Stop` **`16.76 ms`**、断连故障 Fail-Open **`6.99 ms`**）。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
-- **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
+- **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
+- **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 
 
 

@@ -678,3 +678,25 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **Agent 长期记忆 5 大类消融评测（`bench_locomo_memory.py`）** | `LoCoMo` 风格 5 大类 `60` 题消融：`Vector-Only` Hit@5 **`56.7%`**（MRR `0.3839`、旧/过期事实泄漏 **`40.0%`**）→ `Hybrid BM25+Vector` Hit@5 **`60.0%`**（MRR `0.5000`、泄漏 **`40.0%`**）→ **`Kallima Full`（Bi-Temporal + Supersede + 2-Hop CSR Graph + 3-Way RRF + ACT-R）Hit@5 `96.7%`（MRR `0.8603`、泄漏 `0.0%`，P50/P99 `2.40 / 7.18 ms`）**，其中多跳图记忆 `0.0% -> 83.3%`、过期事实拒答 `0.0% -> 100.0%`、时态覆盖旧事实泄漏 `100% -> 0%`；同步支持官方 `locomo10.json` | 量化实证双时间轴 + 嵌入式图记忆 + 三路 RRF 在 Agent 长期记忆场景的代际精度优势 |
 | **2C2G `--profile lite` 与全量跨语言门禁** | `target/release/kallima` 保持 **`24 MiB`**；`--profile lite` `VmHWM = 357.0 MiB`（`< 512 MiB`），`ivf-rabitq-v1` `50k × 768d` All P99 **`1.10 ms`** / 1% Flt P99 **`1.50 ms`**（`R@10 = 0.97`）；Rust **`153/153`**（含 `182` 条声明式 `.ktest` + `12` 组 Golden 夹具 + SQLancer/OOM 混沌）+ Python **`24/24`** 全绿，`clippy -D warnings` 0 警告 | **Phase 3（Slices 11–21）全量收官**，具备世界级工业可靠性、性能护城河与长期演进能力 |
 
+---
+
+## 21. Slice 22 验证基线：零守护进程 `stdio` MCP Server（`kallima mcp`）、Fail-Open Antigravity 生命周期 Hooks 与实机联调
+
+> 架构红线确认：**零新增外部 workspace crate 依赖**（`crates/kallima-cli` 仅复用 workspace 已有 `reqwest`/`ulid`/`tokio`；`kallima-core` 保持零网络/模型依赖与零变更）；零后台守护进程、零监听端口；所有 MCP 与 Hook 路径均满足严格 **Fail-Open** 契约（永不阻塞或破坏宿主 Coding Agent 主任务）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo build --release -p kallima-cli
+> ./target/release/kallima mcp install --target antigravity --scope global
+> ```
+
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **单二进制体积与零守护进程红线** | `target/release/kallima` 维持 **`24 MiB`**（与 Slice 20 一致）；`kallima mcp` 严格按宿主 `stdin`/`stdout` JSON-RPC 2.0 按需启停，EOF 自动执行 `engine.shutdown()` 零残留进程；双窗口并发实测 2 个独立 `kallima mcp` 子进程同时写入同一本地目录 **16/16 零丢写** 且 `deep_fsck healthy = true` | 零 Docker / 零端口 / 零运维即可为 Antigravity / Claude Code / Codex CLI 注入工业级长期记忆内核 |
+| **全链路 10 大工具 + 严格 Fail-Open 故障演练** | [`mcp_and_hooks_e2e.rs`](crates/kallima-cli/tests/mcp_and_hooks_e2e.rs) `4/4` 全绿（`0.31 s`）：覆盖 `memory_remember`/`recall`/`supersede`/`lineage`/`relate`/`graph`/`forget(dry_run)`/`namespaces`/`snapshot`/`stats` 及 MCP Resources/Prompts；实证损坏 URI 下 MCP 仍完成握手并返回 `fail_open: true`（`isError: false`）非阻塞提示，Embedding 接口不可达时自动降级 `degraded_mode: "bm25_only"` 且读写继续成功，3 大 Hook 在非法 JSON / 不可写 URI 下 100% 返回退出码 `0` 与精确 `{}` | 确保记忆模块任何异常绝不拖垮或阻塞 Antigravity 主任务，达到生产日常可用安全底线 |
+| **本机 Antigravity 真实工作区实机联调** | 通过 `kallima mcp install --target antigravity --scope global` 安装至 `~/.gemini/config/plugins/kallima-memory/` 并以当前真实工作区与会话 `transcript.jsonl` 实跑：MCP 冷启握手 **`7.10 ms`**；`SessionStart` 注入项目+全局高优记忆 **`16.62 ms`**；`PreInvocation (invocationNum=0)` 中文语义检索精准召回 `slice21_gitignore_bug` 且屏蔽已取代旧状态 **`23.94 ms`**；`PreInvocation (invocationNum=1)` 快速去抖返回 `{}` **`10.94 ms`**；`Stop` 截取 `<= 64 KiB` 尾部记录 30 天 TTL episode 且严格返回 `{}` **`16.76 ms`**；故障断连 URI Hook Fail-Open **`6.99 ms`** | 全自动双向记忆闭环端到端延迟均 `< 25 ms`，可无感运行在每轮 Coding Agent 对话关键路径上 |
+
+

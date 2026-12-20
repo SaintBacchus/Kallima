@@ -57,11 +57,11 @@
 
 ---
 
-## P2：优先级靠后（Phase 4 生态拓展）
+## P2：Phase 4 生态拓展（按需推进）
 
-- [ ] **零守护进程 stdio MCP Server**：直接链接 `kallima-core` 挂载至 Claude Desktop / Cursor / IDE Agent。
+- [x] **Slice 22（零守护进程 `stdio` MCP Server + Fail-Open Antigravity 生命周期 Hooks + 插件安装器）**：直接内置进单二进制 [`kallima-cli`](../crates/kallima-cli/Cargo.toml)（**`24 MiB`**，零新增外部 crate 依赖），提供 10 大 Agent 记忆工具（`memory_remember`/`recall`/`supersede`/`lineage`/`relate`/`graph`/`forget`/`namespaces`/`snapshot`/`stats`）、Fail-Open 可选 Embedding 桥接、Antigravity `SessionStart`/`PreInvocation`/`Stop` 严格 protojson 钩子与 `kallima mcp install --target antigravity|claude|codex`，完成本机真实 Antigravity 工作区联调（MCP 握手 `7.10 ms`、`PreInvocation` 召回 `23.94 ms`、故障 100% Fail-Open `{}`）。
 - [ ] **TypeScript / Node.js 原生绑定（`napi-rs`）**：进程内调用 `KallimaEngine`。
-- [ ] **Web Playground 与 Egress / 热力图交互看板** & **OpenAI 兼容 Agent 记忆抽取插件**。
+- [ ] **Web Playground 与 Egress / 热力图交互看板** & **Python Agent 框架（LangGraph / Mem0）薄适配层**。
 
 ---
 

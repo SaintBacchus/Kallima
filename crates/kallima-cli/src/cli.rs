@@ -267,6 +267,12 @@ pub enum Commands {
 
     /// Export zero-daemon Prometheus exposition metrics text (including 64-bucket `_bucket` histograms).
     Prometheus,
+
+    /// Zero-daemon MCP (Model Context Protocol) JSON-RPC 2.0 `stdio` server & plugin installer for AI coding agents.
+    Mcp(McpArgs),
+
+    /// Strict fail-open lifecycle hook handlers (`session-start`, `pre-invocation`, `stop`) for Antigravity & Claude Code.
+    Hook(HookArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -394,4 +400,152 @@ pub struct ExplainArgs {
     /// Force scan-plan explanation (`explain_scan`) instead of search-query explanation (`explain`).
     #[arg(long, default_value_t = false)]
     pub scan: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Optional MCP sub-action (omit to run the stdio JSON-RPC 2.0 MCP server).
+    #[command(subcommand)]
+    pub action: Option<McpAction>,
+
+    /// Default project memory namespace (defaults to normalized current workspace directory name).
+    #[arg(long)]
+    pub default_namespace: Option<String>,
+
+    /// Optional OpenAI-compatible (`/v1/embeddings`) or Ollama (`/api/embeddings`) URL.
+    /// Fail-open: degrades transparently to BM25 + Graph when unset or unreachable.
+    #[arg(long)]
+    pub embed_url: Option<String>,
+
+    /// Embedding model name (e.g. `text-embedding-v3`, `nomic-embed-text`).
+    #[arg(long)]
+    pub embed_model: Option<String>,
+
+    /// Environment variable name holding the Bearer API key for `--embed-url`.
+    #[arg(long)]
+    pub embed_api_key_env: Option<String>,
+
+    /// Embedding HTTP request timeout in milliseconds (default: 1500, fail-open).
+    #[arg(long, default_value_t = 1500)]
+    pub embed_timeout_ms: u64,
+
+    /// Per-tool fail-open execution timeout in milliseconds (default: 5000).
+    #[arg(long, default_value_t = 5000)]
+    pub tool_timeout_ms: u64,
+
+    /// Return MCP `isError: true` on tool failures instead of silent fail-open `isError: false`.
+    #[arg(long, default_value_t = false)]
+    pub strict_tool_errors: bool,
+
+    /// Emit diagnostic failure notes to `stderr` (never touches `stdout`).
+    #[arg(long, default_value_t = false)]
+    pub debug: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Install or preview ready-to-use `kallima-memory` plugin / config for Antigravity, Claude Code, or Codex CLI.
+    Install(McpInstallArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InstallTarget {
+    Antigravity,
+    Claude,
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InstallScope {
+    Global,
+    Workspace,
+}
+
+#[derive(Debug, Args)]
+pub struct McpInstallArgs {
+    /// Target coding agent (`antigravity`, `claude`, or `codex`).
+    #[arg(long, value_enum, default_value_t = InstallTarget::Antigravity)]
+    pub target: InstallTarget,
+
+    /// Installation scope for Antigravity plugins (`global` = `~/.gemini/config/plugins`, `workspace` = `.agents/plugins`).
+    #[arg(long, value_enum, default_value_t = InstallScope::Global)]
+    pub scope: InstallScope,
+
+    /// Workspace root directory when `--scope workspace` is selected (defaults to CWD).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Explicit path to the `kallima` binary (defaults to the currently running executable).
+    #[arg(long)]
+    pub bin: Option<PathBuf>,
+
+    /// Optional fixed default namespace to bake into the generated config.
+    #[arg(long)]
+    pub default_namespace: Option<String>,
+
+    /// Optional embedding endpoint URL to bake into `mcp_config.json`.
+    #[arg(long)]
+    pub embed_url: Option<String>,
+
+    /// Optional embedding model name to bake into `mcp_config.json`.
+    #[arg(long)]
+    pub embed_model: Option<String>,
+
+    /// Preview target paths without writing files.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookEventArg {
+    SessionStart,
+    PreInvocation,
+    Stop,
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// Lifecycle hook event to process (`session-start`, `pre-invocation`, or `stop`).
+    #[arg(value_enum)]
+    pub event: HookEventArg,
+
+    /// Optional explicit memory namespace override (auto-derived from `workspacePaths` otherwise).
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Exclude the cross-project `global` namespace during automatic recall.
+    #[arg(long, default_value_t = false)]
+    pub no_global: bool,
+
+    /// Maximum memories injected per hook invocation (default: 5).
+    #[arg(long, default_value_t = 5)]
+    pub top_k: usize,
+
+    /// Hard character budget for injected memory text (default: 2000).
+    #[arg(long, default_value_t = 2000)]
+    pub max_chars: usize,
+
+    /// Hard fail-open internal timeout in milliseconds (defaults: 1500ms pre-invocation, 2500ms others).
+    #[arg(long)]
+    pub timeout_ms: Option<u64>,
+
+    /// Disable automatic episode capture on `stop` hooks.
+    #[arg(long, default_value_t = false)]
+    pub no_capture_episodes: bool,
+
+    /// Optional fail-open embedding URL for semantic hook recall.
+    #[arg(long)]
+    pub embed_url: Option<String>,
+
+    /// Optional embedding model name.
+    #[arg(long)]
+    pub embed_model: Option<String>,
+
+    /// Environment variable holding Bearer API key for `--embed-url`.
+    #[arg(long)]
+    pub embed_api_key_env: Option<String>,
+
+    /// Emit fail-open diagnostic messages to `stderr` (never touches `stdout`).
+    #[arg(long, default_value_t = false)]
+    pub debug: bool,
 }

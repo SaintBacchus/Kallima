@@ -1,0 +1,25 @@
+{
+  "kallima-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "kallima hook session-start --uri local://~/.kallima/memory --timeout-ms 2000",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "kallima hook pre-invocation --uri local://~/.kallima/memory --timeout-ms 1500",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "kallima hook stop --uri local://~/.kallima/memory --timeout-ms 2000",
+        "timeout": 5
+      }
+    ]
+  }
+}

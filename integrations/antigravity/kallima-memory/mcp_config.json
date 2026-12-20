@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "kallima-memory": {
+      "command": "kallima",
+      "args": [
+        "mcp",
+        "--uri",
+        "local://~/.kallima/memory"
+      ]
+    }
+  }
+}
