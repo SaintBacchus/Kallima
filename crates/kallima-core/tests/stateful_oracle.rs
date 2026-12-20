@@ -467,7 +467,13 @@ async fn test_stateful_random_walk_oracle_equivalence_across_backends_and_restar
         let ns = "oracle_main";
         let mut oracle = ReferenceOracle::default();
         let mut branch_snapshot: Option<(String, ReferenceOracle)> = None;
-        let mut rng = Rng64::new(20261219);
+        // Replay a failure with `KALLIMA_TEST_SEED=<seed> cargo test -p kallima-core --test stateful_oracle -- --nocapture`.
+        let seed: u64 = std::env::var("KALLIMA_TEST_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20261219);
+        println!("stateful_oracle: ft_engine={ft_engine} KALLIMA_TEST_SEED={seed}");
+        let mut rng = Rng64::new(seed);
         let mut cold_gen = 0usize;
 
         // Pre-seed a 60-doc base segment `S_0` so subsequent small compactions during the 160-step

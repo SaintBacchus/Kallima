@@ -1,0 +1,13 @@
+# PR title convention: `type(scope): imperative summary`
+titleOnly: true
+types:
+  - feat
+  - fix
+  - perf
+  - refactor
+  - test
+  - docs
+  - build
+  - ci
+  - chore
+  - revert

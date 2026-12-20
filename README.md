@@ -161,6 +161,8 @@ async fn main() -> kallima_core::Result<()> {
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, multi-segment Tiered LSM + `KDEL` deletion bitmaps, `docs_vec.bin` binary sidecar, `PutMode::Create` WAL & numbered Manifest CAS, Scale-to-Zero LRU cache, Score-Calibrated RRF, and zero-copy Arrow/Python SDK.
 - [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, 2C2G `lite` vs `full` profiles, Suite 1 component selection, Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results** (`88.0% Hit@1 / 96.0% Recall@10`, `291 ms` 10k OSS cold wake, `432 ms` 10k `.kseg v2` compaction, and **`99.0%–99.45%`** real OSS egress savings via HTTP `Range`).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Verification gates, review checklist, engineering charter, commit \& release conventions.
+- [docs/STABILITY.md](docs/STABILITY.md) — Stability tiers and on-disk format evolution rules. [docs/TESTING.md](docs/TESTING.md) — Oracle-first test strategy and mode matrix. [CHANGELOG.md](CHANGELOG.md).
 - [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
 
 ---
@@ -168,6 +170,8 @@ async fn main() -> kallima_core::Result<()> {
 ## Verification & Benchmarks (2C2G Safe)
 
 ```bash
+# 0. 30-second local self-proof (no cloud credentials): `scripts/demo-30s.sh`; mechanical invariants gate: `scripts/policy.sh`
+
 # 1. Run all 35 Rust unit, docs.kcol/Range cold, SIMD/IVF/rerank, Tiered LSM, Group Commit, Oracle, live OSS & chaos tests
 CARGO_BUILD_JOBS=2 cargo test --workspace
 

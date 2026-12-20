@@ -1,0 +1,41 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+env:
+  CARGO_BUILD_JOBS: 2        # 与 2C2G 红线保持一致
+  CARGO_TERM_COLOR: always
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/policy.sh
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+      # TODO(ratchet): 仓库尚未 rustfmt 干净（~247 处差异）、clippy 基线未清点；一次性 `cargo fmt --all` 提交后，
+      # 删除下面两处 continue-on-error 使其成为硬闸门。
+      - run: cargo fmt --all -- --check
+        continue-on-error: true
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        continue-on-error: true
+      - run: cargo test --workspace
+  bench-smoke:
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -p kallima-bench -- --profile lite
+      - run: cargo run --release -p kallima-bench -- --suite scale --profile lite --namespaces 500
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
