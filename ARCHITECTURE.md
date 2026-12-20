@@ -734,7 +734,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3A 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B Slices 11–19）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–20）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -794,10 +794,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - Layer 2/3 新增 Quickwit 式 [`tantivy_hotcache`](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)（`engine_id = "tantivy-split-v2"` / `KSPL v2`）与零 `tantivy::` 泄漏的 Layer 3 [`cache::lazy_ft`](crates/kallima-core/src/cache/lazy_ft.rs)：构建期执行 `writer.garbage_collect_files()` 消除合并残留，通过 `RecordingDirectory` 分离记录必选冷开区与可选查询探针区并 zstd 压缩封装至 `KSP2` 尾部 `Hotcache`（50k 文档仅增 `50.5 KiB` / `+1.29%`），`.kseg v2` 中以 `EntryEncoding::Raw` 存储 `ft.idx`；冷查仅拉取 `ft_hotcache.bin` + 经 `SegmentedBlockCache` / 可独立驱逐 `ft_blocks/` 盘缓存 / Per-Block Single-Flight / `IoScheduler v2` 按需拉取 `16 KiB` 对齐块（实测 `2.07 MiB` `ft.idx` 冷查仅下载 **`4.69%`**、`Hotcache = 20.5 KiB`，与本地 mmap `tantivy-split-v1` 在中英/短语/前缀/模糊/加权/TTL 上逐位一致，二次查询 `0` 远端段 Range GET）；
     - Layer 0/2/3 新增两级分层聚类 **`KRBQ v2`**（`KRBQ_FLAG_HIERARCHICAL_L1 = 1 << 4`，`num_vecs > 500_000` 自动启用、突破 `nlist = 1024` 扩展至 `16,384`）：冷启动头部仅含 `<= 128` L1 超级质心与 L1 汇总 Bloom（`1M × 768d` 仅 **`95.0 KiB`**、`L1 = 45, L2 nlist = 2000`），按需 1 次合并 Range GET 拉取命中 L2 子质心块（缓存于 `SegmentedBlockCache` + `partitions/l2_g_*.bin`）再行叶分区裁剪与扫描；通过 `runtime::parallel_map_chunks` 实现与单线程 **100% 逐字节等价**的多核 Pass 2 编码（`1M × 768d` 4 核 `15 MiB` 预算构建 **`33.03 s`**、`VmHWM = 56.5 MiB`，首查冷下仅 **`17.31 MiB / 3,475 MiB` (`0.50%`)**、耗时 **`49.14 ms`**、`Recall@10 = 1.0000`），同步新增 x86_64 运行时 `AVX-512 VPOPCNTDQ` 1-bit `rabitq1_dot_u64` 内核与确定性局部分裂/合并辅助 `rebalance_krbq_partitions`；
     - Layer 1/4 新增纯 Rust 零外部依赖分段 AEAD BYOK 加密 [`storage::crypto`](crates/kallima-core/src/storage/crypto.rs)（`KENC v1`：NIST FIPS 197 AES-256 + x86_64 `AES-NI` 硬件加速 + 4-bit Shoup GHASH = AES-256-GCM，通过 NIST SP 800-38D KAT 13–16 校验）：`64 KiB` 独立认证块 + `(ns_id, obj_rel_key, block_idx, is_final)` 强绑定 AAD + Drop 易失清零，`StorageClient` 实现 O(1) 逻辑 Range 到密文块平移、流式 Multipart 分块加密与写/删头部缓存一致性失效，完整保留 `.kseg v2` HTTP `Range` 冷查（加密段冷 BM25 仅下载 **`17.56%`**）；暴露 `EncryptionConfig`、`set_tenant_key`（平滑密钥轮换）与 `revoke_tenant_key`（同步清空 DEK 缓存与热/温本地缓存实现瞬间租户级加密销毁）及全量同步/异步 Python SDK 绑定。
+  - **Slice 20（零守护进程诊断运维工具 `kallima-cli`，已交付，零外部新增 crate 依赖）**：
+    - Layer 0/4 新增纯 std URI 解析器 `StorageConfig::from_uri`（支持 `:memory:`、`local://` / 本地路径并自动识别 Rust `<dir>/ns/` 与 Python SDK `<dir>/objects/ns/` 目录布局、`oss://`、`s3://`、`cos://`）及严格零写入只读规划原语 `inspect_namespace`、`plan_sweep_orphans` / `plan_sweep_all_orphans`（复用精确可达集证明，dry-run 严格 0 次 `delete_key`）、`plan_compaction`、`plan_restore`；
+    - 新增单静态二进制 crate [`crates/kallima-cli`](crates/kallima-cli/Cargo.toml)（编译产物 `target/release/kallima` 仅 **`24 MiB`**，仅复用 workspace 已有依赖）：强制覆盖禁用后台自治维护（`auto_compact = false`、`auto_orphan_sweep = false`、`wal_count_threshold = 0`）并自动清理临时缓存，覆盖全部 13 组子命令——运维与 HBase `hbck2` 式 `--dry-run` 安全预演（`namespaces`/`inspect`/`fsck [--deep|--fast] [--repair --dry-run]`/`sweep-orphans [--dry-run]`/`compact [--full] [--dry-run]`/`snapshots`/`restore [--dry-run]`）与实时性能 X 光（`query --profile`/`explain --analyze`/`heatmap --html`/`slow-queries`/`sys __sys_*`/`prometheus`），支持 `--config <toml>`、`KENC v1` BYOK（`--encryption-key-hex`/`--tenant-key`）、`--format table|json` 及确定性退出码（`0=OK`、`1=ERROR`、`2=USAGE`、`3=INTEGRITY_VIOLATION`）。
 
 ### 11.2 后续演进（Phase 3C 与 Phase 4 生态）
 
-- **Phase 3C 后续切片（Slices 20–21）**：零守护进程诊断运维工具 `kallima-cli`（Slice 20）、ClickHouse 级声明式回归矩阵与公开基准横评（Slice 21）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **Phase 3C 最终切片（Slice 21）**：ClickHouse 级声明式回归矩阵、SQLancer/OOM Fuzz、确定性 Failpoints、历史 Golden 兼容矩阵与 `Cohere-1M`/`LoCoMo` 公开基准横评。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 - **Phase 4（生态与发布）**：零守护进程 stdio MCP Server、TypeScript（`napi-rs`）绑定、Web Playground 与多平台 PyPI / crates.io 自动化发布流水线。
 
 

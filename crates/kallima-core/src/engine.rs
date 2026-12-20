@@ -17,7 +17,7 @@ use crate::cache::{
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
     manifest_segment_rel_keys, CompactionReport, Compactor, DirtySnapshot, MaintenanceScheduler,
-    OrphanSweepReport, SchedulerStats,
+    OrphanSweepPlan, OrphanSweepReport, SchedulerStats,
 };
 use crate::config::{EngineConfig, QueryGuardrailsConfig, QueryGuardrailsOverride};
 use crate::dtype::{ScalarValue, TableId};
@@ -61,7 +61,7 @@ use crate::storage::layout::stats::TableStats;
 use crate::storage::manifest::{
     commit_next_manifest, create_initial_manifest, has_tombstone, list_manifest_epochs,
     load_latest_manifest, load_manifest_epoch, write_tombstone, Manifest, PendingGcObject,
-    MANIFEST_SCHEMA_VERSION,
+    SegmentRef, MANIFEST_SCHEMA_VERSION,
 };
 use crate::storage::wal::{append_wal_conditional, read_wal_batch, WalBatch, WalOp};
 use crate::storage::{
@@ -817,6 +817,74 @@ pub struct BranchReport {
     pub copied_segment_count: usize,
     pub copied_wal_count: usize,
     pub copied_bytes: u64,
+}
+
+/// Read-only object-storage & metadata X-Ray snapshot of a namespace returned by
+/// [`KallimaEngine::inspect_namespace`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceInspection {
+    pub namespace: String,
+    pub has_tombstone: bool,
+    pub manifest_epoch_count: usize,
+    pub oldest_manifest_epoch: Option<u64>,
+    pub latest_manifest_epoch: Option<u64>,
+    pub schema_version: Option<u32>,
+    pub updated_at_ms: Option<i64>,
+    pub compacted_wal_seq: u64,
+    pub uncompacted_wal_count: usize,
+    pub uncompacted_wal_seqs: Vec<u64>,
+    pub uncompacted_wal_bytes: u64,
+    pub vector_dim: Option<usize>,
+    pub named_vector_dims: BTreeMap<String, usize>,
+    pub distance_metric: Option<DistanceMetric>,
+    pub total_live_docs: usize,
+    pub total_segment_bytes: u64,
+    pub segments: Vec<SegmentRef>,
+    pub pending_gc_count: usize,
+    pub pending_gc_eligible_count: usize,
+    pub pinned_snapshots: Vec<PinnedSnapshot>,
+    pub quota: Option<NamespaceQuota>,
+    pub retention_ms: Option<i64>,
+    pub schema: Option<NamespaceSchema>,
+    pub column_catalog: ColumnCatalog,
+    pub total_remote_objects: usize,
+    pub total_remote_bytes: u64,
+}
+
+/// Read-only `--dry-run` compaction execution plan returned by [`KallimaEngine::plan_compaction`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionPlan {
+    pub namespace: String,
+    pub dry_run: bool,
+    pub force_full: bool,
+    pub would_perform: bool,
+    pub reason: String,
+    pub current_epoch: u64,
+    pub uncompacted_wal_count: usize,
+    pub uncompacted_wal_bytes: u64,
+    pub segments_before: usize,
+    pub total_segment_bytes: u64,
+    pub del_bitmaps_active: usize,
+    pub pending_gc_eligible: usize,
+    pub pinned_snapshots_protected: usize,
+}
+
+/// Read-only `--dry-run` restore verification plan returned by [`KallimaEngine::plan_restore`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestorePlan {
+    pub namespace: String,
+    pub dry_run: bool,
+    pub current_epoch: u64,
+    pub target_epoch: u64,
+    pub next_epoch: u64,
+    pub current_live_docs: usize,
+    pub target_live_docs: usize,
+    pub target_segment_count: usize,
+    pub target_segment_bytes: u64,
+    pub new_compacted_wal_seq: u64,
+    pub skipped_wal_seqs: Vec<u64>,
+    pub all_target_artifacts_present: bool,
+    pub missing_artifacts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -7445,6 +7513,17 @@ impl KallimaEngine {
             .await
     }
 
+    /// Strictly read-only `--dry-run` orphan sweep planner for a single namespace.
+    /// Guarantees zero object deletions while returning exact candidate keys and reclaimable bytes.
+    pub async fn plan_sweep_orphans(&self, ns: &str, min_age_secs: u64) -> Result<OrphanSweepPlan> {
+        validate_namespace_id(ns)?;
+        let min_age_ms = (min_age_secs as i64).saturating_mul(1000);
+        self.inner
+            .compactor
+            .plan_namespace_orphans(ns, min_age_ms)
+            .await
+    }
+
     /// Sweeps unreachable crash-orphaned objects across all active namespaces older than `min_age_secs`.
     pub async fn sweep_all_orphans(&self, min_age_secs: u64) -> Result<OrphanSweepReport> {
         let min_age_ms = (min_age_secs as i64).saturating_mul(1000);
@@ -7461,6 +7540,298 @@ impl KallimaEngine {
             total.orphan_bytes_reclaimed += rep.orphan_bytes_reclaimed;
         }
         Ok(total)
+    }
+
+    /// Strictly read-only `--dry-run` orphan sweep planner across all active namespaces.
+    pub async fn plan_sweep_all_orphans(&self, min_age_secs: u64) -> Result<OrphanSweepPlan> {
+        let min_age_ms = (min_age_secs as i64).saturating_mul(1000);
+        let namespaces = self.list_namespaces(None).await?;
+        let mut total = OrphanSweepPlan {
+            namespaces_scanned: 0,
+            dry_run: true,
+            orphan_objects: Vec::new(),
+            orphan_bytes_reclaimable: 0,
+        };
+        for ns in namespaces {
+            let rep = self
+                .inner
+                .compactor
+                .plan_namespace_orphans(&ns, min_age_ms)
+                .await?;
+            total.namespaces_scanned += rep.namespaces_scanned;
+            total.orphan_bytes_reclaimable = total
+                .orphan_bytes_reclaimable
+                .saturating_add(rep.orphan_bytes_reclaimable);
+            total.orphan_objects.extend(rep.orphan_objects);
+        }
+        total
+            .orphan_objects
+            .sort_by(|a, b| a.rel_key.cmp(&b.rel_key));
+        Ok(total)
+    }
+
+    /// Strictly read-only namespace metadata & storage X-Ray inspection (never creates or mutates objects).
+    pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceInspection> {
+        validate_namespace_id(ns)?;
+        let metas = self.inner.storage.list_ns_object_metas(ns).await?;
+        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        if !listing.has_tombstone
+            && listing.latest_manifest_epoch.is_none()
+            && listing.wal_seqs.is_empty()
+            && metas.is_empty()
+        {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        }
+
+        let manifest = match listing.latest_manifest_epoch {
+            Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+            None => None,
+        };
+        let compacted_wal_seq = manifest.as_ref().map_or(0, |m| m.compacted_wal_seq);
+        let uncompacted_wal_seqs: Vec<u64> = listing
+            .wal_seqs
+            .iter()
+            .copied()
+            .filter(|&seq| seq > compacted_wal_seq)
+            .collect();
+        let uncompacted_wal_set: HashSet<String> = uncompacted_wal_seqs
+            .iter()
+            .map(|&seq| StorageClient::wal_rel_key(ns, seq))
+            .collect();
+
+        let total_remote_objects = metas.len();
+        let total_remote_bytes: u64 = metas.iter().map(|m| m.size_bytes).sum();
+        let uncompacted_wal_bytes: u64 = metas
+            .iter()
+            .filter(|m| uncompacted_wal_set.contains(&m.rel_key))
+            .map(|m| m.size_bytes)
+            .sum();
+
+        let now_ms = self.inner.clock.now_ms();
+        let (
+            schema_version,
+            epoch,
+            updated_at_ms,
+            vector_dim,
+            named_vector_dims,
+            distance_metric,
+            segments,
+            total_live_docs,
+            total_segment_bytes,
+            pending_gc_count,
+            pending_gc_eligible_count,
+            pinned_snapshots,
+            quota,
+            retention_ms,
+            schema,
+            column_catalog,
+        ) = match manifest {
+            Some(m) => {
+                let eligible = m
+                    .pending_gc
+                    .iter()
+                    .filter(|g| g.delete_after_ms <= now_ms)
+                    .count();
+                let pins: Vec<PinnedSnapshot> = m
+                    .pinned_snapshots
+                    .values()
+                    .filter(|p| p.is_active(now_ms))
+                    .cloned()
+                    .collect();
+                let live = m.total_live_docs();
+                let seg_bytes = m.total_segment_bytes();
+                let pgc_len = m.pending_gc.len();
+                (
+                    Some(m.schema_version),
+                    Some(m.epoch),
+                    Some(m.updated_at_ms),
+                    m.vector_dim,
+                    m.named_vector_dims,
+                    Some(m.distance_metric),
+                    m.segments,
+                    live,
+                    seg_bytes,
+                    pgc_len,
+                    eligible,
+                    pins,
+                    m.quota,
+                    m.retention_ms,
+                    m.schema,
+                    m.column_catalog,
+                )
+            }
+            None => (
+                None,
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                Vec::new(),
+                None,
+                None,
+                None,
+                ColumnCatalog::default(),
+            ),
+        };
+
+        Ok(NamespaceInspection {
+            namespace: ns.to_string(),
+            has_tombstone: listing.has_tombstone,
+            manifest_epoch_count: listing.manifest_epochs.len(),
+            oldest_manifest_epoch: listing.manifest_epochs.first().copied(),
+            latest_manifest_epoch: epoch,
+            schema_version,
+            updated_at_ms,
+            compacted_wal_seq,
+            uncompacted_wal_count: uncompacted_wal_seqs.len(),
+            uncompacted_wal_seqs,
+            uncompacted_wal_bytes,
+            vector_dim,
+            named_vector_dims,
+            distance_metric,
+            total_live_docs,
+            total_segment_bytes,
+            segments,
+            pending_gc_count,
+            pending_gc_eligible_count,
+            pinned_snapshots,
+            quota,
+            retention_ms,
+            schema,
+            column_catalog,
+            total_remote_objects,
+            total_remote_bytes,
+        })
+    }
+
+    /// Strictly read-only `--dry-run` planner for `compact` / `compact --full`.
+    /// Never writes any WAL, segment, or manifest object.
+    pub async fn plan_compaction(&self, ns: &str, force_full: bool) -> Result<CompactionPlan> {
+        reject_sys_table_mutation(ns, "compact")?;
+        let insp = self.inspect_namespace(ns).await?;
+        if insp.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+        let max_segments = self.inner.cfg.compaction.max_segments.max(1);
+        let has_del_bitmaps = insp.segments.iter().any(|s| s.del_gen > 0);
+        let has_multiple_segs = insp.segments.len() > 1;
+        let would_perform = if force_full {
+            insp.uncompacted_wal_count > 0
+                || has_multiple_segs
+                || has_del_bitmaps
+                || insp.pending_gc_eligible_count > 0
+        } else {
+            insp.uncompacted_wal_count > 0
+                || insp.segments.len() > max_segments
+                || insp.pending_gc_eligible_count > 0
+        };
+        let reason = if !would_perform {
+            "clean: no uncompacted WALs, eligible pending GC, or tier overflow".to_string()
+        } else if force_full {
+            "full major compaction: collapses all tiers, deletion bitmaps, and uncompacted WALs into 1 clean segment".to_string()
+        } else if insp.uncompacted_wal_count > 0 {
+            format!(
+                "tiered compaction: {} uncompacted WAL(s) ({} bytes) pending",
+                insp.uncompacted_wal_count, insp.uncompacted_wal_bytes
+            )
+        } else if insp.segments.len() > max_segments {
+            format!(
+                "tiered compaction: segment count {} exceeds max_segments {}",
+                insp.segments.len(),
+                max_segments
+            )
+        } else {
+            format!(
+                "gc sweep: {} expired pending_gc object(s) eligible for reclamation",
+                insp.pending_gc_eligible_count
+            )
+        };
+        Ok(CompactionPlan {
+            namespace: ns.to_string(),
+            dry_run: true,
+            force_full,
+            would_perform,
+            reason,
+            current_epoch: insp.latest_manifest_epoch.unwrap_or(0),
+            uncompacted_wal_count: insp.uncompacted_wal_count,
+            uncompacted_wal_bytes: insp.uncompacted_wal_bytes,
+            segments_before: insp.segments.len(),
+            total_segment_bytes: insp.total_segment_bytes,
+            del_bitmaps_active: insp.segments.iter().filter(|s| s.del_gen > 0).count(),
+            pending_gc_eligible: insp.pending_gc_eligible_count,
+            pinned_snapshots_protected: insp.pinned_snapshots.len(),
+        })
+    }
+
+    /// Strictly read-only `--dry-run` planner for `restore_namespace(ns, target)`.
+    /// Resolves `target`, checks existence of every target segment and deletion bitmap in storage,
+    /// and reports which post-target WAL sequences will be skipped without committing any Manifest.
+    pub async fn plan_restore(&self, ns: &str, target: SnapshotRef) -> Result<RestorePlan> {
+        reject_sys_table_mutation(ns, "restore_namespace")?;
+        validate_namespace_id(ns)?;
+        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        if listing.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
+        let Some(latest_ep) = listing.latest_manifest_epoch else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+        let Some(latest) = load_manifest_epoch(&self.inner.storage, ns, latest_ep).await? else {
+            return Err(KallimaError::NamespaceNotFound(ns.to_string()));
+        };
+        let (target_manifest, _) = self.resolve_snapshot_manifest(ns, &target).await?;
+
+        let mut missing_artifacts = Vec::new();
+        for seg in &target_manifest.segments {
+            let seg_key = self.inner.storage.segment_key(ns, &seg.seg_id);
+            if !self.inner.storage.exists(&seg_key).await? {
+                missing_artifacts.push(StorageClient::segment_rel_key(ns, &seg.seg_id));
+            }
+            if seg.del_gen > 0 {
+                let del_key = self
+                    .inner
+                    .storage
+                    .del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
+                if !self.inner.storage.exists(&del_key).await? {
+                    missing_artifacts.push(StorageClient::del_bitmap_rel_key(
+                        ns,
+                        &seg.seg_id,
+                        seg.del_gen,
+                    ));
+                }
+            }
+        }
+        let max_wal = listing.wal_seqs.last().copied().unwrap_or(0);
+        let new_compacted_wal_seq = max_wal
+            .max(latest.compacted_wal_seq)
+            .max(target_manifest.compacted_wal_seq);
+        let skipped_wal_seqs: Vec<u64> = listing
+            .wal_seqs
+            .into_iter()
+            .filter(|&seq| seq > target_manifest.compacted_wal_seq)
+            .collect();
+
+        Ok(RestorePlan {
+            namespace: ns.to_string(),
+            dry_run: true,
+            current_epoch: latest.epoch,
+            target_epoch: target_manifest.epoch,
+            next_epoch: latest.epoch.saturating_add(1),
+            current_live_docs: latest.total_live_docs(),
+            target_live_docs: target_manifest.total_live_docs(),
+            target_segment_count: target_manifest.segments.len(),
+            target_segment_bytes: target_manifest.total_segment_bytes(),
+            new_compacted_wal_seq,
+            skipped_wal_seqs,
+            all_target_artifacts_present: missing_artifacts.is_empty(),
+            missing_artifacts,
+        })
     }
 
     /// Unloads idle Hot namespaces back to Warm state based on `cache.idle_unload_secs`.

@@ -117,6 +117,24 @@ pub struct OrphanSweepReport {
     pub orphan_bytes_reclaimed: u64,
 }
 
+/// Single unreachable object candidate identified by [`Compactor::plan_namespace_orphans`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanCandidate {
+    pub rel_key: String,
+    pub size_bytes: u64,
+    pub last_modified_ms: i64,
+    pub age_ms: i64,
+}
+
+/// Read-only `--dry-run` plan (or executed summary) for orphan object sweeping.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanSweepPlan {
+    pub namespaces_scanned: usize,
+    pub dry_run: bool,
+    pub orphan_objects: Vec<OrphanCandidate>,
+    pub orphan_bytes_reclaimable: u64,
+}
+
 struct WorkingSegment {
     seg_ref: SegmentRef,
     docs: MmapDocStore,
@@ -2088,23 +2106,46 @@ impl Compactor {
     /// 3. Unions reachability across the latest Manifest, every grace-period Manifest referenced in
     ///    `latest_manifest.pending_gc`, all their `segments` (`.kseg` + `.del`), all their `pending_gc`
     ///    entries, and all WALs with `seq > min_compacted_wal_seq`.
+    ///
+    /// Sweeps unreachable crash-orphaned objects in `ns` older than `min_age_ms`.
     pub async fn sweep_namespace_orphans(
         &self,
         ns: &str,
         min_age_ms: i64,
     ) -> Result<OrphanSweepReport> {
+        let plan = with_io_priority(
+            IoPriority::Background,
+            self.plan_or_sweep_namespace_orphans_inner(ns, min_age_ms, false),
+        )
+        .await?;
+        Ok(OrphanSweepReport {
+            namespaces_scanned: plan.namespaces_scanned,
+            orphan_objects_deleted: plan.orphan_objects.len(),
+            orphan_bytes_reclaimed: plan.orphan_bytes_reclaimable,
+        })
+    }
+
+    /// Strictly read-only `--dry-run` orphan sweep planner: computes the exact list of unreachable
+    /// objects older than `min_age_ms` using the identical reachability proof as
+    /// [`Compactor::sweep_namespace_orphans`] without deleting any object.
+    pub async fn plan_namespace_orphans(
+        &self,
+        ns: &str,
+        min_age_ms: i64,
+    ) -> Result<OrphanSweepPlan> {
         with_io_priority(
             IoPriority::Background,
-            self.sweep_namespace_orphans_inner(ns, min_age_ms),
+            self.plan_or_sweep_namespace_orphans_inner(ns, min_age_ms, true),
         )
         .await
     }
 
-    async fn sweep_namespace_orphans_inner(
+    async fn plan_or_sweep_namespace_orphans_inner(
         &self,
         ns: &str,
         min_age_ms: i64,
-    ) -> Result<OrphanSweepReport> {
+        dry_run: bool,
+    ) -> Result<OrphanSweepPlan> {
         let _permit = self
             .semaphore
             .acquire()
@@ -2113,19 +2154,21 @@ impl Compactor {
 
         let objects = self.storage.list_ns_object_metas(ns).await?;
         if objects.is_empty() {
-            return Ok(OrphanSweepReport {
+            return Ok(OrphanSweepPlan {
                 namespaces_scanned: 1,
-                orphan_objects_deleted: 0,
-                orphan_bytes_reclaimed: 0,
+                dry_run,
+                orphan_objects: Vec::new(),
+                orphan_bytes_reclaimable: 0,
             });
         }
 
         let listing = self.storage.inspect_namespace(ns).await?;
         if listing.has_tombstone {
-            return Ok(OrphanSweepReport {
+            return Ok(OrphanSweepPlan {
                 namespaces_scanned: 1,
-                orphan_objects_deleted: 0,
-                orphan_bytes_reclaimed: 0,
+                dry_run,
+                orphan_objects: Vec::new(),
+                orphan_bytes_reclaimable: 0,
             });
         }
 
@@ -2138,10 +2181,11 @@ impl Compactor {
         if let Some(latest_ep) = listing.latest_manifest_epoch {
             let Some(latest_m) = load_manifest_epoch(&self.storage, ns, latest_ep).await? else {
                 // Concurrent modification removed latest_ep; skip safely without deleting anything.
-                return Ok(OrphanSweepReport {
+                return Ok(OrphanSweepPlan {
                     namespaces_scanned: 1,
-                    orphan_objects_deleted: 0,
-                    orphan_bytes_reclaimed: 0,
+                    dry_run,
+                    orphan_objects: Vec::new(),
+                    orphan_bytes_reclaimable: 0,
                 });
             };
 
@@ -2213,27 +2257,36 @@ impl Compactor {
             }
         }
 
-        let mut deleted = 0usize;
-        let mut reclaimed = 0u64;
+        let mut candidates = Vec::new();
+        let mut reclaimable = 0u64;
 
         for obj in &objects {
             if reachable.contains(&obj.rel_key) {
                 continue;
             }
-            let age_ok =
-                min_age_ms <= 0 || ref_now_ms.saturating_sub(obj.last_modified_ms) >= min_age_ms;
+            let age_ms = ref_now_ms.saturating_sub(obj.last_modified_ms);
+            let age_ok = min_age_ms <= 0 || age_ms >= min_age_ms;
             if !age_ok {
                 continue;
             }
-            self.storage.delete_key(&obj.location).await?;
-            deleted += 1;
-            reclaimed += obj.size_bytes;
+            if !dry_run {
+                self.storage.delete_key(&obj.location).await?;
+            }
+            reclaimable = reclaimable.saturating_add(obj.size_bytes);
+            candidates.push(OrphanCandidate {
+                rel_key: obj.rel_key.clone(),
+                size_bytes: obj.size_bytes,
+                last_modified_ms: obj.last_modified_ms,
+                age_ms,
+            });
         }
+        candidates.sort_by(|a, b| a.rel_key.cmp(&b.rel_key));
 
-        Ok(OrphanSweepReport {
+        Ok(OrphanSweepPlan {
             namespaces_scanned: 1,
-            orphan_objects_deleted: deleted,
-            orphan_bytes_reclaimed: reclaimed,
+            dry_run,
+            orphan_objects: candidates,
+            orphan_bytes_reclaimable: reclaimable,
         })
     }
 }

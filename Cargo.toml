@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/kallima-core",
     "crates/kallima-bench",
+    "crates/kallima-cli",
     "crates/kallima-py",
 ]
 

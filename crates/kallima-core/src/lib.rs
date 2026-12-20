@@ -25,23 +25,27 @@ pub mod simd;
 pub mod storage;
 pub mod types;
 
-pub use compact::{CompactionReport, MaintenanceScheduler, OrphanSweepReport, SchedulerStats};
+pub use compact::{
+    CompactionReport, MaintenanceScheduler, OrphanCandidate, OrphanSweepPlan, OrphanSweepReport,
+    SchedulerStats,
+};
 pub use config::{
     CacheConfig, CompactionConfig, EncryptionConfig, EngineConfig, IoConfig, ObservabilityConfig,
     QueryGuardrailsConfig, QueryGuardrailsOverride, RuntimeConfig, SchedulerConfig, StorageConfig,
-    WriteConfig,
+    StorageUriOptions, WriteConfig,
 };
 pub use dtype::{
     DType, FloatWidth, IntWidth, KleeneBool, ScalarValue, StructField, TableId, TimeUnit, UIntWidth,
 };
 pub use engine::{
     AggregateGroup, AggregateRequest, AggregateResponse, BranchReport, BulkDmlReport,
-    ConsistencyLevel, DeleteWhereRequest, EngineMetrics, ExpandedEntity, GraphExpandRequest,
-    GraphExpandResponse, KallimaEngine, LineageChain, LineageEntry, MultiQueryHit,
-    MultiQueryNamespaceTelemetry, MultiQueryRequest, MultiQueryResponse, MultiQueryTarget,
-    PatchWhereRequest, QueryRequest, QueryResponse, ScanRequest, ScanResponse, ScoredDoc,
-    SupersedeRequest, SupersedeResult, UpsertDoc, UpsertEdge, WarmMode, WarmReport, WriteResult,
-    BULK_DML_WAL_CHUNK_SIZE, MAX_BULK_DML_LIMIT, MAX_MULTI_QUERY_CONCURRENCY,
+    CompactionPlan, ConsistencyLevel, DeleteWhereRequest, EngineMetrics, ExpandedEntity,
+    GraphExpandRequest, GraphExpandResponse, KallimaEngine, LineageChain, LineageEntry,
+    MultiQueryHit, MultiQueryNamespaceTelemetry, MultiQueryRequest, MultiQueryResponse,
+    MultiQueryTarget, NamespaceInspection, PatchWhereRequest, QueryRequest, QueryResponse,
+    RestorePlan, ScanRequest, ScanResponse, ScoredDoc, SupersedeRequest, SupersedeResult,
+    UpsertDoc, UpsertEdge, WarmMode, WarmReport, WriteResult, BULK_DML_WAL_CHUNK_SIZE,
+    MAX_BULK_DML_LIMIT, MAX_MULTI_QUERY_CONCURRENCY,
 };
 pub use error::{
     format_did_you_mean, suggest_did_you_mean, ErrorCode, ErrorEnvelope, KallimaError, Result,

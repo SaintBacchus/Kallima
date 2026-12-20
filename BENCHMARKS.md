@@ -627,6 +627,26 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **分段 AEAD BYOK 客户端加密（`KENC v1`）与瞬间加密销毁** | 纯 Rust NIST FIPS 197 AES-256（支持 x86_64 `AES-NI` 硬件加速）+ 4-bit Shoup GHASH 通过 NIST SP 800-38D KAT Tests 13/14/15/16；全对象以 `KENC` 开头且 **0 字节明文泄露**；`2.38 MiB` 加密 `.kseg v2` 冷 BM25 经 O(1) Range-to-Block 仅下载 **`418,890 B`（`17.56%`，跳过 `82.44%`）**；验证流式 Multipart 加密、`branch_namespace` 跨租户重加密、`set_tenant_key` 平滑轮换、`revoke_tenant_key` 瞬间清除 DEK/热温缓存加密销毁（零波及其他租户），以及 1-bit 篡改与跨租户 AAD 移植 100% 拒绝 | 满足企业多租户零信任 BYOK 合规与毫秒级加密销毁，且零损耗保留 `.kseg v2` HTTP `Range` 冷查省流优势 |
 | **跨语言全量门禁** | Rust **137/137** + Python **24/24**（含 `encryption_master_key_hex`、`set_tenant_key`/`revoke_tenant_key` 及 `aset_tenant_key`/`arevoke_tenant_key` 端到端测试）全绿；`clippy --workspace --all-targets -- -D warnings` 0 警告 | Phase 3B（Slices 16–19）全部收官，Rust 内核与 Python SDK 全面对齐 |
 
+---
 
+## 19. Phase 3C（Slice 20）验证基线：零守护进程诊断运维工具 `kallima-cli`
 
+> 架构红线确认：**零新增外部 crate 依赖**（`crates/kallima-cli` 仅复用 workspace 已有 `kallima-core`、`clap`、`serde`、`serde_json`、`tempfile`、`tokio`；Layer 0 `StorageConfig::from_uri` 保持零存储/网络第三方库依赖）。
+> 必跑验证命令：
+> ```bash
+> cargo fmt --all -- --check
+> python3 scripts/check_invariants.py
+> CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+> CARGO_BUILD_JOBS=2 cargo test --workspace
+> CARGO_BUILD_JOBS=2 cargo build --release -p kallima-cli
+> CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+> pytest -v python/tests
+> ```
 
+| 验收项 | 实测结果 | 关键工程意义 |
+| :--- | :--- | :--- |
+| **单静态零守护进程二进制体积与依赖红线** | `target/release/kallima` 仅 **`24 MiB`**（`kallima 0.1.0`），单文件直连 `:memory:` / `local://`（自动兼容 Rust `<dir>/ns/` 与 Python SDK `<dir>/objects/ns/` 双布局）/ `oss://` / `s3://` / `cos://`；零新增外部 crate，零常驻服务进程 | 运维/排障时直接下载单二进制即可直连线上对象存储执行诊断、修复与性能 X 光剖析 |
+| **只读与 `--dry-run` 严格零写入保证** | CLI 打开引擎时硬关闭 `auto_compact`/`auto_orphan_sweep`/`wal_count_threshold`；端到端真实子进程测试 [`cli_e2e.rs`](crates/kallima-cli/tests/cli_e2e.rs)（`4/4` 耗时 `1.42 s`）对全目录逐文件计算 `(len, fnv1a_64)`，证明连续执行 `16` 条只读及 `--dry-run` 命令（含 `inspect`/`fsck --deep`/`fsck --repair --dry-run`/`sweep-orphans --dry-run`/`compact --dry-run`/`snapshots create --dry-run`/`restore --dry-run`/`explain --analyze`/`heatmap`/`sys __sys_*`/`prometheus`）前后存储目录 **100% 逐字节零变动** | 复刻 HBase `hbck2` 级线上运维安全感，先演练看影响面再真实落盘 |
+| **真实修复、时间旅行、X 光剖析与 BYOK / 退出码契约** | 实测 `fsck --repair` 自动清扫孤儿对象使健康度恢复 `healthy = true`（退出码 `0`）、破坏 `.kseg` 字节触发 `unrepairable_issues` 返回退出码 `3`；覆盖 `compact --full`、`snapshots create/delete`、O(1) `restore --tag`、`query --profile`、`explain --analyze`、`heatmap --html`（独立可打开 HTML）、`slow-queries`、`sys __sys_*`、`prometheus`、`KENC v1` BYOK（缺失密钥返回退出码 `3` / `KLM-5001`）、`--config <toml>`、缺参数/未知表返回退出码 `2` 并带 `"Did you mean '__sys_namespaces'?"` 提示 | 覆盖完整线上排障闭环，支持脚本化 CI/告警对接（`0=OK`, `1=ERROR`, `2=USAGE`, `3=INTEGRITY`）与 `--format json` 管道消费 |
+| **2C2G `--profile lite` 基线零回退** | `VmHWM = 338.2 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.30 ms`** / 1% Flt P99 **`1.65 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P50 **`1.34 / 1.20 ms`**；`tantivy-split-v2` `50k` Open **`0.28 ms`**（`3,959.9 KiB`） | `kallima-core` 新增规划原语与 CLI 接入对检索热路径与 2C2G 内存红线零回退 |
+| **跨语言全量门禁** | Rust **142/142**（`56` core lib + `82` core integration + `4` CLI 真实二进制 E2E）+ Python **24/24**（1 项 live OSS 按需跳过）全绿；`clippy --workspace --all-targets -- -D warnings` 0 警告 | Phase 3C Slice 20 完整交付，进入最终切片 Slice 21 |

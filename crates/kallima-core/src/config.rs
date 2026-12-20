@@ -233,6 +233,206 @@ impl StorageConfig {
             prefix,
         })
     }
+
+    /// Parses a Kallima storage URI (`local://...`, bare directory path, `oss://bucket[/prefix]`,
+    /// `s3://bucket[/prefix]`, `cos://bucket[/prefix]`, or `:memory:` / `memory://`) into a
+    /// [`StorageConfig`], honoring optional CLI/env overrides.
+    pub fn from_uri(uri: &str, opts: &StorageUriOptions) -> crate::error::Result<Self> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::KallimaError::InvalidArgument(
+                "storage URI must not be empty".into(),
+            ));
+        }
+        if trimmed == ":memory:" || trimmed == "memory://" {
+            return Ok(StorageConfig::Memory);
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("oss://") {
+            let (bucket, prefix) = split_bucket_and_prefix(rest, opts.prefix.as_deref())?;
+            let region = opts
+                .region
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_OSS_REGION"))
+                .unwrap_or_else(|| "oss-cn-hangzhou".to_string());
+            let norm_region = if region.starts_with("oss-") {
+                region
+            } else {
+                format!("oss-{region}")
+            };
+            let endpoint = opts
+                .endpoint
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_OSS_ENDPOINT"))
+                .unwrap_or_else(|| format!("https://{norm_region}.aliyuncs.com"));
+            let access_key_id = opts
+                .access_key_id
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_OSS_ACCESS_KEY_ID"));
+            let access_key_secret = opts
+                .secret_access_key
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_OSS_SECRET_ACCESS_KEY"));
+            return Ok(StorageConfig::Oss {
+                bucket,
+                endpoint,
+                access_key_id,
+                access_key_secret,
+                prefix,
+            });
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("cos://") {
+            let (bucket, prefix) = split_bucket_and_prefix(rest, opts.prefix.as_deref())?;
+            let region = opts
+                .region
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_COS_REGION"))
+                .unwrap_or_else(|| "ap-guangzhou".to_string());
+            let endpoint = opts
+                .endpoint
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_COS_ENDPOINT"))
+                .unwrap_or_else(|| format!("https://cos.{region}.myqcloud.com"));
+            let secret_id = opts
+                .access_key_id
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_COS_SECRET_ID"));
+            let secret_key = opts
+                .secret_access_key
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_COS_SECRET_KEY"));
+            return Ok(StorageConfig::Cos {
+                bucket,
+                endpoint,
+                secret_id,
+                secret_key,
+                prefix,
+            });
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("s3://") {
+            let (bucket, prefix) = split_bucket_and_prefix(rest, opts.prefix.as_deref())?;
+            let region = opts
+                .region
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_S3_REGION"))
+                .or_else(|| env_non_empty("AWS_REGION"))
+                .unwrap_or_else(default_region);
+            let endpoint = opts
+                .endpoint
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_S3_ENDPOINT"))
+                .or_else(|| env_non_empty("AWS_ENDPOINT_URL"));
+            let access_key_id = opts
+                .access_key_id
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_S3_ACCESS_KEY_ID"))
+                .or_else(|| env_non_empty("AWS_ACCESS_KEY_ID"));
+            let secret_access_key = opts
+                .secret_access_key
+                .clone()
+                .or_else(|| env_non_empty("KALLIMA_S3_SECRET_ACCESS_KEY"))
+                .or_else(|| env_non_empty("AWS_SECRET_ACCESS_KEY"));
+            let allow_http = opts.allow_http
+                || endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("http://"));
+            return Ok(StorageConfig::S3 {
+                bucket,
+                region,
+                endpoint,
+                access_key_id,
+                secret_access_key,
+                allow_http,
+                virtual_hosted_style: opts.virtual_hosted_style,
+                prefix,
+            });
+        }
+
+        if let Some(scheme_pos) = trimmed.find("://") {
+            let scheme = &trimmed[..scheme_pos];
+            if scheme != "local" && scheme != "file" {
+                return Err(crate::error::KallimaError::InvalidArgument(format!(
+                    "unsupported storage URI scheme '{scheme}://'; expected local://, oss://, s3://, cos://, or :memory:"
+                )));
+            }
+        }
+
+        let raw_path = trimmed
+            .strip_prefix("local://")
+            .or_else(|| trimmed.strip_prefix("file://"))
+            .unwrap_or(trimmed);
+        if raw_path.is_empty() {
+            return Err(crate::error::KallimaError::InvalidArgument(
+                "local storage URI must include a directory path".into(),
+            ));
+        }
+        let base = PathBuf::from(raw_path);
+        // Support both Rust `local_root` (`<dir>/ns/...`) and Python SDK layout (`<dir>/objects/ns/...`).
+        let objects_sub = base.join("objects");
+        let local_root = if !base.join("ns").exists() && objects_sub.is_dir() {
+            objects_sub
+        } else {
+            base
+        };
+        Ok(StorageConfig::Local { local_root })
+    }
+}
+
+/// Optional cloud/object-storage overrides passed to [`StorageConfig::from_uri`].
+#[derive(Debug, Clone, Default)]
+pub struct StorageUriOptions {
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub prefix: Option<String>,
+    pub allow_http: bool,
+    pub virtual_hosted_style: bool,
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn split_bucket_and_prefix(
+    rest: &str,
+    explicit_prefix: Option<&str>,
+) -> crate::error::Result<(String, Option<String>)> {
+    let cleaned = rest.trim_matches('/');
+    if cleaned.is_empty() {
+        return Err(crate::error::KallimaError::InvalidArgument(
+            "object-storage URI must include a bucket name (e.g. 'oss://my-bucket')".into(),
+        ));
+    }
+    let (bucket, uri_prefix) = match cleaned.split_once('/') {
+        Some((b, p)) => {
+            let trimmed_p = p.trim_matches('/');
+            (
+                b.to_string(),
+                if trimmed_p.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_p.to_string())
+                },
+            )
+        }
+        None => (cleaned.to_string(), None),
+    };
+    let explicit_clean = explicit_prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let merged = match (uri_prefix, explicit_clean) {
+        (Some(up), Some(ep)) => Some(format!("{up}/{ep}")),
+        (Some(up), None) => Some(up),
+        (None, Some(ep)) => Some(ep.to_string()),
+        (None, None) => None,
+    };
+    Ok((bucket, merged))
 }
 
 fn default_region() -> String {
@@ -833,5 +1033,65 @@ mod tests {
             prod.io.max_parallel_ranges,
             EngineConfig::default().io.max_parallel_ranges
         );
+    }
+
+    #[test]
+    fn test_storage_config_from_uri_all_schemes() {
+        let opts = StorageUriOptions::default();
+        assert!(matches!(
+            StorageConfig::from_uri(":memory:", &opts).unwrap(),
+            StorageConfig::Memory
+        ));
+        assert!(matches!(
+            StorageConfig::from_uri("memory://", &opts).unwrap(),
+            StorageConfig::Memory
+        ));
+
+        match StorageConfig::from_uri("oss://kallima-sg/prod/app", &opts).unwrap() {
+            StorageConfig::Oss {
+                bucket,
+                prefix,
+                endpoint,
+                ..
+            } => {
+                assert_eq!(bucket, "kallima-sg");
+                assert_eq!(prefix.as_deref(), Some("prod/app"));
+                assert!(endpoint.starts_with("https://"));
+            }
+            other => panic!("expected Oss, got {other:?}"),
+        }
+
+        let s3_opts = StorageUriOptions {
+            region: Some("ap-southeast-1".into()),
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            prefix: Some("v2".into()),
+            ..StorageUriOptions::default()
+        };
+        match StorageConfig::from_uri("s3://my-bucket/root", &s3_opts).unwrap() {
+            StorageConfig::S3 {
+                bucket,
+                region,
+                allow_http,
+                prefix,
+                ..
+            } => {
+                assert_eq!(bucket, "my-bucket");
+                assert_eq!(region, "ap-southeast-1");
+                assert!(allow_http);
+                assert_eq!(prefix.as_deref(), Some("root/v2"));
+            }
+            other => panic!("expected S3, got {other:?}"),
+        }
+
+        match StorageConfig::from_uri("cos://cos-bucket/sub", &opts).unwrap() {
+            StorageConfig::Cos { bucket, prefix, .. } => {
+                assert_eq!(bucket, "cos-bucket");
+                assert_eq!(prefix.as_deref(), Some("sub"));
+            }
+            other => panic!("expected Cos, got {other:?}"),
+        }
+
+        assert!(StorageConfig::from_uri("ftp://unsupported/x", &opts).is_err());
+        assert!(StorageConfig::from_uri("oss://", &opts).is_err());
     }
 }

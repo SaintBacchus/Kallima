@@ -1,0 +1,23 @@
+[package]
+name = "kallima-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-daemon diagnostic & operations CLI for Kallima embedded object-storage engine"
+
+[lib]
+name = "kallima_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kallima"
+path = "src/main.rs"
+
+[dependencies]
+kallima-core = { path = "../kallima-core" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
