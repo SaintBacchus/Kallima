@@ -89,7 +89,12 @@ pub fn count_open_fds() -> usize {
         .unwrap_or(0)
 }
 
-fn make_agent_memory_docs(ns_idx: usize, doc_count: usize, dim: usize, rng: &mut Rng) -> Vec<UpsertDoc> {
+fn make_agent_memory_docs(
+    ns_idx: usize,
+    doc_count: usize,
+    dim: usize,
+    rng: &mut Rng,
+) -> Vec<UpsertDoc> {
     let mut out = Vec::with_capacity(doc_count);
     for d in 0..doc_count {
         let mut vec = vec![0.0f32; dim];
@@ -312,7 +317,10 @@ pub async fn run_scale_suite(
                     },
                 )
                 .await?;
-            Ok::<(f64, usize), KallimaError>((t0.elapsed().as_secs_f64() * 1000.0, resp.results.len()))
+            Ok::<(f64, usize), KallimaError>((
+                t0.elapsed().as_secs_f64() * 1000.0,
+                resp.results.len(),
+            ))
         }));
     }
 
@@ -433,9 +441,7 @@ pub async fn run_scale_suite(
 
 fn print_scale_report(r: &ScaleBenchReport) {
     println!("\n### Suite 3A: Scale-to-Zero Dormancy & Single-Flight Stampede Protection");
-    println!(
-        "| Metric | Value | Notes |\n| :--- | ---: | :--- |"
-    );
+    println!("| Metric | Value | Notes |\n| :--- | ---: | :--- |");
     println!(
         "| Dormant Namespaces | **{}** | `{}` `.kseg` + `{}` `.wal` on object storage |",
         r.total_namespaces,
@@ -471,7 +477,10 @@ fn print_scale_report(r: &ScaleBenchReport) {
     for (name, st) in [
         ("Hot Hybrid Query (RAM mmap + Delta)", &r.hot_query),
         ("Warm Hybrid Query (NVMe zero-untar reopen)", &r.warm_query),
-        ("Cold Hybrid Query (Object-store pull + unpack)", &r.cold_query),
+        (
+            "Cold Hybrid Query (Object-store pull + unpack)",
+            &r.cold_query,
+        ),
         ("Lock-Free Conditional WAL Upsert", &r.wal_upsert),
     ] {
         println!(
@@ -703,7 +712,11 @@ pub async fn run_oss_smoke_suite(
     steps.push(OssSmokeStep {
         step: "4. Cold Wake Hybrid Query".into(),
         latency_ms: cold_ms,
-        detail: format!("PASS — tier {:?}, {}/12 hits recalled", cold_resp.cache_status, cold_resp.results.len()),
+        detail: format!(
+            "PASS — tier {:?}, {}/12 hits recalled",
+            cold_resp.cache_status,
+            cold_resp.results.len()
+        ),
     });
 
     // Step 5: Warm Reopen (`CacheStatus::Warm`)
@@ -732,7 +745,10 @@ pub async fn run_oss_smoke_suite(
     steps.push(OssSmokeStep {
         step: "6. Hot RAM mmap Hybrid Query".into(),
         latency_ms: hot_p50,
-        detail: format!("PASS — P50 {:.2} ms / P99 {:.2} ms (20 runs)", hot_p50, hot_p99),
+        detail: format!(
+            "PASS — P50 {:.2} ms / P99 {:.2} ms (20 runs)",
+            hot_p50, hot_p99
+        ),
     });
 
     // Step 7: Zero-Leak Namespace Cleanup
@@ -750,9 +766,15 @@ pub async fn run_oss_smoke_suite(
     let peak_rss_hwm_mib = read_hwm_mib();
     println!("\n| Step | Latency | Result |\n| :--- | ---: | :--- |");
     for s in &steps {
-        println!("| {:<34} | {:>7.2} ms | {} |", s.step, s.latency_ms, s.detail);
+        println!(
+            "| {:<34} | {:>7.2} ms | {} |",
+            s.step, s.latency_ms, s.detail
+        );
     }
-    println!("\nAll 7 Live Object-Storage Checks PASSED! Peak RSS (VmHWM): {:.1} MiB", peak_rss_hwm_mib);
+    println!(
+        "\nAll 7 Live Object-Storage Checks PASSED! Peak RSS (VmHWM): {:.1} MiB",
+        peak_rss_hwm_mib
+    );
 
     Ok(OssSmokeReport {
         backend_summary,

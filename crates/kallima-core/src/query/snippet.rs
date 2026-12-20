@@ -331,7 +331,9 @@ mod tests {
         let long_prefix = "背景描述".repeat(30);
         let long_suffix = "补充说明".repeat(30);
         let doc = mk_doc(
-            Some(&format!("{long_prefix} Kallima serverless engine {long_suffix}")),
+            Some(&format!(
+                "{long_prefix} Kallima serverless engine {long_suffix}"
+            )),
             BTreeMap::new(),
         );
         let opts = FullTextOptions {
@@ -349,7 +351,10 @@ mod tests {
     #[test]
     fn test_boosted_attribute_snippet_fallback() {
         let mut attrs = BTreeMap::new();
-        attrs.insert("title".into(), AttrValue::String("Zero-Copy Vector Search".into()));
+        attrs.insert(
+            "title".into(),
+            AttrValue::String("Zero-Copy Vector Search".into()),
+        );
         let doc = mk_doc(Some("Unrelated body paragraph."), attrs);
         let mut boosts = BTreeMap::new();
         boosts.insert("title".into(), 3.0);

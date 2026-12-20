@@ -15,11 +15,7 @@ pub struct FieldTokenizedDoc<'a> {
 }
 
 impl<'a> FieldTokenizedDoc<'a> {
-    pub fn from_document(
-        doc: &'a Document,
-        tokenizer_id: &str,
-        extra_fields: &[&str],
-    ) -> Self {
+    pub fn from_document(doc: &'a Document, tokenizer_id: &str, extra_fields: &[&str]) -> Self {
         let body_segments = match doc.text.as_deref() {
             Some(text) => {
                 let toks = tokenize_with(tokenizer_id, text);
@@ -115,7 +111,13 @@ pub fn score_docs_bm25_with_options(
             continue;
         }
 
-        score_single_field(q_tokens, options.mode, boost, &field_docs, &mut total_scores);
+        score_single_field(
+            q_tokens,
+            options.mode,
+            boost,
+            &field_docs,
+            &mut total_scores,
+        );
     }
 
     let mut hits: Vec<TextHit> = total_scores
@@ -215,8 +217,8 @@ fn score_single_field<'a>(
             if df == 0 {
                 return;
             }
-            let idf =
-                (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln() * (q_tokens.len() as f32);
+            let idf = (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln()
+                * (q_tokens.len() as f32);
             for ((doc_id, _, dlen), tf) in field_docs.iter().zip(doc_phrase_tfs.into_iter()) {
                 if tf == 0 {
                     continue;

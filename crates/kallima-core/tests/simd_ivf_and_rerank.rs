@@ -150,8 +150,7 @@ fn test_simd_isa_and_kmeans_pp_ivf_high_recall_and_fast_build() {
     assert!(!isa.is_empty());
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             assert!(
                 isa.starts_with("avx2+fma"),
@@ -358,10 +357,7 @@ async fn test_two_stage_lossless_f32_rerank_via_docs_vec_bin_end_to_end() {
             vec![PatchDoc {
                 id: records[25].doc_id.clone(),
                 text: None,
-                set_attributes: BTreeMap::from([(
-                    "tier".into(),
-                    AttrValue::String("even".into()),
-                )]),
+                set_attributes: BTreeMap::from([("tier".into(), AttrValue::String("even".into()))]),
                 unset_attributes: Vec::new(),
                 ttl: PatchTtl::Keep,
             }],
@@ -492,8 +488,9 @@ struct CachedEmbeddingFixture {
 
 #[tokio::test]
 async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../data/embeddings_cache/bilingual_agent_1000_text-embedding-v4_1024d_v1.json.zst",
+    );
     if !fixture_path.exists() {
         eprintln!(
             "Skipping real Bailian 1024d test (fixture not present at {})",
@@ -591,7 +588,10 @@ async fn test_real_bailian_1024d_ivf_and_rerank_recall_if_cache_present() {
                 let exact = exact_score(q, vec_by_id[h.id.as_str()], DistanceMetric::Cosine);
                 let err = (h.vector_score.unwrap() - exact).abs();
                 max_err = max_err.max(err);
-                assert!(err < 1e-5, "Bailian 1024d exact rerank error {err} too large");
+                assert!(
+                    err < 1e-5,
+                    "Bailian 1024d exact rerank error {err} too large"
+                );
             }
 
             let ids_off: Vec<String> = r_off.results.into_iter().map(|r| r.id).collect();

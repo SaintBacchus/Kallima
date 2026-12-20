@@ -8,8 +8,8 @@ use kallima_core::index::default_registry;
 use kallima_core::storage::wal::{append_wal_conditional, WalBatch, WalOp};
 use kallima_core::storage::StorageClient;
 use kallima_core::{
-    AttrValue, CacheConfig, CompactionConfig, ConsistencyLevel, EngineConfig, Filter, KallimaEngine,
-    KallimaError, QueryRequest, StorageConfig, UpsertDoc,
+    AttrValue, CacheConfig, CompactionConfig, ConsistencyLevel, EngineConfig, Filter,
+    KallimaEngine, KallimaError, QueryRequest, StorageConfig, UpsertDoc,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -191,14 +191,7 @@ async fn handle_oss_http_conn(
                 )
                 .await
             } else {
-                write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    &[("ETag", &etag)],
-                    b"",
-                    false,
-                )
-                .await
+                write_http_response(&mut stream, "200 OK", &[("ETag", &etag)], b"", false).await
             }
         }
         "HEAD" => {
@@ -216,9 +209,7 @@ async fn handle_oss_http_conn(
                     stream.write_all(raw.as_bytes()).await?;
                     stream.shutdown().await
                 }
-                None => {
-                    write_http_response(&mut stream, "404 Not Found", &[], b"", true).await
-                }
+                None => write_http_response(&mut stream, "404 Not Found", &[], b"", true).await,
             }
         }
         "GET" if query_params.get("list-type").map(String::as_str) == Some("2") => {
@@ -233,11 +224,18 @@ async fn handle_oss_http_conn(
                             .as_ref()
                             .is_none_or(|sa| k.as_str() > sa.as_str())
                     })
-                    .map(|(k, v)| (k.clone(), v.len(), format!("\"{:08x}\"", crc32fast::hash(v))))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.len(),
+                            format!("\"{:08x}\"", crc32fast::hash(v)),
+                        )
+                    })
                     .collect()
             };
 
-            let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>"#);
+            let mut xml =
+                String::from(r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>"#);
             xml.push_str(&format!(
                 "<Prefix>{}</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><KeyCount>{}</KeyCount>",
                 xml_escape(&prefix),
@@ -282,7 +280,14 @@ async fn handle_oss_http_conn(
             if let Some(range_hdr) = headers.get("range") {
                 if let Some((start, end_opt)) = parse_byte_range(range_hdr) {
                     if data.is_empty() || start >= data.len() {
-                        return write_http_response(&mut stream, "200 OK", &[("ETag", &etag)], b"", false).await;
+                        return write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            &[("ETag", &etag)],
+                            b"",
+                            false,
+                        )
+                        .await;
                     }
                     let end = end_opt.unwrap_or(data.len() - 1).min(data.len() - 1);
                     let slice = &data[start..=end];
@@ -363,7 +368,10 @@ async fn write_http_response(
     body: &[u8],
     head_only: bool,
 ) -> std::io::Result<()> {
-    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -634,7 +642,10 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                     id: format!("init_{i:02}"),
                     text: Some(format!("initial memory payload {i} 并发压缩竞争测试")),
                     vector: Some(vec![1.0, (i as f32) * 0.02, 0.5, 0.1]),
-                    attributes: BTreeMap::from([("phase".into(), AttrValue::String("init".into()))]),
+                    attributes: BTreeMap::from([(
+                        "phase".into(),
+                        AttrValue::String("init".into()),
+                    )]),
                     ttl_secs: None,
                     created_at_ms: None,
                 }],
@@ -655,10 +666,7 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
     let live_writer = tokio::spawn(async move {
         // Delete init_00 and init_01, and insert 10 fresh documents during compaction
         writer_eng
-            .delete(
-                "chaos_race_ns",
-                vec!["init_00".into(), "init_01".into()],
-            )
+            .delete("chaos_race_ns", vec!["init_00".into(), "init_01".into()])
             .await
             .unwrap();
         for j in 0..10usize {
@@ -667,7 +675,9 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
                     "chaos_race_ns",
                     vec![UpsertDoc {
                         id: format!("concurrent_{j:02}"),
-                        text: Some(format!("concurrent write during compaction {j} 零丢数据校验")),
+                        text: Some(format!(
+                            "concurrent write during compaction {j} 零丢数据校验"
+                        )),
                         vector: Some(vec![0.8, 0.2, (j as f32) * 0.05, 0.4]),
                         attributes: BTreeMap::from([(
                             "phase".into(),
@@ -736,7 +746,10 @@ async fn test_concurrent_compaction_cas_race_and_zero_orphan_leak() {
         local_root: obj_dir.clone(),
     })
     .unwrap();
-    let all_keys = store.list_prefix(&store.ns_prefix("chaos_race_ns")).await.unwrap();
+    let all_keys = store
+        .list_prefix(&store.ns_prefix("chaos_race_ns"))
+        .await
+        .unwrap();
     let seg_keys: Vec<_> = all_keys
         .iter()
         .filter(|p| p.as_ref().contains("/segments/"))
@@ -1008,7 +1021,12 @@ async fn test_corrupt_artifacts_and_non_contiguous_wal_safety() {
         "expected CorruptArtifact on WAL sequence gap, got {comp_err:?}"
     );
     // Remaining WALs (1 and 3) must NOT have been deleted by GC!
-    assert!(raw_store.exists(&raw_store.wal_key("wal_gap_ns", 1)).await.unwrap());
-    assert!(raw_store.exists(&raw_store.wal_key("wal_gap_ns", 3)).await.unwrap());
+    assert!(raw_store
+        .exists(&raw_store.wal_key("wal_gap_ns", 1))
+        .await
+        .unwrap());
+    assert!(raw_store
+        .exists(&raw_store.wal_key("wal_gap_ns", 3))
+        .await
+        .unwrap());
 }
-

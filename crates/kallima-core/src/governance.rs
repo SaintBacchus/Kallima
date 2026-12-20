@@ -166,11 +166,7 @@ impl UsageLedger {
         st.evicted_queue.push_back(snap);
     }
 
-    fn get_or_insert<'a>(
-        &self,
-        st: &'a mut LedgerState,
-        ns: &str,
-    ) -> &'a mut UsageEntry {
+    fn get_or_insert<'a>(&self, st: &'a mut LedgerState, ns: &str) -> &'a mut UsageEntry {
         st.touch_seq = st.touch_seq.saturating_add(1);
         let seq = st.touch_seq;
         if !st.entries.contains_key(ns) {
@@ -186,8 +182,7 @@ impl UsageLedger {
                     }
                 }
             }
-            st.entries
-                .insert(ns.to_string(), UsageEntry::new(ns, seq));
+            st.entries.insert(ns.to_string(), UsageEntry::new(ns, seq));
         }
         let entry = st
             .entries
@@ -824,92 +819,237 @@ fn verify_kseg_bytes(
 pub fn render_prometheus_text(m: &EngineMetrics) -> String {
     let mut out = String::with_capacity(2048);
 
-    let _ = writeln!(out, "# HELP kallima_cache_hot_namespaces Number of namespaces currently open in Hot RAM.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_hot_namespaces Number of namespaces currently open in Hot RAM."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_hot_namespaces gauge");
-    let _ = writeln!(out, "kallima_cache_hot_namespaces {}", m.cache.hot_namespaces);
+    let _ = writeln!(
+        out,
+        "kallima_cache_hot_namespaces {}",
+        m.cache.hot_namespaces
+    );
 
-    let _ = writeln!(out, "# HELP kallima_cache_warm_namespaces Number of namespaces cached on local disk.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_warm_namespaces Number of namespaces cached on local disk."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_warm_namespaces gauge");
-    let _ = writeln!(out, "kallima_cache_warm_namespaces {}", m.cache.warm_namespaces);
+    let _ = writeln!(
+        out,
+        "kallima_cache_warm_namespaces {}",
+        m.cache.warm_namespaces
+    );
 
-    let _ = writeln!(out, "# HELP kallima_cache_disk_bytes Total local disk cache bytes occupied.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_disk_bytes Total local disk cache bytes occupied."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_disk_bytes gauge");
     let _ = writeln!(out, "kallima_cache_disk_bytes {}", m.cache.disk_cache_bytes);
 
-    let _ = writeln!(out, "# HELP kallima_cache_delta_heap_bytes Estimated uncompacted DeltaOverlay heap bytes.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_delta_heap_bytes Estimated uncompacted DeltaOverlay heap bytes."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_delta_heap_bytes gauge");
-    let _ = writeln!(out, "kallima_cache_delta_heap_bytes {}", m.cache.delta_heap_bytes);
+    let _ = writeln!(
+        out,
+        "kallima_cache_delta_heap_bytes {}",
+        m.cache.delta_heap_bytes
+    );
 
-    let _ = writeln!(out, "# HELP kallima_cache_hits_total Total namespace cache lookups by tier.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_hits_total Total namespace cache lookups by tier."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_hits_total counter");
-    let _ = writeln!(out, "kallima_cache_hits_total{{tier=\"hot\"}} {}", m.cache.hits_hot);
-    let _ = writeln!(out, "kallima_cache_hits_total{{tier=\"warm\"}} {}", m.cache.hits_warm);
-    let _ = writeln!(out, "kallima_cache_hits_total{{tier=\"cold\"}} {}", m.cache.hits_cold);
+    let _ = writeln!(
+        out,
+        "kallima_cache_hits_total{{tier=\"hot\"}} {}",
+        m.cache.hits_hot
+    );
+    let _ = writeln!(
+        out,
+        "kallima_cache_hits_total{{tier=\"warm\"}} {}",
+        m.cache.hits_warm
+    );
+    let _ = writeln!(
+        out,
+        "kallima_cache_hits_total{{tier=\"cold\"}} {}",
+        m.cache.hits_cold
+    );
 
-    let _ = writeln!(out, "# HELP kallima_cache_evictions_total Total cache evictions by tier.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_cache_evictions_total Total cache evictions by tier."
+    );
     let _ = writeln!(out, "# TYPE kallima_cache_evictions_total counter");
-    let _ = writeln!(out, "kallima_cache_evictions_total{{tier=\"hot\"}} {}", m.cache.hot_evictions);
-    let _ = writeln!(out, "kallima_cache_evictions_total{{tier=\"disk\"}} {}", m.cache.disk_evictions);
+    let _ = writeln!(
+        out,
+        "kallima_cache_evictions_total{{tier=\"hot\"}} {}",
+        m.cache.hot_evictions
+    );
+    let _ = writeln!(
+        out,
+        "kallima_cache_evictions_total{{tier=\"disk\"}} {}",
+        m.cache.disk_evictions
+    );
 
-    let _ = writeln!(out, "# HELP kallima_storage_requests_total Total object-storage operations by type.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_requests_total Total object-storage operations by type."
+    );
     let _ = writeln!(out, "# TYPE kallima_storage_requests_total counter");
-    let _ = writeln!(out, "kallima_storage_requests_total{{op=\"get\"}} {}", m.storage.gets);
-    let _ = writeln!(out, "kallima_storage_requests_total{{op=\"range_get\"}} {}", m.storage.range_gets);
-    let _ = writeln!(out, "kallima_storage_requests_total{{op=\"put\"}} {}", m.storage.puts);
-    let _ = writeln!(out, "kallima_storage_requests_total{{op=\"list\"}} {}", m.storage.lists);
-    let _ = writeln!(out, "kallima_storage_requests_total{{op=\"delete\"}} {}", m.storage.deletes);
+    let _ = writeln!(
+        out,
+        "kallima_storage_requests_total{{op=\"get\"}} {}",
+        m.storage.gets
+    );
+    let _ = writeln!(
+        out,
+        "kallima_storage_requests_total{{op=\"range_get\"}} {}",
+        m.storage.range_gets
+    );
+    let _ = writeln!(
+        out,
+        "kallima_storage_requests_total{{op=\"put\"}} {}",
+        m.storage.puts
+    );
+    let _ = writeln!(
+        out,
+        "kallima_storage_requests_total{{op=\"list\"}} {}",
+        m.storage.lists
+    );
+    let _ = writeln!(
+        out,
+        "kallima_storage_requests_total{{op=\"delete\"}} {}",
+        m.storage.deletes
+    );
 
-    let _ = writeln!(out, "# HELP kallima_storage_bytes_downloaded_total Total object-storage bytes downloaded.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_bytes_downloaded_total Total object-storage bytes downloaded."
+    );
     let _ = writeln!(out, "# TYPE kallima_storage_bytes_downloaded_total counter");
-    let _ = writeln!(out, "kallima_storage_bytes_downloaded_total {}", m.storage.bytes_downloaded);
+    let _ = writeln!(
+        out,
+        "kallima_storage_bytes_downloaded_total {}",
+        m.storage.bytes_downloaded
+    );
 
-    let _ = writeln!(out, "# HELP kallima_storage_conditional_conflicts_total Total conditional PUT OCC conflicts.");
-    let _ = writeln!(out, "# TYPE kallima_storage_conditional_conflicts_total counter");
-    let _ = writeln!(out, "kallima_storage_conditional_conflicts_total {}", m.storage.conditional_conflicts);
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_conditional_conflicts_total Total conditional PUT OCC conflicts."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE kallima_storage_conditional_conflicts_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "kallima_storage_conditional_conflicts_total {}",
+        m.storage.conditional_conflicts
+    );
 
-    let _ = writeln!(out, "# HELP kallima_storage_retries_total Total transient storage IO retries.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_retries_total Total transient storage IO retries."
+    );
     let _ = writeln!(out, "# TYPE kallima_storage_retries_total counter");
     let _ = writeln!(out, "kallima_storage_retries_total {}", m.io_retries);
 
-    let _ = writeln!(out, "# HELP kallima_storage_bg_io_ops_total Total background-priority storage IO ops.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_storage_bg_io_ops_total Total background-priority storage IO ops."
+    );
     let _ = writeln!(out, "# TYPE kallima_storage_bg_io_ops_total counter");
-    let _ = writeln!(out, "kallima_storage_bg_io_ops_total {}", m.storage.bg_io_ops);
+    let _ = writeln!(
+        out,
+        "kallima_storage_bg_io_ops_total {}",
+        m.storage.bg_io_ops
+    );
 
-    let _ = writeln!(out, "# HELP kallima_compactions_completed_total Total completed namespace compactions.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_compactions_completed_total Total completed namespace compactions."
+    );
     let _ = writeln!(out, "# TYPE kallima_compactions_completed_total counter");
-    let _ = writeln!(out, "kallima_compactions_completed_total {}", m.compactions_completed);
+    let _ = writeln!(
+        out,
+        "kallima_compactions_completed_total {}",
+        m.compactions_completed
+    );
 
-    let _ = writeln!(out, "# HELP kallima_compaction_conflicts_total Total compaction manifest CAS conflicts.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_compaction_conflicts_total Total compaction manifest CAS conflicts."
+    );
     let _ = writeln!(out, "# TYPE kallima_compaction_conflicts_total counter");
-    let _ = writeln!(out, "kallima_compaction_conflicts_total {}", m.compaction_conflicts);
+    let _ = writeln!(
+        out,
+        "kallima_compaction_conflicts_total {}",
+        m.compaction_conflicts
+    );
 
     let _ = writeln!(out, "# HELP kallima_auto_compactions_triggered_total Total autonomous scheduler compactions triggered.");
-    let _ = writeln!(out, "# TYPE kallima_auto_compactions_triggered_total counter");
-    let _ = writeln!(out, "kallima_auto_compactions_triggered_total {}", m.auto_compactions_triggered);
+    let _ = writeln!(
+        out,
+        "# TYPE kallima_auto_compactions_triggered_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "kallima_auto_compactions_triggered_total {}",
+        m.auto_compactions_triggered
+    );
 
-    let _ = writeln!(out, "# HELP kallima_auto_orphan_sweeps_total Total autonomous scheduler orphan sweeps.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_auto_orphan_sweeps_total Total autonomous scheduler orphan sweeps."
+    );
     let _ = writeln!(out, "# TYPE kallima_auto_orphan_sweeps_total counter");
-    let _ = writeln!(out, "kallima_auto_orphan_sweeps_total {}", m.auto_orphan_sweeps);
+    let _ = writeln!(
+        out,
+        "kallima_auto_orphan_sweeps_total {}",
+        m.auto_orphan_sweeps
+    );
 
     let _ = writeln!(out, "# HELP kallima_ttl_purged_docs_total Total expired documents physically purged during compaction.");
     let _ = writeln!(out, "# TYPE kallima_ttl_purged_docs_total counter");
     let _ = writeln!(out, "kallima_ttl_purged_docs_total {}", m.ttl_purged_docs);
 
-    let _ = writeln!(out, "# HELP kallima_group_commit_batches_total Total coalesced group-commit WAL batches.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_group_commit_batches_total Total coalesced group-commit WAL batches."
+    );
     let _ = writeln!(out, "# TYPE kallima_group_commit_batches_total counter");
-    let _ = writeln!(out, "kallima_group_commit_batches_total {}", m.group_commit_batches);
+    let _ = writeln!(
+        out,
+        "kallima_group_commit_batches_total {}",
+        m.group_commit_batches
+    );
 
     let _ = writeln!(out, "# HELP kallima_group_commit_coalesced_requests_total Total individual write calls coalesced.");
-    let _ = writeln!(out, "# TYPE kallima_group_commit_coalesced_requests_total counter");
+    let _ = writeln!(
+        out,
+        "# TYPE kallima_group_commit_coalesced_requests_total counter"
+    );
     let _ = writeln!(
         out,
         "kallima_group_commit_coalesced_requests_total {}",
         m.group_commit_coalesced_requests
     );
 
-    let _ = writeln!(out, "# HELP kallima_backpressure_stalls_total Total delta-heap backpressure stalls.");
+    let _ = writeln!(
+        out,
+        "# HELP kallima_backpressure_stalls_total Total delta-heap backpressure stalls."
+    );
     let _ = writeln!(out, "# TYPE kallima_backpressure_stalls_total counter");
-    let _ = writeln!(out, "kallima_backpressure_stalls_total {}", m.backpressure_stalls);
+    let _ = writeln!(
+        out,
+        "kallima_backpressure_stalls_total {}",
+        m.backpressure_stalls
+    );
 
     let _ = writeln!(out, "# HELP kallima_quota_rejections_total Total requests rejected due to namespace quota enforcement.");
     let _ = writeln!(out, "# TYPE kallima_quota_rejections_total counter");
@@ -917,7 +1057,11 @@ pub fn render_prometheus_text(m: &EngineMetrics) -> String {
 
     let _ = writeln!(out, "# HELP kallima_usage_tracked_namespaces Number of namespaces currently tracked in the bounded UsageLedger.");
     let _ = writeln!(out, "# TYPE kallima_usage_tracked_namespaces gauge");
-    let _ = writeln!(out, "kallima_usage_tracked_namespaces {}", m.usage_tracked_namespaces);
+    let _ = writeln!(
+        out,
+        "kallima_usage_tracked_namespaces {}",
+        m.usage_tracked_namespaces
+    );
 
     out
 }
@@ -953,7 +1097,9 @@ mod tests {
 
         // Sliding 60-sec egress window
         ledger.record_egress("ns1", 60, 11_001);
-        assert!(ledger.check_egress_quota("ns1", Some(&q), None, 11_100).is_ok());
+        assert!(ledger
+            .check_egress_quota("ns1", Some(&q), None, 11_100)
+            .is_ok());
         ledger.record_egress("ns1", 50, 11_200);
         assert!(matches!(
             ledger.check_egress_quota("ns1", Some(&q), None, 11_300),

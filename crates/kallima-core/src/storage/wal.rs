@@ -87,7 +87,9 @@ pub fn encode_wal_batch(batch: &WalBatch) -> Result<(Bytes, u32)> {
 /// Decodes and CRC-verifies a `KWAL` binary frame.
 pub fn decode_wal_batch(bytes: &[u8]) -> Result<(WalBatch, u32)> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != WAL_MAGIC {
-        return Err(KallimaError::CorruptArtifact("invalid KWAL magic or size".into()));
+        return Err(KallimaError::CorruptArtifact(
+            "invalid KWAL magic or size".into(),
+        ));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     if version != WAL_VERSION {

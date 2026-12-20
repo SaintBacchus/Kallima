@@ -171,7 +171,11 @@ pub async fn load_latest_manifest(store: &StorageClient, ns: &str) -> Result<Opt
 }
 
 /// Creates the initial epoch-0 manifest via `PutMode::Create` (`If-None-Match: *`).
-pub async fn create_initial_manifest(store: &StorageClient, ns: &str, manifest: &Manifest) -> Result<Manifest> {
+pub async fn create_initial_manifest(
+    store: &StorageClient,
+    ns: &str,
+    manifest: &Manifest,
+) -> Result<Manifest> {
     if manifest.epoch != 0 {
         return Err(KallimaError::InvalidArgument(
             "initial manifest must have epoch 0".into(),
@@ -215,7 +219,8 @@ pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Re
         namespace_id: ns.to_string(),
         deleted_at_ms: now_ms,
     };
-    let bytes = serde_json::to_vec(&tomb).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(&tomb).map_err(|e| KallimaError::Serialization(e.to_string()))?;
     let _ = store.put_overwrite(&key, Bytes::from(bytes)).await?;
     Ok(())
 }

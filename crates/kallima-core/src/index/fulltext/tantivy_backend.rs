@@ -187,10 +187,7 @@ fn build_tantivy_dir(
                             .iter()
                             .map(|s| tantivy::schema::OwnedValue::Str(s.clone()))
                             .collect();
-                        obj.insert(
-                            list_elem_key(k),
-                            tantivy::schema::OwnedValue::Array(arr),
-                        );
+                        obj.insert(list_elem_key(k), tantivy::schema::OwnedValue::Array(arr));
                         obj.insert(
                             list_exact_key(k),
                             tantivy::schema::OwnedValue::Str(
@@ -289,9 +286,9 @@ fn attr_to_owned_value(v: &AttrValue) -> tantivy::schema::OwnedValue {
         AttrValue::I64(i) => tantivy::schema::OwnedValue::I64(*i),
         AttrValue::F64(f) => tantivy::schema::OwnedValue::F64(*f),
         AttrValue::String(s) => tantivy::schema::OwnedValue::Str(s.clone()),
-        AttrValue::StringList(items) => tantivy::schema::OwnedValue::Str(
-            serde_json::to_string(items).unwrap_or_default(),
-        ),
+        AttrValue::StringList(items) => {
+            tantivy::schema::OwnedValue::Str(serde_json::to_string(items).unwrap_or_default())
+        }
     }
 }
 
@@ -692,12 +689,10 @@ impl FullTextReader for TantivyReader {
         let mut hits = Vec::with_capacity(top_docs.len());
         for (score, doc_addr) in top_docs {
             let doc: TantivyDocument =
-                searcher
-                    .doc(doc_addr)
-                    .map_err(|e| KallimaError::Backend {
-                        engine: self.engine_id,
-                        message: e.to_string(),
-                    })?;
+                searcher.doc(doc_addr).map_err(|e| KallimaError::Backend {
+                    engine: self.engine_id,
+                    message: e.to_string(),
+                })?;
             if let Some(id) = doc.get_first(self.fields.doc_id).and_then(|v| v.as_str()) {
                 hits.push(TextHit {
                     doc_id: id.to_string(),
@@ -711,20 +706,20 @@ impl FullTextReader for TantivyReader {
     fn evaluate_filter(&self, filter: Option<&Filter>, now_ms: i64) -> Result<DocFilterSet> {
         let searcher = self.reader.searcher();
         let gate_q = self.build_ttl_and_filter_query(&searcher, filter, now_ms)?;
-        let doc_addrs = searcher
-            .search(&*gate_q, &DocSetCollector)
-            .map_err(|e| KallimaError::Backend {
-                engine: self.engine_id,
-                message: e.to_string(),
-            })?;
-
-        let mut allow = HashSet::with_capacity(doc_addrs.len());
-        for addr in doc_addrs {
-            let doc: TantivyDocument =
-                searcher.doc(addr).map_err(|e| KallimaError::Backend {
+        let doc_addrs =
+            searcher
+                .search(&*gate_q, &DocSetCollector)
+                .map_err(|e| KallimaError::Backend {
                     engine: self.engine_id,
                     message: e.to_string(),
                 })?;
+
+        let mut allow = HashSet::with_capacity(doc_addrs.len());
+        for addr in doc_addrs {
+            let doc: TantivyDocument = searcher.doc(addr).map_err(|e| KallimaError::Backend {
+                engine: self.engine_id,
+                message: e.to_string(),
+            })?;
             if let Some(id) = doc.get_first(self.fields.doc_id).and_then(|v| v.as_str()) {
                 allow.insert(id.to_string());
             }
@@ -936,12 +931,13 @@ fn json_regex_query(
         let lo_bytes = lo_term.serialized_value_bytes();
         let hi_bytes = hi_term.as_ref().map(|t| t.serialized_value_bytes());
         for seg_reader in searcher.segment_readers() {
-            let inv = seg_reader
-                .inverted_index(attrs_field)
-                .map_err(|e| KallimaError::Backend {
-                    engine: engine_id,
-                    message: e.to_string(),
-                })?;
+            let inv =
+                seg_reader
+                    .inverted_index(attrs_field)
+                    .map_err(|e| KallimaError::Backend {
+                        engine: engine_id,
+                        message: e.to_string(),
+                    })?;
             let mut range = inv.terms().range().ge(lo_bytes);
             if let Some(hi) = hi_bytes {
                 range = range.lt(hi);
@@ -957,7 +953,11 @@ fn json_regex_query(
                             let t = if is_list {
                                 list_elem_term(attrs_field, field, val_str)
                             } else {
-                                json_term(attrs_field, field, &AttrValue::String(val_str.to_string()))
+                                json_term(
+                                    attrs_field,
+                                    field,
+                                    &AttrValue::String(val_str.to_string()),
+                                )
                             };
                             matched_terms.push(t);
                         }
@@ -1259,7 +1259,9 @@ impl SplitDirectory {
         // SAFETY: Split files are immutable once created.
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() < 12 || &mmap[mmap.len() - 4..] != SPLIT_MAGIC {
-            return Err(KallimaError::CorruptArtifact("invalid KSPL split file".into()));
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KSPL split file".into(),
+            ));
         }
         let fl_off = mmap.len() - 12;
         let footer_len = u64::from_le_bytes([
@@ -1273,7 +1275,9 @@ impl SplitDirectory {
             mmap[fl_off + 7],
         ]) as usize;
         if footer_len.checked_add(12).is_none_or(|n| n > mmap.len()) {
-            return Err(KallimaError::CorruptArtifact("invalid KSPL footer len".into()));
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KSPL footer len".into(),
+            ));
         }
         let footer_start = mmap.len() - 12 - footer_len;
         let footer: SplitFooter =
@@ -1318,7 +1322,10 @@ impl tantivy::HasLen for MmapSliceHandle {
 }
 
 impl FileHandle for MmapSliceHandle {
-    fn read_bytes(&self, range: std::ops::Range<usize>) -> std::io::Result<tantivy::directory::OwnedBytes> {
+    fn read_bytes(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> std::io::Result<tantivy::directory::OwnedBytes> {
         let start = self.offset + range.start;
         let end = self.offset + range.end;
         if range.end > self.len || end > self.mmap.len() {
@@ -1345,7 +1352,10 @@ impl std::ops::Deref for ArcMmapRef {
 }
 
 impl Directory for SplitDirectory {
-    fn get_file_handle(&self, path: &Path) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
+    fn get_file_handle(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
         let key = Self::key_for(path);
         let &(offset, len) = self
             .entries

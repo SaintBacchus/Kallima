@@ -94,9 +94,11 @@ impl VectorBackend for UsearchVectorBackend {
         }
 
         index
-            .save(idx_file.to_str().ok_or_else(|| {
-                KallimaError::InvalidArgument("non-utf8 path for usearch".into())
-            })?)
+            .save(
+                idx_file.to_str().ok_or_else(|| {
+                    KallimaError::InvalidArgument("non-utf8 path for usearch".into())
+                })?,
+            )
             .map_err(|e| KallimaError::Backend {
                 engine: self.engine_id(),
                 message: e.to_string(),
@@ -130,7 +132,9 @@ impl VectorBackend for UsearchVectorBackend {
         let mut buf = Vec::new();
         File::open(&meta_file)?.read_to_end(&mut buf)?;
         if buf.len() < 9 {
-            return Err(KallimaError::CorruptArtifact("usearch meta too small".into()));
+            return Err(KallimaError::CorruptArtifact(
+                "usearch meta too small".into(),
+            ));
         }
         let dim = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let metric = byte_to_metric(buf[4])?;
@@ -169,9 +173,11 @@ impl VectorBackend for UsearchVectorBackend {
         })?;
         // Zero-copy mmap view!
         index
-            .view(idx_file.to_str().ok_or_else(|| {
-                KallimaError::InvalidArgument("non-utf8 path for usearch".into())
-            })?)
+            .view(
+                idx_file.to_str().ok_or_else(|| {
+                    KallimaError::InvalidArgument("non-utf8 path for usearch".into())
+                })?,
+            )
             .map_err(|e| KallimaError::Backend {
                 engine: self.engine_id(),
                 message: e.to_string(),

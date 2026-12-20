@@ -195,7 +195,9 @@ impl ActiveSegment {
         if self.get_live_meta(doc_id, now_ms).is_none() {
             return Ok(None);
         }
-        self.reader.docs.load_doc_with_vector(doc_id, include_vector)
+        self.reader
+            .docs
+            .load_doc_with_vector(doc_id, include_vector)
     }
 }
 
@@ -740,7 +742,11 @@ impl NamespaceCacheManager {
 
         let (cur_epoch, cur_wal_seq, prev_segments) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.epoch, st.delta.latest_wal_seq, st.segments.clone())
+            (
+                st.manifest.epoch,
+                st.delta.latest_wal_seq,
+                st.segments.clone(),
+            )
         };
 
         let remote_epoch = listing.latest_manifest_epoch;
@@ -983,10 +989,8 @@ impl NamespaceCacheManager {
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = local_path.with_file_name(format!(
-            ".tmp_del_{seg_id}_{del_gen:06}_{}",
-            Ulid::new()
-        ));
+        let tmp =
+            local_path.with_file_name(format!(".tmp_del_{seg_id}_{del_gen:06}_{}", Ulid::new()));
         fs::write(&tmp, bytes)?;
         let _ = fs::rename(&tmp, &local_path);
         let _ = fs::remove_file(&tmp);
@@ -1306,7 +1310,12 @@ impl NamespaceCacheManager {
     }
 
     fn touch_disk_lru(&self, ns: &str, now_ms: i64) {
-        if let Some(entry) = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).get_mut(ns) {
+        if let Some(entry) = self
+            .disk_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(ns)
+        {
             entry.last_access_ms = now_ms;
         }
     }
@@ -1369,9 +1378,7 @@ impl NamespaceCacheManager {
                     None
                 } else {
                     disk.iter()
-                        .filter(|(k, _)| {
-                            !hot.contains_key(*k) && protected_ns != Some(k.as_str())
-                        })
+                        .filter(|(k, _)| !hot.contains_key(*k) && protected_ns != Some(k.as_str()))
                         .min_by_key(|(_, e)| e.last_access_ms)
                         .map(|(k, _)| k.clone())
                 }
@@ -1381,14 +1388,23 @@ impl NamespaceCacheManager {
                 break;
             };
             let _ = fs::remove_dir_all(self.ns_cache_dir(&v_ns));
-            self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(&v_ns);
+            self.disk_lru
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&v_ns);
             self.disk_evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn purge_local(&self, ns: &str) {
-        self.hot.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
-        self.disk_lru.lock().unwrap_or_else(|e| e.into_inner()).remove(ns);
+        self.hot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
+        self.disk_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ns);
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
     }
 }
@@ -1419,4 +1435,3 @@ fn missing_entries_for_needs(
     }
     missing
 }
-

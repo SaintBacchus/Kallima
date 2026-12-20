@@ -29,7 +29,9 @@ pub enum KallimaError {
     #[error("engine has been shut down")]
     EngineClosed,
 
-    #[error("quota exceeded for namespace '{namespace}' ({resource}): current={current}, limit={limit}")]
+    #[error(
+        "quota exceeded for namespace '{namespace}' ({resource}): current={current}, limit={limit}"
+    )]
     QuotaExceeded {
         namespace: String,
         resource: &'static str,
@@ -53,7 +55,10 @@ pub enum KallimaError {
     Serialization(String),
 
     #[error("backend error ({engine}): {message}")]
-    Backend { engine: &'static str, message: String },
+    Backend {
+        engine: &'static str,
+        message: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, KallimaError>;

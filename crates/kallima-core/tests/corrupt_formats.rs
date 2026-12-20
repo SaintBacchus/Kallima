@@ -37,7 +37,11 @@ fn docs(n: usize) -> Vec<Document> {
                 attributes,
                 created_at_ms: 1_700_000_000_000 + i as i64,
                 updated_at_ms: 1_700_000_000_000 + i as i64,
-                expires_at_ms: if i % 5 == 0 { Some(1_800_000_000_000) } else { None },
+                expires_at_ms: if i % 5 == 0 {
+                    Some(1_800_000_000_000)
+                } else {
+                    None
+                },
             }
         })
         .collect()
@@ -61,10 +65,15 @@ fn assert_all_truncations_rejected<T>(
     let mut cut = 0;
     while cut < bytes.len() {
         let prefix = &bytes[..cut];
-        let ok = no_panic(&format!("{name} truncated to {cut}/{}", bytes.len()), || {
-            decode(prefix)
-        });
-        assert!(!ok, "{name} accepted a truncated input ({cut}/{} bytes)", bytes.len());
+        let ok = no_panic(
+            &format!("{name} truncated to {cut}/{}", bytes.len()),
+            || decode(prefix),
+        );
+        assert!(
+            !ok,
+            "{name} accepted a truncated input ({cut}/{} bytes)",
+            bytes.len()
+        );
         cut += step;
     }
 }
@@ -119,7 +128,9 @@ fn wal_bytes(n_docs: usize) -> Vec<u8> {
         ops: docs(n_docs)
             .into_iter()
             .map(|document| WalOp::Upsert { document })
-            .chain([WalOp::Delete { id: "doc_00001".into() }])
+            .chain([WalOp::Delete {
+                id: "doc_00001".into(),
+            }])
             .collect(),
     };
     let (bytes, _crc) = encode_wal_batch(&batch).expect("encode wal");
@@ -143,12 +154,17 @@ fn wal_every_bit_flip_is_rejected_except_reserved_flag_bits() {
         // Header bytes 6..8 are `flags`: only bit 0 (zstd) is defined, higher bits are ignored.
         let accepted_header = flip_bits("KWAL header", &bytes, 0..6, |b| {
             decode_wal_batch(b).map(|_| ())
-        }) + flip_bits("KWAL len+crc", &bytes, 8..16, |b| decode_wal_batch(b).map(|_| ()));
+        }) + flip_bits("KWAL len+crc", &bytes, 8..16, |b| {
+            decode_wal_batch(b).map(|_| ())
+        });
         assert_eq!(accepted_header, 0, "header flips must be rejected");
         let accepted_payload = flip_bits("KWAL payload", &bytes, 16..bytes.len(), |b| {
             decode_wal_batch(b).map(|_| ())
         });
-        assert_eq!(accepted_payload, 0, "CRC32 must reject every payload bit flip");
+        assert_eq!(
+            accepted_payload, 0,
+            "CRC32 must reject every payload bit flip"
+        );
         // Flag bit 0 flips the framing mode; it must fail cleanly rather than mis-decode.
         let mut buf = bytes.clone();
         buf[6] ^= 1;
@@ -226,15 +242,41 @@ fn open_kcol(dir: &Path, bytes: &[u8]) -> Result<(), KallimaError> {
     let reader = KcolReader::open(&path)?;
     let s = |v: &str| AttrValue::String(v.to_string());
     let filters = [
-        Filter::Eq { field: "category".into(), value: s("c3") },
-        Filter::Gte { field: "importance".into(), value: AttrValue::I64(4) },
-        Filter::Lt { field: "score".into(), value: AttrValue::F64(20.0) },
-        Filter::Eq { field: "verified".into(), value: AttrValue::Bool(true) },
-        Filter::Contains { field: "tags".into(), value: "t1".into() },
-        Filter::Prefix { field: "category".into(), prefix: "c".into() },
-        Filter::Regex { field: "category".into(), pattern: "^c[0-3]$".into() },
-        Filter::In { field: "category".into(), values: vec![s("c1"), s("c5")] },
-        Filter::Exists { field: "score".into() },
+        Filter::Eq {
+            field: "category".into(),
+            value: s("c3"),
+        },
+        Filter::Gte {
+            field: "importance".into(),
+            value: AttrValue::I64(4),
+        },
+        Filter::Lt {
+            field: "score".into(),
+            value: AttrValue::F64(20.0),
+        },
+        Filter::Eq {
+            field: "verified".into(),
+            value: AttrValue::Bool(true),
+        },
+        Filter::Contains {
+            field: "tags".into(),
+            value: "t1".into(),
+        },
+        Filter::Prefix {
+            field: "category".into(),
+            prefix: "c".into(),
+        },
+        Filter::Regex {
+            field: "category".into(),
+            pattern: "^c[0-3]$".into(),
+        },
+        Filter::In {
+            field: "category".into(),
+            values: vec![s("c1"), s("c5")],
+        },
+        Filter::Exists {
+            field: "score".into(),
+        },
     ];
     for f in &filters {
         let bits = reader.evaluate_filter_bitset(Some(f), 1_750_000_000_000)?;
@@ -255,7 +297,10 @@ fn open_kcol(dir: &Path, bytes: &[u8]) -> Result<(), KallimaError> {
 fn kcol_truncations_flips_and_hostile_lengths() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bytes = kcol_bytes(tmp.path());
-    assert!(open_kcol(tmp.path(), &bytes).is_ok(), "pristine kcol must open");
+    assert!(
+        open_kcol(tmp.path(), &bytes).is_ok(),
+        "pristine kcol must open"
+    );
 
     // Truncations: step through the whole file (the footer/trailer lives at the end).
     let step = (bytes.len() / 600).max(1);
@@ -263,7 +308,10 @@ fn kcol_truncations_flips_and_hostile_lengths() {
     for tail_cut in 1..=64.min(bytes.len()) {
         let prefix = &bytes[..bytes.len() - tail_cut];
         assert!(
-            !no_panic(&format!("kcol drop last {tail_cut}"), || open_kcol(tmp.path(), prefix)),
+            !no_panic(&format!("kcol drop last {tail_cut}"), || open_kcol(
+                tmp.path(),
+                prefix
+            )),
             "kcol accepted a file missing its last {tail_cut} bytes"
         );
     }
@@ -271,19 +319,26 @@ fn kcol_truncations_flips_and_hostile_lengths() {
     // Bit flips: exhaustive over header and the tail, sampled over the body.
     let hdr = 0..bytes.len().min(48);
     let tail = bytes.len().saturating_sub(96)..bytes.len();
-    flip_bits("docs.kcol header", &bytes, hdr, |b| open_kcol(tmp.path(), b));
+    flip_bits("docs.kcol header", &bytes, hdr, |b| {
+        open_kcol(tmp.path(), b)
+    });
     flip_bits("docs.kcol tail", &bytes, tail, |b| open_kcol(tmp.path(), b));
     let mut i = 48;
     while i + 96 < bytes.len() {
-        flip_bits("docs.kcol body", &bytes, i..i + 1, |b| open_kcol(tmp.path(), b));
+        flip_bits("docs.kcol body", &bytes, i..i + 1, |b| {
+            open_kcol(tmp.path(), b)
+        });
         i += (bytes.len() / 150).max(1);
     }
 
     // Hostile u32::MAX windows over the header and the footer trailer.
     hostile_windows("docs.kcol", &bytes, 0..48, |b| open_kcol(tmp.path(), b));
-    hostile_windows("docs.kcol", &bytes, bytes.len().saturating_sub(96)..bytes.len(), |b| {
-        open_kcol(tmp.path(), b)
-    });
+    hostile_windows(
+        "docs.kcol",
+        &bytes,
+        bytes.len().saturating_sub(96)..bytes.len(),
+        |b| open_kcol(tmp.path(), b),
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,14 +375,20 @@ fn unpack(dir: &Path, bytes: &[u8]) -> Result<(), KallimaError> {
 fn kseg_v2_truncations_flips_and_hostile_trailer() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bytes = kseg_bytes(tmp.path());
-    assert!(unpack(tmp.path(), &bytes).is_ok(), "pristine kseg must unpack");
+    assert!(
+        unpack(tmp.path(), &bytes).is_ok(),
+        "pristine kseg must unpack"
+    );
 
     let step = (bytes.len() / 500).max(1);
     assert_all_truncations_rejected(".kseg v2", &bytes, step, |b| unpack(tmp.path(), b));
     for tail_cut in 1..=48.min(bytes.len()) {
         let prefix = &bytes[..bytes.len() - tail_cut];
         assert!(
-            !no_panic(&format!("kseg drop last {tail_cut}"), || unpack(tmp.path(), prefix)),
+            !no_panic(&format!("kseg drop last {tail_cut}"), || unpack(
+                tmp.path(),
+                prefix
+            )),
             "kseg accepted a file missing its last {tail_cut} bytes"
         );
     }
@@ -335,7 +396,10 @@ fn kseg_v2_truncations_flips_and_hostile_trailer() {
     // The 24-byte trailer and footer JSON are CRC-protected: every flip there must be rejected.
     let trailer = bytes.len() - 24..bytes.len();
     let accepted = flip_bits(".kseg trailer", &bytes, trailer, |b| unpack(tmp.path(), b));
-    assert_eq!(accepted, 0, "a flipped trailer bit must never yield a usable segment");
+    assert_eq!(
+        accepted, 0,
+        "a flipped trailer bit must never yield a usable segment"
+    );
 
     // Sampled body flips: must not panic (entry-level CRCs decide accept/reject).
     let mut i = 0;
@@ -350,9 +414,12 @@ fn kseg_v2_truncations_flips_and_hostile_trailer() {
     );
 
     // Hostile footer_offset / footer_len / footer_crc32 fields.
-    hostile_windows(".kseg trailer", &bytes, bytes.len() - 24..bytes.len(), |b| {
-        unpack(tmp.path(), b)
-    });
+    hostile_windows(
+        ".kseg trailer",
+        &bytes,
+        bytes.len() - 24..bytes.len(),
+        |b| unpack(tmp.path(), b),
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

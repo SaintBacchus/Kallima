@@ -920,7 +920,10 @@ mod tests {
         assert!(append_wal_conditional(&store, "ns1", &b1).await.is_ok());
         let dup = append_wal_conditional(&store, "ns1", &b1).await;
         assert!(matches!(dup, Err(KallimaError::AlreadyExists(_))));
-        assert_eq!(list_wal_seqs_after(&store, "ns1", 0).await.unwrap(), vec![1]);
+        assert_eq!(
+            list_wal_seqs_after(&store, "ns1", 0).await.unwrap(),
+            vec![1]
+        );
         let (loaded, _, _) = read_wal_batch(&store, "ns1", 1).await.unwrap().unwrap();
         assert_eq!(loaded.seq, 1);
 

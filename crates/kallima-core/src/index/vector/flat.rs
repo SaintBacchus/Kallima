@@ -218,7 +218,9 @@ impl FlatVectorReader {
         // SAFETY: Index segment files are immutable once built and renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() < HEADER_SIZE {
-            return Err(KallimaError::CorruptArtifact("flat vector file too small".into()));
+            return Err(KallimaError::CorruptArtifact(
+                "flat vector file too small".into(),
+            ));
         }
         if &mmap[0..4] != MAGIC {
             return Err(KallimaError::CorruptArtifact("invalid KVEC magic".into()));
@@ -571,7 +573,11 @@ pub(crate) fn finalize_heap<F: Fn(usize) -> String>(
     id_fn: F,
 ) -> Vec<VectorHit> {
     let mut items: Vec<HeapItem> = heap.into_vec();
-    items.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.slot.cmp(&b.slot)));
+    items.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.slot.cmp(&b.slot))
+    });
     items
         .into_iter()
         .map(|it| VectorHit {

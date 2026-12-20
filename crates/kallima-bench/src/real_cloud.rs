@@ -178,7 +178,10 @@ pub async fn run_real_cloud_suite(
     let (docs, queries) = build_bilingual_agent_corpus();
     let corpus_crc32 = compute_corpus_crc32(&docs, &queries);
 
-    println!("=== Kallima Suite 4: Real Embedding ({} {}d) + Live Cloud OSS Benchmark ===", opts.embed_model, opts.embed_dim);
+    println!(
+        "=== Kallima Suite 4: Real Embedding ({} {}d) + Live Cloud OSS Benchmark ===",
+        opts.embed_model, opts.embed_dim
+    );
     println!(
         "Corpus: {} bilingual Agent memories + {} ground-truth queries (CRC32: {:08x}) | Budget Cap: ¥{:.2}",
         docs.len(),
@@ -195,7 +198,9 @@ pub async fn run_real_cloud_suite(
         Some((cfg.storage, format!("config '{p}'")))
     } else if let Some(oss) = StorageConfig::oss_from_env() {
         let desc = match &oss {
-            StorageConfig::Oss { bucket, endpoint, .. } => format!("oss://{bucket} @ {endpoint}"),
+            StorageConfig::Oss {
+                bucket, endpoint, ..
+            } => format!("oss://{bucket} @ {endpoint}"),
             _ => "oss".into(),
         };
         Some((oss, desc))
@@ -232,7 +237,8 @@ pub async fn run_real_cloud_suite(
     )
     .await?;
 
-    let cost_rmb_this_run = (api_tokens_this_run as f64) * PRICE_RMB_PER_MILLION_TOKENS / 1_000_000.0;
+    let cost_rmb_this_run =
+        (api_tokens_this_run as f64) * PRICE_RMB_PER_MILLION_TOKENS / 1_000_000.0;
     println!(
         "Embedding Fixture Ready: source={} | dim={} | api_tokens_this_run={} (est. ¥{:.5})\n",
         fixture_source, fixture.dim, api_tokens_this_run, cost_rmb_this_run
@@ -250,15 +256,9 @@ pub async fn run_real_cloud_suite(
     // Suite 4B: Live Aliyun OSS (`oss://kallima-sg`) Scale, 64-Way Single-Flight, 10k Cold-Wake & OCC
     let live_oss = if let Some((scfg, desc)) = live_storage_cfg {
         println!();
-        let section = run_live_oss_scale_bench(
-            scfg,
-            &desc,
-            &oss_fixture_rel,
-            &docs,
-            &queries,
-            &fixture,
-        )
-        .await?;
+        let section =
+            run_live_oss_scale_bench(scfg, &desc, &oss_fixture_rel, &docs, &queries, &fixture)
+                .await?;
         print_live_oss_table(&section);
         Some(section)
     } else {
@@ -267,7 +267,10 @@ pub async fn run_real_cloud_suite(
     };
 
     let peak_rss_hwm_mib = read_hwm_mib();
-    println!("\nSuite 4 Peak Process RSS (VmHWM): {:.1} MiB", peak_rss_hwm_mib);
+    println!(
+        "\nSuite 4 Peak Process RSS (VmHWM): {:.1} MiB",
+        peak_rss_hwm_mib
+    );
 
     Ok(RealCloudBenchReport {
         embedding_model: opts.embed_model,
@@ -311,7 +314,11 @@ async fn load_or_generate_embeddings(
                             let _ = store.put_overwrite(&key, Bytes::from(compressed)).await;
                         }
                     }
-                    return Ok((fix, format!("local_cache ({})", local_cache_path.display()), 0));
+                    return Ok((
+                        fix,
+                        format!("local_cache ({})", local_cache_path.display()),
+                        0,
+                    ));
                 }
             }
         }
@@ -373,10 +380,7 @@ async fn load_or_generate_embeddings(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    let url = format!(
-        "{}/embeddings",
-        opts.embed_base_url.trim_end_matches('/')
-    );
+    let url = format!("{}/embeddings", opts.embed_base_url.trim_end_matches('/'));
 
     let t_api = Instant::now();
     let mut all_vectors: Vec<Vec<f32>> = Vec::with_capacity(all_texts.len());
@@ -676,9 +680,18 @@ async fn run_retrieval_relevance_bench(
     engine.compact("eval_ns").await?;
 
     let groups: &[(&str, Option<QueryGroup>)] = &[
-        ("A. Cross-Lingual / Paraphrase (15q)", Some(QueryGroup::CrossLingualSemantic)),
-        ("B. Exact Code / Ticket IDs (15q)", Some(QueryGroup::ExactIdentifier)),
-        ("C. Bilingual Hybrid + Filter (20q)", Some(QueryGroup::BilingualHybrid)),
+        (
+            "A. Cross-Lingual / Paraphrase (15q)",
+            Some(QueryGroup::CrossLingualSemantic),
+        ),
+        (
+            "B. Exact Code / Ticket IDs (15q)",
+            Some(QueryGroup::ExactIdentifier),
+        ),
+        (
+            "C. Bilingual Hybrid + Filter (20q)",
+            Some(QueryGroup::BilingualHybrid),
+        ),
         ("ALL 50 Ground-Truth Queries", None),
     ];
 
@@ -729,7 +742,8 @@ async fn run_retrieval_relevance_bench(
                     )
                     .await?;
 
-                let rel_set: HashSet<&str> = qspec.relevant_ids.iter().map(String::as_str).collect();
+                let rel_set: HashSet<&str> =
+                    qspec.relevant_ids.iter().map(String::as_str).collect();
                 if let Some(first) = resp.results.first() {
                     if rel_set.contains(first.id.as_str()) {
                         hit1_sum += 1.0;
@@ -916,7 +930,10 @@ async fn run_live_oss_scale_bench(
                 vector: Some(v),
                 attributes: BTreeMap::from([
                     ("category".into(), AttrValue::String(d.category.clone())),
-                    ("user_bucket".into(), AttrValue::I64((global_idx % 100) as i64)),
+                    (
+                        "user_bucket".into(),
+                        AttrValue::I64((global_idx % 100) as i64),
+                    ),
                     ("importance".into(), AttrValue::I64(d.importance)),
                     ("verified".into(), AttrValue::Bool(d.verified)),
                 ]),
@@ -1167,7 +1184,14 @@ fn print_quant_table(rows: &[RealVectorQuantRow], model: &str, dim: usize) {
     println!("### Suite 4A-1: Real Semantic Vector Quantization ({model}, 1,000 × {dim}d vs exact f32 Oracle)");
     println!(
         "| {:<14} | {:>8} | {:>8} | {:>7} | {:>9} | {:>7} | {:>11} | {:>11} |",
-        "Engine", "Size MiB", "Build ms", "Open ms", "All P99", "Rec@10", "10% P99 / R", "1% P99 / R"
+        "Engine",
+        "Size MiB",
+        "Build ms",
+        "Open ms",
+        "All P99",
+        "Rec@10",
+        "10% P99 / R",
+        "1% P99 / R"
     );
     println!(
         "|{:-<16}|{:-<10}|{:-<10}|{:-<9}|{:-<11}|{:-<9}|{:-<13}|{:-<13}|",
@@ -1191,12 +1215,17 @@ fn print_quant_table(rows: &[RealVectorQuantRow], model: &str, dim: usize) {
 }
 
 fn print_relevance_table(rows: &[RelevanceRow]) {
-    println!("### Suite 4A-2: End-to-End Bilingual Retrieval Quality (50 Labeled Agent Memory Queries)");
+    println!(
+        "### Suite 4A-2: End-to-End Bilingual Retrieval Quality (50 Labeled Agent Memory Queries)"
+    );
     println!(
         "| {:<36} | {:<32} | {:>6} | {:>7} | {:>9} |",
         "Query Group", "Retrieval Mode", "Hit@1", "MRR@10", "Recall@10"
     );
-    println!("|{:-<38}|{:-<34}|{:-<8}|{:-<9}|{:-<11}|", "", "", "", "", "");
+    println!(
+        "|{:-<38}|{:-<34}|{:-<8}|{:-<9}|{:-<11}|",
+        "", "", "", "", ""
+    );
     for r in rows {
         println!(
             "| {:<36} | {:<32} | {:>5.1}% | {:>7.3} | {:>8.1}% |",
@@ -1210,7 +1239,10 @@ fn print_relevance_table(rows: &[RelevanceRow]) {
 }
 
 fn print_live_oss_table(s: &LiveOssBenchSection) {
-    println!("### Suite 4B: Live Aliyun OSS Scale, Cold-Wake & Single-Flight ({})", s.storage_target);
+    println!(
+        "### Suite 4B: Live Aliyun OSS Scale, Cold-Wake & Single-Flight ({})",
+        s.storage_target
+    );
     println!("| Benchmark Metric | Measured Value | Details |\n| :--- | ---: | :--- |");
     println!(
         "| Reusable Embedding Fixture on OSS | **Cached** | `{}` |",
@@ -1378,21 +1410,96 @@ fn build_bilingual_agent_corpus() -> (Vec<CorpusDocSpec>, Vec<EvalQuerySpec>) {
     // (Pure vector struggles to separate identical-template tickets; BM25 + RRF nails Rank 1!)
     // -------------------------------------------------------------------------
     let group_b: &[(&str, &str, &str, &str)] = &[
-        ("INC-8472", "0017-00000245", "Aliyun OSS PutObject rejected S3 If-None-Match header", "ops"),
-        ("KLM-3914", "acme_eu_west_2", "Billing webhook HMAC secret rotation completed", "security"),
-        ("ERR_WAL_7731", "crc32_mismatch", "Truncated WAL segment detected during cold replay", "database"),
-        ("PR-10948", "tantivy_split_mmap", "Fixed read-only lock acquisition panic on split directory", "engineering"),
-        ("CVE-2026-41892", "libzstd_1.5.6", "Patched heap over-read vulnerability in frame decoder", "security"),
-        ("INV-2026-08841", "sg_oss_egress", "Approved Singapore object storage invoice reimbursement", "finance"),
-        ("NODE-SG-0419", "nvme0n1p2_ioerr", "Replaced degraded NVMe cache disk on edge worker", "infra"),
-        ("FLAG_SQ8_BETA9", "quant_clip_995", "Enabled percentile clipping feature flag for scalar quantizer", "engineering"),
-        ("TKT-55209", "tenant_nova_982", "Upgraded hot namespace LRU quota from 64 to 256 slots", "ops"),
-        ("SQLSTATE_53300", "pgbouncer_pool_9", "Exhausted connection pool slots during morning batch burst", "database"),
-        ("BUILD-20261214-R7", "rustc_1.100_musl", "Published static stripped release artifact checksum verified", "engineering"),
-        ("CERT-APSE1-903", "wildcard_maas", "Renewed TLS leaf certificate ahead of 15-day expiry alarm", "security"),
-        ("EXP-RRF-K42", "half_life_168h", "A/B experiment improved agent memory click-through by 11.4%", "architecture"),
-        ("ORDER-JP-73920", "tokyo_haneda_t3", "Confirmed portable Wi-Fi router pickup counter reservation", "travel"),
-        ("ALERT-FD-65536", "ulimit_nofile", "Triggered file descriptor leak audit across dormant tenants", "ops"),
+        (
+            "INC-8472",
+            "0017-00000245",
+            "Aliyun OSS PutObject rejected S3 If-None-Match header",
+            "ops",
+        ),
+        (
+            "KLM-3914",
+            "acme_eu_west_2",
+            "Billing webhook HMAC secret rotation completed",
+            "security",
+        ),
+        (
+            "ERR_WAL_7731",
+            "crc32_mismatch",
+            "Truncated WAL segment detected during cold replay",
+            "database",
+        ),
+        (
+            "PR-10948",
+            "tantivy_split_mmap",
+            "Fixed read-only lock acquisition panic on split directory",
+            "engineering",
+        ),
+        (
+            "CVE-2026-41892",
+            "libzstd_1.5.6",
+            "Patched heap over-read vulnerability in frame decoder",
+            "security",
+        ),
+        (
+            "INV-2026-08841",
+            "sg_oss_egress",
+            "Approved Singapore object storage invoice reimbursement",
+            "finance",
+        ),
+        (
+            "NODE-SG-0419",
+            "nvme0n1p2_ioerr",
+            "Replaced degraded NVMe cache disk on edge worker",
+            "infra",
+        ),
+        (
+            "FLAG_SQ8_BETA9",
+            "quant_clip_995",
+            "Enabled percentile clipping feature flag for scalar quantizer",
+            "engineering",
+        ),
+        (
+            "TKT-55209",
+            "tenant_nova_982",
+            "Upgraded hot namespace LRU quota from 64 to 256 slots",
+            "ops",
+        ),
+        (
+            "SQLSTATE_53300",
+            "pgbouncer_pool_9",
+            "Exhausted connection pool slots during morning batch burst",
+            "database",
+        ),
+        (
+            "BUILD-20261214-R7",
+            "rustc_1.100_musl",
+            "Published static stripped release artifact checksum verified",
+            "engineering",
+        ),
+        (
+            "CERT-APSE1-903",
+            "wildcard_maas",
+            "Renewed TLS leaf certificate ahead of 15-day expiry alarm",
+            "security",
+        ),
+        (
+            "EXP-RRF-K42",
+            "half_life_168h",
+            "A/B experiment improved agent memory click-through by 11.4%",
+            "architecture",
+        ),
+        (
+            "ORDER-JP-73920",
+            "tokyo_haneda_t3",
+            "Confirmed portable Wi-Fi router pickup counter reservation",
+            "travel",
+        ),
+        (
+            "ALERT-FD-65536",
+            "ulimit_nofile",
+            "Triggered file descriptor leak audit across dormant tenants",
+            "ops",
+        ),
     ];
 
     for (idx, &(code1, code2, desc, cat)) in group_b.iter().enumerate() {

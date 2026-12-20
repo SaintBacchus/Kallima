@@ -424,7 +424,6 @@ struct BackgroundTasks {
     maintenance: Option<tokio::task::JoinHandle<()>>,
 }
 
-
 /// Primary embedded facade for Kallima (`Layer 4`).
 /// Cheaply cloneable (`Arc`-backed), thread-safe, and completely free of HTTP/daemon dependencies.
 #[derive(Clone)]
@@ -701,7 +700,9 @@ impl KallimaEngine {
                     m.quota = normalized_quota.clone();
                     match create_initial_manifest(&self.inner.storage, ns, &m).await {
                         Ok(saved) => saved,
-                        Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                        Err(
+                            KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
+                        ) => {
                             occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
                             continue;
                         }
@@ -715,7 +716,9 @@ impl KallimaEngine {
                     next.updated_at_ms = now_ms;
                     match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
                         Ok(saved) => saved,
-                        Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
+                        Err(
+                            KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
+                        ) => {
                             occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
                             continue;
                         }
@@ -734,9 +737,7 @@ impl KallimaEngine {
             }
             // Only update the cached quota if `ns` is already tracked in UsageLedger (0 RAM for dormant!).
             if self.inner.usage.snapshot(ns).is_some() {
-                self.inner
-                    .usage
-                    .cache_quota(ns, committed.quota.clone());
+                self.inner.usage.cache_quota(ns, committed.quota.clone());
             }
             return Ok(committed.epoch);
         }
@@ -756,11 +757,7 @@ impl KallimaEngine {
 
     /// Runs an integrity check (`fsck`) over `ns` in object storage under Background IO priority.
     /// Read-only: never modifies or deletes any object.
-    pub async fn verify_namespace(
-        &self,
-        ns: &str,
-        opts: VerifyOptions,
-    ) -> Result<VerifyReport> {
+    pub async fn verify_namespace(&self, ns: &str, opts: VerifyOptions) -> Result<VerifyReport> {
         validate_namespace_id(ns)?;
         with_io_priority(
             IoPriority::Background,
@@ -886,7 +883,8 @@ impl KallimaEngine {
             }
         }
 
-        let (handle, _) = self.hydrate(ns, true, SegmentNeeds::DOCS_ONLY)
+        let (handle, _) = self
+            .hydrate(ns, true, SegmentNeeds::DOCS_ONLY)
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
@@ -912,7 +910,8 @@ impl KallimaEngine {
             }
         }
 
-        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
+        let Some((handle, _)) = self
+            .hydrate(ns, false, SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
             .await?
         else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
@@ -931,9 +930,7 @@ impl KallimaEngine {
             ));
         }
 
-        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
-            .await?
-        else {
+        let Some((handle, _)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
 
@@ -967,7 +964,9 @@ impl KallimaEngine {
             };
             commit_coalesced_writes(&self.inner, ns, handle, vec![item], false).await;
             return rx.await.unwrap_or_else(|_| {
-                Err(KallimaError::Storage("write response channel closed".into()))
+                Err(KallimaError::Storage(
+                    "write response channel closed".into(),
+                ))
             });
         }
 
@@ -1065,9 +1064,7 @@ impl KallimaEngine {
             lossless_vec: req.include_vectors || (req.vector.is_some() && req.rerank_exact),
         };
 
-        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
-            .await?
-        else {
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
                 took_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1133,8 +1130,7 @@ impl KallimaEngine {
             for (idx, seg) in segments.iter().enumerate().rev() {
                 if let Some(ref ft) = seg.reader.ft_reader {
                     let newer_segs = &segments[idx + 1..];
-                    let seg_fetch_k =
-                        candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
+                    let seg_fetch_k = candidate_k + delta_shadow_allowance + seg.del_bitmap.len();
                     for h in ft.search_bm25_with_options(
                         q_text,
                         &req.fulltext_options,
@@ -1203,8 +1199,7 @@ impl KallimaEngine {
                 if let Some(ref vr) = seg.reader.vec_reader {
                     let newer_segs = &segments[idx + 1..];
                     let base_allow = evaluate_segment_filter(seg, req.filter.as_ref(), now_ms)?;
-                    let pred =
-                        SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
+                    let pred = SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
                     let should_rerank = req.rerank_exact
                         && seg.reader.docs.has_lossless_vectors()
                         && vr.engine_id() != "flat-f32-v1";
@@ -1291,13 +1286,9 @@ impl KallimaEngine {
         // 5. Hydrate full Document ONLY for final Top-K winners!
         let mut out = Vec::with_capacity(candidates.len());
         for c in candidates {
-            if let Some(doc) = load_effective_live_doc(
-                &c.doc_id,
-                &segments,
-                &delta,
-                req.include_vectors,
-                now_ms,
-            )? {
+            if let Some(doc) =
+                load_effective_live_doc(&c.doc_id, &segments, &delta, req.include_vectors, now_ms)?
+            {
                 let snippet = if req.fulltext_options.include_snippets {
                     req.text.as_deref().and_then(|q_text| {
                         generate_snippet(
@@ -1357,9 +1348,7 @@ impl KallimaEngine {
         } else {
             SegmentNeeds::DOCS_ONLY
         };
-        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
-            .await?
-        else {
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
             return Ok(Vec::new());
         };
         if cache_status == CacheStatus::Hot {
@@ -1403,8 +1392,7 @@ impl KallimaEngine {
             f.validate()?;
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
-        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
-            .await?
+        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
         else {
             return Ok(0);
         };
@@ -1443,8 +1431,7 @@ impl KallimaEngine {
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
         let t0 = Instant::now();
-        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY)
-            .await?
+        let Some((handle, cache_status)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
         else {
             return Ok(AggregateResponse {
                 namespace: ns.to_string(),
@@ -1525,7 +1512,10 @@ impl KallimaEngine {
             }
             for doc in delta.upserts.values() {
                 if !doc.is_alive(now_ms)
-                    || !req.filter.as_ref().is_none_or(|f| f.matches_attrs(&doc.attributes))
+                    || !req
+                        .filter
+                        .as_ref()
+                        .is_none_or(|f| f.matches_attrs(&doc.attributes))
                 {
                     continue;
                 }
@@ -1540,10 +1530,7 @@ impl KallimaEngine {
                         } else {
                             for item in items {
                                 let mut kmap = BTreeMap::new();
-                                kmap.insert(
-                                    g_field.clone(),
-                                    Some(AttrValue::String(item.clone())),
-                                );
+                                kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
                                 let kstr = serde_json::to_string(&kmap).unwrap_or_default();
                                 buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
                             }
@@ -1588,10 +1575,7 @@ impl KallimaEngine {
                         } else {
                             for item in items {
                                 let mut kmap = BTreeMap::new();
-                                kmap.insert(
-                                    g_field.clone(),
-                                    Some(AttrValue::String(item.clone())),
-                                );
+                                kmap.insert(g_field.clone(), Some(AttrValue::String(item.clone())));
                                 let kstr = serde_json::to_string(&kmap).unwrap_or_default();
                                 buckets.entry(kstr).or_insert((kmap, 0)).1 += 1;
                             }
@@ -1623,12 +1607,9 @@ impl KallimaEngine {
             .map(|(_, g)| g)
             .collect();
 
-        self.inner.usage.record_read(
-            ns,
-            total_matched as u64,
-            cache_status,
-            Some(storage_bytes),
-        );
+        self.inner
+            .usage
+            .record_read(ns, total_matched as u64, cache_status, Some(storage_bytes));
         Ok(AggregateResponse {
             namespace: ns.to_string(),
             total_matched,
@@ -1663,9 +1644,7 @@ impl KallimaEngine {
         } else {
             SegmentNeeds::DOCS_ONLY
         };
-        let Some((handle, cache_status)) = self.hydrate(ns, false, needs)
-            .await?
-        else {
+        let Some((handle, cache_status)) = self.hydrate(ns, false, needs).await? else {
             return Ok(ScanResponse {
                 namespace: ns.to_string(),
                 documents: Vec::new(),
@@ -1801,7 +1780,11 @@ impl KallimaEngine {
                 })?;
             copied_bytes += seg_bytes.len() as u64;
             let dst_seg_key = self.inner.storage.segment_key(target_ns, &seg_ref.seg_id);
-            let _ = self.inner.storage.put_create(&dst_seg_key, seg_bytes).await?;
+            let _ = self
+                .inner
+                .storage
+                .put_create(&dst_seg_key, seg_bytes)
+                .await?;
 
             if seg_ref.del_gen > 0 {
                 let src_del_key =
@@ -1824,7 +1807,11 @@ impl KallimaEngine {
                     self.inner
                         .storage
                         .del_bitmap_key(target_ns, &seg_ref.seg_id, seg_ref.del_gen);
-                let _ = self.inner.storage.put_create(&dst_del_key, del_bytes).await?;
+                let _ = self
+                    .inner
+                    .storage
+                    .put_create(&dst_del_key, del_bytes)
+                    .await?;
             }
 
             copied_segment_id = Some(seg_ref.seg_id.clone());
@@ -1838,7 +1825,11 @@ impl KallimaEngine {
                 if let Some(wal_bytes) = self.inner.storage.get_bytes(&src_wal_key).await? {
                     copied_bytes += wal_bytes.len() as u64;
                     let dst_wal_key = self.inner.storage.wal_key(target_ns, seq);
-                    let _ = self.inner.storage.put_create(&dst_wal_key, wal_bytes).await?;
+                    let _ = self
+                        .inner
+                        .storage
+                        .put_create(&dst_wal_key, wal_bytes)
+                        .await?;
                     copied_wal_count += 1;
                 }
             }
@@ -2087,10 +2078,7 @@ async fn run_group_commit_flusher(
         // 3. Atomically exit & remove from `write_queues` iff no new writes arrived while flushing.
         //    Lock order (`write_queues` -> `queue.inner`) matches enqueue identically -> zero races!
         let done = {
-            let mut map = inner
-                .write_queues
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = inner.write_queues.lock().unwrap_or_else(|e| e.into_inner());
             let mut qst = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
             if qst.pending.is_empty() {
                 qst.flusher_active = false;
@@ -2125,7 +2113,10 @@ async fn enforce_delta_backpressure(
     if max_per_ns > 0 {
         let (cur_bytes, cur_wals) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.delta.estimated_heap_bytes, st.delta.uncompacted_wal_count)
+            (
+                st.delta.estimated_heap_bytes,
+                st.delta.uncompacted_wal_count,
+            )
         };
         if cur_wals > 0 && cur_bytes.saturating_add(incoming_bytes) > max_per_ns {
             inner.backpressure_stalls.fetch_add(1, Ordering::Relaxed);
@@ -2226,47 +2217,48 @@ async fn commit_coalesced_writes(
             let mut ops: Vec<WalOp> = Vec::new();
             let mut outcomes: Vec<Result<usize>> = Vec::with_capacity(requests.len());
 
-            let lookup_alive =
-                |id: &str, overlay: &HashMap<String, BatchDocState>| -> Option<(i64, Option<i64>)> {
-                    if let Some(&bstate) = overlay.get(id) {
-                        return match bstate {
-                            BatchDocState::Dead => None,
-                            BatchDocState::Alive {
-                                created_at_ms,
-                                expires_at_ms,
-                            } => {
-                                if expires_at_ms.is_none_or(|exp| exp > now_ms) {
-                                    Some((created_at_ms, expires_at_ms))
-                                } else {
-                                    None
-                                }
+            let lookup_alive = |id: &str,
+                                overlay: &HashMap<String, BatchDocState>|
+             -> Option<(i64, Option<i64>)> {
+                if let Some(&bstate) = overlay.get(id) {
+                    return match bstate {
+                        BatchDocState::Dead => None,
+                        BatchDocState::Alive {
+                            created_at_ms,
+                            expires_at_ms,
+                        } => {
+                            if expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                                Some((created_at_ms, expires_at_ms))
+                            } else {
+                                None
                             }
-                        };
-                    }
-                    if st.delta.deleted_ids.contains(id) {
-                        return None;
-                    }
-                    if let Some(d) = st.delta.upserts.get(id) {
-                        return if d.is_alive(now_ms) {
-                            Some((d.created_at_ms, d.expires_at_ms))
+                        }
+                    };
+                }
+                if st.delta.deleted_ids.contains(id) {
+                    return None;
+                }
+                if let Some(d) = st.delta.upserts.get(id) {
+                    return if d.is_alive(now_ms) {
+                        Some((d.created_at_ms, d.expires_at_ms))
+                    } else {
+                        None
+                    };
+                }
+                for seg in st.segments.iter().rev() {
+                    if let Some(m) = seg.reader.docs.get_meta(id) {
+                        if seg.is_idx_deleted(m.doc_idx) {
+                            continue;
+                        }
+                        return if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
+                            Some((m.created_at_ms, m.expires_at_ms))
                         } else {
                             None
                         };
                     }
-                    for seg in st.segments.iter().rev() {
-                        if let Some(m) = seg.reader.docs.get_meta(id) {
-                            if seg.is_idx_deleted(m.doc_idx) {
-                                continue;
-                            }
-                            return if m.expires_at_ms.is_none_or(|exp| exp > now_ms) {
-                                Some((m.created_at_ms, m.expires_at_ms))
-                            } else {
-                                None
-                            };
-                        }
-                    }
-                    None
-                };
+                }
+                None
+            };
 
             let effective_quota = st
                 .manifest
@@ -2275,9 +2267,7 @@ async fn commit_coalesced_writes(
                 .or(inner.cfg.default_quota.as_ref());
             let base_seg_bytes = st.manifest.total_segment_bytes();
             let mut pending_wal_projected = st.delta.uncompacted_wal_bytes as u64;
-            let mut live_docs_projected: u64 = if effective_quota
-                .and_then(|q| q.max_docs)
-                .is_some()
+            let mut live_docs_projected: u64 = if effective_quota.and_then(|q| q.max_docs).is_some()
             {
                 let mut cnt = st.manifest.total_live_docs() as u64;
                 for del_id in &st.delta.deleted_ids {
@@ -2335,7 +2325,8 @@ async fn commit_coalesced_writes(
                         let mut net_new_docs = 0u64;
                         if let Some(q) = effective_quota {
                             if let Some(max_docs) = q.max_docs {
-                                let mut batch_seen: HashSet<&str> = HashSet::with_capacity(docs.len());
+                                let mut batch_seen: HashSet<&str> =
+                                    HashSet::with_capacity(docs.len());
                                 for ud in docs {
                                     if batch_seen.insert(ud.id.as_str())
                                         && lookup_alive(&ud.id, &batch_overlay).is_none()
@@ -2464,9 +2455,8 @@ async fn commit_coalesced_writes(
                                     PatchTtl::Clear => exp = None,
                                     PatchTtl::SetSecs(secs) => {
                                         exp = Some(
-                                            now_ms.saturating_add(
-                                                (secs as i64).saturating_mul(1000),
-                                            ),
+                                            now_ms
+                                                .saturating_add((secs as i64).saturating_mul(1000)),
                                         );
                                     }
                                 }

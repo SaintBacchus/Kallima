@@ -210,8 +210,14 @@ fn run_component_suite(
 
     println!("=== Kallima Suite 1 Component Micro-Benchmark ===");
     println!("Profile: {:?}", profile);
-    println!("Active SIMD ISA:              {}", kallima_core::simd::active_simd_isa());
-    println!("Registered FullText backends: {:?}", registry.fulltext_ids());
+    println!(
+        "Active SIMD ISA:              {}",
+        kallima_core::simd::active_simd_isa()
+    );
+    println!(
+        "Registered FullText backends: {:?}",
+        registry.fulltext_ids()
+    );
     println!("Registered Vector backends:   {:?}", registry.vector_ids());
     println!("Initial RSS: {:.1} MiB\n", read_rss_mib());
 
@@ -344,7 +350,11 @@ fn bench_fulltext(
         let t = Instant::now();
         let hits = reader.search_bm25(q, Some(&filter_10pct), BASE_NOW_MS, 10)?;
         en_lat.push(t.elapsed().as_secs_f64() * 1000.0);
-        assert!(!hits.is_empty(), "en bm25 returned empty for {}", backend.engine_id());
+        assert!(
+            !hits.is_empty(),
+            "en bm25 returned empty for {}",
+            backend.engine_id()
+        );
     }
 
     let mut zh_lat = Vec::with_capacity(40);
@@ -353,7 +363,11 @@ fn bench_fulltext(
         let t = Instant::now();
         let hits = reader.search_bm25(q, None, BASE_NOW_MS, 10)?;
         zh_lat.push(t.elapsed().as_secs_f64() * 1000.0);
-        assert!(!hits.is_empty(), "zh bm25 returned empty for {}", backend.engine_id());
+        assert!(
+            !hits.is_empty(),
+            "zh bm25 returned empty for {}",
+            backend.engine_id()
+        );
     }
 
     let mut f1_lat = Vec::with_capacity(30);
@@ -487,7 +501,11 @@ pub(crate) fn exact_ground_truth(
         .collect()
 }
 
-pub(crate) fn recall_at_k(hits: &[kallima_core::types::VectorHit], gt: &HashSet<String>, k: usize) -> f64 {
+pub(crate) fn recall_at_k(
+    hits: &[kallima_core::types::VectorHit],
+    gt: &HashSet<String>,
+    k: usize,
+) -> f64 {
     if gt.is_empty() {
         return 1.0;
     }
@@ -531,7 +549,15 @@ fn print_fulltext_table(rows: &[FullTextBenchRow]) {
     println!("### Suite 1A: Full-Text + Scalar Filter Backends");
     println!(
         "| {:<18} | {:>6} | {:>8} | {:>9} | {:>9} | {:>10} | {:>10} | {:>10} | {:>8} |",
-        "Engine", "Docs", "Build ms", "Size KiB", "Open ms", "EN P50/99", "ZH P50/99", "1% Flt P99", "RSS MiB"
+        "Engine",
+        "Docs",
+        "Build ms",
+        "Size KiB",
+        "Open ms",
+        "EN P50/99",
+        "ZH P50/99",
+        "1% Flt P99",
+        "RSS MiB"
     );
     println!(
         "|{:-<20}|{:-<8}|{:-<10}|{:-<11}|{:-<11}|{:-<12}|{:-<12}|{:-<12}|{:-<10}|",
@@ -559,7 +585,16 @@ fn print_vector_table(rows: &[VectorBenchRow]) {
     println!("### Suite 1B: Vector Backends (Cosine, Top-10)");
     println!(
         "| {:<14} | {:>10} | {:>8} | {:>8} | {:>8} | {:>9} | {:>8} | {:>10} | {:>10} | {:>8} |",
-        "Engine", "Scale", "Build ms", "Size MiB", "Open ms", "All P99", "Rec@10", "10% P99/R", "1% P99/R", "RSS MiB"
+        "Engine",
+        "Scale",
+        "Build ms",
+        "Size MiB",
+        "Open ms",
+        "All P99",
+        "Rec@10",
+        "10% P99/R",
+        "1% P99/R",
+        "RSS MiB"
     );
     println!(
         "|{:-<16}|{:-<12}|{:-<10}|{:-<10}|{:-<10}|{:-<11}|{:-<10}|{:-<12}|{:-<12}|{:-<10}|",
