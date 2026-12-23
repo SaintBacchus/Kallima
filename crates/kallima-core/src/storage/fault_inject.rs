@@ -16,6 +16,10 @@ use crate::error::{KallimaError, Result};
 pub enum FailpointKind {
     /// Conditional-put WAL append (`ns/{ns}/wal/{seq}.wal`).
     WalPut,
+    /// An immutable WAL has been stored, but the caller loses the response.
+    WalPutResponse,
+    /// Conditional creation of a namespace retirement marker.
+    RetirementFence,
     /// `.kseg` upload (single-shot or mid-multipart `put_part`).
     SegmentMultipartUpload,
     /// Multipart `.kseg` final `complete()` right before visibility.
@@ -40,6 +44,8 @@ impl FailpointKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             FailpointKind::WalPut => "wal_put",
+            FailpointKind::WalPutResponse => "wal_put_response",
+            FailpointKind::RetirementFence => "retirement_fence",
             FailpointKind::SegmentMultipartUpload => "segment_multipart_upload",
             FailpointKind::SegmentMultipartComplete => "segment_multipart_complete",
             FailpointKind::DelBitmapPut => "del_bitmap_put",
@@ -55,6 +61,8 @@ impl FailpointKind {
     pub fn parse_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "wal_put" | "wal" => Some(FailpointKind::WalPut),
+            "wal_put_response" => Some(FailpointKind::WalPutResponse),
+            "retirement_fence" => Some(FailpointKind::RetirementFence),
             "segment_multipart_upload" | "kseg_upload" | "multipart_upload" => {
                 Some(FailpointKind::SegmentMultipartUpload)
             }
@@ -197,6 +205,11 @@ impl FaultInjector {
     pub fn classify_put_key(key: &str) -> Option<FailpointKind> {
         if key.contains("/wal/") && key.ends_with(".wal") {
             Some(FailpointKind::WalPut)
+        } else if key
+            .rsplit_once("/incarnations/")
+            .is_some_and(|(_, n)| n.parse::<u64>().is_ok())
+        {
+            Some(FailpointKind::RetirementFence)
         } else if key.contains("/manifests/") && key.ends_with(".json") {
             Some(FailpointKind::ManifestCas)
         } else if key.contains("/segments/") && key.ends_with(".del") {

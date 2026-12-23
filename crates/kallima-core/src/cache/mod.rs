@@ -1344,7 +1344,7 @@ impl NamespaceCacheManager {
 
     /// A delayed refresh can discover deletion after the replacement handle has
     /// already been installed. Evict only the handle and files it actually used.
-    fn retire_generation(&self, handle: &HotNamespace) {
+    pub(crate) fn retire_generation(&self, handle: &HotNamespace) {
         handle.deleted.store(true, Ordering::Release);
         let ns = &handle.namespace_id;
         {

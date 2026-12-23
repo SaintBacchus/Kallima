@@ -1360,14 +1360,18 @@ impl StorageClient {
                     {
                         Ok(res) => {
                             #[cfg(any(test, feature = "failpoints"))]
-                            if fault_inject::FaultInjector::classify_put_key(path.as_ref())
-                                == Some(fault_inject::FailpointKind::ManifestCas)
                             {
-                                self.check_io_fault(
-                                    fault_inject::FailpointKind::ManifestCasResponse,
-                                    path,
-                                )
-                                .await?;
+                                use fault_inject::FailpointKind as Point;
+                                let response = match fault_inject::FaultInjector::classify_put_key(
+                                    path.as_ref(),
+                                ) {
+                                    Some(Point::ManifestCas) => Some(Point::ManifestCasResponse),
+                                    Some(Point::WalPut) => Some(Point::WalPutResponse),
+                                    _ => None,
+                                };
+                                if let Some(point) = response {
+                                    self.check_io_fault(point, path).await?;
+                                }
                             }
                             Ok(res)
                         }
@@ -1710,8 +1714,22 @@ impl StorageClient {
             Ok(_) | Err(KallimaError::AlreadyExists(_)) => {}
             Err(err) => return Err(err),
         }
+        // S3 can return 409 without creating anything. object_store maps this
+        // and a real 412 to AlreadyExists. Confirm the durable lower bound
+        // before issuing *any* DELETE, including when another purger won.
+        let keys = self.list_prefix(&prefix).await?;
+        if !keys.iter().any(|key| {
+            key.as_ref()
+                .strip_prefix(&strip)
+                .and_then(fence_number)
+                .is_some_and(|n| n >= next)
+        }) {
+            return Err(KallimaError::Storage(format!(
+                "namespace {ns} retirement fence {next} unconfirmed, cleanup aborted"
+            )));
+        }
         let mut count = 0;
-        for key in self.list_prefix(&prefix).await? {
+        for key in keys {
             let Some(rel) = key.as_ref().strip_prefix(&strip) else {
                 continue;
             };

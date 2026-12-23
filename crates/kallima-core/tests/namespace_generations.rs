@@ -238,3 +238,95 @@ async fn repeated_recreation_and_sweep_keep_only_the_current_wal() -> Result<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unconfirmed_retirement_never_reclaims_the_current_prefix() -> Result<()> {
+    let fixture = Fixture::new();
+    let writer = fixture.original_writer().await?;
+    let store = StorageClient::new(fixture.store.clone(), None);
+    let before = store.list_ns_object_metas(NS).await?;
+    let faults = writer.fault_injector();
+    faults.add_rule(FaultRule::once(
+        FailpointKind::RetirementFence,
+        FaultAction::AlreadyExists,
+    ));
+    faults.add_rule(FaultRule::once(
+        FailpointKind::GcDelete,
+        FaultAction::Enospc,
+    ));
+    let err = writer.delete_namespace(NS).await.unwrap_err();
+    assert!(matches!(err, KallimaError::Storage(ref s) if s.contains("unconfirmed")));
+    assert_eq!(faults.fired_count(FailpointKind::GcDelete), 0);
+    faults.clear();
+    assert_eq!(store.list_ns_object_metas(NS).await?.len(), before.len());
+    assert_eq!(ids(&writer).await?, ["old"]);
+    assert_eq!(ids(&fixture.open("cold")?).await?, ["old"]);
+    writer.delete_namespace(NS).await?;
+    writer.upsert(NS, vec![doc("new")]).await?;
+    assert_eq!(ids(&fixture.open("replacement")?).await?, ["new"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_wal_ack_recovers_the_same_conditional_commit() -> Result<()> {
+    let fixture = Fixture::new();
+    let writer = fixture.open("writer")?;
+    let faults = writer.fault_injector();
+    for (i, action) in [
+        FaultAction::Http503,
+        FaultAction::AlreadyExists,
+        FaultAction::StorageError("lost acknowledgement".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        faults.add_rule(FaultRule::once(FailpointKind::WalPutResponse, action));
+        let id = format!("doc-{i}");
+        let result = writer
+            .upsert_if(
+                NS,
+                vec![doc(&id)],
+                kallima_core::WriteCondition::IfDocUpdatedAtEq {
+                    id,
+                    expected_updated_at_ms: None,
+                },
+            )
+            .await?;
+        assert_eq!(result.wal_seq, i as u64 + 1);
+        assert_eq!(result.affected_count, 1);
+    }
+    assert_eq!(faults.fired_count(FailpointKind::WalPutResponse), 3);
+    let store = StorageClient::new(fixture.store.clone(), None);
+    assert_eq!(store.inspect_namespace(NS).await?.wal_seqs, [1, 2, 3]);
+    writer.compact(NS).await?;
+    assert_eq!(
+        ids(&fixture.open("cold")?).await?,
+        ["doc-0", "doc-1", "doc-2"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_wal_does_not_advance_to_another_sequence() -> Result<()> {
+    let fixture = Fixture::new();
+    let writer = fixture.open("writer")?;
+    let faults = writer.fault_injector();
+    faults.add_rule(FaultRule::once(
+        FailpointKind::WalPutResponse,
+        FaultAction::AlreadyExists,
+    ));
+    faults.add_rule(
+        FaultRule::once(
+            FailpointKind::ReadGet,
+            FaultAction::StorageError("unavailable".into()),
+        )
+        .with_key_contains("/wal/"),
+    );
+    let err = writer.upsert(NS, vec![doc("only")]).await.unwrap_err();
+    assert!(!err.is_retriable());
+    assert!(matches!(err, KallimaError::Storage(ref s) if s.contains("outcome unknown")));
+    let store = StorageClient::new(fixture.store.clone(), None);
+    assert_eq!(store.inspect_namespace(NS).await?.wal_seqs, [1]);
+    assert_eq!(ids(&fixture.open("cold")?).await?, ["only"]);
+    Ok(())
+}

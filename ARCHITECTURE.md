@@ -225,18 +225,23 @@ sequenceDiagram
     loop OCC Retry with Decorrelated Micro-Jitter (max 32 attempts)
         Engine->>Engine: next_seq = local_latest_seq + 1
         Engine->>Obj: PUT wal/{next_seq:012}.wal (PutMode::Create)
-        alt 200 OK
-            Obj-->>Engine: Object created
+        opt Lost PUT response or 409 / 412
+            Engine->>Obj: GET the same generation and WAL sequence
+            Obj-->>Engine: Compare frame, append_id and checksum
+        end
+        alt Created or identical frame recovered
             Engine->>Obj: LIST and verify generation and WAL visibility
             break Position cannot be confirmed
                 Engine-->>Caller: Concurrent modification or storage error
             end
             Engine->>Engine: Apply WalBatch to Local DeltaOverlay & Update latest_seq
             Engine-->>Caller: WriteResult { wal_seq, affected_count }
-        else 409 / 412 AlreadyExists
+        else Verified different winner
             Obj-->>Engine: Conflict (Another writer committed next_seq)
             Engine->>Obj: Single-LIST ns/{ns}/ & GET missing WALs / Manifest
             Engine->>Engine: Replay Missing WALs into Local State
+        else Cannot establish the outcome
+            Engine-->>Caller: Error without advancing to another sequence
         end
     end
 ```
@@ -245,6 +250,7 @@ sequenceDiagram
 
 1. **单节点内串行、跨节点 OCC 兜底**：
    - 同一计算节点内，每个活跃 Namespace 持有轻量级异步写锁（`tokio::sync::Mutex`），避免本机并发写入产生无谓的对象存储冲突；
+   - 新追加的 WAL 在 CRC 保护的载荷内带有可选的 `append_id`，旧 WAL 仍可读取。一次条件创建的所有传输重试复用同一帧。响应丢失或条件冲突时回读原键，只有完整帧相同才能认领该次提交。冲突后未发现对象时可按原键和原帧再试一次。只有确认其他写者获胜才重新计算批次。调用方重新发起的独立请求拥有新的标识。
    - 每个写入批次会在条件创建前刷新远端水位、主向量维度和配额，创建后再检查代际和 WAL 可见性。若并发 GC 已经回收该序号，只有压缩水位与本批相同且累计 `Setsum` 匹配时才确认成功。结果无法确认时返回错误，调用方应先读取最新状态，再决定是否重试非幂等操作。
    - 初代空间通过条件创建 `ns/{ns}/generation` 选定唯一 ULID，旧版无标记空间和旧 WAL 保持可读。删除后按第 6.3 节的代际标记选择存储前缀。WAL 和分页令牌记录代际。同一操作的清单、段、位图、WAL 和本地缓存均绑定该操作最初读取的代际。发现代际不符的 WAL 时停止重放。
 2. **异构微批合并（Group Commit，`[write].group_commit_ms`）**：
@@ -348,7 +354,7 @@ stateDiagram-v2
 
 ### 6.3 命名空间删除与同名重建
 
-1. `delete_namespace(ns)` 先确定待删除的代际，再通过条件创建 `ns/{ns}/incarnations/{n:020}` 原子切换到下一代。首次删除时 `n = 1`。同一代的多个删除请求争用同一个编号，物理回收只涉及更早的代际。
+1. `delete_namespace(ns)` 先确定待删除的代际，再通过条件创建 `ns/{ns}/incarnations/{n:020}` 原子切换到下一代。首次删除时 `n = 1`。同一代的多个删除请求争用同一个编号，物理回收只涉及更早的代际。清理前必须在对象列表中确认目标编号或更高的代际标记存在。S3 的 409 冲突可能发生在标记落盘之前，无法单独证明代际已经切换。
 2. 初代仍使用原有 `ns/{ns}/` 布局。重建后，读写选择最大编号对应的 `ns/{ns}/g/{n:020}/` 子目录。清单里的相对键仍使用逻辑空间名，删除时按清单所属代际解析。新旧空间即使重复使用相同的 WAL 序号或 epoch 也不会访问同一个对象。
 3. 清理后保留最新编号的控制对象。仅有控制对象的空间不会出现在 `list_namespaces` 中。迟到的旧请求可能在清理结束后留下不可见对象，可通过 `sweep_orphans(ns, min_age_secs)` 清理。不要手动删除最新代际标记。迁移和备份需要保留该标记。
 4. 升级时先停止旧客户端的写入、压缩和清扫，再切换全部读写实例。旧客户端不了解重建后的布局，不能与新客户端混用。

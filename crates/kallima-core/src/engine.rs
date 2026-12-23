@@ -8036,7 +8036,14 @@ impl KallimaEngine {
             .inner
             .storage
             .retire_namespace(ns, victim.generation.as_deref())
-            .await?;
+            .await
+            .inspect_err(|_| {
+                // A failed purge may or may not have published its fence.
+                // Drop this deleted handle so the next call resolves it afresh.
+                if let Some(handle) = &hot_handle {
+                    self.inner.cache.retire_generation(handle);
+                }
+            })?;
         self.inner.cache.purge_local(ns);
         self.inner.storage.invalidate_kenc_cache_for_ns(ns);
         self.inner.scheduler.remove(ns);

@@ -98,14 +98,27 @@ struct StoredWal<T> {
     batch: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    // Unique per conditional append and stable across all transport attempts.
+    // Legacy WALs and detached encodings have no append identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    append_id: Option<String>,
 }
 
 pub(crate) fn encode_for_generation(
     batch: &WalBatch,
     generation: Option<&str>,
 ) -> Result<(Bytes, u32)> {
+    encode_frame(batch, generation, None)
+}
+
+fn encode_frame(
+    batch: &WalBatch,
+    generation: Option<&str>,
+    append_id: Option<&str>,
+) -> Result<(Bytes, u32)> {
     let raw = serde_json::to_vec(&StoredWal {
         batch,
+        append_id: append_id.map(str::to_owned),
         generation: generation.map(str::to_owned),
     })
     .map_err(|e| KallimaError::Serialization(e.to_string()))?;
@@ -210,11 +223,45 @@ pub(crate) async fn append_for_generation(
     batch: &WalBatch,
     generation: Option<&str>,
 ) -> Result<(usize, u32)> {
-    let (data, crc) = encode_for_generation(batch, generation)?;
-    let len = data.len();
+    let append_id = ulid::Ulid::new().to_string();
+    let (data, crc) = encode_frame(batch, generation, Some(&append_id))?;
     let key = store.wal_key(&super::generation_ns(ns, generation), batch.seq);
-    let _ = store.put_create(&key, data).await?;
-    Ok((len, crc))
+    let mut retried_missing = false;
+    loop {
+        let err = match store.put_create(&key, data.clone()).await {
+            Ok(_) => return Ok((data.len(), crc)),
+            Err(err @ (KallimaError::AlreadyExists(_) | KallimaError::Storage(_))) => err,
+            Err(err) => return Err(err),
+        };
+        // A successful PUT can lose its response and the SDK retry can get
+        // a 412 on our own WAL. Only rebase after proving a different winner.
+        match store.get_bytes(&key).await {
+            Ok(Some(stored)) if stored == data => return Ok((data.len(), crc)),
+            Ok(Some(stored)) => {
+                let (winner, _) = decode_stored_wal(&stored)?;
+                if winner.generation.as_deref() != generation {
+                    return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
+                }
+                if winner.batch.seq != batch.seq || winner.append_id.as_deref() == Some(&append_id)
+                {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "inconsistent WAL winner at {key}"
+                    )));
+                }
+                return Err(KallimaError::AlreadyExists(key.to_string()));
+            }
+            Ok(None) if !retried_missing && matches!(err, KallimaError::AlreadyExists(_)) => {
+                // 409 with no visible winner. Retry only the identical frame
+                // at this exact key. The engine still verifies its position.
+                retried_missing = true;
+            }
+            Ok(None) | Err(_) => {
+                return Err(KallimaError::Storage(
+                    "WAL commit outcome unknown, check the latest state before retrying".into(),
+                ));
+            }
+        }
+    }
 }
 
 /// Lists WAL sequence numbers strictly greater than `after_seq`, sorted ascending.
