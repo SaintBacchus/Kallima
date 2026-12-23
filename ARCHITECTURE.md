@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–30）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–31）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -873,6 +873,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [KSG2 写入](crates/kallima-core/src/storage/kseg.rs)对带 `docs_ranges` 和全文索引、没有向量和边的段按 `seg_meta.json → ft.idx → docs.kcol → 目录 → 24 B 尾标` 排列。正文页仍夹在两帧元数据之间。Manifest v3 的 `SegmentRef.docs_tail_bytes` 可选，表示从最后一帧起到段末的明文字节数。写入与读取都限制为 1 MiB 和段大小 1/4 的较小值。KSG2 和 KCOL 版本不变，旧读端仍按目录中的名称与偏移寻址。Rust 端手写 `SegmentRef` 字面量时，未知长度填 `None`。
     - [冷启动](crates/kallima-core/src/cache/mod.rs)在需要文档元数据且本地缺失时按提示读取段尾，以实际尾标、目录校验和帧表为准。缺少提示或预算不足时仍可按原路径探测，短尾提示也能防止补目录时读入末页正文。[元数据读取](crates/kallima-core/src/cache/lazy_docs.rs)复用后帧已有字节，遇到部分覆盖只补缺失部分。完整覆盖后，若前帧紧邻本次必读的 KSP2 尾部或完整全文索引，合成一个不跨间隙的 Range。合读上限 1 MiB，受在途字节、内存和查询限额约束。
     - 每帧仍按原始边界验证 CRC32 和 Zstd 长度。KSP2 打开包保留校验、缺失前缀补读及完整块缓存。各读取继续经过 StorageClient，复用限流、计量和 KENC 明文偏移转换。既有段无需迁移，新布局在新建段或重新合并后生效。详见 [MinIO 实测](BENCHMARKS.md#29-slice-30-段尾与文档元数据合读)。
+  - **Slice 31（按命中词读取 TermInfo）**
+    - [建段](crates/kallima-core/src/index/fulltext/term_hotcache.rs)复用 Slice 29 的正文 FST 探测。在 `tantivy-split-v2` 的单段词典上，若 TermInfoStore 不超过 256 KiB，则尝试在 KHOT v1 中保留原始块目录。优先选取至多 32 个高文档频率词对应的块，再考虑至多 32 条已完成的短路径。按块去重，热块原始字节不超过 8 KiB，连目录不超过 16 KiB。若压缩后的 KSP2 打开包超出 32 KiB 探测范围，先去掉新增的 TermInfo 提示，再按原策略处理 FST 导航片段。
+    - [块目录校验](crates/kallima-core/src/index/fulltext/term_info.rs)限定于 Tantivy 0.22 的布局。每 256 个词一组，核对词数、目录长度、逐块偏移、位宽、末块条数和总长度。目录中包含各组首词的完整信息。其他命中词复用完整的热块，剩余缺块取覆盖它们的最小连续区间，沿用 16 KiB 对齐读取、缓存与查询预算。多词之间可能包含未命中的块，避免为每个词单独请求。
+    - [查询私有词典](crates/kallima-core/src/index/fulltext/sparse_terms.rs)只暴露命中词的原始编号。Tantivy 按这些编号解释词频、倒排表及位置偏移，继续使用原始评分和过滤逻辑。缺少完整目录、旧段或预算不足时保留原读法。存储格式和外部 API 保持兼容，已有段在重新合并后获得新提示。详见 [MinIO 对比](BENCHMARKS.md#30-slice-31-按命中词读取-terminfo)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

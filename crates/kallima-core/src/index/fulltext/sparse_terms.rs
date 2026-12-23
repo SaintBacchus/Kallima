@@ -174,7 +174,7 @@ pub(super) fn read(
             // small stores into the same request and pin for Tantivy's three
             // subreads even if block cache admission fails.
             let extra = info.end - info.start;
-            let tail = if extra <= 256 * 1024
+            let tail = if extra <= super::term_info::MAX_STORE as u64
                 && extra + 4 * BLOCK <= fetcher.prefetch_budget()
                 && fits(len as u64 + SCRATCH + extra)
             {
@@ -392,7 +392,24 @@ fn project(
     // Older splits already loaded it with the root: always check those bytes.
     let skip = hits.is_empty() && probe.can_skip;
     if tail > 0 && (!skip || pages.hot.is_none()) {
-        pages.load(std::slice::from_ref(&(len..len + tail)))?;
+        let terms = u64::from_le_bytes(
+            pages.bytes[len - 16..len - 8]
+                .try_into()
+                .map_err(|_| invalid())?,
+        );
+        let sparse = pages.hot.and_then(|window| {
+            super::term_info::project(
+                window,
+                len,
+                &mut pages.bytes[len..],
+                usize::try_from(terms).ok()?,
+                hits.iter().map(|&(_, ord)| ord),
+            )
+        });
+        let missing = sparse.unwrap_or(len..len + tail);
+        if !missing.is_empty() {
+            pages.load(std::slice::from_ref(&missing))?;
+        }
         if tail < 16 || pages.bytes[len + 8..len + 16] != pages.bytes[len - 16..len - 8] {
             return Err(invalid());
         }

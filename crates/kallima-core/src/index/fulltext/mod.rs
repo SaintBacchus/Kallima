@@ -15,5 +15,8 @@ mod sparse_terms;
 #[cfg(feature = "ft-tantivy")]
 mod term_hotcache;
 
+#[cfg(feature = "ft-tantivy")]
+mod term_info;
+
 #[cfg(feature = "ft-sqlite")]
 pub mod sqlite_backend;

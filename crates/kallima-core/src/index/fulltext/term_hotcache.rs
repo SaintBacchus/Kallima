@@ -21,6 +21,12 @@ const MAX_SLICES: usize = 192;
 
 pub(super) type Slice = (String, u64, Vec<u8>);
 
+#[derive(Default)]
+pub(super) struct Hints {
+    pub navigation: Vec<Slice>,
+    pub term_info: Vec<Slice>,
+}
+
 /// The body probe runs first, before other field reads are recorded. Match
 /// exactly the type, metadata and FST reads from TermDictionary::open.
 pub(super) fn collect(
@@ -28,7 +34,7 @@ pub(super) fn collect(
     name: &str,
     reads: &[Range<usize>],
     terms: &TermDictionary,
-) -> Option<Vec<Slice>> {
+) -> Option<Hints> {
     let [kind, meta, map, ..] = reads else {
         return None;
     };
@@ -98,8 +104,10 @@ pub(super) fn collect(
             }
         }
     }
+    let mut popular = Vec::new();
     let mut key = Vec::new();
     for Reverse((_, Reverse(ord))) in top.into_sorted_vec() {
+        popular.push(ord);
         if !terms.ord_to_term(ord, &mut key).ok()? {
             return None;
         }
@@ -115,6 +123,7 @@ pub(super) fn collect(
 
     // Complete short, unbranched suffixes below the first two bytes. This
     // also covers rare keys that share a popular prefix, at very low cost.
+    let mut short = Vec::new();
     for first in root.transitions().filter(|t| t.addr != 0) {
         if !add(first.addr) {
             continue;
@@ -130,11 +139,14 @@ pub(super) fn collect(
                 chain.push(addr);
                 addr = node.transition_addr(0);
             }
-            if addr == 0 {
-                for a in chain {
-                    if !add(a) {
-                        break;
-                    }
+            if addr == 0 && chain.iter().copied().all(&mut add) && short.len() < TOP_TERMS {
+                // A completed path can answer a positive lookup too. Use the
+                // dictionary itself to resolve its original term ordinal.
+                key.clear();
+                key.extend([first.inp, second.inp]);
+                key.extend(chain.iter().map(|&a| fst.node(a).transition(0).inp));
+                if let Some(ord) = fst.get(&key) {
+                    short.push(ord.value());
                 }
             }
         }
@@ -177,7 +189,24 @@ pub(super) fn collect(
         meta.start as u64,
         footer.as_slice().to_vec(),
     ));
-    Some(out)
+    let info = map.end..meta.start;
+    let term_info = (info.len() <= super::term_info::MAX_STORE)
+        .then(|| file.read_bytes_slice(info).ok())
+        .flatten()
+        .and_then(|store| {
+            super::term_info::collect(
+                name,
+                map.end,
+                store.as_slice(),
+                fst.len(),
+                popular.into_iter().chain(short),
+            )
+        })
+        .unwrap_or_default();
+    Some(Hints {
+        navigation: out,
+        term_info,
+    })
 }
 
 /// Translate file-relative KHOT offsets to offsets in one field FST.
@@ -187,7 +216,16 @@ pub(super) struct Window<'a> {
     pub slices: &'a [(usize, Arc<[u8]>)],
 }
 
-impl Window<'_> {
+impl<'a> Window<'a> {
+    /// A partial hot slice cannot satisfy a directory or packed block read.
+    pub fn get(&self, range: Range<usize>) -> Option<&'a [u8]> {
+        let start = self.start.checked_add(range.start)?;
+        let end = self.start.checked_add(range.end)?;
+        let i = self.slices.partition_point(|(off, _)| *off <= start);
+        let (base, data) = self.slices.get(i.checked_sub(1)?)?;
+        data.get(start - base..end - base)
+    }
+
     /// Number of contiguous original bytes cached immediately before end.
     pub fn covered(&self, end: usize) -> usize {
         let pos = self.start + end;

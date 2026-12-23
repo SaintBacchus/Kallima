@@ -195,23 +195,67 @@ fn query_batches_sparse_postings_and_adjacent_store_blocks() -> Result<()> {
     Ok(())
 }
 
-// Keep the exact file offsets, but supply a valid KHOT v1 with zero slices.
-// This exercises missing optional slices without a second corpus or writer.
-fn without_hot_slices(bundle: &Ksp2HotcacheBundle) -> Result<Ksp2HotcacheBundle> {
+// Keep all physical file offsets and rebuild only the checksummed KHOT bundle.
+fn with_hot_slices(
+    bundle: &Ksp2HotcacheBundle,
+    raw: &[u8],
+    size: u64,
+) -> Result<Ksp2HotcacheBundle> {
     let mut footer = bundle.footer.clone();
-    footer.raw_hotcache_bytes = 0;
+    footer.raw_hotcache_bytes = size;
     let mut payload = serde_json::to_vec(&footer).unwrap();
     let footer_len = payload.len() as u64;
-    let empty = zstd::bulk::compress(b"KHOT\x01\0\0\0\0\0\0\0", 3)?;
-    payload.extend_from_slice(&empty);
+    let compressed = zstd::bulk::compress(raw, 3)?;
+    payload.extend_from_slice(&compressed);
     let trailer = Ksp2Trailer {
         footer_len,
-        hotcache_len: empty.len() as u64,
+        hotcache_len: compressed.len() as u64,
         payload_crc32: crc32fast::hash(&payload),
         version: 2,
     };
     payload.extend_from_slice(&trailer.to_bytes());
     Ksp2HotcacheBundle::from_bundle_bytes(&payload)
+}
+
+// Simulate Slice 30. The body's 16-byte field footer locates the TermInfoStore
+// regardless of where Tantivy placed other dictionaries in the composite file.
+fn without_info_hints(split: &[u8], bundle: &Ksp2HotcacheBundle) -> Result<Ksp2HotcacheBundle> {
+    use bytes::Buf;
+
+    let trailer = parse_ksp2_trailer(split).unwrap();
+    let end = split.len() - trailer.to_bytes().len();
+    let raw = zstd::stream::decode_all(&split[end - trailer.hotcache_len as usize..end])?;
+    let mut remaining = &raw[12..];
+    let mut records = Vec::new();
+    let mut info = 0..0;
+    while !remaining.is_empty() {
+        let record = remaining;
+        let name_len = remaining.get_u16_le() as usize;
+        let term = remaining[..name_len].ends_with(b".term");
+        remaining.advance(name_len);
+        let offset = remaining.get_u64_le();
+        let len = remaining.get_u32_le() as usize;
+        if term && len == 16 && &remaining[8..16] == b"\x01\0\0\0\x01\0\0\0" {
+            info = offset - (&remaining[..8]).get_u64_le()..offset;
+        }
+        remaining.advance(len);
+        records.push((term, offset, len, &record[..record.len() - remaining.len()]));
+    }
+    assert!(!info.is_empty());
+    let mut kept = raw[..12].to_vec();
+    let mut count = 0u32;
+    let mut size = 0u64;
+    for (term, offset, len, record) in records {
+        if term && info.contains(&offset) {
+            continue;
+        }
+        kept.extend_from_slice(record);
+        count += 1;
+        size += len as u64;
+    }
+    assert!(size < bundle.footer.raw_hotcache_bytes);
+    kept[8..12].copy_from_slice(&count.to_le_bytes());
+    with_hot_slices(bundle, &kept, size)
 }
 
 #[test]
@@ -242,7 +286,11 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         }
         Ok(Document {
             id: format!("doc{i}"),
-            text: Some(format!("{} 87rapidfrequency {suffix}", word(i))),
+            // Give the TermInfoStore several aligned blocks without enlarging the long keys.
+            text: Some(format!(
+                "{} 87rapidfrequency {suffix} p{i} q{i} r{i} s{i}",
+                word(i)
+            )),
             expires_at_ms: (i == 0).then_some(100),
             attributes,
             ..Default::default()
@@ -303,7 +351,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     // With no cached slices, even a root miss needs the header and root.
     // Infer the body header's block from that probe, independent of the
     // physical offsets of the other fields in the composite .term file.
-    let legacy = open_bundle(without_hot_slices(&bundle)?)?;
+    let legacy = open_bundle(with_hot_slices(&bundle, b"KHOT\x01\0\0\0\0\0\0\0", 0)?)?;
     check(legacy.as_ref(), "zz", Standard, None, 0)?;
     let header = {
         let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
@@ -321,6 +369,23 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     let old_reads = term_reads();
     assert!(old_reads.contains(&header));
     assert!(old_reads.len() * 2 < terms.clone().count());
+
+    // With only the navigation hints, a hot FST path still reads all term
+    // information. Ignore the boundary block potentially shared with .store.
+    let old = without_info_hints(&rec.split, &bundle)?;
+    let cold_reads = |metadata, q: &str, count| -> Result<_> {
+        check(open_bundle(metadata)?.as_ref(), q, Standard, None, count)?;
+        let mut blocks = term_reads();
+        blocks.remove(&terms.start);
+        Ok(blocks)
+    };
+    let info = cold_reads(old.clone(), "87rapidfrequency", 10)?;
+    assert!(info.len() >= 3, "expected a multi-block store: {info:?}");
+    assert!(cold_reads(bundle.clone(), "87rapidfrequency", 10)?.is_empty());
+    let before = cold_reads(old, &a, 1)?;
+    let after = cold_reads(bundle.clone(), &a, 1)?;
+    assert!(after.is_subset(&before) && after.len() < before.len());
+    assert!((1..=2).contains(&after.intersection(&info).count()));
 
     // Reject at the root, a high-fanout hex branch, and a deep node on a
     // high-document-frequency path in the middle of the dictionary.
