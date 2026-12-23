@@ -62,6 +62,10 @@ const HOTCACHE_COALESCE_GAP: usize = 1024;
 /// Always include full contents of tiny files (`<= 4 KiB`) in `Hotcache`.
 const HOTCACHE_TINY_FILE_BYTES: usize = 4096;
 
+/// Cap the extra resident bytes even for highly compressible fast fields.
+/// The final wire budget is checked separately against the existing probe.
+const MAX_FAST_FILE_BYTES: usize = 64 * 1024;
+
 /// Hard cap on any single non-metadata hotcache slice (raw bytes before zstd compression) so
 /// `.term` FSTs compress cleanly into `Hotcache` while multi-MiB postings/store stay remote.
 const HOTCACHE_MAX_SINGLE_SLICE_BYTES: usize = 256 * 1024;
@@ -528,7 +532,7 @@ fn record_hotcache_ranges(
     Ok((open_ranges, probe_ranges, hints))
 }
 
-fn encode_hotcache_blob(slices: &[Slice]) -> Vec<u8> {
+fn encode_hotcache_blob(mut slices: Vec<&Slice>) -> Vec<u8> {
     let total_est: usize = 12
         + slices
             .iter()
@@ -540,9 +544,8 @@ fn encode_hotcache_blob(slices: &[Slice]) -> Vec<u8> {
     out.extend_from_slice(&(slices.len() as u32).to_le_bytes());
     // Keep the canonical file/offset order on disk even when hints are
     // appended separately so that a size fallback can drop them as a group.
-    let mut ordered: Vec<_> = slices.iter().collect();
-    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (name, off, data) in ordered {
+    slices.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (name, off, data) in slices {
         let nb = name.as_bytes();
         out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         out.extend_from_slice(nb);
@@ -637,7 +640,12 @@ pub(super) fn pack_dir_split_v2_file(
     let mut entries = HashMap::new();
     let mut offset = 0u64;
     let mut hot_slices: Vec<(String, u64, Vec<u8>)> = Vec::new();
-    let mut raw_hotcache_bytes = 0u64;
+    let single_fast = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|s| s == "fast"))
+        .count()
+        == 1;
+    let mut full_fast = None;
 
     // Stream inner files one at a time using a 64 KiB buffer so peak RAM stays tiny even at 1M docs.
     let mut copy_buf = vec![0u8; 64 * 1024];
@@ -690,22 +698,36 @@ pub(super) fn pack_dir_split_v2_file(
                 rf.seek(std::io::SeekFrom::Start(r.start as u64))?;
                 let mut slice_buf = vec![0u8; r.len()];
                 rf.read_exact(&mut slice_buf)?;
-                raw_hotcache_bytes = raw_hotcache_bytes.saturating_add(slice_buf.len() as u64);
                 hot_slices.push((name.clone(), r.start as u64, slice_buf));
             }
         }
 
         // Stream full raw inner file into dst_file.
         let mut rf = File::open(path)?;
-        let mut written = 0u64;
-        loop {
-            let n = rf.read(&mut copy_buf)?;
-            if n == 0 {
-                break;
+        // Keep the metadata slices until the full file passes the wire
+        // budget. Copy the exact same bytes to the split and to KHOT.
+        let written = if single_fast
+            && name.ends_with(".fast")
+            && file_len > HOTCACHE_TINY_FILE_BYTES as u64
+            && file_len <= MAX_FAST_FILE_BYTES as u64
+        {
+            let mut data = vec![0; file_len_usize];
+            rf.read_exact(&mut data)?;
+            w.write_all(&data)?;
+            full_fast = Some((name.clone(), 0, data));
+            file_len
+        } else {
+            let mut written = 0u64;
+            loop {
+                let n = rf.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                w.write_all(&copy_buf[..n])?;
+                written = written.saturating_add(n as u64);
             }
-            w.write_all(&copy_buf[..n])?;
-            written = written.saturating_add(n as u64);
-        }
+            written
+        };
         entries.insert(name, (offset, written));
         offset = offset.saturating_add(written);
     }
@@ -713,9 +735,9 @@ pub(super) fn pack_dir_split_v2_file(
     let footer = SplitV2Footer {
         entries,
         tokenizer_id: tokenizer_id.to_string(),
-        raw_hotcache_bytes,
+        raw_hotcache_bytes: 0,
     };
-    let (footer_bytes, hot_zstd) = encode_bundle(footer, hot_slices, hints)?;
+    let (footer_bytes, hot_zstd) = encode_bundle(footer, hot_slices, hints, full_fast)?;
 
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&footer_bytes);
@@ -740,13 +762,14 @@ fn encode_bundle(
     mut footer: SplitV2Footer,
     mut slices: Vec<Slice>,
     hints: Hints,
+    mut full_fast: Option<Slice>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     // Never split or shadow an existing open-time slice. A partially
     // covered hint can fall back to a Range read.
     let base = slices.len();
     let mut fallback = Vec::new();
     for group in [hints.navigation, hints.term_info, hints.postings] {
-        let before = (slices.len(), footer.raw_hotcache_bytes);
+        let before = slices.len();
         for (name, start, bytes) in group {
             if slices[..base].iter().any(|(file, offset, data)| {
                 *file == name
@@ -755,30 +778,38 @@ fn encode_bundle(
             }) {
                 continue;
             }
-            footer.raw_hotcache_bytes += bytes.len() as u64;
             slices.push((name, start, bytes));
         }
-        if slices.len() > before.0 {
+        if slices.len() > before {
             fallback.push(before);
         }
     }
     // Check the actual compressed wire size, including the JSON footer and
     // trailer. Never turn a one-probe open into two requests.
     loop {
+        // Substitute whole-file coverage only for this encoding attempt.
+        // Never let a nested metadata slice shadow a complete column read.
+        let mut selected: Vec<_> = slices.iter().collect();
+        if let Some(fast) = &full_fast {
+            selected.retain(|s| s.0 != fast.0);
+            selected.push(fast);
+        }
+        footer.raw_hotcache_bytes = selected.iter().map(|s| s.2.len() as u64).sum();
         let json =
             serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
-        let compressed = zstd::bulk::compress(&encode_hotcache_blob(&slices), 3)?;
-        if fallback.is_empty()
+        let compressed = zstd::bulk::compress(&encode_hotcache_blob(selected), 3)?;
+        if (full_fast.is_none() && fallback.is_empty())
             || json.len() + compressed.len() + KSP2_TRAILER_LEN
                 <= KSP2_INITIAL_TAIL_PROBE_BYTES as usize
         {
             return Ok((json, compressed));
         }
-        // Drop postings before term info, then navigation. Keep all older
-        // shortcuts whenever they would fit on their own.
-        if let Some((count, raw_bytes)) = fallback.pop() {
+        // Restore the previous open plan before dropping any older hints.
+        if full_fast.take().is_some() {
+            continue;
+        }
+        if let Some(count) = fallback.pop() {
             slices.truncate(count);
-            footer.raw_hotcache_bytes = raw_bytes;
         }
     }
 }
@@ -799,13 +830,42 @@ impl Deref for ArcSliceRef {
 }
 
 #[derive(Debug, Clone)]
-struct RangeCachedDirectory {
+pub(super) struct RangeCachedDirectory {
     entries: Arc<HashMap<String, (u64, u64)>>,
     hot_slices: Arc<HotSliceMap>,
-    fetcher: Arc<dyn Ksp2BlockFetcher>,
+    pub(super) fetcher: Arc<dyn Ksp2BlockFetcher>,
 }
 
 impl RangeCachedDirectory {
+    pub(super) fn large_terms(&self) -> bool {
+        self.entries.iter().any(|(name, &(_, len))| {
+            name.ends_with(".term") && len >= super::sparse_terms::MIN_FST as u64
+        })
+    }
+
+    // Only open the string dictionary if *every* read is local. In particular,
+    // an older split with just the .fast metadata must never pay a probe GET.
+    pub(super) fn cached_doc_ids(
+        &self,
+        searcher: &tantivy::Searcher,
+    ) -> Option<tantivy::columnar::StrColumn> {
+        let [segment] = searcher.segment_readers() else {
+            return None;
+        };
+        let name = format!("{}.fast", segment.segment_id().uuid_string());
+        let &(_, len) = self.entries.get(&name)?;
+        let [(0, data)] = self.hot_slices.get(&name)?.as_slice() else {
+            return None;
+        };
+        if len != data.len() as u64 || data.len() > MAX_FAST_FILE_BYTES {
+            return None;
+        }
+        let column = segment.fast_fields().str("doc_id").ok()??;
+        (column.num_rows() == segment.max_doc()
+            && column.ords().get_cardinality() == tantivy::columnar::Cardinality::Full)
+            .then_some(column)
+    }
+
     fn key_for(path: &Path) -> String {
         path.file_name()
             .and_then(|s| s.to_str())
@@ -1085,15 +1145,12 @@ pub fn open_lazy_tantivy_split_v2(
     } else {
         fallback_tokenizer_id.to_string()
     };
-    let large_terms = bundle.footer.entries.iter().any(|(name, &(_, len))| {
-        name.ends_with(".term") && len >= super::sparse_terms::MIN_FST as u64
-    });
     let dir = RangeCachedDirectory {
         entries: Arc::new(bundle.footer.entries),
         hot_slices: bundle.hot_slices,
-        fetcher: fetcher.clone(),
+        fetcher,
     };
-    let index = Index::open(dir).map_err(|e| KallimaError::Backend {
+    let index = Index::open(dir.clone()).map_err(|e| KallimaError::Backend {
         engine: "tantivy-split-v2",
         message: format!("lazy KSP2 Index::open failed: {e}"),
     })?;
@@ -1102,13 +1159,63 @@ pub fn open_lazy_tantivy_split_v2(
         index,
         resolved_tokenizer,
         None,
-        Some((fetcher, large_terms)),
+        Some(dir),
     )
 }
 
 #[cfg(test)]
 mod hotcache_tests {
     use super::*;
+
+    #[test]
+    fn whole_fast_file_replaces_metadata_only_if_the_bundle_still_fits() -> Result<()> {
+        let name = "a.fast".to_string();
+        let len = MAX_FAST_FILE_BYTES;
+        let footer = SplitV2Footer {
+            tokenizer_id: "default".into(),
+            entries: HashMap::from([
+                (name.clone(), (0, len as u64)),
+                ("a.idx".into(), (len as u64, 128)),
+            ]),
+            raw_hotcache_bytes: 0,
+        };
+        let encode = |data: &[u8], whole: bool| {
+            let base = vec![
+                (name.clone(), 16, data[16..100].to_vec()),
+                (name.clone(), 4096, data[4096..4104].to_vec()),
+            ];
+            let hints = Hints {
+                postings: vec![("a.idx".into(), 32, vec![3; 64])],
+                ..Default::default()
+            };
+            encode_bundle(
+                footer.clone(),
+                base,
+                hints,
+                whole.then(|| (name.clone(), 0, data.to_vec())),
+            )
+        };
+        let mut data = vec![9u8; len];
+        let (json, compressed) = encode(&data, true)?;
+        let saved: SplitV2Footer = serde_json::from_slice(&json).unwrap();
+        assert_eq!(saved.raw_hotcache_bytes, (len + 64) as u64);
+        let raw = zstd::stream::decode_all(compressed.as_slice())?;
+        let slices = decode_hotcache_blob(&raw)?;
+        assert_eq!(slices[&name].len(), 1);
+        assert_eq!(slices[&name][0].0, 0);
+        assert_eq!(slices[&name][0].1.as_ref(), data);
+        assert_eq!(slices["a.idx"][0].1.as_ref(), &[3; 64]);
+
+        // Incompressible IDs must preserve the previous bundle byte for byte,
+        // including both mandatory metadata ranges and optional postings.
+        let mut state = 23u64;
+        for byte in &mut data {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (state >> 48) as u8;
+        }
+        assert_eq!(encode(&data, true)?, encode(&data, false)?);
+        Ok(())
+    }
 
     #[test]
     fn optional_navigation_preserves_sorted_open_slices_and_single_probe() -> Result<()> {
@@ -1130,7 +1237,7 @@ mod hotcache_tests {
             raw_hotcache_bytes: mandatory.len() as u64,
         };
         let base = vec![("a.term".into(), 12 * 1024, mandatory)];
-        let original = encode_bundle(footer.clone(), base.clone(), Hints::default())?;
+        let original = encode_bundle(footer.clone(), base.clone(), Hints::default(), None)?;
         assert!(original.0.len() + original.1.len() + KSP2_TRAILER_LEN <= 32 * 1024);
         let large = vec![("a.term".into(), 0, bytes(4096))];
         assert_eq!(
@@ -1140,7 +1247,8 @@ mod hotcache_tests {
                 Hints {
                     navigation: large.clone(),
                     ..Default::default()
-                }
+                },
+                None
             )?,
             original
         );
@@ -1158,6 +1266,7 @@ mod hotcache_tests {
                 term_info: info.clone(),
                 ..Default::default()
             },
+            None,
         )?;
         // Oversized posting hints must not evict either older shortcut.
         let with_postings = encode_bundle(
@@ -1168,6 +1277,7 @@ mod hotcache_tests {
                 term_info: info,
                 postings: vec![("a.idx".into(), 20, bytes(4096))],
             },
+            None,
         )?;
         assert_eq!(with_postings, previous);
         let with_info = encode_bundle(
@@ -1178,6 +1288,7 @@ mod hotcache_tests {
                 term_info: large,
                 ..Default::default()
             },
+            None,
         )?;
         let (json, zstd) = encode_bundle(
             footer,
@@ -1186,6 +1297,7 @@ mod hotcache_tests {
                 navigation: small,
                 ..Default::default()
             },
+            None,
         )?;
         assert_eq!((&json, &zstd), (&with_info.0, &with_info.1));
         let saved: SplitV2Footer = serde_json::from_slice(&json).unwrap();

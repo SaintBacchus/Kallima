@@ -21,10 +21,12 @@ use tantivy::schema::{
     FAST, INDEXED, STORED, STRING,
 };
 use tantivy::tokenizer::WhitespaceTokenizer;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{
+    DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
+};
 
 use super::query_ranges::Batch;
-use super::tantivy_hotcache::Ksp2BlockFetcher;
+use super::tantivy_hotcache::{Ksp2BlockFetcher, RangeCachedDirectory};
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{
     BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
@@ -455,6 +457,7 @@ pub struct TantivyReader {
     _unpacked_dir: Option<PathBuf>,
     range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
     large_terms: bool,
+    cached_ids: Option<tantivy::columnar::StrColumn>,
 }
 
 impl TantivyReader {
@@ -463,7 +466,7 @@ impl TantivyReader {
         index: Index,
         tokenizer_id: String,
         unpacked_dir: Option<PathBuf>,
-        lazy: Option<(Arc<dyn Ksp2BlockFetcher>, bool)>,
+        lazy: Option<RangeCachedDirectory>,
     ) -> Result<Box<dyn FullTextReader>> {
         index
             .tokenizers()
@@ -479,16 +482,34 @@ impl TantivyReader {
                 message: e.to_string(),
             })?;
 
+        let cached_ids = lazy.as_ref().and_then(|dir| {
+            // Only the original, untokenized string is equivalent to STORED.
+            let schema = index.schema();
+            let tantivy::schema::FieldType::Str(opts) =
+                schema.get_field_entry(fields.doc_id).field_type()
+            else {
+                return None;
+            };
+            if !opts.is_stored()
+                || !opts.is_fast()
+                || opts.get_fast_field_tokenizer_name().is_some()
+            {
+                return None;
+            }
+            dir.cached_doc_ids(&reader.searcher())
+        });
         Ok(Box::new(TantivyReader {
             engine_id,
             reader,
             fields,
             tokenizer_id,
             _unpacked_dir: unpacked_dir,
-            large_terms: lazy.as_ref().is_some_and(|(_, large)| *large),
-            range_fetcher: lazy.map(|(fetcher, _)| fetcher),
+            large_terms: lazy.as_ref().is_some_and(RangeCachedDirectory::large_terms),
+            range_fetcher: lazy.map(|dir| dir.fetcher),
+            cached_ids,
         }))
     }
+
     fn build_ttl_and_filter_query(
         &self,
         searcher: &Searcher,
@@ -820,6 +841,11 @@ impl FullTextReader for TantivyReader {
             message: e.to_string(),
         })?;
 
+        if let Some(column) = &self.cached_ids {
+            if let Some(hits) = ranked_ids(column, &top_docs)? {
+                return Ok(hits);
+            }
+        }
         let mut hits = Vec::with_capacity(top_docs.len());
         let mut emit = |score, doc: TantivyDocument| {
             if let Some(id) = doc.get_first(self.fields.doc_id).and_then(|v| v.as_str()) {
@@ -866,6 +892,76 @@ impl FullTextReader for TantivyReader {
         }
         Ok(DocFilterSet::Allow(allow))
     }
+}
+
+// Only return complete results. A missing value or insufficient scratch space
+// selects the original batched store lookup for the entire ranked set.
+fn ranked_ids(
+    column: &tantivy::columnar::StrColumn,
+    top: &[(f32, DocAddress)],
+) -> Result<Option<Vec<TextHit>>> {
+    use crate::runtime::{check_current_interrupt, reserve_current_query_memory};
+
+    // ord_to_str replays a prefix-compressed block from its first key.
+    // Point reads are cheap for a few hits. For larger sets, scan the
+    // resident dictionary once in ordinal order and scatter back into rank.
+    const POINT_LIMIT: usize = 8;
+    let mut pending = Vec::new();
+    let _scratch = if top.len() > POINT_LIMIT {
+        let bytes = top
+            .len()
+            .saturating_mul(std::mem::size_of::<(u64, usize)>());
+        let Ok(guard) = reserve_current_query_memory(bytes as u64) else {
+            return Ok(None);
+        };
+        pending.reserve_exact(top.len());
+        Some(guard)
+    } else {
+        None
+    };
+    let mut hits = Vec::with_capacity(top.len());
+    for (rank, &(score, addr)) in top.iter().enumerate() {
+        check_current_interrupt(rank)?;
+        // Document numbers can differ from input rows and dictionary
+        // ordinals after a merge. Resolve each through the segment column.
+        if addr.segment_ord != 0 || addr.doc_id >= column.num_rows() {
+            return Ok(None);
+        }
+        let Some(ord) = column.ords().first(addr.doc_id) else {
+            return Ok(None);
+        };
+        if ord >= column.num_terms() as u64 {
+            return Ok(None);
+        }
+        let mut doc_id = String::new();
+        if top.len() > POINT_LIMIT {
+            pending.push((ord, rank));
+        } else if !matches!(column.ord_to_str(ord, &mut doc_id), Ok(true)) {
+            return Ok(None);
+        }
+        hits.push(TextHit { doc_id, score });
+    }
+    if !pending.is_empty() {
+        pending.sort_unstable();
+        let Ok(mut keys) = column.dictionary().stream() else {
+            return Ok(None);
+        };
+        let mut ranks = pending.into_iter().peekable();
+        while ranks.peek().is_some() {
+            if !keys.advance() {
+                return Ok(None);
+            }
+            let ord = keys.term_ord();
+            check_current_interrupt(ord as usize)?;
+            while let Some((_, rank)) = ranks.next_if(|&(wanted, _)| wanted == ord) {
+                let Ok(id) = std::str::from_utf8(keys.key()) else {
+                    return Ok(None);
+                };
+                hits[rank].doc_id.push_str(id);
+            }
+        }
+    }
+    Ok(Some(hits))
 }
 
 /// Computes the lexicographical exclusive upper bound for all byte strings starting with `prefix`.
@@ -1591,3 +1687,57 @@ impl Directory for SplitDirectory {
 
 #[allow(dead_code)]
 struct _Unused(AntiCallToken, Box<dyn TerminatingWrite>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::config::QueryGuardrailsConfig;
+    use crate::runtime::context::SyncExecContextGuard;
+    use crate::runtime::{ExecutionContext, QueryGuardrailTracker};
+    use tantivy::columnar::{ColumnarReader, ColumnarWriter, StrColumn};
+
+    #[test]
+    fn resident_ids_preserve_rank_and_fall_back_as_a_unit() -> Result<()> {
+        let ids = ["z", "蓝", "a", "z", "🦋", "b", "f", "d", "e"];
+        let mut writer = ColumnarWriter::default();
+        for (row, id) in ids.iter().enumerate() {
+            writer.record_str(row as u32, "doc_id", id);
+        }
+        let mut data = Vec::new();
+        writer.serialize(ids.len() as u32, None, &mut data)?;
+        let reader = ColumnarReader::open(data)?;
+        let raw = reader.read_columns("doc_id")?[0].open()?;
+        let column = Option::<StrColumn>::from(raw).unwrap();
+        let mut top: Vec<_> = (0..ids.len() as u32)
+            .rev()
+            .map(|row| (row as f32, DocAddress::new(0, row)))
+            .collect();
+        for n in [1, 8, 9] {
+            let hits = ranked_ids(&column, &top[..n])?.unwrap();
+            assert_eq!(hits.len(), n);
+            for (hit, (score, addr)) in hits.iter().zip(&top) {
+                assert_eq!(hit.score, *score);
+                assert_eq!(hit.doc_id, ids[addr.doc_id as usize]);
+            }
+        }
+        top[8].1 = DocAddress::new(0, 99);
+        assert!(ranked_ids(&column, &top)?.is_none());
+        top[8].1 = DocAddress::new(0, 0);
+        let tracker = QueryGuardrailTracker::new(
+            QueryGuardrailsConfig {
+                max_memory_per_query: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        let ctx = ExecutionContext::builder(Arc::new(ManualClock::new(1)))
+            .guardrails(Some(tracker.clone()))
+            .build();
+        let _guard = SyncExecContextGuard::enter(Some(ctx));
+        assert!(ranked_ids(&column, &top)?.is_none());
+        assert!(ranked_ids(&column, &top[..1])?.is_some());
+        assert_eq!(tracker.usage().memory_bytes, 0);
+        Ok(())
+    }
+}

@@ -117,6 +117,12 @@ fn query_batches_sparse_postings_and_adjacent_store_blocks() -> Result<()> {
     let split: Arc<[u8]> = std::fs::read(path)?.into();
     let tail = parse_ksp2_trailer(&split).unwrap().bundle_len().unwrap() as usize;
     let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&split[split.len() - tail..])?;
+    // Keep this fixture on the ordinary batched store path.
+    assert!(bundle
+        .footer
+        .entries
+        .iter()
+        .any(|(name, &(_, len))| { name.ends_with(".fast") && len > 64 * 1024 }));
     let run = |batched: bool, reject, mode| -> Result<_> {
         let rec = Arc::new(Recording {
             split: split.clone(),
@@ -224,6 +230,7 @@ fn with_hot_slices(
 enum Omit {
     TermInfo,
     Postings,
+    ResidentIds,
 }
 
 // The body's 16-byte field footer locates the TermInfoStore
@@ -261,6 +268,11 @@ fn without_hints(
     for (name, offset, len, record) in records {
         let remove = match omit {
             Omit::TermInfo => name.ends_with(".term") && info.contains(&offset),
+            Omit::ResidentIds => {
+                name.ends_with(".fast")
+                    && offset == 0
+                    && len as u64 == bundle.footer.entries[name].1
+            }
             // Drop interior postings slices, preserving 8-byte token counts
             // and the composite footer so opening the index stays free.
             Omit::Postings => {
@@ -296,6 +308,9 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         }
         token
     };
+    // The dictionary ordinal of a Unicode ID must not be mistaken for the
+    // Tantivy document number. This odd multiplier permutes all 4096 rows.
+    let id = |i: u64| format!("文档🦋-{:04}", i * 1777 % 4096);
     let mut docs = (0..4096).map(|i| {
         let suffix = match i {
             0..=2 => "alpha beta",
@@ -309,7 +324,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
             attributes.insert("title".into(), AttrValue::String("onlytitle".into()));
         }
         Ok(Document {
-            id: format!("doc{i}"),
+            id: id(i),
             // Give the TermInfoStore several aligned blocks without enlarging the long keys.
             text: Some(format!(
                 "{} 87rapidfrequency {suffix} p{i} q{i} r{i} s{i}",
@@ -451,6 +466,56 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     )?;
     term_reads();
 
+    // Same postings and scores, with and without a complete resident .fast.
+    // Exercise many 64-hit windows and exclude row zero at the TTL boundary.
+    let (_, &(store, size)) = bundle
+        .footer
+        .entries
+        .iter()
+        .find(|(name, _)| name.ends_with(".store"))
+        .unwrap();
+    let old = without_hints(&rec.split, &bundle, Omit::ResidentIds)?;
+    let expected = local.search_bm25("87rapidfrequency", None, 100, 4096)?;
+    assert_eq!(expected.len(), 4095);
+    let expired = id(0);
+    assert!(expected.iter().all(|hit| hit.doc_id != expired));
+    let even = Filter::Eq {
+        field: "even".into(),
+        value: AttrValue::Bool(true),
+    };
+    for (metadata, resident) in [(old, false), (bundle.clone(), true)] {
+        let reader = open_bundle(metadata)?;
+        let opened = std::mem::take(&mut *rec.trace.lock().unwrap());
+        if resident {
+            assert!(opened.requests.is_empty());
+        }
+        assert_eq!(
+            reader.search_bm25("87rapidfrequency", None, 100, 4096)?,
+            expected
+        );
+        let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        if resident {
+            assert!(
+                trace.requests.is_empty(),
+                "unexpected reads: {:?}",
+                trace.requests
+            );
+        } else {
+            assert!(trace
+                .requests
+                .iter()
+                .any(|r| r.start < store + size && r.end > store));
+        }
+        check(
+            reader.as_ref(),
+            "alpha beta",
+            Phrase { slop: 0 },
+            Some(&even),
+            1,
+        )?;
+        term_reads();
+    }
+
     // Reject at the root, a high-fanout hex branch, and a deep node on a
     // high-document-frequency path in the middle of the dictionary.
     for q in ["zz", "8z", "87rapidfrequencz"] {
@@ -480,10 +545,6 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     // a partial dictionary in the shared segment's inverted-index cache.
     let lazy = open()?;
     let shared = lazy.as_ref();
-    let even = Filter::Eq {
-        field: "even".into(),
-        value: AttrValue::Bool(true),
-    };
     check(shared, &a, Standard, None, 1)?;
     check(shared, &near_miss, Standard, None, 0)?;
     check(shared, &b, Standard, None, 1)?;

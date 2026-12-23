@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–32）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–33）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -882,6 +882,12 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [建段时选择倒排表](crates/kallima-core/src/index/fulltext/term_hotcache.rs)。对能生成 TermInfo 目录的单段 v2 正文词典，复用前两轮选出的至多 32 个高文档频率词和 32 个短路径词。仅考虑长度在 1 B 至 4 KiB 之间的完整倒排表，优先选短表，同长度时优先选文档频率高的词。按物理起点去重，每段新增倒排数据最多 8 KiB。
     - [独立记录读取范围](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)。在段打开和常规探测完成后，用 Tantivy 的 `WithFreqs` 读取选中的倒排表，取得 `.idx` 文件中的实际范围。只有文件、条数、边界、顺序和长度校验通过时才复制原始片段。相邻列表之间的空隙不计入缓存。压缩后的完整打开包超出 32 KiB 时，依次舍弃倒排表、TermInfo 和 FST 导航提示。
     - 维持 KSP2 与 KHOT v1 格式。普通查询和批量预取先查完整缓存片段，未覆盖的部分仍由原有的 16 KiB 对齐块路径处理。短语查询所需的 `.pos` 仍按需读取。Slice 31 读端已经可以利用新片段，旧段无需迁移，新建段或重新合并后获得这项优化。详见 [MinIO 实测](BENCHMARKS.md#31-slice-32-缓存短倒排表)。
+
+  - **Slice 33（从快速字段读取命中文档 ID）**
+    - [建段](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)保留原有的 4 KiB 小文件规则。仅有一份 `.fast` 文件且原始长度不超过 64 KiB 时，尝试用整个文件替换其元数据片段。计算实际的 KHOT 压缩长度、JSON 和尾标总长。若超过 32 KiB 探测预算，先恢复原有的元数据片段，再按原规则处理倒排表和词典提示。KSP2 和 KHOT v1 格式保持不变。
+    - [惰性 v2 读端](crates/kallima-core/src/index/fulltext/tantivy_backend.rs)只在单个 Tantivy 段的 `.fast` 由一份完整热片段覆盖时打开 `doc_id` 字符串列。校验字段未分词、行数与段相符且每行恰有一个值。BM25 排名完成后，用 Tantivy 的段内文档号查出词典序号，再解码原始 ID。建段、合并和字典排序都可能改变顺序，此处不依赖 `docs.kcol` 行号。
+    - 单段至多 8 个候选命中时直接查词典。超过 8 个时按词典序号排列候选，顺序读取词典至最后一个所需序号，再把 ID 填回原排名，避免逐次解码同一前缀压缩块。临时排序空间计入查询内存预算。
+    - 缺少完整列、排序预算不足或任一命中无法解码时，按原排名整体回退至 `.store` 批量读取。旧段中已完整缓存的小文件可直接受益，其他段可在新建或重新合并后获得完整缓存。正文仍按排名从 `docs.kcol` 按页回填。详见 [MinIO 实测](BENCHMARKS.md#32-slice-33-从快速字段读取命中文档-id)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
