@@ -17,9 +17,11 @@ use crate::query::{RrfConfig, TimeDecayConfig};
 use crate::types::{DistanceMetric, Document, FullTextOptions};
 
 /// First-class immutable read snapshot binding multi-branch hybrid queries and multi-page
-/// cursor scans to a single consistent `(epoch, wal_seq, eval_ts_ms)` view.
+/// cursor scans to a single consistent `(generation, epoch, wal_seq, eval_ts_ms)` view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     pub namespace: String,
     pub epoch: u64,
     pub wal_seq: u64,
@@ -308,6 +310,12 @@ pub enum LogicalPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Selects an independent named vector index and its contribution to rank fusion.
+    VectorSpace {
+        name: String,
+        weight: f32,
+        input: Box<LogicalPlan>,
+    },
     VectorSearch {
         table: TableId,
         query_vector: Vec<f32>,
@@ -381,14 +389,35 @@ impl LogicalPlan {
                 });
             }
         }
+        let vector_search = |query_vector| LogicalPlan::VectorSearch {
+            table: table.clone(),
+            query_vector,
+            top_k: req.top_k,
+            metric: DistanceMetric::Cosine,
+            filter: pred.clone(),
+            rerank_exact: req.rerank_exact,
+        };
         if let Some(ref vec) = req.vector {
-            branches.push(LogicalPlan::VectorSearch {
-                table: table.clone(),
-                query_vector: vec.clone(),
-                top_k: req.top_k,
-                metric: DistanceMetric::Cosine,
-                filter: pred.clone(),
-                rerank_exact: req.rerank_exact,
+            branches.push(vector_search(vec.clone()));
+        }
+        for named in &req.multi_vectors {
+            branches.push(LogicalPlan::VectorSpace {
+                name: named.name.clone(),
+                weight: named.weight,
+                input: Box::new(vector_search(named.vector.clone())),
+            });
+        }
+        if let Some(graph) = &req.graph {
+            branches.push(LogicalPlan::GraphExpand {
+                input: Box::new(LogicalPlan::Scan {
+                    table: table.clone(),
+                    snapshot: None,
+                    projection: Some(vec!["_id".to_string()]),
+                    filter: pred.clone(),
+                    limit: None,
+                }),
+                max_hops: graph.clamped_hops(),
+                max_expanded_docs: graph.clamped_max_expanded_docs(),
             });
         }
         if branches.is_empty() {
@@ -506,6 +535,14 @@ impl LogicalPlan {
                     out.push_str(&format!(", limit={l}"));
                 }
                 out.push_str(")\n");
+            }
+            LogicalPlan::VectorSpace {
+                name,
+                weight,
+                input,
+            } => {
+                out.push_str(&format!("{pad}VectorSpace(name={name}, weight={weight})\n"));
+                input.write_tree(out, depth + 1);
             }
             LogicalPlan::VectorSearch {
                 table,

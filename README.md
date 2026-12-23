@@ -17,10 +17,10 @@
 - **Advanced Bilingual Hybrid Search & Retrieval-Native `docs.kcol` + `.kseg v2`**:
   - Bilingual BM25 (**Phrase with slop, Prefix, Fuzzy Levenshtein, multi-field boosts, UTF-8 highlighted snippets**, pluggable tokenizers `bilingual-bigram-v1` / `en-stem-v1` / optional `jieba-v1`) + Vector Search + extended Filter DSL (`Eq/Ne/Gt/Gte/Lt/Lte/In/Contains/ContainsAny/ContainsAll/Exists/IsNull/Prefix/Regex`) + Score-Calibrated RRF + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch`.
   - Independently byte-addressable **`docs.kcol`** columnar store (dictionary + inverted Bitmap + 256-row ZoneMap) cuts cold `count`/`aggregate`/`scan`/`get`/BM25 object-storage egress by **98%–99.45%** via coalesced HTTP `Range` GETs.
-- **Million-Scale `ivf-rabitq-v1` (4-bit FastScan SIMD + Partition-Level HTTP `Range` Cold Search)**:
+- **Million-scale `ivf-rabitq-v1` vector component benchmark**
   - Layer 0 runtime SIMD (`AVX2+FMA+F16C` / `NEON`) powers 2-round deterministic FWHT orthogonal rotation, 16-vector parallel `vpshufb`/`vqtbl1q_u8` 4-bit FastScan, and 32× 1-bit POPCNT (`ivf-rabitq-1bit-v1`).
-  - **2C2G Out-of-Core Streaming Build (`build_streaming`)**: builds **`1,000,000 × 768d`** (`2.93 GiB` raw `f32`) in **`41.8 MiB` peak RSS (`VmHWM`)** under a `15 MiB` writer budget (`vec.idx = 532.1 MiB`).
-  - **Partition-Level Cold `Range` + Error-Bound Exact `f32` Rerank**: on a `3.47 GiB` `1M × 768d` segment, cold query #1 downloads only **`31.20 MiB` (`0.90%`, saving `99.10%` egress)** in **`71.1 ms`**, pruning **`99.9%`** of candidates to reach **`Recall@10 = 1.0000`** (`max_f32_err = 1.79e-7`); local `mmap` P50/P99 is **`9.15 ms / 13.68 ms`**.
+  - The [historical single-thread run](BENCHMARKS.md#93-百万向量组件基准) built a **532.1 MiB** index over 1,000,000 synthetic 768-dimensional vectors with a 15 MiB writer budget. The process high-water mark through fixture generation, exact scoring and index construction was **41.8 MiB**. This run bypassed engine ingestion and compaction.
+  - The first query with an empty partition cache read **31.20 MiB** of a **3,465.6 MiB** local fixture in **71.13 ms**. The fixture concatenates the index and raw vectors. Recall@10 averaged **1.0000** across 20 queries. This measures local file reads. Remote HTTP latency and billed egress require separate cloud measurements.
 - **Enterprise Multi-Tenant Governance, Time Travel & Optional Schema**:
   - Manifest-persisted per-namespace **Quotas** (`max_docs`, `max_storage_bytes`, `max_wal_pending_bytes`, `max_qps`, `max_egress_bytes_per_min`), bounded LRU **`UsageLedger`** with exact per-namespace OSS egress attribution, **`verify_namespace` (`fsck`)**, and zero-daemon **Prometheus text export**.
   - **Time Travel (`as_of` Epoch / Timestamp / Tag)**, GC-protected **named snapshots**, O(1) zero-rebuild **`restore_namespace`**, zero-rebuild **`branch_namespace`**, document/manifest-level **conditional OCC (`WriteCondition`)**, and default-schemaless optional **`NamespaceSchema`** with zero-rewrite read-time defaults & safe `I64 -> F64` widening.
@@ -42,7 +42,7 @@ import kallima
 # 1. Local directory (zero config) — or switch one URI to Aliyun OSS / AWS S3 / R2 / COS:
 #    embedder = kallima.BailianEmbedder(model="text-embedding-v4", dimensions=1024, region="intl")
 #    db = kallima.open("oss://your-bucket/prod", region="oss-ap-southeast-1", embedder=embedder)
-db = kallima.open("./my_agent_memory", default_vector_engine="ivf-rabitq-v1")
+db = kallima.open("./my_agent_memory", vector_engine="ivf-rabitq-v1")
 
 # 2. Upsert Agent memories (if `embedder=` is set, `text` is embedded automatically!)
 db.upsert(
@@ -66,9 +66,9 @@ db.upsert(
 # 3. Vector-preserving partial patch + named snapshot & Time Travel
 db.patch("agent_alice", [{"id": "mem_001", "set": {"importance": 10, "tags": ["coffee", "vip"]}}])
 db.compact("agent_alice")
-snap = db.create_snapshot("agent_alice", tag="v1-baseline")
+snap = db.pin_snapshot("agent_alice", "v1-baseline")
 
-# 4. Advanced Hybrid Search: Phrase/Fuzzy BM25 + Vector + Extended Filter DSL + Snippets + Time-Decay
+# 4. Combine text, vector similarity, metadata filters, snippets and time decay.
 hits = db.query(
     "agent_alice",
     text="燕麦奶咖啡",
@@ -78,55 +78,75 @@ hits = db.query(
         "tags": {"$contains": "vip"},
         "importance": {"$gte": 4},
     },
-    include_snippet=True,
+    include_snippets=True,
     time_decay_half_life_secs=7 * 86400,
     top_k=5,
 )
 for h in hits:
     print(f"[{h.score:.4f}] {h.id}: {h.snippet or h.text} (tier={hits.cache_status}, {hits.took_ms:.2f}ms)")
 
-# 5. Historical Time Travel query, zero-rebuild restore, quotas, fsck & Prometheus metrics
+# 5. Read the pinned version, check storage integrity and export metrics.
 old_hits = db.query("agent_alice", text="燕麦奶咖啡", as_of={"tag": "v1-baseline"})
 fsck = db.verify_namespace("agent_alice")
 prom_text = db.prometheus_metrics()
 db.close()
 ```
 
-### Zero-Copy NumPy, Polars, PyArrow & DuckDB SQL Interchange (`__arrow_c_stream__`)
+### NumPy, Polars, PyArrow and DuckDB
 
-Because `kallima` runs **in-process** and implements the standard **Apache Arrow C Stream `PyCapsule` ABI (`__arrow_c_stream__`)** plus CPython's `Py_buffer` protocol (with zero Cargo dependency bloat), you can ingest and query DataFrames or run DuckDB SQL with zero Python float boxing:
+Install the optional packages with `pip install numpy polars pyarrow duckdb`. This example runs independently in memory.
 
 ```python
-import duckdb, numpy as np, polars as pl
+import duckdb
+import kallima
+import numpy as np
+import polars as pl
 
-# Zero-copy Polars / PyArrow / Pandas DataFrame or 2D NumPy float32 matrix ingestion
-db.upsert_df("analytics_ns", pl_df)
-db.upsert_columns("analytics_ns", ids=["n1", "n2"], vectors=np.zeros((2, 4), dtype=np.float32))
+events = pl.DataFrame({
+    "id": ["e1", "e2", "e3"],
+    "category": ["coffee", "coffee", "tea"],
+    "importance": [4, 6, 2],
+    "verified": [True, True, False],
+})
 
-# Export query hits or filtered namespace scans directly to Polars / PyArrow / Pandas
-df = db.to_polars("agent_alice", filter={"verified": True}, columns=["category", "importance", "tags"])
+with kallima.open(":memory:") as db:
+    result = db.upsert_df("events", events, chunk_size=2)
+    db.upsert_columns("vectors", ids=["n1", "n2"], vectors=np.eye(2, 4, dtype=np.float32))
+    df = db.to_polars("events", filter={"verified": True}, columns=["category", "importance"])
 
-# Or run ad-hoc DuckDB SQL directly over a pushed-down Kallima Arrow stream!
-rel = db.scan_arrow("agent_alice", filter={"verified": True})
-duckdb.sql("SELECT category, COUNT(*), AVG(importance) FROM rel GROUP BY 1").show()
+    rel = db.scan_arrow("events", filter={"verified": True}, batch_size=1)
+    rows = duckdb.sql("SELECT category, COUNT(*), AVG(importance) FROM rel GROUP BY 1").fetchall()
+    print(rows)  # [('coffee', 2, 5.0)]
 ```
 
-Additional built-in primitives include `db.get(...)`, `db.count(...)`, `db.aggregate(..., group_by="tags", unwind_list=True)`, `db.scan(...)` keyset cursor pagination, `db.branch_namespace(src, dst)` / `db.restore_namespace(ns, tag=...)`, `db.set_namespace_quota(...)` / `db.namespace_usage(ns)`, `db.set_namespace_schema(...)`, `db.upsert(..., condition=...)` OCC, `db.sweep_orphans(ns)`, `asyncio` (`aupsert` / `aquery` / `apatch` / `aupsert_df`), and `OpenAIEmbedder` / `BailianEmbedder` (`max_budget_rmb` spend cap).
+`scan_arrow` binds a read snapshot when the consumer opens the stream. It discovers sparse columns with an extra pass over projected attributes in bounded pages. This costs additional reads. Copying that stream through `upsert_df` preserves absolute `expires_at_ms` deadlines, which take precedence over relative `ttl_secs`.
+
+For Arrow inputs, `upsert_df` defaults to a single atomic write capped at 16 MiB of estimated decoded data. Passing a positive `chunk_size` opts into separate commits whenever the row or byte limit is reached. An oversized row is rejected. The input producer owns its current record batch, so choose a bounded producer batch size too. On success, `result.affected_count` covers all commits and `result.wal_seq` identifies the last one. On failure, the exception exposes `committed_rows` and `last_wal_seq` for confirmed commits. Earlier commits remain visible.
+
+The Python SDK also supports `db.get(ns, ids)`, `db.count(ns)`, `db.aggregate(ns, group_by="tags", unwind_list=True)`, `db.scan(ns)`, `db.branch_namespace(src, dst)`, `db.restore(ns, "v1-baseline")`, `db.set_quota(ns, max_docs=1000)`, `db.namespace_usage(ns)`, `db.set_schema(ns, schema)`, `db.upsert(ns, docs, if_manifest_epoch=epoch)` and `db.sweep_orphans(ns)`. Async methods include `aupsert`, `aquery`, `apatch` and `aupsert_df`.
+
+`OpenAIEmbedder` uses `OPENAI_API_KEY` for its default endpoint. `BailianEmbedder` uses `DASHSCOPE_API_KEY` for its regional endpoints. For a custom service, pass `api_key=` explicitly.
+
+### MCP graph compatibility
+
+The [agent memory tools](integrations/README.md) now identify relationships by the complete, case-sensitive UTF-8 tuple of source, relation and destination. Repeating a tuple updates one edge. Legacy edges remain readable with their original IDs. There is no automatic migration, so re-adding a legacy tuple under the new ID can create a second edge. If a document commits and the separate relationship write fails or times out, the response includes `partial_commit: true`, the document `id`, `namespace`, `wal_seq` and `edges_confirmed: false`. Check the graph before retrying the relationship.
 
 ---
 
 ## Embedded Rust Quickstart
 
+This example uses the default features of `kallima-core` and Tokio with `macros` and `rt-multi-thread`. Run it from the workspace with `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --doc`.
+
 ```rust
 use std::collections::BTreeMap;
 use kallima_core::{
-    AttrValue, EngineConfig, Filter, KallimaEngine, QueryRequest, UpsertDoc,
+    AttrValue, Filter, KallimaEngine, QueryRequest, UpsertDoc,
 };
 use kallima_core::query::TimeDecayConfig;
 
 #[tokio::main]
 async fn main() -> kallima_core::Result<()> {
-    let engine = KallimaEngine::open(EngineConfig::default())?;
+    let engine = KallimaEngine::open_in_memory()?;
 
     // 1. Upsert Agent memories (namespace is created implicitly via lock-free WAL)
     engine
@@ -141,7 +161,7 @@ async fn main() -> kallima_core::Result<()> {
                     ("importance".into(), AttrValue::I64(5)),
                 ]),
                 ttl_secs: Some(30 * 86_400),
-                created_at_ms: None,
+                ..UpsertDoc::default()
             }],
         )
         .await?;
@@ -161,14 +181,17 @@ async fn main() -> kallima_core::Result<()> {
                 time_decay: Some(TimeDecayConfig {
                     half_life_secs: 7.0 * 86_400.0,
                     weight: 0.35,
+                    ..TimeDecayConfig::default()
                 }),
                 ..QueryRequest::default()
             },
         )
         .await?;
 
-    println!("Hits: {} (tier: {:?}, {:.2} ms)", resp.results.len(), resp.cache_status, resp.took_ms);
-    engine.shutdown().await?;
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].id, "mem_001");
+    println!("Retrieved {} in {:.2} ms", resp.results[0].id, resp.took_ms);
+    engine.shutdown().await;
     Ok(())
 }
 ```
@@ -191,16 +214,16 @@ async fn main() -> kallima_core::Result<()> {
 Every PR / push to `main` is gated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`scripts/check_invariants.py`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and Python `maturin` + `pytest`).
 
 ```bash
-# 1. Run AGENTS.md architecture & safety guardrails + all 68 Rust unit & integration tests
+# 1. Check architecture invariants and run Rust unit, integration and documentation tests
 python3 scripts/check_invariants.py
 CARGO_BUILD_JOBS=2 cargo test --workspace
 
-# 2. Build & test the in-process Python SDK (15 pytest tests incl. Arrow / Polars / DuckDB / Slices 1-10)
+# 2. Build and test the Python SDK, including both Python quickstarts
 CARGO_BUILD_JOBS=2 maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
 pip install --force-reinstall --no-deps target/wheels/kallima-*.whl
 pytest -v python/tests
 
-# 3. Suite 1 component micro-benchmarks (lite / large-100k / 1m streaming out-of-core + Partition Range)
+# 3. Suite 1 component benchmarks (1m uses a local file and the vector backend)
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile large-100k
 CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m

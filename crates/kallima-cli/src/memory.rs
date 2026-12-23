@@ -518,39 +518,84 @@ impl<'a> MemoryService<'a> {
         attrs
     }
 
-    fn build_edges(relations: &[RelationInput], doc_id: Option<&str>) -> Vec<UpsertEdge> {
+    /// Validate the whole relation batch before committing any document. Tuple
+    /// components are length-prefixed in UTF-8 bytes so separators, Unicode, case
+    /// and common prefixes cannot conflate unrelated relationships.
+    fn build_edges(
+        relations: &[RelationInput],
+        doc_id: Option<&str>,
+    ) -> Result<Vec<UpsertEdge>, KallimaError> {
         relations
             .iter()
-            .filter(|r| {
-                !r.src.trim().is_empty()
-                    && !r.relation.trim().is_empty()
-                    && !r.dst.trim().is_empty()
-            })
             .map(|r| {
-                let src = r.src.trim().to_string();
-                let rel = r.relation.trim().to_string();
-                let dst = r.dst.trim().to_string();
-                let id = format!(
-                    "edge_{}_{}_{}",
-                    sanitize_id_token(&src),
-                    sanitize_id_token(&rel),
-                    sanitize_id_token(&dst)
-                );
-                UpsertEdge {
-                    id,
-                    src,
-                    rel,
-                    dst,
+                let src = r.src.trim();
+                let rel = r.relation.trim();
+                let dst = r.dst.trim();
+                if src.is_empty() || rel.is_empty() || dst.is_empty() {
+                    return Err(KallimaError::InvalidArgument(
+                        "each relation requires non-empty src, relation and dst".into(),
+                    ));
+                }
+                let weight = r.weight.unwrap_or(1.0);
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(KallimaError::InvalidArgument(
+                        "relation weight must be finite and positive".into(),
+                    ));
+                }
+                kallima_core::types::validate_validity_window(r.valid_from_ms, r.valid_until_ms)?;
+                Ok(UpsertEdge {
+                    id: format!(
+                        "edge2_{}:{src}{}:{rel}{}:{dst}",
+                        src.len(),
+                        rel.len(),
+                        dst.len()
+                    ),
+                    src: src.to_owned(),
+                    rel: rel.to_owned(),
+                    dst: dst.to_owned(),
                     doc_id: doc_id.map(str::to_string),
-                    weight: r.weight.unwrap_or(1.0).max(0.0),
+                    weight,
                     valid_from_ms: r.valid_from_ms,
                     valid_until_ms: r.valid_until_ms,
-                }
+                })
             })
             .collect()
     }
 
+    /// The document and edges use separate WAL operations. Leave the receipt
+    /// with the dispatcher before awaiting the second write, including if the
+    /// host's timeout drops this future before its response arrives.
+    async fn write_evidence(
+        &self,
+        ns: &str,
+        id: &str,
+        wal_seq: u64,
+        mut edges: Vec<UpsertEdge>,
+        progress: &mut Option<Value>,
+    ) -> Result<usize, KallimaError> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        *progress = Some(json!({
+            "namespace": ns, "id": id, "wal_seq": wal_seq,
+            "partial_commit": true, "document_committed": true, "edges_confirmed": false,
+        }));
+        for edge in &mut edges {
+            edge.doc_id = Some(id.to_owned());
+        }
+        Ok(self.engine.upsert_edges(ns, edges).await?.affected_count)
+    }
+
     pub async fn remember(&self, input: RememberInput) -> Result<Value, KallimaError> {
+        self.remember_with_progress(input, &mut None).await
+    }
+
+    pub(crate) async fn remember_with_progress(
+        &self,
+        input: RememberInput,
+        progress: &mut Option<Value>,
+    ) -> Result<Value, KallimaError> {
+        let edges = Self::build_edges(&input.relations, None)?;
         let content = input.content.trim().to_string();
         if content.is_empty() {
             return Err(KallimaError::InvalidArgument(
@@ -617,12 +662,9 @@ impl<'a> MemoryService<'a> {
             Err(e) => return Err(e),
         };
 
-        let edges = Self::build_edges(&input.relations, Some(&doc_id));
-        let edges_written = if !edges.is_empty() {
-            self.engine.upsert_edges(&ns, edges).await?.affected_count
-        } else {
-            0
-        };
+        let edges_written = self
+            .write_evidence(&ns, &doc_id, write_res.wal_seq, edges, progress)
+            .await?;
 
         Ok(json!({
             "ok": true,
@@ -762,6 +804,15 @@ impl<'a> MemoryService<'a> {
     }
 
     pub async fn supersede(&self, input: SupersedeInput) -> Result<Value, KallimaError> {
+        self.supersede_with_progress(input, &mut None).await
+    }
+
+    pub(crate) async fn supersede_with_progress(
+        &self,
+        input: SupersedeInput,
+        progress: &mut Option<Value>,
+    ) -> Result<Value, KallimaError> {
+        let edges = Self::build_edges(&input.relations, None)?;
         let old_id = input.old_id.trim().to_string();
         let new_content = input.new_content.trim().to_string();
         if old_id.is_empty() || new_content.is_empty() {
@@ -835,12 +886,9 @@ impl<'a> MemoryService<'a> {
             Err(e) => return Err(e),
         };
 
-        let edges = Self::build_edges(&input.relations, Some(&res.new_id));
-        let edges_written = if !edges.is_empty() {
-            self.engine.upsert_edges(&ns, edges).await?.affected_count
-        } else {
-            0
-        };
+        let edges_written = self
+            .write_evidence(&ns, &res.new_id, res.wal_seq, edges, progress)
+            .await?;
 
         Ok(json!({
             "ok": true,
@@ -889,7 +937,7 @@ impl<'a> MemoryService<'a> {
 
     pub async fn relate(&self, input: RelateInput) -> Result<Value, KallimaError> {
         let ns = self.resolve_ns(input.namespace.as_deref());
-        let edges = Self::build_edges(&input.relations, input.doc_id.as_deref());
+        let edges = Self::build_edges(&input.relations, input.doc_id.as_deref())?;
         if edges.is_empty() {
             return Err(KallimaError::InvalidArgument(
                 "relate requires at least one valid `{src, relation, dst}` edge".into(),
@@ -1232,21 +1280,6 @@ impl<'a> MemoryService<'a> {
         items.truncate(limit);
         items
     }
-}
-
-fn sanitize_id_token(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(24));
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push('_');
-        }
-        if out.len() >= 24 {
-            break;
-        }
-    }
-    out.trim_matches('_').to_string()
 }
 
 fn build_recall_filter(kind: Option<&str>, tags: &[String]) -> Option<Filter> {

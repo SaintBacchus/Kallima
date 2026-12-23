@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::QueryGuardrailsConfig;
 use crate::error::{KallimaError, Result};
-use crate::plan::expr::{Expr, StringOpKind};
 use crate::runtime::memory::MemoryManager;
+use crate::types::expr::{Expr, StringOpKind};
 use crate::types::{compile_regex_with_limit, Filter};
 
 /// Snapshot of engine-wide circuit-breaker and per-query guardrail trips.

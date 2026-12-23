@@ -724,3 +724,68 @@ fn test_concurrent_dual_mcp_processes_zero_loss() {
     assert_eq!(stats["healthy"], true, "unexpected fsck failure: {stats}");
     assert_eq!(verifier.close_and_wait(), 0);
 }
+
+#[test]
+fn test_mcp_validates_before_writing_and_preserves_full_edge_keys() {
+    let store = TempDir::new().unwrap();
+    let mut mcp = McpChild::spawn(&[
+        "mcp",
+        "--uri",
+        store.path().to_str().unwrap(),
+        "--default-namespace",
+        "review",
+    ]);
+    let edge = |src: &str, dst: &str| json!({"src":src, "relation":"认识", "dst":dst});
+    let mut invalid = edge("x", "y");
+    invalid["weight"] = json!(0);
+    let (failed, _) = mcp.call_tool(
+        "memory_remember",
+        json!({
+            "id":"partial", "content":"bluebird", "relations":[edge("a","b"),invalid],
+        }),
+    );
+    assert_eq!(failed["ok"], false);
+    let (recall, _) = mcp.call_tool(
+        "memory_recall",
+        json!({"query":"bluebird", "include_global":false}),
+    );
+    assert_eq!(recall["total"], 0);
+
+    let (saved, _) = mcp.call_tool(
+        "memory_remember",
+        json!({"id":"old", "content":"greenbird"}),
+    );
+    assert_eq!(saved["ok"], true);
+    let mut inverted = edge("x", "y");
+    inverted["valid_from_ms"] = json!(2);
+    inverted["valid_until_ms"] = json!(1);
+    let (failed, _) = mcp.call_tool(
+        "memory_supersede",
+        json!({
+            "old_id":"old", "new_content":"redbird", "relations":[inverted],
+        }),
+    );
+    assert_eq!(failed["ok"], false);
+    let (lineage, _) = mcp.call_tool("memory_lineage", json!({"id":"old"}));
+    assert_eq!(lineage["length"], 1);
+
+    let pairs = [
+        ("张三", "李四"),
+        ("王五", "赵六"),
+        ("prefix_shared_beyond_24_characters_a", "target"),
+        ("prefix_shared_beyond_24_characters_b", "target"),
+    ];
+    for (src, dst) in pairs.into_iter().chain(pairs) {
+        let (r, _) = mcp.call_tool("memory_relate", json!({"relations":[edge(src,dst)]}));
+        assert_eq!(r["ok"], true);
+    }
+    for (src, dst) in pairs {
+        let (graph, _) = mcp.call_tool(
+            "memory_graph",
+            json!({"seeds":[src], "hops":1, "direction":"outgoing"}),
+        );
+        assert_eq!(graph["edges"].as_array().unwrap().len(), 1, "{graph}");
+        assert_eq!(graph["edges"][0]["dst"], dst);
+    }
+    assert_eq!(mcp.close_and_wait(), 0);
+}

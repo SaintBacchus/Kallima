@@ -87,7 +87,28 @@ pub struct WalBatch {
 
 /// Encodes a `WalBatch` into the framed `KWAL` binary format with CRC32 checksum.
 pub fn encode_wal_batch(batch: &WalBatch) -> Result<(Bytes, u32)> {
-    let raw = serde_json::to_vec(batch).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    encode_for_generation(batch, None)
+}
+
+// An old, delayed PUT must not inject data into a freshly recreated namespace. The
+// additional field lives inside the CRC-protected payload and is absent on legacy WALs.
+#[derive(Serialize, Deserialize)]
+struct StoredWal<T> {
+    #[serde(flatten)]
+    batch: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+}
+
+pub(crate) fn encode_for_generation(
+    batch: &WalBatch,
+    generation: Option<&str>,
+) -> Result<(Bytes, u32)> {
+    let raw = serde_json::to_vec(&StoredWal {
+        batch,
+        generation: generation.map(str::to_owned),
+    })
+    .map_err(|e| KallimaError::Serialization(e.to_string()))?;
     let (flags, payload) = if raw.len() >= 256 {
         let compressed = zstd::bulk::compress(&raw, 3)?;
         if compressed.len() < raw.len() {
@@ -112,6 +133,24 @@ pub fn encode_wal_batch(batch: &WalBatch) -> Result<(Bytes, u32)> {
 
 /// Decodes and CRC-verifies a `KWAL` binary frame.
 pub fn decode_wal_batch(bytes: &[u8]) -> Result<(WalBatch, u32)> {
+    decode_stored_wal(bytes).map(|(wal, crc)| (wal.batch, crc))
+}
+
+pub(crate) fn decode_for_generation(
+    bytes: &[u8],
+    generation: Option<&str>,
+) -> Result<(WalBatch, u32)> {
+    let (wal, crc) = decode_stored_wal(bytes)?;
+    if wal.generation.as_deref() != generation {
+        return Err(KallimaError::PreconditionFailed(format!(
+            "WAL {} belongs to a different namespace generation",
+            wal.batch.seq
+        )));
+    }
+    Ok((wal.batch, crc))
+}
+
+fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != WAL_MAGIC {
         return Err(KallimaError::CorruptArtifact(
             "invalid KWAL magic or size".into(),
@@ -146,7 +185,7 @@ pub fn decode_wal_batch(bytes: &[u8]) -> Result<(WalBatch, u32)> {
         payload.to_vec()
     };
 
-    let batch: WalBatch = serde_json::from_slice(&raw)
+    let batch: StoredWal<WalBatch> = serde_json::from_slice(&raw)
         .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt WAL JSON: {e}")))?;
     Ok((batch, actual_crc))
 }
@@ -158,7 +197,20 @@ pub async fn append_wal_conditional(
     ns: &str,
     batch: &WalBatch,
 ) -> Result<(usize, u32)> {
-    let (data, crc) = encode_wal_batch(batch)?;
+    let listing = store.inspect_namespace(ns).await?;
+    if listing.has_tombstone {
+        return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
+    }
+    append_for_generation(store, ns, batch, listing.generation.as_deref()).await
+}
+
+pub(crate) async fn append_for_generation(
+    store: &StorageClient,
+    ns: &str,
+    batch: &WalBatch,
+    generation: Option<&str>,
+) -> Result<(usize, u32)> {
+    let (data, crc) = encode_for_generation(batch, generation)?;
     let len = data.len();
     let key = store.wal_key(ns, batch.seq);
     let _ = store.put_create(&key, data).await?;
@@ -195,11 +247,27 @@ pub async fn read_wal_batch(
     ns: &str,
     seq: u64,
 ) -> Result<Option<(WalBatch, usize, u32)>> {
+    let listing = store.inspect_namespace(ns).await?;
+    read_for_generation(store, ns, seq, listing.generation.as_deref()).await
+}
+
+pub(crate) async fn read_for_generation(
+    store: &StorageClient,
+    ns: &str,
+    seq: u64,
+    generation: Option<&str>,
+) -> Result<Option<(WalBatch, usize, u32)>> {
     let key = store.wal_key(ns, seq);
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };
     let len = bytes.len();
-    let (batch, crc) = decode_wal_batch(&bytes)?;
+    let (batch, crc) = decode_for_generation(&bytes, generation)?;
+    if batch.seq != seq {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "WAL {} does not match key {seq} for {ns}",
+            batch.seq
+        )));
+    }
     Ok(Some((batch, len, crc)))
 }

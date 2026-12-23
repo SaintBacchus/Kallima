@@ -230,14 +230,14 @@ pub fn effective_half_life_secs(cfg: TimeDecayConfig, access_count: u64, importa
 }
 
 /// Applies smooth exponential half-life time decay:
-/// `final = base * ((1 - alpha) + alpha * 2^(-dt / H))`
+/// `final = base - |base| * alpha * (1 - 2^(-dt / H))`
 #[inline]
 pub fn apply_time_decay(base_score: f32, ref_ts_ms: i64, now_ms: i64, cfg: TimeDecayConfig) -> f32 {
     apply_actr_time_decay(base_score, ref_ts_ms, now_ms, cfg, 0, 0.0)
 }
 
 /// Applies ACT-R access- and importance-reinforced half-life decay:
-/// `final = base * ((1 - alpha) + alpha * 2^(-dt / H_eff))`
+/// `final = base - |base| * alpha * (1 - 2^(-dt / H_eff))`
 #[inline]
 pub fn apply_actr_time_decay(
     base_score: f32,
@@ -252,10 +252,15 @@ pub fn apply_actr_time_decay(
     if alpha == 0.0 || h_eff <= 0.0 {
         return base_score;
     }
-    let dt_secs = ((now_ms - ref_ts_ms).max(0) as f64) / 1000.0;
+    let dt_secs = (now_ms.saturating_sub(ref_ts_ms).max(0) as f64) / 1000.0;
     let decay = 2.0_f64.powf(-dt_secs / h_eff);
-    let factor = (1.0 - alpha) + alpha * decay;
-    (base_score as f64 * factor) as f32
+    // Subtract an age penalty even for negative cosine scores and negated L2 distances.
+    let factor = if base_score < 0.0 {
+        1.0 + alpha * (1.0 - decay)
+    } else {
+        (1.0 - alpha) + alpha * decay
+    };
+    (base_score as f64 * factor).max(f32::MIN as f64) as f32
 }
 
 #[cfg(test)]
@@ -279,6 +284,20 @@ mod tests {
         assert!((s_half - 0.75).abs() < 1e-5);
         // Very old approaches floor (1 - alpha) = 0.5
         assert!(s_old >= 0.4999 && s_old < s_half);
+    }
+
+    #[test]
+    fn decay_never_promotes_negative_cosine_or_l2_scores() {
+        let cfg = TimeDecayConfig {
+            half_life_secs: 1.0,
+            weight: 1.0,
+            ..Default::default()
+        };
+        for base in [-1.0, -25.0] {
+            assert_eq!(apply_time_decay(base, 1_000, 1_000, cfg), base);
+            assert_eq!(apply_time_decay(base, 0, 1_000, cfg), base * 1.5);
+            assert!(apply_time_decay(base, 0, 10_000, cfg) < base * 1.5);
+        }
     }
 
     #[test]

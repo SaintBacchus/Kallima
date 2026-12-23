@@ -65,6 +65,15 @@ fn rewrite_plan_exprs(plan: LogicalPlan, rules: &mut BTreeSet<&'static str>) -> 
             filter: filter.map(|f| simplify_expr_inner(f, rules)),
             limit,
         },
+        LogicalPlan::VectorSpace {
+            name,
+            weight,
+            input,
+        } => LogicalPlan::VectorSpace {
+            name,
+            weight,
+            input: Box::new(rewrite_plan_exprs(*input, rules)),
+        },
         LogicalPlan::VectorSearch {
             table,
             query_vector,
@@ -562,6 +571,21 @@ fn eliminate_dead_branches(plan: LogicalPlan, rules: &mut BTreeSet<&'static str>
                 projection,
                 filter: cleaned_filter,
                 limit,
+            }
+        }
+        LogicalPlan::VectorSpace {
+            name,
+            weight,
+            input,
+        } => {
+            let child = eliminate_dead_branches(*input, rules);
+            if matches!(child, LogicalPlan::Empty { .. }) {
+                return child;
+            }
+            LogicalPlan::VectorSpace {
+                name,
+                weight,
+                input: Box::new(child),
             }
         }
         LogicalPlan::VectorSearch {

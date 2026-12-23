@@ -59,7 +59,8 @@ async fn test_es_circuit_breakers_pre_allocation_and_stats() {
     let tmp = TempDir::new().unwrap();
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let engine = make_engine(&tmp, clock, |cfg| {
-        cfg.runtime.memory_budget_bytes = 4 * 1024 * 1024; // 4 MiB tight budget for headroom test
+        // Admit the 15 MiB Tantivy build. Step 5 explicitly pins all but 1 KiB.
+        cfg.runtime.memory_budget_bytes = 16 * 1024 * 1024;
         cfg.guardrails.max_top_k = 10;
         cfg.guardrails.max_expanded_terms = 4;
         cfg.guardrails.max_regex_dfa_bytes = 2048;

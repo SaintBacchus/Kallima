@@ -35,7 +35,7 @@ use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
     SegmentRef, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_IDEMPOTENCY_KEYS,
 };
-use crate::storage::wal::{read_wal_batch, Setsum, WalOp};
+use crate::storage::wal::{read_for_generation, Setsum, WalOp};
 pub mod scheduler;
 
 use crate::storage::{with_io_priority, IoPriority, StorageClient};
@@ -450,7 +450,11 @@ impl Compactor {
         let base_manifest = match listing.latest_manifest_epoch {
             Some(ep) => load_manifest_epoch(&self.storage, ns, ep)
                 .await?
-                .unwrap_or_else(|| Manifest::new_empty(ns, now_ms)),
+                .ok_or_else(|| {
+                    KallimaError::PreconditionFailed(format!(
+                        "manifest {ep} disappeared during compaction of {ns}"
+                    ))
+                })?,
             None => Manifest::new_empty(ns, now_ms),
         };
 
@@ -525,7 +529,7 @@ impl Compactor {
                 )));
             }
             let (batch, _, crc) =
-                read_wal_batch(&self.storage, ns, seq)
+                read_for_generation(&self.storage, ns, seq, listing.generation.as_deref())
                     .await?
                     .ok_or_else(|| {
                         KallimaError::CorruptArtifact(format!(
@@ -1078,7 +1082,10 @@ impl Compactor {
             if let Some(handle) = self.cache.peek_hot(ns) {
                 let _wguard = handle.write_lock.lock().await;
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                if st.manifest.epoch < new_epoch {
+                if st.manifest.epoch == base_manifest.epoch
+                    && st.manifest.segments == base_manifest.segments
+                {
+                    st.manifest_persisted = true;
                     st.manifest = next_manifest.clone();
                     st.last_sync_ms = self.clock.now_ms();
                 }
@@ -1460,13 +1467,10 @@ impl Compactor {
             let catalog_for_pack = next_catalog.clone();
             let scratch_path = scratch_dir.path.clone();
             let named_dims_for_pack = inferred_named_dims.clone();
-            let spill_est = (self.cfg.writer_memory_bytes as u64)
-                .min(self.memory.budget_bytes() / 2)
-                .max(1024);
+            let spill_est = (self.cfg.writer_memory_bytes as u64).max(1024);
             let _spill_res = self
                 .memory
-                .try_reserve(MemoryPoolKind::CompactionSpill, spill_est)
-                .ok();
+                .try_reserve(MemoryPoolKind::CompactionSpill, spill_est)?;
 
             let built = self
                 .executor
@@ -1896,11 +1900,25 @@ impl Compactor {
                 }
 
                 if w.working_del.len() > w.orig_del.len() {
-                    let new_del_gen = w.seg_ref.del_gen + 1;
+                    // A restore may move del_gen backwards. Keep generations monotonic across
+                    // epochs, including when older sidecars are still cached but no longer stored.
+                    let mut new_del_gen =
+                        w.seg_ref.del_gen.max(base_manifest.epoch.saturating_sub(1));
                     let del_bytes = w.working_del.encode();
-                    let rel = StorageClient::del_bitmap_rel_key(ns, &w.seg_ref.seg_id, new_del_gen);
-                    let key = self.storage.key(&rel);
-                    self.storage.put_create(&key, del_bytes.clone()).await?;
+                    let rel = loop {
+                        new_del_gen = new_del_gen.checked_add(1).ok_or_else(|| {
+                            KallimaError::CorruptArtifact("bitmap generation overflow".into())
+                        })?;
+                        let rel =
+                            StorageClient::del_bitmap_rel_key(ns, &w.seg_ref.seg_id, new_del_gen);
+                        let key = self.storage.key(&rel);
+                        match self.storage.put_create(&key, del_bytes.clone()).await {
+                            Ok(_) => break rel,
+                            // Other compactors and interrupted uploads can also own a generation.
+                            Err(KallimaError::AlreadyExists(_)) => continue,
+                            Err(e) => return Err(e),
+                        }
+                    };
                     uploaded_rel_keys.push(rel);
                     written_bytes += del_bytes.len() as u64;
                     updated_del_bitmaps += 1;
@@ -2020,12 +2038,21 @@ impl Compactor {
                 }
                 return Err(KallimaError::PreconditionFailed(msg));
             }
-            Err(e) => {
+            Err(
+                e @ KallimaError::ResourceExhausted {
+                    pool: "inflight_io",
+                    ..
+                },
+            ) => {
+                // No manifest PUT was dispatched. These new artifacts are safe to discard.
                 for rel in &uploaded_rel_keys {
                     let _ = self.storage.delete_key(&self.storage.key(rel)).await;
                 }
                 return Err(e);
             }
+            // Unknown commit outcome: retain artifacts until a reachability sweep can prove
+            // they are orphaned. The manifest may have been committed despite a transport error.
+            Err(e) => return Err(e),
         }
 
         drop(seg_plans);
@@ -2175,6 +2202,7 @@ impl Compactor {
         let ref_now_ms = SystemClock.now_ms().max(self.clock.now_ms());
         let mut reachable: HashSet<String> = HashSet::new();
         reachable.insert(format!("ns/{ns}/tombstone.json"));
+        reachable.insert(format!("ns/{ns}/generation"));
 
         let wal_prefix = format!("ns/{ns}/wal/");
 

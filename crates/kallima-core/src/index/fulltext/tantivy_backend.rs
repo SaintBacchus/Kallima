@@ -1229,25 +1229,41 @@ fn range_query_json(
         (_, Bound::Included(v) | Bound::Excluded(v)) => Some(v),
         _ => None,
     };
-    let (min_sentinel, max_sentinel) = match sample {
-        Some(AttrValue::I64(_)) => (AttrValue::I64(i64::MIN), AttrValue::I64(i64::MAX)),
+    // Keep an open end inside this field and type. For strings the full term prefix
+    // and its exclusive successor bound all UTF-8 values, including the empty string.
+    let (min_bound, max_bound) = match sample {
+        Some(AttrValue::String(_)) => {
+            let (lo, hi) = json_str_prefix_bounds(attrs_field, field, "");
+            (
+                Bound::Included(lo),
+                hi.map_or(Bound::Unbounded, Bound::Excluded),
+            )
+        }
+        Some(AttrValue::I64(_)) => (
+            Bound::Included(json_term(attrs_field, field, &AttrValue::I64(i64::MIN))),
+            Bound::Included(json_term(attrs_field, field, &AttrValue::I64(i64::MAX))),
+        ),
         Some(AttrValue::F64(_)) => (
-            AttrValue::F64(f64::NEG_INFINITY),
-            AttrValue::F64(f64::INFINITY),
+            Bound::Included(json_term(
+                attrs_field,
+                field,
+                &AttrValue::F64(f64::NEG_INFINITY),
+            )),
+            Bound::Included(json_term(
+                attrs_field,
+                field,
+                &AttrValue::F64(f64::INFINITY),
+            )),
         ),
         _ => return Box::new(BooleanQuery::new(Vec::new())),
     };
-
-    let lo = match lower {
+    let bound = |value, default| match value {
         Bound::Included(v) => Bound::Included(json_term(attrs_field, field, v)),
         Bound::Excluded(v) => Bound::Excluded(json_term(attrs_field, field, v)),
-        Bound::Unbounded => Bound::Included(json_term(attrs_field, field, &min_sentinel)),
+        Bound::Unbounded => default,
     };
-    let hi = match upper {
-        Bound::Included(v) => Bound::Included(json_term(attrs_field, field, v)),
-        Bound::Excluded(v) => Bound::Excluded(json_term(attrs_field, field, v)),
-        Bound::Unbounded => Bound::Included(json_term(attrs_field, field, &max_sentinel)),
-    };
+    let lo = bound(lower, min_bound);
+    let hi = bound(upper, max_bound);
 
     Box::new(RangeQuery::new_term_bounds(
         "attrs".to_string(),

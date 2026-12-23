@@ -10,6 +10,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::EngineConfig;
+
 /// Sentinel above which cgroup v1 `memory.limit_in_bytes` means "unlimited" (`>= 1 EiB`).
 const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
 /// Fallback effective memory when neither cgroup nor `/proc/meminfo` is readable (2 GiB).
@@ -158,6 +160,50 @@ pub fn detect_container_limits() -> ContainerLimits {
         .unwrap_or(2);
 
     resolve_container_limits(cgroup_memory, cgroup_cpu, host_memory, host_cpus)
+}
+
+impl EngineConfig {
+    /// Container-aware zero-config sizing (reads Linux `cgroup v2`/`v1` memory & CPU limits
+    /// before host `/proc/meminfo` & `available_parallelism()`).
+    pub fn auto_detect() -> Self {
+        let limits = detect_container_limits();
+        Self::from_container_limits(&limits)
+    }
+
+    /// Derives safe memory, thread, cache, and background bandwidth settings from detected limits.
+    /// On a 2C2G container, preserves the exact 2C2G red-line defaults.
+    pub fn from_container_limits(limits: &ContainerLimits) -> Self {
+        let mut cfg = Self::default();
+        let mem = limits.effective_memory_bytes;
+        let cpus = limits.effective_cpus.max(1);
+
+        // 2C2G and smaller containers stay strictly within AGENTS.md low-resource red lines.
+        let two_gib = 2u64 * 1024 * 1024 * 1024;
+        if mem <= two_gib + (512 * 1024 * 1024) && cpus <= 2 {
+            // 70% of container RAM capped at 512 MiB for 2C2G, floor 128 MiB for tiny 256-512 MiB pods.
+            let budget = ((mem as f64) * 0.70) as u64;
+            cfg.runtime.memory_budget_bytes = budget.clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+            cfg.runtime.query_cpu_threads = cpus.min(2);
+            cfg.runtime.bg_cpu_threads = 1;
+            cfg.runtime.block_cache_bytes =
+                (cfg.runtime.memory_budget_bytes / 8).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
+            return cfg;
+        }
+
+        // Larger nodes scale proportionally (~70% memory budget, bounded CPU & IO pools).
+        let budget = (((mem as f64) * 0.70) as u64).max(128 * 1024 * 1024);
+        cfg.runtime.memory_budget_bytes = budget;
+        cfg.runtime.query_cpu_threads = cpus.clamp(2, 16);
+        cfg.runtime.bg_cpu_threads = (cpus / 4).clamp(1, 4);
+        cfg.runtime.block_cache_bytes =
+            (budget / 4).clamp(64 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        cfg.cache.max_hot_namespaces = ((mem / (32 * 1024 * 1024)) as usize).clamp(64, 512);
+        cfg.compaction.concurrency = (cpus / 4).clamp(1, 4);
+        cfg.io.max_bg_bytes_per_sec =
+            ((cpus as u64) * 16 * 1024 * 1024).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
+        cfg.io.max_inflight_bytes = (budget / 8).clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
+        cfg
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,9 @@
 //! - Layer 3 (`cache`): Single-Flight, Hot Handle LRU, Segmented Block Cache, Block-Level Disk LRU & `DeltaOverlay`.
 //! - Layer 4 (`plan`, `query`, `compact`, `engine`): Frontend-agnostic Query IR, RRF + Time-Decay + TTL, `Compactor`, and `KallimaEngine`.
 
+// Test the published quickstart verbatim without duplicating the README in the API docs.
+#![cfg_attr(doctest, doc = include_str!("../../../README.md"))]
+
 pub mod cache;
 pub mod clock;
 pub mod compact;

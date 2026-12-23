@@ -912,7 +912,7 @@ async fn test_autonomous_orphan_sweeper_respects_list_budget() {
         engine.upsert(ns, vec![small_doc(1)]).await.unwrap();
     }
 
-    // Each first write hydrated one namespace (1 LIST each). The budget allows 4 LIST calls per
+    // First writes use 3 LISTs each for hydration, preflight and WAL confirmation. The budget allows 4 LIST calls per
     // minute = 2 sweeps (2 LISTs each), visiting the earliest-touched namespaces first.
     assert!(
         wait_until(Duration::from_secs(10), || {
@@ -927,7 +927,7 @@ async fn test_autonomous_orphan_sweeper_respects_list_budget() {
         "LIST budget must cap sweeps per minute"
     );
     assert!(stats.orphan_list_calls_last_min <= 4);
-    assert_eq!(engine.metrics().storage.lists, 3 + 4);
+    assert_eq!(engine.metrics().storage.lists, 3 * 3 + 4);
     assert!(
         !orphan.exists(),
         "orphan in the first-swept namespace must be reclaimed"
@@ -945,7 +945,7 @@ async fn test_autonomous_orphan_sweeper_respects_list_budget() {
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(engine.scheduler_stats().auto_orphan_sweeps, 3);
-    assert_eq!(engine.metrics().storage.lists, 3 + 6);
+    assert_eq!(engine.metrics().storage.lists, 3 * 3 + 6);
 
     // After the full interval every namespace is due again: the budget admits exactly two more.
     clock.advance_ms(3_600_000);
@@ -957,7 +957,7 @@ async fn test_autonomous_orphan_sweeper_respects_list_budget() {
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(engine.scheduler_stats().auto_orphan_sweeps, 5);
-    assert_eq!(engine.metrics().storage.lists, 3 + 10);
+    assert_eq!(engine.metrics().storage.lists, 3 * 3 + 10);
 
     engine.shutdown().await;
 

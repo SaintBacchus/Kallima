@@ -55,6 +55,7 @@ from ._kallima import (
     QuotaExceededError,
     ResourceExhaustedError,
     ScanResponse,
+    SnapshotExpiredError,
     ScoredDoc,
     TableBatch,
     WriteResult,
@@ -69,6 +70,7 @@ __all__ = [
     "parse_filter",
     "QuotaExceededError",
     "PreconditionFailedError",
+    "SnapshotExpiredError",
     "ResourceExhaustedError",
     "DeadlineExceededError",
     "CircuitBreakerTrippedError",
@@ -277,7 +279,12 @@ class OpenAIEmbedder:
 
     Includes automatic chunk batching (default `batch_size=10` for Aliyun Bailian `text-embedding-v4`
     compatibility), L2 normalization, retry backoff on HTTP 429/5xx, and a strict cumulative budget cap.
+    Only the default provider URL reads its environment key. Pass an explicit
+    `api_key` for a custom OpenAI-compatible service.
     """
+
+    _provider_urls = frozenset({"https://api.openai.com/v1"})
+    _provider_key = "OPENAI_API_KEY"
 
     def __init__(
         self,
@@ -294,12 +301,9 @@ class OpenAIEmbedder:
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.api_key = (
-            api_key
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("DASHSCOPE_API_KEY")
-            or ""
-        )
+        self.api_key = api_key or ""
+        if api_key is None and self.base_url in self._provider_urls:
+            self.api_key = os.environ.get(self._provider_key, "")
         self.dimensions = dimensions
         self.batch_size = max(1, int(batch_size))
         self.timeout_secs = timeout_secs
@@ -326,9 +330,8 @@ class OpenAIEmbedder:
         if not texts:
             return []
         if not self.api_key:
-            raise ValueError(
-                "Embedding API key is missing: pass api_key=... or set DASHSCOPE_API_KEY / OPENAI_API_KEY"
-            )
+            hint = f" or set {self._provider_key}" if self.base_url in self._provider_urls else ""
+            raise ValueError(f"Embedding API key is missing. Pass api_key=...{hint}")
 
         if self.max_budget_rmb is not None:
             est_next_tokens = self.total_tokens + self.estimate_batch_tokens(texts)
@@ -411,6 +414,13 @@ class BailianEmbedder(OpenAIEmbedder):
     and `"cn-hongkong"`, or an explicit workspace `base_url`.
     """
 
+    _provider_urls = frozenset({
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    })
+    _provider_key = "DASHSCOPE_API_KEY"
+
     def __init__(
         self,
         *,
@@ -436,7 +446,7 @@ class BailianEmbedder(OpenAIEmbedder):
         super().__init__(
             model=model,
             base_url=resolved_url,
-            api_key=api_key or os.environ.get("DASHSCOPE_API_KEY"),
+            api_key=api_key,
             dimensions=dimensions,
             batch_size=min(10, max(1, batch_size)),
             price_rmb_per_million_tokens=0.52,
@@ -594,8 +604,16 @@ class KallimaClient:
         vector_col: str | None = "vector",
         ttl_col: str | None = "ttl_secs",
         created_at_col: str | None = "created_at_ms",
+        chunk_size: int | None = None,
     ) -> WriteResult:
-        """Zero-copy Arrow C Stream DataFrame ingestion (`__arrow_c_stream__` PyCapsule).
+        """Arrow C Stream DataFrame ingestion (`__arrow_c_stream__` PyCapsule).
+
+        By default Arrow inputs use one atomic write up to 16 MiB of estimated
+        decoded data. Set `chunk_size` to opt into separate commits after that
+        many rows or at the byte limit, whichever comes first. The result gives
+        the total affected rows and last WAL sequence. On a chunked import error,
+        `committed_rows` and `last_wal_seq` identify confirmed progress.
+        An `expires_at_ms` column takes precedence over relative `ttl_secs`.
 
         Directly accepts:
         - `polars.DataFrame`
@@ -614,6 +632,7 @@ class KallimaClient:
                 vector_col=vector_col,
                 ttl_col=ttl_col,
                 created_at_col=created_at_col,
+                chunk_size=chunk_size,
             )
 
         # Fallback for older Pandas DataFrames without `__arrow_c_stream__`
@@ -630,12 +649,15 @@ class KallimaClient:
                     vector_col=vector_col,
                     ttl_col=ttl_col,
                     created_at_col=created_at_col,
+                    chunk_size=chunk_size,
                 )
             except ImportError:
                 col_map = {str(c): df[c].tolist() for c in df.columns}
                 df = col_map
 
         if isinstance(df, Mapping):
+            if chunk_size is not None:
+                raise ValueError("chunk_size requires an Arrow-compatible input")
             if id_col not in df:
                 raise ValueError(f"Columnar mapping missing required id column {id_col!r}")
             ids = df[id_col]
@@ -805,7 +827,10 @@ class KallimaClient:
         *,
         consistency: Literal["strong", "eventual"] = "strong",
     ) -> dict[str, Any]:
-        """Captures an immutable ReadSnapshot `(epoch, wal_seq, eval_ts_ms)` for consistent pagination."""
+        """Captures a generation-bound view for consistent pagination.
+
+        Resume with the entire token. If GC or deletion invalidates the view,
+        catch `SnapshotExpiredError` and restart the scan from the first page."""
         return self._native.open_read_snapshot(namespace, consistency=consistency)
 
     def aggregate(
@@ -895,7 +920,10 @@ class KallimaClient:
         columns: Sequence[str] | None = None,
         consistency: Literal["strong", "eventual"] = "strong",
     ) -> ArrowStream:
-        """Returns a zero-copy Arrow C Stream (`__arrow_c_stream__`) with filter & column pushdown.
+        """Returns a snapshot-consistent Arrow C Stream with filter and column pushdown.
+
+        Opening the stream scans projected attributes in bounded pages to infer
+        one schema across all batches, including sparse columns.
 
         Directly queryable by DuckDB SQL, Polars, PyArrow, or Pandas::
 

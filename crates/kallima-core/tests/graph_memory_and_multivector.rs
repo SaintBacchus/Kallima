@@ -1516,3 +1516,140 @@ async fn test_named_multivector_strict_zero_byte_range_isolation_flat_sq8() {
 async fn test_named_multivector_strict_zero_byte_range_isolation_ivf_rabitq() {
     assert_strict_zero_byte_range_isolation_for_engine("ivf-rabitq-v1").await;
 }
+
+#[tokio::test]
+async fn lazy_reranking_uses_only_the_requested_vector_space() -> kallima_core::Result<()> {
+    let root = tempdir()?;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let storage = Arc::new(StorageClient::new(Arc::new(InMemory::new()), None));
+    let open = |cache: &str| {
+        let mut cfg = EngineConfig {
+            default_vector_engine: "ivf-rabitq-v1".into(),
+            ..Default::default()
+        };
+        cfg.cache.dir = root.path().join(cache);
+        KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
+    };
+    let writer = open("writer")?;
+    for (ns, dim) in [("opposite", 64), ("other_dim", 32), ("no_primary", 0)] {
+        let docs = (0..512)
+            .map(|i| {
+                let title = make_unit_vec(i, 64);
+                let vector = match dim {
+                    0 => None,
+                    64 => Some(title.iter().map(|x| -x).collect()),
+                    _ => Some(make_unit_vec(i, dim)),
+                };
+                UpsertDoc {
+                    id: i.to_string(),
+                    vector,
+                    named_vectors: BTreeMap::from([("title".into(), title)]),
+                    attributes: BTreeMap::from([("rank".into(), AttrValue::I64(i as i64))]),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        writer.upsert(ns, docs).await?;
+        writer.compact(ns).await?;
+        for preload in [false, true] {
+            let reader = open(&format!("{ns}-{preload}"))?;
+            if preload {
+                reader
+                    .get(ns, &["0".into()], true, ConsistencyLevel::Strong)
+                    .await?;
+                reader.unload_all_hot_namespaces();
+            }
+            // Cover both the partition rerank path and direct lookup for selective predicates.
+            for filter in [
+                None,
+                Some(Filter::Eq {
+                    field: "rank".into(),
+                    value: AttrValue::I64(0),
+                }),
+            ] {
+                let result = reader
+                    .query(
+                        ns,
+                        QueryRequest {
+                            multi_vectors: vec![NamedVectorQuery::new(
+                                "title",
+                                make_unit_vec(0, 64),
+                            )],
+                            top_k: 3,
+                            filter,
+                            rerank_exact: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                assert_eq!(
+                    result.results.first().map(|h| h.id.as_str()),
+                    Some("0"),
+                    "{ns}, preload={preload}"
+                );
+                assert!(result.results[0].score > 0.999, "{ns}, preload={preload}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_limits_apply_only_to_eligible_evidence() -> kallima_core::Result<()> {
+    let db = KallimaEngine::open_in_memory()?;
+    let docs = ["gone", "hidden", "visible"].map(|id| UpsertDoc {
+        id: id.into(),
+        text: Some(id.into()),
+        attributes: BTreeMap::from([("show".into(), AttrValue::Bool(id == "visible"))]),
+        ..Default::default()
+    });
+    db.upsert("ns", docs.into()).await?;
+    let edges = [("gone", 3.), ("hidden", 2.), ("visible", 1.)].map(|(id, weight)| UpsertEdge {
+        id: format!("edge-{id}"),
+        src: "root".into(),
+        dst: id.into(),
+        doc_id: Some(id.into()),
+        rel: "link".into(),
+        weight,
+        ..Default::default()
+    });
+    db.upsert_edges("ns", edges.into()).await?;
+    db.delete("ns", vec!["gone".into()]).await?;
+    let options = GraphQueryOptions {
+        seed_entities: vec!["root".into()],
+        max_expanded_docs: 1,
+        ..Default::default()
+    };
+    for compacted in [false, true] {
+        if compacted {
+            db.compact("ns").await?;
+        }
+        let expanded = db
+            .expand_graph(
+                "ns",
+                GraphExpandRequest {
+                    options: options.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(expanded.doc_hits.len(), 1);
+        assert_eq!(expanded.doc_hits[0].doc_id, "hidden");
+        let hits = db
+            .query(
+                "ns",
+                QueryRequest {
+                    graph: Some(options.clone()),
+                    filter: Some(Filter::Eq {
+                        field: "show".into(),
+                        value: AttrValue::Bool(true),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(hits.results.len(), 1);
+        assert_eq!(hits.results[0].id, "visible");
+    }
+    Ok(())
+}

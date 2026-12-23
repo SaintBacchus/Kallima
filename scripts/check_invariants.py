@@ -2,7 +2,7 @@
 """Kallima PR Code-Admission Guardrail Checker (enforces AGENTS.md Hard Invariants).
 
 Checks:
-1. Layer 0 purity: no storage/index/network crate imports in Layer 0 files.
+1. Layer 0 purity and inward-only module dependencies for the embedded layers.
 2. Zero third-party index type leaks (`tantivy::`, `rusqlite::`, `usearch::`) outside `index/`.
 3. Zero `.unwrap()` / `.expect()` in non-test production code of `crates/kallima-core/src/`.
 4. Zero `std::thread::sleep` in `crates/kallima-core` tests (deterministic clock discipline).
@@ -55,19 +55,48 @@ def strip_cfg_test_sections(source: str) -> list[tuple[int, str]]:
     return kept
 
 
-def check_layer0_purity(errors: list[str]) -> None:
-    layer0_files = ["types.rs", "dtype.rs", "error.rs", "clock.rs", "config.rs", "simd.rs"]
-    forbidden = re.compile(r"\b(tantivy|rusqlite|usearch|object_store|opendal|tokio)::")
-    for rel in layer0_files:
-        path = CORE_SRC / rel
-        if not path.exists():
+# Runtime and observability are shared services. They can be called by implementation
+# layers but must not be imported by the domain contracts in Layer 0.
+LAYERS = {
+    "clock": 0, "config": 0, "dtype": 0, "error": 0, "schema": 0, "simd": 0, "types": 0,
+    "storage": 1,
+    "index": 2,
+    "cache": 3,
+    "compact": 4, "engine": 4, "governance": 4, "plan": 4, "query": 4,
+}
+
+
+def check_layer_dependencies(errors: list[str]) -> None:
+    external = re.compile(r"\b(tantivy|rusqlite|usearch|object_store|opendal|tokio)::")
+    # Include grouped imports, fully qualified paths and references in serde attributes.
+    crate_path = re.compile(r"\bcrate\s*::\s*(\w+|\{[^;]*\})")
+    for path in sorted(CORE_SRC.rglob("*.rs")):
+        module = pathlib.Path(path.relative_to(CORE_SRC).parts[0]).stem
+        layer = LAYERS.get(module)
+        if layer is None or layer == 4:
             continue
-        for lineno, line in strip_cfg_test_sections(path.read_text(encoding="utf-8")):
-            code = line.split("//", 1)[0]
-            if forbidden.search(code):
+        lines = strip_cfg_test_sections(path.read_text(encoding="utf-8"))
+        code = "\n".join(line.split("//", 1)[0] for _, line in lines)
+        if layer == 0:
+            for match in external.finditer(code):
+                line_no, line = lines[code.count("\n", 0, match.start())]
                 errors.append(
-                    f"[Layer0 Purity] {path.relative_to(ROOT)}:{lineno}: forbidden dependency usage: {line.strip()}"
+                    f"[Layer0 Purity] {path.relative_to(ROOT)}:{line_no}: forbidden dependency usage: {line.strip()}"
                 )
+        for match in crate_path.finditer(code):
+            target = match.group(1)
+            if target.startswith("{"):
+                target = re.sub(r"\{[^{}]*\}", "", target[1:-1])
+                names = re.findall(r"(?:^|,)\s*(\w+)", target)
+            else:
+                names = [target]
+            for name in names:
+                if LAYERS.get(name, 0) > layer or (layer == 0 and name in {"runtime", "observability"}):
+                    line_no, _ = lines[code.count("\n", 0, match.start())]
+                    errors.append(
+                        f"[Layer{layer} Dependency] {path.relative_to(ROOT)}:{line_no}: "
+                        f"{module} must not depend on crate::{name}"
+                    )
 
 
 def check_index_leakage(errors: list[str]) -> None:
@@ -145,7 +174,7 @@ def check_no_adhoc_spawns(errors: list[str]) -> None:
 
 def main() -> int:
     errors: list[str] = []
-    check_layer0_purity(errors)
+    check_layer_dependencies(errors)
     check_index_leakage(errors)
     check_no_prod_unwrap(errors)
     check_no_thread_sleep_in_tests(errors)

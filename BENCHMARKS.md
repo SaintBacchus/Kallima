@@ -64,6 +64,10 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 ### 2.4 并发安全与故障恢复（Concurrency & Durability）
 
+运行 `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --lib -- governance::tests` 验证容量为 1 的计量 LRU 淘汰后仍执行 QPS 和下载限额，并检查容量耗尽和过期恢复路径。
+
+运行 `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --test time_travel_and_schema --test regression_runner` 验证持久化与历史视图。测试覆盖 Manifest 已落盘后丢响应、读回结果不可知时冷开与 fsck、恢复快照后的位图隔离、分页所需 WAL 已回收，以及克隆期间源 Manifest 或 WAL 消失。
+
 | 指标 ID | 说明 | 合格门禁 |
 | :--- | :--- | :--- |
 | `single_flight_get_count` | 64 并发请求同时打向 1 个冷 Namespace 时，对象存储实际 GET 次数 | 严格 `= 1` |
@@ -249,7 +253,7 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 | **全程峰值进程内存（`VmHWM`）** | **`336.6 MiB`**（Suite 1+3 连跑） / `97.3 MiB`（单跑 Suite 3） | `< 512 MiB` | 稳定低于 2C2G 红线 |
 | **休眠态活跃句柄与数据结构** | **`0` 个常驻句柄** | `0 B / dormant ns` | 卸载后 0 活跃 Reader / 0 额外 FD |
 | **进程打开 FD 数（初始 / 休眠 / 压测后）** | **`7 / 7 / 7`** | 无 FD 泄漏 | `mmap` 建立后立即释放 `File` 句柄，64 个热租户亦保持 **0 额外 FD** |
-| **64 并发 Single-Flight 冷唤醒（模拟 48ms S3 GET）** | **P50 `109.7 ms` / P99 `116.8 ms`** | 合并为 1 次拉取 | 实测仅 **`1 LIST + 2 GETs`**（对比无合并 `128 GETs` 节省 **98.4%** 云请求） |
+| **64 并发 Single-Flight 冷唤醒（模拟 48ms S3 GET）** | **P50 `109.7 ms` / P99 `116.8 ms`** | 合并为 1 次拉取 | 历史版本为 `1 LIST + 2 GETs`。使用代际标记后首次冷开另需一次 GET |
 
 ### 7.2 Suite 3B：Zipf($s=1.2$) 万租户混合负载延迟分布（2,000 Ops，`.kseg v2` + `docs.kcol`）
 
@@ -332,7 +336,7 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | 评测项 | Slice 1–5 实测 | 对比 v0.1 基线 | 详细说明 |
 | :--- | ---: | ---: | :--- |
 | **`1k × 1024d` 远端 `.kseg v2` Compaction** | **`443.1 ms`** | `450.6 ms` | 上传 `4,673.8 KiB` 索引容器（含 `docs.kcol` + `docs_vec.bin`） |
-| **`1k × 1024d` 64 并发 Single-Flight 冷唤醒** | **P50 `91.9 ms` / P99 `115.7 ms`** | `151.3 / 221.2 ms` | 64 路并发实测仅触发 **`1 LIST + 2 GETs`**（完整混合查询零额外 RTT） |
+| **`1k × 1024d` 64 并发 Single-Flight 冷唤醒** | **P50 `91.9 ms` / P99 `115.7 ms`** | `151.3 / 221.2 ms` | 历史版本为 `1 LIST + 2 GETs`。使用代际标记后首次冷开另需一次 GET |
 | **`1k × 1024d` Warm 温唤醒 / Hot 混合查询 P99** | **`20.5 ms` / `1.25 ms`** | `19.0 ms / 2.61 ms` | Hot P50 `1.15 ms`（较 v0.1 提速 **2.1×**，且含无损 `f32` 重排） |
 | **`10k × 1024d` 远端 `.kseg v2` Compaction** | **`431.7 ms`** | `3,194.6 ms` (**7.4× 快**) | `.kseg v2` 免对高熵 `40 MiB` `docs_vec.bin` 做无效 zstd，体积仅 `+0.5%` (`45.52 MiB`) |
 | **`10k × 1024d` 阿里云 OSS 冷唤醒 / Warm 温唤醒** | **`291.3 ms` / `29.3 ms`** | `345.1 / 61.3 ms` (**2.1× 快**) | `docs.kcol` O(1) `mmap` 彻底消除 10k 文档 JSON 解析 |
@@ -403,17 +407,20 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **高选择率过滤器快路径（`<= 256` 命中）** | 跳过 **`100%`** `KRBQ` 分区下载，直读命中行 `docs_vec.bin` 实现 **`Recall@10 = 1.0000`** | 彻底消除 1% 过滤态冷查的分区放大 |
 | **3 遍有界内存流式外排构建（`writer_memory_bytes = 512 KiB` vs `256 MiB`）** | 4-bit 与 1-bit 输出 `.krbq` 文件均 **`100%` 逐字节完全一致**，零临时 spill 文件残留 | 2C2G 低内存宿主机可安全构建百万级向量索引 |
 
-### 9.3 单租户百万级全流式实测：`1,000,000 × 768d`（`--profile 1m`，`3.47 GiB` 段）
+### 9.3 百万向量组件基准
 
-> 测试命令：`CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m`
-> 规格：`1,000,000 × 768d` 单位向量（原始 `docs_vec.bin` = **`2,933.5 MiB`**，`ivf-rabitq-v1` `vec.idx` = **`532.1 MiB`**，合并 `.kseg v2` 原生 Raw 段体积 = **`3,465.6 MiB`**），`BuildBudget::default()`（单线程、`writer_memory_bytes = 15 MiB`），`avx2+fma+f16c`。
+`CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m` 在本地运行[向量后端与惰性读取器基准](crates/kallima-bench/src/bench_1m.rs)。当前实现使用可用并行度与 4 的较小值。下表保留 Slice 10 的历史单线程结果，使用 `avx2+fma+f16c` 和 `15 MiB` 写入预算。
 
-| 实测指标（`1,000,000 × 768d`） | 实测值 | 关键工程意义 |
+- **构建范围**　程序流式生成 `1,000,000 × 768d` 合成单位向量并计算精确检索结果，然后直接调用向量后端。构建结束时采样的 `VmHWM` 是从进程启动至该时点的峰值，包含生成数据和计算基准答案。引擎写入、WAL 和压缩不在这一路径内。
+- **读取范围**　程序把 `vec.idx` 和 `docs_vec.bin` 拼成一个本地文件，手工指定两段的偏移和长度，跳过完整 `.kseg` 的打包及元数据加载。首查从空分区缓存开始计时，包含读取粗索引头、分区检索和精确重排。操作系统页缓存未清空。后续查询复用同一读取器。
+- **指标解释**　JSON 输出用 `measurement_scope`、`storage_backend` 和 `num_threads` 标明范围。原有 `*_download_*` 字段保留兼容，表示 `StorageConfig::Local` 返回的逻辑字节数或其占拼接文件的比例。远端 HTTP 延迟、计费流量和生产写入峰值需要单独测量。可对照本节上方的真实 OSS 小规模测试及下文的 `--suite compact-100k` 本地引擎测试。
+
+| 历史实测指标 | 实测值 | 范围 |
 | :--- | ---: | :--- |
-| **3 遍流式外排构建耗时 / 产物压缩比** | **`160.00 s`** / **`532.1 MiB`**（`5.5×` vs `f32`） | 单线程、零全量加载，直接流式构建百万级 768d 索引 |
-| **构建期进程峰值内存（`VmHWM`）** | **`41.8 MiB`** | 远低于 2C2G `512 MiB` 红线（仅占 2 GiB 宿主机 `2.0%` 内存） |
-| **冷态首次分区级 HTTP `Range` 下载量** | **`31.20 MiB` / `3,465.6 MiB`（`0.90%`）** | 相比整段下载节省 **`99.10%`** 对象存储下行流量 |
-| **冷态首次查询延迟 / `Recall@10`** | **`71.13 ms`** / **`1.0000`** | 百万级冷启动亚百毫秒返回且精确召回零损失 |
+| **流式外排构建耗时和产物体积** | **`160.00 s`** / **`532.1 MiB`** | 单线程构建 `ivf-rabitq-v1` 索引，原始 `docs_vec.bin` 占 `2,933.5 MiB` |
+| **截至构建结束的进程峰值内存** | **`41.8 MiB`** | Linux `VmHWM` |
+| **本地首次分区读取量** | **`31.20 MiB` / `3,465.6 MiB`（`0.90%`）** | 跳过本地文件的 `99.10%` |
+| **本地首次查询延迟 / `Recall@10`** | **`71.13 ms`** / **`1.0000`** | 单次空分区缓存查询 |
 | **20 题精确 `f32` 随机行重排平均 `Recall@10`** | **`1.0000`**（`max_f32_err = 1.79e-7`） | RaBitQ 误差界在线裁剪跳过 **`99.9%`** 候选的 `f32` 读取 |
 | **温分区缓存 P50 / P99（含精确 `f32` 重排）** | **`26.61 ms` / `32.68 ms`** | 10% / 1% 过滤态 P99 **`19.71 ms`**（`R@10 = 0.960`）/ **`24.37 ms`** |
 | **本地 `mmap` 全索引检索 All P50 / P99** | **`9.15 ms` / `13.68 ms`** | 百万级单机热检索稳定在 10 ms 级 |
@@ -553,7 +560,7 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | 验收项 | 实测结果 | 关键工程意义 |
 | :--- | :--- | :--- |
 | **端到端 `100k × 768d` 全流式 `compact_full`（`--suite compact-100k`）** | 原始 `f32` 约 `307 MiB` → 产出 `348.7 MiB` `.kseg v2`（`31.20 s`、`10` 次 `5 MiB` Multipart 流式上传）；全进程峰值 **`VmHWM = 244.3 MiB`**（严守 `< 256 MiB` 2C2G 红线，无需任何外部环境变量），合并后稳态 `VmRSS = 90.0 MiB`、`RssFile = 13.9 MiB`（`0` `docs_vec.bin` 缺页污染） | 通过 WAL 向量落盘 `wal_vecs.bin`、文件句柄 `SegmentDocsVecFileReader`、写完 `docs.kcol` 即释放 `Vec<Document>` 后零堆 `KcolReader::open_sequential` 串行流式构建 `ft.idx`/`vec.idx` + 64 KiB 流式打包/解包与限速 Multipart 上传，彻底打通 2C2G 大段 Compaction 端到端低内存闭环 |
-| **`1M × 768d` `KRBQ` Flag `1 << 3` 分区 Bloom 剪枝（`--profile 1m`, `3,465.7 MiB` 段）** | `1%` 过滤冷查 Recall@10 由 Slice 10 的 `0.8300` 跃升至 **`1.0000`**（`P99 = 149.39 ms`），发起任何分区 Range GET 前即裁剪 **`85.4%`** 无关分区；`10%` 过滤 Recall@10 **`1.0000`**（`P99 = 76.05 ms`）；无过滤 Q1 冷查下载 **`31.28 MiB / 3465.7 MiB`（`0.90%`，节省 `99.10%`）**、`Recall@10 = 1.0000`；`1M` 流式外排构建 **`VmHWM = 43.1 MiB`**（`15 MiB` 预算，保持跨预算逐字节确定性） | 每分区仅增 80B（512-bit 2-hash Split-Block Bloom + `[min, max] created_at_ms`）并绑定 Slice 15 不可变 `#<col_id>`，在线 `RENAME COLUMN` 免重建段零漏召，同时与选择率感知双波探测彻底根治极低选择率过滤召回断崖 |
+| **`1M × 768d` `KRBQ` Flag `1 << 3` 分区 Bloom 剪枝（§9.3 本地组件测试，`3,465.7 MiB` 拼接文件）** | `1%` 过滤冷查 Recall@10 由 Slice 10 的 `0.8300` 跃升至 **`1.0000`**（`P99 = 149.39 ms`），读取本地分区前即裁剪 **`85.4%`** 无关分区；`10%` 过滤 Recall@10 **`1.0000`**（`P99 = 76.05 ms`）；无过滤 Q1 本地读取 **`31.28 MiB / 3465.7 MiB`（`0.90%`，节省 `99.10%`）**、`Recall@10 = 1.0000`；`1M` 流式外排构建 **`VmHWM = 43.1 MiB`**（`15 MiB` 预算，保持跨预算逐字节确定性） | 每分区仅增 80B（512-bit 2-hash Split-Block Bloom + `[min, max] created_at_ms`）并绑定 Slice 15 不可变 `#<col_id>`，在线 `RENAME COLUMN` 免重建段零漏召，同时与选择率感知双波探测彻底根治极低选择率过滤召回断崖 |
 | **2C2G `--profile lite` 基线与热路径零回退** | `VmHWM = 322.1 MiB`（严守 `< 512 MiB`）；`ivf-rabitq-v1` `50k × 768d` All P99 **`0.98 ms`** / 1% Flt P99 **`1.30 ms`**（`R@10 = 0.97`）；`tantivy-split-v1` `50k` EN/ZH P99 **`1.51 / 1.78 ms`** | 零热路径回退，保持 2C2G 默认档轻量化特性 |
 | **`warm_namespace` / `pin_namespace` / `multi_query` 与跨语言门禁** | `WarmMode::{MetadataOnly, VectorCoarse, Full}` 走 P2 `IoPriority::Prewarm` + Single-Flight（8 路并发冷预热折叠为 1 次冷加载）；`pin_namespace` 受 `max_pinned_namespaces = 8` 熔断上限保护并豁免 Hot LRU / 空闲卸载 / 内存驱逐 / Disk LRU 且映射至 `__sys_namespaces.pinned`；`multi_query` 有界并发扇出（`1..=16`）+ Slice 13 `multi_query_fanout` 熔断器 + 确定性加权 RRF + 逐租户缓存档遥测；Rust **117/117** + Python **21/21**（含同步与 `awarm_namespace`/`apin_namespace`/`aunpin_namespace`/`amulti_query`）全绿 | 补齐 Serverless 多租户可控冷预热、VIP 驻留保障与跨租户有界并发联合检索闭环 |
 
@@ -623,7 +630,7 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | :--- | :--- | :--- |
 | **2C2G `--profile lite` 基线与 `tantivy-split-v2` 零回退** | `VmHWM = 340.3 MiB`（严守 `< 512 MiB`）；`tantivy-split-v2` `50k` 文档体积 `3,959.9 KiB`（较 `tantivy-split-v1` `3,909.4 KiB` 仅增 **`50.5 KiB` / `+1.29%`** `Hotcache` 开销）、构建 `2,521.8 ms`（`+2.6%`）、Open **`0.31 ms`**、EN/ZH P50 **`1.35 / 1.24 ms`**；`ivf-rabitq-v1` `50k × 768d` All P99 **`1.44 ms`** / 1% Flt P99 **`1.81 ms`**（`R@10 = 0.97`） | 新增 `KSPL v2`、`KRBQ v2` 与 `KENC v1` 对 2C2G 内存与本地热查询路径零回退，且修复 Tantivy 多段合并后遗留旧文件 GC |
 | **Quickwit 式 `tantivy-split-v2`（`KSPL v2` `Hotcache`）冷查 BM25** | `10,000` 文档 `ft.idx = 2,168,006 B`（`2.07 MiB`）实测 `ft_hotcache.bin = 20,506 B`（**`0.95%`**），单 Rare Term 冷 BM25 总下载 **`101,719 B`（`4.69% < 5%`）**；与本地 mmap `tantivy-split-v1` 在 Standard/中文双字/Phrase/Prefix/Fuzzy/`field_boosts`/Filter/TTL 上分数 **逐位一致（`< 1e-6`）**；二次相同查询 **`0` 次**远端段 Range GET；`WarmMode::Full` 无缝升级完整本地 `ft.idx` | 彻底补齐大全文段冷态零全量下载缺口，Layer 3 `cache::lazy_ft` 严格保持 0 `tantivy::` 泄漏且 `ft_blocks/` 可独立驱逐 |
-| **`1M × 768d` 两级分层 `KRBQ v2` + 4 线程 Pass 2（`--profile 1m`, `3,475.0 MiB` 段）** | 4 线程 Pass 2 流式外排构建（`15 MiB` 预算）耗时 **`33.03 s`**（构建峰值 **`VmHWM = 56.5 MiB`**，且与 1 线程产出 **100% 逐字节一致**）；冷启动 `vec_header.bin` 仅 **`95.0 KiB`**（`hierarchical=true, L1=45, L2 nlist=2000`，较 v1 缩小 `~22×`）；首查冷下仅 **`17.31 MiB / 3,475.0 MiB`（`0.50%`，节省 `99.50%`）**、延迟 **`49.14 ms`**、**`Recall@10 = 1.0000`**（20Q 均 `1.0000`、误差界裁剪 **`99.8%`**、`max_err = 1.79e-7`）；Warm P50/P99 **`17.37 / 22.49 ms`**；10% 过滤 P99 **`55.02 ms`**（`R@10 = 0.9900`）；1% 过滤 P99 **`141.10 ms`**（`R@10 = 0.9550`，L1+L2 Bloom 裁剪 **`75.3%`**）；全进程 `VmHWM = 477.4 MiB`；同期补齐 `AVX-512 VPOPCNTDQ` 运行时分发与 `rebalance_krbq_partitions` 局部分裂/合并 | 彻底打破单级 `nlist = 1024` 瓶颈，支持千万级向量 `< 512 KiB` 头部毫秒冷唤醒与 `< 40 s` 百万级多核流式构建 |
+| **`1M × 768d` 两级分层 `KRBQ v2` + 4 线程 Pass 2（§9.3 本地组件测试，`3,475.0 MiB` 拼接文件）** | 4 线程 Pass 2 流式外排构建（`15 MiB` 预算）耗时 **`33.03 s`**（构建峰值 **`VmHWM = 56.5 MiB`**，且与 1 线程产出 **100% 逐字节一致**）；冷启动 `vec_header.bin` 仅 **`95.0 KiB`**（`hierarchical=true, L1=45, L2 nlist=2000`，较 v1 缩小 `~22×`）；首查本地读取 **`17.31 MiB / 3,475.0 MiB`（`0.50%`，节省 `99.50%`）**、延迟 **`49.14 ms`**、**`Recall@10 = 1.0000`**（20Q 均 `1.0000`、误差界裁剪 **`99.8%`**、`max_err = 1.79e-7`）；Warm P50/P99 **`17.37 / 22.49 ms`**；10% 过滤 P99 **`55.02 ms`**（`R@10 = 0.9900`）；1% 过滤 P99 **`141.10 ms`**（`R@10 = 0.9550`，L1+L2 Bloom 裁剪 **`75.3%`**）；全进程 `VmHWM = 477.4 MiB`；同期补齐 `AVX-512 VPOPCNTDQ` 运行时分发与 `rebalance_krbq_partitions` 局部分裂/合并 | 本次百万向量组件测试中，分层索引头小于 `512 KiB`，多核流式构建用时小于 `40 s` |
 | **分段 AEAD BYOK 客户端加密（`KENC v1`）与瞬间加密销毁** | 纯 Rust NIST FIPS 197 AES-256（支持 x86_64 `AES-NI` 硬件加速）+ 4-bit Shoup GHASH 通过 NIST SP 800-38D KAT Tests 13/14/15/16；全对象以 `KENC` 开头且 **0 字节明文泄露**；`2.38 MiB` 加密 `.kseg v2` 冷 BM25 经 O(1) Range-to-Block 仅下载 **`418,890 B`（`17.56%`，跳过 `82.44%`）**；验证流式 Multipart 加密、`branch_namespace` 跨租户重加密、`set_tenant_key` 平滑轮换、`revoke_tenant_key` 瞬间清除 DEK/热温缓存加密销毁（零波及其他租户），以及 1-bit 篡改与跨租户 AAD 移植 100% 拒绝 | 满足企业多租户零信任 BYOK 合规与毫秒级加密销毁，且零损耗保留 `.kseg v2` HTTP `Range` 冷查省流优势 |
 | **跨语言全量门禁** | Rust **137/137** + Python **24/24**（含 `encryption_master_key_hex`、`set_tenant_key`/`revoke_tenant_key` 及 `aset_tenant_key`/`arevoke_tenant_key` 端到端测试）全绿；`clippy --workspace --all-targets -- -D warnings` 0 警告 | Phase 3B（Slices 16–19）全部收官，Rust 内核与 Python SDK 全面对齐 |
 

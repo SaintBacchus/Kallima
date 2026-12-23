@@ -3,7 +3,7 @@
 
 pub mod batch;
 pub mod binder;
-pub mod expr;
+pub use crate::types::expr;
 pub mod logical;
 pub mod optimizer;
 pub mod planner;

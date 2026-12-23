@@ -42,7 +42,7 @@ use crate::storage::kseg::{
     VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
-use crate::storage::wal::read_wal_batch;
+use crate::storage::wal::read_for_generation;
 use crate::storage::{current_io_priority, StorageClient};
 use crate::types::Document;
 
@@ -387,6 +387,10 @@ impl ActiveSegment {
 
 /// Mutable state inside a Hot Namespace protected by a fast `std::sync::RwLock`.
 pub struct NamespaceState {
+    /// Distinguish a WAL-only synthetic epoch 0 from the first persisted epoch 0.
+    pub manifest_persisted: bool,
+    pub(crate) delta_res: MemoryReservation,
+    hot_res: MemoryReservation,
     pub manifest: Manifest,
     /// Ordered OLDEST -> NEWEST (`segments.iter().rev()` visits NEWEST -> OLDEST).
     pub segments: Vec<ActiveSegment>,
@@ -394,8 +398,28 @@ pub struct NamespaceState {
     pub last_sync_ms: i64,
 }
 
-/// Zero-IO plan for one `SegmentRef` during multi-segment hydration: reuse an already-open reader
-/// or fetch the missing components; reuse the deletion bitmap only when its generation matches.
+impl NamespaceState {
+    /// A metadata-only commit may follow a remote compaction. Do not attach
+    /// its epoch to a stale set of readers or skip WAL replay on refresh.
+    pub(crate) fn install_metadata(&mut self, next: &Manifest) {
+        if next.epoch < self.manifest.epoch
+            || next.segments != self.manifest.segments
+            || next.compacted_wal_seq != self.manifest.compacted_wal_seq
+        {
+            return;
+        }
+        let dim = self.manifest.vector_dim;
+        let named = self.manifest.named_vector_dims.clone();
+        self.manifest = next.clone();
+        self.manifest.vector_dim = next.vector_dim.or(dim);
+        for (space, d) in named {
+            self.manifest.named_vector_dims.entry(space).or_insert(d);
+        }
+        self.manifest_persisted = true;
+    }
+}
+
+/// Zero-IO plan for one immutable segment.
 enum SegmentSource {
     Reused(Arc<OpenedSegment>),
     Fetch(SegmentNeeds),
@@ -577,6 +601,7 @@ impl Drop for AccessFlushGuard {
 
 /// Active Hot Namespace handle cached in RAM.
 pub struct HotNamespace {
+    pub generation: Option<String>,
     pub namespace_id: String,
     /// Per-namespace async write/compaction mutex so local concurrent writers serialize cleanly.
     pub write_lock: tokio::sync::Mutex<()>,
@@ -586,8 +611,6 @@ pub struct HotNamespace {
     pub last_access_ms: AtomicI64,
     /// Set once `delete_namespace` acquires `write_lock` so in-flight writers abort immediately.
     pub deleted: AtomicBool,
-    /// RAII reservation in `MemoryPoolKind::HotReaders`, released automatically on eviction/drop.
-    pub(crate) _mem_res: Option<MemoryReservation>,
 }
 
 impl HotNamespace {
@@ -597,7 +620,8 @@ impl HotNamespace {
 
     #[inline]
     pub fn reserved_mem_bytes(&self) -> u64 {
-        self._mem_res.as_ref().map_or(0, MemoryReservation::bytes)
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.hot_res.bytes() + st.delta_res.bytes()
     }
 
     /// Records query recalls in RAM (0 OSS PUTs; bounded to `MAX_ACCESS_BUFFER_ENTRIES`).
@@ -638,6 +662,7 @@ impl HotNamespace {
 /// Read-only immutable historical snapshot handle cached separately from live Hot namespaces
 /// so `as_of` time-travel queries never pollute or evict live `DeltaOverlay` state.
 pub struct SnapshotHandle {
+    _mem_res: MemoryReservation,
     pub namespace_id: String,
     pub epoch: u64,
     pub manifest: Manifest,
@@ -1062,6 +1087,9 @@ impl NamespaceCacheManager {
                 self.hits_hot.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some((handle, CacheStatus::Hot)));
             }
+            // A component upgrade returns Warm/Cold and callers won't perform a Hot refresh.
+            self.refresh_if_needed_with(&handle, true, needs.clone())
+                .await?;
             let all_warm = self.upgrade_handle_segments(&handle, &needs).await?;
             handle.touch(now);
             self.touch_disk_lru(ns, now);
@@ -1087,14 +1115,21 @@ impl NamespaceCacheManager {
                 return Ok(None);
             }
             let manifest = Manifest::new_empty(ns, now);
+            let generation = match listing.generation {
+                Some(id) => id,
+                None => self.storage.ensure_generation(ns).await?,
+            };
             let mem_res = self
                 .memory
-                .try_reserve(MemoryPoolKind::HotReaders, HOT_HANDLE_ESTIMATED_BYTES)
-                .ok();
+                .try_reserve(MemoryPoolKind::HotReaders, HOT_HANDLE_ESTIMATED_BYTES)?;
             let handle = Arc::new(HotNamespace {
+                generation: Some(generation),
                 namespace_id: ns.to_string(),
                 write_lock: tokio::sync::Mutex::new(()),
                 state: RwLock::new(NamespaceState {
+                    hot_res: mem_res,
+                    delta_res: self.memory.try_reserve(MemoryPoolKind::DeltaOverlay, 0)?,
+                    manifest_persisted: false,
                     manifest,
                     segments: Vec::new(),
                     delta: DeltaOverlay::new(0),
@@ -1103,7 +1138,6 @@ impl NamespaceCacheManager {
                 access_buffer: Mutex::new(AccessBuffer::default()),
                 last_access_ms: AtomicI64::new(now),
                 deleted: AtomicBool::new(false),
-                _mem_res: mem_res,
             });
             self.insert_hot_with_lru(ns, handle.clone());
             self.hits_cold.fetch_add(1, Ordering::Relaxed);
@@ -1114,7 +1148,11 @@ impl NamespaceCacheManager {
         let mut manifest = match listing.latest_manifest_epoch {
             Some(ep) => load_manifest_epoch(&self.storage, ns, ep)
                 .await?
-                .unwrap_or_else(|| Manifest::new_empty(ns, now)),
+                .ok_or_else(|| {
+                    KallimaError::PreconditionFailed(format!(
+                        "manifest {ep} changed during hydration of {ns}"
+                    ))
+                })?,
             None => Manifest::new_empty(ns, now),
         };
         if let Some(prof) = current_profile() {
@@ -1128,7 +1166,15 @@ impl NamespaceCacheManager {
         let mut has_patch = false;
         for &seq in &listing.wal_seqs {
             if seq > manifest.compacted_wal_seq {
-                if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
+                {
+                    let (batch, len, crc) =
+                        read_for_generation(&self.storage, ns, seq, listing.generation.as_deref())
+                            .await?
+                            .ok_or_else(|| {
+                                KallimaError::PreconditionFailed(format!(
+                                    "WAL {seq} changed during hydration of {ns}"
+                                ))
+                            })?;
                     if batch.ops.iter().any(|op| {
                         matches!(
                             op,
@@ -1197,13 +1243,19 @@ impl NamespaceCacheManager {
             .saturating_add((segments.len() as u64).saturating_mul(HOT_SEGMENT_ESTIMATED_BYTES));
         let mem_res = self
             .memory
-            .try_reserve(MemoryPoolKind::HotReaders, est_mem)
-            .ok();
+            .try_reserve(MemoryPoolKind::HotReaders, est_mem)?;
 
         let handle = Arc::new(HotNamespace {
+            generation: listing.generation,
             namespace_id: ns.to_string(),
             write_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(NamespaceState {
+                hot_res: mem_res,
+                delta_res: self.memory.try_reserve(
+                    MemoryPoolKind::DeltaOverlay,
+                    delta.estimated_heap_bytes as u64,
+                )?,
+                manifest_persisted: listing.latest_manifest_epoch.is_some(),
                 manifest,
                 segments,
                 delta,
@@ -1212,7 +1264,6 @@ impl NamespaceCacheManager {
             access_buffer: Mutex::new(AccessBuffer::default()),
             last_access_ms: AtomicI64::new(now),
             deleted: AtomicBool::new(false),
-            _mem_res: mem_res,
         });
 
         self.insert_hot_with_lru(ns, handle.clone());
@@ -1282,6 +1333,19 @@ impl NamespaceCacheManager {
             .collect()
     }
 
+    pub(crate) fn check_generation(
+        &self,
+        handle: &HotNamespace,
+        listing: &crate::storage::NamespaceRemoteListing,
+    ) -> Result<()> {
+        if listing.has_tombstone || listing.generation != handle.generation {
+            handle.deleted.store(true, Ordering::Release);
+            self.purge_local(&handle.namespace_id);
+            return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
+        }
+        Ok(())
+    }
+
     /// Synchronizes an already-Hot namespace against remote object storage (retaining loaded needs).
     pub async fn refresh_if_needed(&self, handle: &HotNamespace, strong: bool) -> Result<()> {
         self.refresh_if_needed_with(handle, strong, SegmentNeeds::DOCS_ONLY)
@@ -1311,20 +1375,23 @@ impl NamespaceCacheManager {
 
         let ns = &handle.namespace_id;
         let pre_listing = self.storage.inspect_namespace(ns).await?;
-        if pre_listing.has_tombstone {
-            self.purge_local(ns);
-            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-        }
+        self.check_generation(handle, &pre_listing)?;
 
         let (pre_epoch, pre_wal_seq) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.epoch, st.delta.latest_wal_seq)
+            (
+                st.manifest_persisted.then_some(st.manifest.epoch),
+                st.delta.latest_wal_seq,
+            )
         };
 
         let remote_epoch = pre_listing.latest_manifest_epoch;
         let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);
 
-        if remote_epoch.unwrap_or(0) <= pre_epoch && remote_max_wal <= pre_wal_seq {
+        if remote_epoch == pre_epoch
+            && (remote_epoch.is_some() || remote_max_wal == pre_wal_seq)
+            && remote_max_wal <= pre_wal_seq
+        {
             handle
                 .state
                 .write()
@@ -1339,7 +1406,10 @@ impl NamespaceCacheManager {
         }
         let (locked_epoch, locked_wal_seq) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.epoch, st.delta.latest_wal_seq)
+            (
+                st.manifest_persisted.then_some(st.manifest.epoch),
+                st.delta.latest_wal_seq,
+            )
         };
         let listing = if locked_epoch != pre_epoch || locked_wal_seq != pre_wal_seq {
             self.storage.inspect_namespace(ns).await?
@@ -1367,16 +1437,12 @@ impl NamespaceCacheManager {
     ) -> Result<()> {
         let now = self.clock.now_ms();
         let ns = &handle.namespace_id;
-        if listing.has_tombstone {
-            handle.deleted.store(true, Ordering::Release);
-            self.purge_local(ns);
-            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-        }
+        self.check_generation(handle, &listing)?;
 
         let (cur_epoch, cur_wal_seq, prev_segments) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (
-                st.manifest.epoch,
+                st.manifest_persisted.then_some(st.manifest.epoch),
                 st.delta.latest_wal_seq,
                 st.segments.clone(),
             )
@@ -1385,7 +1451,10 @@ impl NamespaceCacheManager {
         let remote_epoch = listing.latest_manifest_epoch;
         let remote_max_wal = listing.wal_seqs.last().copied().unwrap_or(0);
 
-        if remote_epoch.unwrap_or(0) <= cur_epoch && remote_max_wal <= cur_wal_seq {
+        if remote_epoch == cur_epoch
+            && (remote_epoch.is_some() || remote_max_wal == cur_wal_seq)
+            && remote_max_wal <= cur_wal_seq
+        {
             handle
                 .state
                 .write()
@@ -1394,16 +1463,31 @@ impl NamespaceCacheManager {
             return Ok(());
         }
 
+        if remote_epoch < cur_epoch || (remote_epoch.is_none() && remote_max_wal < cur_wal_seq) {
+            handle.deleted.store(true, Ordering::Release);
+            self.purge_local(ns);
+            return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+        }
         if let Some(ep) = remote_epoch {
-            if ep > cur_epoch {
+            if Some(ep) > cur_epoch {
                 if let Some(new_manifest) = load_manifest_epoch(&self.storage, ns, ep).await? {
                     let mut pending_wals = Vec::new();
                     let mut has_patch = false;
                     for &seq in &listing.wal_seqs {
                         if seq > new_manifest.compacted_wal_seq {
-                            if let Some((batch, len, crc)) =
-                                read_wal_batch(&self.storage, ns, seq).await?
                             {
+                                let (batch, len, crc) = read_for_generation(
+                                    &self.storage,
+                                    ns,
+                                    seq,
+                                    listing.generation.as_deref(),
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    KallimaError::PreconditionFailed(format!(
+                                        "WAL {seq} changed during hydration of {ns}"
+                                    ))
+                                })?;
                                 if batch.ops.iter().any(|op| {
                                     matches!(
                                         op,
@@ -1443,6 +1527,12 @@ impl NamespaceCacheManager {
                         );
                     }
                     let mut new_manifest = new_manifest;
+                    new_manifest.vector_dim = new_manifest.vector_dim.or_else(|| {
+                        new_delta
+                            .upserts
+                            .values()
+                            .find_map(|d| d.vector.as_ref().map(Vec::len))
+                    });
                     for (space, &dim) in &new_delta.named_vector_dims {
                         new_manifest
                             .named_vector_dims
@@ -1450,12 +1540,27 @@ impl NamespaceCacheManager {
                             .or_insert(dim);
                     }
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
+                    let growth = self.memory.try_reserve(
+                        MemoryPoolKind::DeltaOverlay,
+                        (new_delta.estimated_heap_bytes as u64)
+                            .saturating_sub(st.delta_res.bytes()),
+                    )?;
+                    st.hot_res.resize(
+                        HOT_HANDLE_ESTIMATED_BYTES
+                            + HOT_SEGMENT_ESTIMATED_BYTES * new_segments.len() as u64,
+                    )?;
+                    st.delta_res.absorb(growth);
+                    st.delta_res.resize(new_delta.estimated_heap_bytes as u64)?;
+                    st.manifest_persisted = true;
                     st.manifest = new_manifest;
                     st.segments = new_segments;
                     st.delta = new_delta;
                     st.last_sync_ms = now;
                     return Ok(());
                 }
+                return Err(KallimaError::PreconditionFailed(format!(
+                    "manifest {ep} changed during refresh of {ns}"
+                )));
             }
         }
 
@@ -1463,7 +1568,15 @@ impl NamespaceCacheManager {
         let mut has_patch = false;
         for &seq in &listing.wal_seqs {
             if seq > cur_wal_seq {
-                if let Some((batch, len, crc)) = read_wal_batch(&self.storage, ns, seq).await? {
+                {
+                    let (batch, len, crc) =
+                        read_for_generation(&self.storage, ns, seq, listing.generation.as_deref())
+                            .await?
+                            .ok_or_else(|| {
+                                KallimaError::PreconditionFailed(format!(
+                                    "WAL {seq} changed during hydration of {ns}"
+                                ))
+                            })?;
                     if batch.ops.iter().any(|op| {
                         matches!(
                             op,
@@ -1487,6 +1600,10 @@ impl NamespaceCacheManager {
             let segs_clone = st.segments.clone();
             let cat_clone = st.manifest.column_catalog.clone();
             for (batch, len, crc) in new_batches {
+                let projected = st
+                    .delta
+                    .projected_heap_bytes(&batch, &segs_clone, &cat_clone);
+                st.delta_res.resize(projected as u64)?;
                 st.delta.apply_wal_batch_with_catalog(
                     &batch,
                     len,
@@ -1494,6 +1611,13 @@ impl NamespaceCacheManager {
                     &segs_clone,
                     Some(&cat_clone),
                 );
+            }
+            if st.manifest.vector_dim.is_none() {
+                st.manifest.vector_dim = st
+                    .delta
+                    .upserts
+                    .values()
+                    .find_map(|d| d.vector.as_ref().map(Vec::len));
             }
             let delta_dims = st.delta.named_vector_dims.clone();
             for (space, dim) in delta_dims {
@@ -2305,7 +2429,7 @@ impl NamespaceCacheManager {
                 .get(&key)
                 .cloned()
         };
-        if let Some(handle) = fast_hit {
+        if let Some(handle) = fast_hit.filter(|h| h.manifest.segments == manifest.segments) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -2343,7 +2467,7 @@ impl NamespaceCacheManager {
                 .get(&key)
                 .cloned()
         };
-        if let Some(handle) = locked_hit {
+        if let Some(handle) = locked_hit.filter(|h| h.manifest.segments == manifest.segments) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -2391,6 +2515,10 @@ impl NamespaceCacheManager {
         };
 
         let handle = Arc::new(SnapshotHandle {
+            _mem_res: self.memory.try_reserve(
+                MemoryPoolKind::HotReaders,
+                HOT_HANDLE_ESTIMATED_BYTES + HOT_SEGMENT_ESTIMATED_BYTES * segments.len() as u64,
+            )?,
             namespace_id: ns.to_string(),
             epoch: manifest.epoch,
             manifest,
@@ -2935,8 +3063,10 @@ impl MemoryEvictor for NamespaceCacheManager {
                 let Some(k) = victim else {
                     break;
                 };
-                if snaps.remove(&k).is_some() {
-                    freed = freed.saturating_add(HOT_HANDLE_ESTIMATED_BYTES);
+                if let Some(h) = snaps.remove(&k) {
+                    if Arc::strong_count(&h) == 1 {
+                        freed = freed.saturating_add(h._mem_res.bytes());
+                    }
                 }
             }
         }
@@ -2947,7 +3077,7 @@ impl MemoryEvictor for NamespaceCacheManager {
                 let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
                 let victim = hot
                     .iter()
-                    .filter(|(k, _)| !pinned.contains(k.as_str()))
+                    .filter(|(k, h)| !pinned.contains(k.as_str()) && Arc::strong_count(h) == 1)
                     .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone());
                 victim.and_then(|k| hot.remove(&k))
@@ -2955,7 +3085,11 @@ impl MemoryEvictor for NamespaceCacheManager {
             let Some(handle) = removed else {
                 break;
             };
-            let bytes = handle.reserved_mem_bytes().max(HOT_HANDLE_ESTIMATED_BYTES);
+            let bytes = if Arc::strong_count(&handle) == 1 {
+                handle.reserved_mem_bytes()
+            } else {
+                0
+            };
             drop(handle);
             self.hot_evictions.fetch_add(1, Ordering::Relaxed);
             freed = freed.saturating_add(bytes);

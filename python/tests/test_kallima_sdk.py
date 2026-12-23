@@ -214,3 +214,25 @@ def test_live_oss_and_bailian_python_sdk_e2e(tmp_path: Path) -> None:
         assert embedder.estimated_cost_rmb < 0.001
     finally:
         db_writer.delete_namespace(ns)
+
+
+def test_embedder_credentials_stay_with_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("unexpected HTTP"))
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    assert kallima.OpenAIEmbedder().api_key == "openai-test"
+    with pytest.raises(ValueError, match="DASHSCOPE_API_KEY"):
+        kallima.BailianEmbedder().embed(["test"])
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "bailian-test")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert kallima.BailianEmbedder().api_key == "bailian-test"
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        kallima.OpenAIEmbedder().embed(["test"])
+
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
+    for cls in (kallima.OpenAIEmbedder, kallima.BailianEmbedder):
+        custom = "https://custom.example/v1"
+        with pytest.raises(ValueError, match="api_key"):
+            cls(base_url=custom).embed(["test"])
+        assert cls(base_url=custom, api_key="explicit-test").api_key == "explicit-test"

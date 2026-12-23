@@ -455,8 +455,20 @@ impl MemoryReservation {
             return Ok(());
         }
         let extra = self.mgr.try_reserve(self.pool, delta)?;
-        self.bytes = self.bytes.saturating_add(extra.bytes);
-        std::mem::forget(extra);
+        self.absorb(extra);
+        Ok(())
+    }
+
+    /// Transfer an already admitted reservation without releasing it between check and commit.
+    pub(crate) fn absorb(&mut self, mut extra: Self) {
+        debug_assert!(Arc::ptr_eq(&self.mgr, &extra.mgr) && self.pool == extra.pool);
+        self.bytes += extra.bytes;
+        extra.bytes = 0;
+    }
+
+    pub(crate) fn resize(&mut self, bytes: u64) -> Result<()> {
+        self.grow(bytes.saturating_sub(self.bytes))?;
+        self.shrink(self.bytes.saturating_sub(bytes));
         Ok(())
     }
 

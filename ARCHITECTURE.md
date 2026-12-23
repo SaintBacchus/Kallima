@@ -197,7 +197,7 @@ flowchart TD
 
 > [!NOTE]
 > **组件级懒加载与合并 HTTP `Range` 冷查询（`SegmentNeeds`）**：
-> 1. **小段（`<= 64 KiB`）或全量混合查询（`SegmentNeeds::ALL`）**：单次整对象 `GET`（保持 `1 LIST + 2 GETs` 极致 RTT，零多余往返）；
+> 1. **小段（`<= 64 KiB`）或全量混合查询（`SegmentNeeds::ALL`）**：单次整对象 `GET`（首次打开带代际标记的单段空间，通常为 `1 LIST + 3 GETs`，分别读取代际、Manifest 和段。缓存命中代际后可省去一次 GET）；
 > 2. **大向量段（`> 64 KiB`）的按需局部冷查询**：直接利用 `Manifest` 中记录的 `size_bytes` 发起 1 次尾部 `4 KiB` 有界 `Range`（免 `HEAD`、跨 S3/OSS/COS/R2/LocalFS 100% 通用）解析 Footer，再将所需相邻 Entry（间隔 `<= 8 KiB`）合并为最少次数的有界 `Range GET` 并增量落盘缓存：
 >    - 冷态 `count` / `aggregate` / 列裁剪 `scan` / `get(include_vectors=false)`：仅拉取 `Footer + docs.kcol`，直接经内置 Bitmap/ZoneMap 求值，**节省 `99.1%` 对象存储下行流量**（`10 KiB / 1,193 KiB`）；
 >    - 冷态纯 `BM25`：合并单次 Range 拉取 `docs.kcol + ft.idx`，**节省 `98.3%` 流量**；
@@ -221,11 +221,16 @@ sequenceDiagram
     Caller->>Engine: engine.upsert(ns, docs)
     Engine->>Engine: Ensure Namespace Loaded (Single-Flight Hydrate if Dormant)
     Engine->>Engine: Acquire Local Per-NS Write Mutex
+    Engine->>Obj: LIST generation, manifest epoch and WAL positions
     loop OCC Retry with Decorrelated Micro-Jitter (max 32 attempts)
         Engine->>Engine: next_seq = local_latest_seq + 1
         Engine->>Obj: PUT wal/{next_seq:012}.wal (PutMode::Create)
-        alt 200 OK (Committed)
-            Obj-->>Engine: Success
+        alt 200 OK
+            Obj-->>Engine: Object created
+            Engine->>Obj: LIST and verify generation and WAL visibility
+            break Position cannot be confirmed
+                Engine-->>Caller: Concurrent modification or storage error
+            end
             Engine->>Engine: Apply WalBatch to Local DeltaOverlay & Update latest_seq
             Engine-->>Caller: WriteResult { wal_seq, affected_count }
         else 409 / 412 AlreadyExists
@@ -240,13 +245,15 @@ sequenceDiagram
 
 1. **单节点内串行、跨节点 OCC 兜底**：
    - 同一计算节点内，每个活跃 Namespace 持有轻量级异步写锁（`tokio::sync::Mutex`），避免本机并发写入产生无谓的对象存储冲突；
-   - 即使网关发生路由漂移导致两个节点短暂同时写入同一 Namespace，Conditional Put 也能严格保证 WAL 序号线性化、**绝不覆盖丢数据**。
+   - 每个写入批次会在条件创建前刷新远端水位、主向量维度和配额，创建后再检查代际和 WAL 可见性。若并发 GC 已经回收该序号，只有压缩水位与本批相同且累计 `Setsum` 匹配时才确认成功。结果无法确认时返回错误，调用方应先读取最新状态，再决定是否重试非幂等操作。
+   - 新命名空间通过条件创建 `ns/{ns}/generation` 选定唯一 ULID，写入 WAL 和分页令牌。读写路径用 LIST 的 ETag 缓存代际值。旧版无标记空间和旧 WAL 保持可读，删除并重建后采用新代际。请统一升级所有写入者，旧版客户端不会检查该约束。发现代际不符的 WAL 时停止重放，避免跨代读取。
 2. **异构微批合并（Group Commit，`[write].group_commit_ms`）**：
    - 当配置 `group_commit_ms > 0`（如 `5–20 ms`，默认 `0 ms` 直写）时，同一 Namespace 在窗口期内并发到达的 `upsert`、`patch` 与 `delete` 自动通过**按需派生、空队列自动退出的无常驻协程（Ephemeral Flusher，沉睡租户 0 协程/0 内存）**合并为单次对象存储 Conditional Put WAL（触发 `group_commit_max_ops` 默认 256 或 `group_commit_max_bytes` 默认 `1 MiB` 时提前刷盘），可将高频写入的对象存储 `PUT` 费用与 OCC 冲突降低 `10×–256×`；
    - **单调用方校验隔离与取消安全**：合并批内维护线性化状态叠层，单个异常请求（如 `DimensionMismatch`）仅向该调用方返回错误，绝不污染同批健康写入；单个调用方提前 cancel 亦不会阻塞同批其他等待者；`delete_namespace` 立即唤醒休眠中的 Flusher 快速失败。
 3. **`DeltaOverlay` 堆内存精确计量与同步背压（Memory Backpressure）**：
    - `DeltaOverlay` 在每次 `Upsert` / `Patch`（含向量加载）/ `Delete` 上以 $O(1)$ 精确维护 `estimated_heap_bytes`（并在 `metrics().cache.delta_heap_bytes` 实时暴露）；
-   - 写入落盘前（在持有 `write_lock` 之外，彻底杜绝与 Compactor 死锁）校验单租户上限 `max_delta_bytes_per_ns`（2C2G 默认 `16 MiB`）与全局上限 `max_total_delta_bytes`（默认 `64 MiB`），超限时同步 Compaction 刷盘当前或最重未合并租户，严格守住 2C2G 堆内存红线。
+   - 在获取写锁前按估计大小触发同步压缩。获得锁并刷新后，仅对本批涉及的键模拟变更，在发送 WAL 前按净增加量预留内存。单租户上限 `max_delta_bytes_per_ns` 默认 `16 MiB`，全局上限 `max_total_delta_bytes` 默认 `64 MiB`。无法容纳的批次返回 `KLM-3002`。并发写入中的预留也占用全局额度，失败时自动释放。这里统计文档、边和删除标记的估计常驻字节，进程 RSS 还包括序列化缓冲、分配器和其他开销。
+   - 热句柄、历史读句柄、Delta、已知大小的在途 I/O 和压缩构建预算均要求内存预留成功。热句柄和压缩构建使用估算值，未预知大小的整对象读取不会预先计入 I/O 预算。
 4. **一致性级别（Query Consistency）**：
    - **`strong`（默认）**：查询前检查本地状态；若处于多节点或跨请求强一致要求下，通过轻量级单次 `LIST` 确认无更新 WAL / Manifest 后执行查询，保证严格的 **Read-After-Write**。
    - **`eventual`（低延迟模式）**：在可配置窗口（如 5 秒）内直接信任本地缓存执行查询，**零对象存储网络 RTT**，适合高频对话读取场景。
@@ -324,13 +331,18 @@ stateDiagram-v2
    - 当本地 Hot `DeltaOverlay` 已同步到 `target_seq` 时，交叉比对远端 WAL 累计 `Setsum` 与内存 `Setsum`。
 3. **三类零/微写放大快路径**：
    - **纯 GC 快路径**：无新增数据变更、仅清理到期 `pending_gc` 时，`0` `.kseg`、`0` `.del` 上传；
-   - **纯删除 / 纯 TTL 遮罩快路径**：当 WAL 仅包含删除或段内 `< 25%` 文档 TTL 过期时，**构建 `0` 个 `.kseg`**，仅上传几十字节的 `{seg_id}.{del_gen+1:06}.del` 位图（`KDEL` 魔数 + 16-bit 高低位稀疏 Array / 8 KiB Bitset 自动晋升 + CRC32）；
+   - **纯删除 / 纯 TTL 遮罩快路径**：当 WAL 仅包含删除或段内 `< 25%` 文档 TTL 过期时，**构建 `0` 个 `.kseg`**，仅上传几十字节的 `{seg_id}.{new_del_gen:06}.del` 位图（`KDEL` 魔数 + 16-bit 高低位稀疏 Array / 8 KiB Bitset 自动晋升 + CRC32）；
    - **增量 L0 刷盘**：小批量更新/写入仅将新文档打包为微型 L0 `.kseg`，同时更新旧段 `.del` 位图屏蔽被覆盖行；本地 Hot 句柄刷新时**原地复用未变基线段的 `Arc<OpenedSegment>`（零 `mmap` 抖动）**。
 4. **编号 Manifest 原子 CAS 提交与失败自清理**：
-   - 先上传新 `.del` 与新 `.kseg`，再以 `PutMode::Create` 抢占 `manifests/{epoch+1:012}.json`；若遭遇 `PreconditionFailed`，立即回滚删除本次上传的所有新 `.kseg` 与 `.del`。
+   - 新删除位图从 `max(del_gen + 1, epoch)` 开始尝试条件创建，遇到已占用的版本号则递增重试。即使恢复到早期快照，也应保留其他快照依赖的位图。
+   - 先上传新 `.del` 与新 `.kseg`，再以 `PutMode::Create` 抢占 `manifests/{epoch+1:012}.json`。每次提交携带唯一的 `commit_id`。若响应丢失，读回该版本并核对完整提交内容。内容吻合时视为成功，确认其他提交已占用该版本后才回滚本次上传。结果无法确认时保留产物供可达性扫描处理。
 5. **宽限期延迟垃圾回收（Grace Period GC）与崩溃孤儿扫描（`sweep_orphans`）**：
    - 正常取代的旧 `.kseg`、旧 `.del`、旧 Manifest 与已合并 `.wal` 经 `pending_gc` 宽限期后物理删除；
    - 若进程在上传完 `.kseg`/`.del` 后、提交新 Manifest 前遭遇极端 `SIGKILL` / 断电崩溃，`engine.sweep_orphans(ns, min_age_secs)` / `sweep_all_orphans(min_age_secs)` 通过“先列举候选对象 ($T_1$)、再列举活跃及宽限期 Manifest 闭包 ($T_2 \ge T_1$)”的无竞态可达性证明，安全回收超过 `min_age_secs` 的不可达孤儿对象。
+
+**限流范围**　`max_qps` 和 `max_egress_bytes_per_min` 在单个引擎实例内分别按 1 秒和 60 秒滑动窗口执行。多进程部署需要在入口另做全局限流。计量 LRU 淘汰、账单导出不会重置活动窗口。每类窗口最多保留 `2 × usage_max_tracked_namespaces` 个租户，精度为毫秒。满载后先释放已过期的窗口。若无法为新的限流请求分配窗口，或已下载的字节因容量耗尽无法可靠归属，系统会保守拒绝无法安全计量的请求并返回 `KLM-3002`。
+
+**分页与分支的一致性**　`ReadSnapshot` 记录读取位置，不会自动固定历史对象。重建视图时，若指定的 Manifest 或任一必需 WAL 已被回收，返回 `KLM-1006`，调用方应从第一页重新扫描。分支克隆检查源版本、连续 WAL 和源空间代际，在目标前缀独占创建 `tombstone.json`，直到全部产物和目标 Manifest 成功提交才解除隔离。若复制中断且无法确认提交结果，目标仍被隔离。确认该目标是废弃的分支后，可用 `delete_namespace` 清理并重新克隆。
 
 ### 6.3 Namespace 级彻底删除（`delete_namespace`）
 
@@ -338,7 +350,7 @@ Agent 销毁或用户注销时调用 `engine.delete_namespace(ns)`：
 
 1. 获取本地单租户 `write_lock` 并将句柄原子标记为 `deleted = true`，同时写入远端 `ns/{ns}/tombstone.json` 拦截跨实例并发请求；
 2. 驱逐本地 Hot 句柄与 Disk LRU 缓存目录；
-3. 批量物理删除对象存储 `ns/{ns}/` 前缀下全部对象（Manifests、Segments、WALs 与 Tombstone），实现零残留存储费用。
+3. 先删除前缀下的 Manifest、段、WAL 和代际标记，最后删除墓碑。强读检查远端代际，发现删除或重建时清除旧句柄和本地缓存。
 
 ---
 
@@ -406,7 +418,9 @@ Agent 长期记忆天然偏好近期事实，但不能让较早的高相关性�
 
 $$\text{decay}(\Delta t) = 2^{-\frac{\Delta t}{H}}$$
 
-$$\text{score}_{\text{final}}(d) = \text{score}_{\text{base}}(d) \cdot \left((1 - \alpha) + \alpha \cdot \text{decay}(\Delta t)\right)$$
+$$\text{score}_{\text{final}}(d) = \text{score}_{\text{base}}(d) - |\text{score}_{\text{base}}(d)| \cdot \alpha \cdot (1-\text{decay}(\Delta t))$$
+
+对于非负分数，该公式等价于原来的乘性衰减。对负余弦、负点积和负平方距离，衰减会进一步降低得分，从而让相同相关度的新记忆优先。
 
 其中：
 - $\Delta t = \max(0, t_{\text{now}} - t_{\text{ref}})$，$t_{\text{ref}}$ 默认取 `updated_at_ms`（可配置为 `created_at_ms`）；
@@ -747,6 +761,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 6（后台自治维护 + Layer 1 异步 IO 调度器）**：`storage::io_scheduler` 前后台独立 `Semaphore` 池隔离、瞬时 `429/5xx/网络` 错误指数退避抖动重试（绝不吞掉 `AlreadyExists`/`PreconditionFailed`/`NotFound`）、`get_ranges_coalesced` 合并与 `buffer_unordered` 并发扇出；`compact::scheduler` 事件驱动脏租户加权紧急度自动异步 Compaction、受限频孤儿巡检（`max_orphan_list_per_min`，沉睡租户 0 扫描）与 `KallimaEngine::shutdown()` 协作式停机。
   - **Slice 7（高级中英全文检索 + 扩展过滤 DSL）**：`SegmentMeta.tokenizer_id` 记录可插拔分词器（默认零词典 `bilingual-bigram-v1`、`en-stem-v1`、可选 `tokenizer-jieba` `OnceLock` 全局单例 `jieba-v1`），支持短语查询（Phrase + slop）、前缀/模糊纠错（Prefix / Fuzzy Levenshtein）、多字段加权 BM25、UTF-8 高亮摘要（`query::snippet`），以及 `Exists`/`IsNull`/`Prefix`/`Regex` 过滤算子直走 `docs.kcol` 加速。
   - **Slice 8（多租户计量配额 + `fsck` + 可观测性）**：`Manifest.quota` 承载 Per-Namespace `max_docs`/`max_storage_bytes`/`max_wal_pending_bytes`/`max_qps`/`max_egress_bytes_per_min` 实现热态 O(1) 拦截；有界 LRU `UsageLedger` + `UsageSink` 回调精确归因单租户 OSS 下行流量；`verify_namespace`（`fsck`）校验 epoch 连续性、`Setsum`、CRC32、`.del` 与孤儿对象；零守护进程 `render_prometheus_text()` 导出与 Python SDK 绑定。
+    - 实时读与历史读按当前治理策略共用同一引擎实例的限流窗口。计量 LRU 淘汰不会清空 QPS 或出口流量。每类窗口容量为计量表的两倍，满载时先回收过期窗口，无法安全计量时返回 `KLM-3002`。多个进程之间不共享速率计数。
   - **Slice 9（Time Travel 历史回溯 + 命名快照 + 细粒度 OCC + 可选 Schema）**：`Manifest v3` 承载 `retention_ms`、`pinned_snapshots`（纳入 Compactor GC 与 `fsck` 可达集保护，即便 `gc_grace_period_secs = 0` 亦绝不误删）与默认 Schemaless、可选零重写演进的 `NamespaceSchema`（支持严格类型校验、`I64 -> F64` 安全拓宽与旧段读时默认值投影）；独立有界只读 `SnapshotHandle` LRU 支持 `as_of(Epoch / TimestampMs / Tag)` 全路径历史查询与 O(1) 零重建 `restore_namespace`；支持单文档/Manifest 级乐观条件写（`WriteCondition::{IfManifestEpochEq, IfDocUpdatedAtEq}`）与 Python SDK `PreconditionFailedError`。
   - **Slice 10（百万级 `ivf-rabitq-v1` + 分区级 HTTP `Range` 冷查 + 流式外排构建）**：
     - Layer 0 新增零依赖确定性 2 轮 FWHT 正交旋转（`fwht_rotate_f32`，0 字节旋转矩阵）、AVX2 `vpshufb` / NEON `vqtbl1q_u8` 16 向量并行 FastScan LUT 内核（`rabitq4_lut_scan_block16`）与 1-bit `u64` `POPCNT` 内核（`rabitq1_dot_u64`）；

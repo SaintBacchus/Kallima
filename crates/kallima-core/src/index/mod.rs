@@ -122,6 +122,26 @@ mod tests {
         let budget = BuildBudget::default();
 
         let filter_cases = vec![
+            Filter::Gt {
+                field: "category".into(),
+                value: AttrValue::String("infra".into()),
+            },
+            Filter::Gte {
+                field: "category".into(),
+                value: AttrValue::String("infra".into()),
+            },
+            Filter::Lt {
+                field: "category".into(),
+                value: AttrValue::String("misc".into()),
+            },
+            Filter::Lte {
+                field: "category".into(),
+                value: AttrValue::String("infra".into()),
+            },
+            Filter::Not(Box::new(Filter::Gt {
+                field: "category".into(),
+                value: AttrValue::String("infra".into()),
+            })),
             Filter::And(vec![
                 Filter::Eq {
                     field: "category".into(),

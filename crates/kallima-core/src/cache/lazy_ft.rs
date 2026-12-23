@@ -8,15 +8,23 @@
 //! 2. Local evictable disk cache `seg_dir/ft_blocks/b_{id:08}.bin`
 //! 3. Per-block Single-Flight dedup + `StorageClient::get_ranges_coalesced` (`IoScheduler v2`)
 
+#[cfg(feature = "ft-tantivy")]
 use std::collections::HashMap;
+#[cfg(feature = "ft-tantivy")]
 use std::fs;
+#[cfg(feature = "ft-tantivy")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ft-tantivy")]
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(feature = "ft-tantivy")]
 use object_store::path::Path as ObjPath;
+#[cfg(feature = "ft-tantivy")]
 use ulid::Ulid;
 
+#[cfg(feature = "ft-tantivy")]
 use crate::cache::block_cache::{BlockCacheKey, SegmentedBlockCache};
+#[cfg(feature = "ft-tantivy")]
 use crate::error::{KallimaError, Result};
 #[cfg(feature = "ft-tantivy")]
 use crate::index::fulltext::tantivy_hotcache::{
@@ -25,8 +33,11 @@ use crate::index::fulltext::tantivy_hotcache::{
 };
 #[cfg(feature = "ft-tantivy")]
 use crate::index::spi::FullTextReader;
+#[cfg(feature = "ft-tantivy")]
 use crate::runtime::context::{check_current_interrupt_now, current_bypass_cache};
+#[cfg(feature = "ft-tantivy")]
 use crate::storage::kseg::{EntryEncoding, KsegEntrySpec};
+#[cfg(feature = "ft-tantivy")]
 use crate::storage::{current_io_priority, StorageClient};
 
 pub const FT_HOTCACHE_FILE: &str = "ft_hotcache.bin";

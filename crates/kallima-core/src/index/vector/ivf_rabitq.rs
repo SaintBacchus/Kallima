@@ -593,16 +593,16 @@ impl KrbqPartitionSummary {
         }
     }
 
-    /// Zero-false-negative pruning for Slice 12 logical [`crate::plan::expr::Expr`] predicates
+    /// Zero-false-negative pruning for Slice 12 logical [`crate::types::expr::Expr`] predicates
     /// (supports `created_at_ms` range bounds + discrete attribute equalities + `AND`/`OR`).
     pub fn may_match_expr(
         &self,
-        expr: &crate::plan::expr::Expr,
+        expr: &crate::types::expr::Expr,
         catalog: Option<&ColumnCatalog>,
         schema: Option<&NamespaceSchema>,
     ) -> bool {
         use crate::dtype::ScalarValue;
-        use crate::plan::expr::{BinaryOp, Expr};
+        use crate::types::expr::{BinaryOp, Expr};
         if self.is_empty() {
             return false;
         }

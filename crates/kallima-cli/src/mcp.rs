@@ -324,13 +324,15 @@ async fn call_tool_fail_open(
         if opts.debug {
             eprintln!("[kallima-mcp] tool '{name}' skipped (backend unavailable): {err}");
         }
-        return tool_fail_open_result(name, &err, opts.strict_tool_errors);
+        return tool_fail_open_result(name, &err, opts.strict_tool_errors, None);
     };
 
     let svc = MemoryService::new(eng, opts.default_namespace.clone(), embedder.clone());
     let timeout_dur = Duration::from_millis(opts.tool_timeout_ms.clamp(200, 60_000));
 
-    let exec_res = tokio::time::timeout(timeout_dur, dispatch_tool(&svc, name, args)).await;
+    let mut progress = None;
+    let exec_res =
+        tokio::time::timeout(timeout_dur, dispatch_tool(&svc, name, args, &mut progress)).await;
     match exec_res {
         Ok(Ok(val)) => {
             let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
@@ -343,7 +345,7 @@ async fn call_tool_fail_open(
             if opts.debug {
                 eprintln!("[kallima-mcp] tool '{name}' soft-failed: {err_msg}");
             }
-            tool_fail_open_result(name, &err_msg, opts.strict_tool_errors)
+            tool_fail_open_result(name, &err_msg, opts.strict_tool_errors, progress)
         }
         Err(_) => {
             let msg = format!(
@@ -353,19 +355,27 @@ async fn call_tool_fail_open(
             if opts.debug {
                 eprintln!("[kallima-mcp] {msg}");
             }
-            tool_fail_open_result(name, &msg, opts.strict_tool_errors)
+            tool_fail_open_result(name, &msg, opts.strict_tool_errors, progress)
         }
     }
 }
 
-fn tool_fail_open_result(tool_name: &str, error: &str, strict_tool_errors: bool) -> Value {
-    let payload = json!({
+fn tool_fail_open_result(
+    tool_name: &str,
+    error: &str,
+    strict_tool_errors: bool,
+    progress: Option<Value>,
+) -> Value {
+    let mut payload = json!({
         "ok": false,
         "fail_open": true,
         "tool": tool_name,
         "error": error,
         "advisory": FAIL_OPEN_ADVISORY
     });
+    if let (Some(out), Some(Value::Object(receipt))) = (payload.as_object_mut(), progress) {
+        out.extend(receipt);
+    }
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -373,12 +383,19 @@ fn tool_fail_open_result(tool_name: &str, error: &str, strict_tool_errors: bool)
     })
 }
 
-async fn dispatch_tool(svc: &MemoryService<'_>, name: &str, args: Value) -> Result<Value, String> {
+async fn dispatch_tool(
+    svc: &MemoryService<'_>,
+    name: &str,
+    args: Value,
+    progress: &mut Option<Value>,
+) -> Result<Value, String> {
     match name {
         "memory_remember" => {
             let input: RememberInput =
                 serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
-            svc.remember(input).await.map_err(|e| e.to_string())
+            svc.remember_with_progress(input, progress)
+                .await
+                .map_err(|e| e.to_string())
         }
         "memory_recall" => {
             let input: RecallInput =
@@ -388,7 +405,9 @@ async fn dispatch_tool(svc: &MemoryService<'_>, name: &str, args: Value) -> Resu
         "memory_supersede" => {
             let input: SupersedeInput =
                 serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
-            svc.supersede(input).await.map_err(|e| e.to_string())
+            svc.supersede_with_progress(input, progress)
+                .await
+                .map_err(|e| e.to_string())
         }
         "memory_lineage" => {
             let id = args
@@ -538,7 +557,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "src": { "type": "string", "description": "Source entity name (e.g. crate, service, module, user)" },
             "relation": { "type": "string", "description": "Directed relationship label (e.g. depends_on, owns, fixed_by, prefers)" },
             "dst": { "type": "string", "description": "Destination entity name" },
-            "weight": { "type": "number", "description": "Optional positive edge strength (default 1.0)" }
+            "weight": { "type": "number", "exclusiveMinimum": 0, "description": "Optional positive edge strength (default 1.0)" }
         },
         "required": ["src", "relation", "dst"]
     });
@@ -710,4 +729,53 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::EmbeddingConfig;
+    use kallima_core::NamespaceQuota;
+
+    #[tokio::test]
+    async fn edge_write_failure_returns_document_receipt() {
+        let engine = KallimaEngine::open_in_memory().unwrap();
+        engine
+            .set_namespace_quota(
+                "default",
+                Some(NamespaceQuota {
+                    max_wal_pending_bytes: Some(4096),
+                    ..NamespaceQuota::default()
+                }),
+            )
+            .await
+            .unwrap();
+        // A small document with two entity names fits. The separate edge
+        // batch uses more than the remaining WAL quota.
+        let relations: Vec<_> = (0..80)
+            .map(|n| {
+                json!({
+                    "src":"from", "relation":format!("relation_{n}"), "dst":"to"
+                })
+            })
+            .collect();
+        let result = call_tool_fail_open(
+            "memory_remember",
+            json!({"content":"document", "relations":relations}),
+            &Ok(engine.clone()),
+            &EmbeddingClient::new(EmbeddingConfig::default()),
+            &McpServerOptions::default(),
+        )
+        .await;
+        let receipt: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["ok"], false, "{receipt}");
+        assert_eq!(receipt["partial_commit"], true, "{receipt}");
+        assert_eq!(receipt["document_committed"], true);
+        assert_eq!(receipt["edges_confirmed"], false);
+        assert!(receipt["id"].as_str().unwrap().starts_with("mem_"));
+        assert!(receipt["wal_seq"].is_u64());
+        assert_eq!(receipt["namespace"], "default");
+        engine.shutdown().await;
+    }
 }

@@ -2131,3 +2131,76 @@ def test_slice19_hotcache_and_byok_crypto_python_sdk(tmp_path):
 
         res_b = db.query("tenant_b", text=secret_b, top_k=5)
         assert len(res_b) == 1 and res_b[0].id == "b_001"
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_arrow_sparse_schema_ttl_and_consistent_pages(compact: bool) -> None:
+    pa = pytest.importorskip("pyarrow")
+    with kallima.open(":memory:") as db:
+        db.upsert("src", [
+            {"id": "a", "text": "before", "attributes": {"price": 2}, "ttl_secs": 3600},
+            {"id": "b", "text": "after", "attributes": {"price": 2.5, "city": "Paris", "rank": 3}},
+        ])
+        if compact:
+            db.compact("src")
+        expected = db.to_arrow("src", batch_size=2)
+        small = db.to_arrow("src", batch_size=1)
+        assert small.equals(expected)
+        assert small.column("city").to_pylist() == [None, "Paris"]
+        assert small.column("price").to_pylist() == [2.0, 2.5]
+        ranks = db.to_arrow("src", batch_size=1, columns=["rank"]).column("rank")
+        assert ranks.to_pylist() == [None, 3]
+
+        db.upsert_df("dst", db.scan_arrow("src", batch_size=1))
+        deadline = db.get("src", ["a"])[0].expires_at_ms
+        assert deadline is not None
+        assert db.get("dst", ["a"])[0].expires_at_ms == deadline
+        db.upsert_df("dst", pa.table({"id": ["past"], "expires_at_ms": [1], "ttl_secs": [3600]}))
+        assert not db.get("dst", ["past"])
+
+        reader = pa.RecordBatchReader.from_stream(db.scan_arrow("src", batch_size=1))
+        assert reader.read_next_batch().column("id").to_pylist() == ["a"]
+        db.delete("src", ["b"])
+        db.upsert("src", [{"id": "c", "text": "new"}])
+        assert reader.read_all().column("id").to_pylist() == ["b"]
+
+
+def test_arrow_chunked_import_reports_only_confirmed_writes() -> None:
+    pa = pytest.importorskip("pyarrow")
+    with kallima.open(":memory:") as db:
+        bad = pa.table({"id": ["a", "b", "c", None]})
+        with pytest.raises(ValueError, match="null document"):
+            db.upsert_df("atomic", bad.to_reader(max_chunksize=2))
+        assert "atomic" not in db.list_namespaces()
+        with pytest.raises(ValueError, match="null document") as error:
+            db.upsert_df("parts", bad.to_reader(max_chunksize=1), chunk_size=2)
+        assert error.value.committed_rows == 2
+        assert error.value.last_wal_seq is not None
+        assert [d.id for d in db.scan("parts").documents] == ["a", "b"]
+        good = pa.table({"id": ["a", "b", "c", "d", "e"]})
+        result = db.upsert_df("full", good, chunk_size=2)
+        assert result.affected_count == 5
+        assert db.count("full") == 5
+        with pytest.raises(ValueError, match="positive"):
+            db.upsert_df("full", good, chunk_size=0)
+
+
+def test_arrow_atomic_import_has_a_byte_limit() -> None:
+    pa = pytest.importorskip("pyarrow")
+    with kallima.open(":memory:") as db:
+        batch = pa.record_batch({"id": ["a"], "text": ["a" * (1024 * 1024)]})
+        reader = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 17)
+        with pytest.raises(ValueError, match="16 MiB"):
+            db.upsert_df("atomic", reader)
+        assert "atomic" not in db.list_namespaces()
+
+
+def test_expired_scan_token_has_a_typed_error(tmp_path: Path) -> None:
+    with kallima.open(tmp_path / "expiry", gc_grace_period_secs=0) as db:
+        db.upsert("ns", [{"id": "a"}, {"id": "b"}])
+        page = db.scan("ns", limit=1)
+        assert page.snapshot["generation"]
+        db.compact("ns")
+        with pytest.raises(kallima.SnapshotExpiredError, match="KLM-1006"):
+            db.scan("ns", limit=1, after_id=page.next_cursor, snapshot=page.snapshot)
+        assert db.count("ns") == 2

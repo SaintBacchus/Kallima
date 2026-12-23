@@ -203,6 +203,8 @@ pub const MULTIPART_PART_SIZE_BYTES: usize = 5 * 1024 * 1024;
 /// Summary of all remote objects under `ns/{ns}/` discovered in a single `LIST` call.
 #[derive(Debug, Clone, Default)]
 pub struct NamespaceRemoteListing {
+    /// Identity of the immutable generation marker. Older stores have no marker.
+    pub generation: Option<String>,
     pub has_tombstone: bool,
     pub latest_manifest_epoch: Option<u64>,
     pub manifest_epochs: Vec<u64>,
@@ -256,6 +258,9 @@ pub struct StorageClient {
     key_provider: Option<Arc<dyn crypto::KeyProvider>>,
     /// Bounded cache of parsed `KENC v1` headers & unwrapped per-object `Aes256Gcm` schedules.
     kenc_headers: Mutex<HashMap<String, CachedKencEntry>>,
+    /// Cache immutable generation bodies by LIST ETag. The body survives copies and restores,
+    /// unlike provider ETags (which can depend on the local inode).
+    generations: Mutex<HashMap<String, (String, String)>>,
     /// Compile-gated deterministic failpoint injector (zero-cost in release builds).
     #[cfg(any(test, feature = "failpoints"))]
     fault_injector: Arc<fault_inject::FaultInjector>,
@@ -434,6 +439,7 @@ impl StorageClient {
             egress_observers: Mutex::new(Vec::new()),
             key_provider: None,
             kenc_headers: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "failpoints"))]
             fault_injector: fault_inject::FaultInjector::new(),
         }
@@ -813,22 +819,76 @@ impl StorageClient {
         self.key(&Self::del_bitmap_rel_key(ns, seg_id, del_gen))
     }
 
+    fn cache_generation(&self, ns: &str, tag: &str, id: &str) {
+        let mut cache = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            ns.to_owned(),
+            (tag.trim_matches('"').to_owned(), id.to_owned()),
+        );
+    }
+
+    async fn read_generation(&self, ns: &str, path: &ObjPath, tag: Option<&str>) -> Result<String> {
+        if let Some(t) = tag {
+            let cache = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, id)) = cache.get(ns) {
+                if prev == t.trim_matches('"') {
+                    return Ok(id.clone());
+                }
+            }
+        }
+        let bytes = self
+            .get_bytes(path)
+            .await?
+            .ok_or_else(|| KallimaError::NamespaceDeleted(ns.to_string()))?;
+        let id = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|v| v.parse::<ulid::Ulid>().ok())
+            .ok_or_else(|| KallimaError::CorruptArtifact(format!("invalid generation for {ns}")))?
+            .to_string();
+        if let Some(t) = tag {
+            self.cache_generation(ns, t, &id);
+        }
+        Ok(id)
+    }
+
+    /// Concurrent first writers join the same namespace lifetime via conditional create.
+    pub async fn ensure_generation(&self, ns: &str) -> Result<String> {
+        let path = self.key(&format!("ns/{ns}/generation"));
+        let token = ulid::Ulid::new().to_string();
+        match self.put_create(&path, Bytes::from(token.clone())).await {
+            Ok(res) => {
+                if let Some(t) = res.e_tag.filter(|t| !t.is_empty()) {
+                    self.cache_generation(ns, &t, &token);
+                }
+                Ok(token)
+            }
+            Err(KallimaError::AlreadyExists(_)) => self.read_generation(ns, &path, None).await,
+            Err(err) => Err(err),
+        }
+    }
+
     /// Inspects tombstone, latest manifest epoch, and WAL sequence numbers in a SINGLE `LIST` RTT!
     pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceRemoteListing> {
         let prefix = self.ns_prefix(ns);
-        let keys = self.list_prefix(&prefix).await?;
+        let keys = self.list_metas(&prefix).await?;
         let ns_strip = match &self.prefix {
             Some(p) => format!("{p}/ns/{ns}/"),
             None => format!("ns/{ns}/"),
         };
 
         let mut out = NamespaceRemoteListing::default();
-        for k in keys {
-            let s = k.as_ref();
+        for meta in keys {
+            let s = meta.location.as_ref();
             let Some(rel) = s.strip_prefix(&ns_strip) else {
                 continue;
             };
-            if rel == "tombstone.json" {
+            if rel == "generation" {
+                let tag = meta.e_tag.as_deref().filter(|s| !s.is_empty());
+                out.generation = Some(self.read_generation(ns, &meta.location, tag).await?);
+            } else if rel == "tombstone.json" {
                 out.has_tombstone = true;
             } else if let Some(m_name) = rel.strip_prefix("manifests/") {
                 if let Some(stem) = m_name.strip_suffix(".json") {
@@ -865,8 +925,9 @@ impl StorageClient {
                 .io
                 .execute(priority, || async {
                     #[cfg(any(test, feature = "failpoints"))]
-                    self.check_io_fault(fault_inject::FailpointKind::ReadGet, path)
-                        .await?;
+                    if !self.fault_injector.check_get(path.as_ref()).await? {
+                        return Ok(None);
+                    }
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
                     }
@@ -1211,7 +1272,19 @@ impl StorageClient {
                         .put_opts(path, PutPayload::from_bytes(payload.clone()), opts)
                         .await
                     {
-                        Ok(res) => Ok(res),
+                        Ok(res) => {
+                            #[cfg(any(test, feature = "failpoints"))]
+                            if fault_inject::FaultInjector::classify_put_key(path.as_ref())
+                                == Some(fault_inject::FailpointKind::ManifestCas)
+                            {
+                                self.check_io_fault(
+                                    fault_inject::FailpointKind::ManifestCasResponse,
+                                    path,
+                                )
+                                .await?;
+                            }
+                            Ok(res)
+                        }
                         Err(object_store::Error::AlreadyExists { path, .. }) => {
                             self.conflicts.fetch_add(1, Ordering::Relaxed);
                             Err(KallimaError::AlreadyExists(path))
@@ -1439,6 +1512,15 @@ impl StorageClient {
     }
 
     pub async fn list_prefix(&self, prefix: &ObjPath) -> Result<Vec<ObjPath>> {
+        Ok(self
+            .list_metas(prefix)
+            .await?
+            .into_iter()
+            .map(|m| m.location)
+            .collect())
+    }
+
+    async fn list_metas(&self, prefix: &ObjPath) -> Result<Vec<object_store::ObjectMeta>> {
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.io
             .execute(current_io_priority(), || async {
@@ -1448,7 +1530,7 @@ impl StorageClient {
                     .try_collect::<Vec<_>>()
                     .await
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
-                Ok(metas.into_iter().map(|m| m.location).collect())
+                Ok(metas)
             })
             .await
     }
@@ -1535,7 +1617,7 @@ impl StorageClient {
             }
             if file == "tombstone.json" {
                 tombstones.insert(ns.to_string());
-            } else {
+            } else if file.starts_with("wal/") || file.starts_with("manifests/") {
                 seen.insert(ns.to_string());
             }
         }
@@ -1551,8 +1633,13 @@ impl StorageClient {
         let prefix = self.ns_prefix(ns);
         let keys = self.list_prefix(&prefix).await?;
         let count = keys.len();
-        for k in keys {
-            self.delete_key(&k).await?;
+        // Keep readers fenced until *all* data and the old generation have gone.
+        let tombstone = self.tombstone_key(ns);
+        for k in keys.iter().filter(|k| **k != tombstone) {
+            self.delete_key(k).await?;
+        }
+        if keys.contains(&tombstone) {
+            self.delete_key(&tombstone).await?;
         }
         Ok(count)
     }

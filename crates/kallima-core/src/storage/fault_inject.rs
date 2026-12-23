@@ -24,6 +24,8 @@ pub enum FailpointKind {
     DelBitmapPut,
     /// Numbered immutable Manifest CAS (`ns/{ns}/manifests/{epoch}.json`).
     ManifestCas,
+    /// The manifest has been committed, but its successful PUT response is lost.
+    ManifestCasResponse,
     /// Deferred GC object deletion (`delete_key`).
     GcDelete,
     /// Local NVMe/disk cache atomic `tmp -> target` rename.
@@ -42,6 +44,7 @@ impl FailpointKind {
             FailpointKind::SegmentMultipartComplete => "segment_multipart_complete",
             FailpointKind::DelBitmapPut => "del_bitmap_put",
             FailpointKind::ManifestCas => "manifest_cas",
+            FailpointKind::ManifestCasResponse => "manifest_cas_response",
             FailpointKind::GcDelete => "gc_delete",
             FailpointKind::CacheAtomicRename => "cache_atomic_rename",
             FailpointKind::ReadGet => "read_get",
@@ -60,6 +63,7 @@ impl FailpointKind {
             }
             "del_bitmap_put" | "del_put" => Some(FailpointKind::DelBitmapPut),
             "manifest_cas" | "manifest" => Some(FailpointKind::ManifestCas),
+            "manifest_cas_response" => Some(FailpointKind::ManifestCasResponse),
             "gc_delete" | "delete" => Some(FailpointKind::GcDelete),
             "cache_atomic_rename" | "cache_rename" => Some(FailpointKind::CacheAtomicRename),
             "read_get" | "get" => Some(FailpointKind::ReadGet),
@@ -86,6 +90,8 @@ pub enum FaultAction {
     Enospc,
     /// Simulated conditional-put `AlreadyExists` race conflict.
     AlreadyExists,
+    /// Suppress a listed object on GET, as if another process had removed it.
+    NotFound,
 }
 
 /// Single deterministic fault-injection rule.
@@ -256,6 +262,20 @@ impl FaultInjector {
         let Some(action) = self.match_next_action(point, key, false) else {
             return Ok(());
         };
+        Self::apply_action(action, point, key).await
+    }
+
+    /// Returns false only for an explicitly injected GET 404.
+    pub async fn check_get(&self, key: &str) -> Result<bool> {
+        let point = FailpointKind::ReadGet;
+        match self.match_next_action(point, key, false) {
+            Some(FaultAction::NotFound) => Ok(false),
+            Some(action) => Self::apply_action(action, point, key).await.map(|()| true),
+            None => Ok(true),
+        }
+    }
+
+    async fn apply_action(action: FaultAction, point: FailpointKind, key: &str) -> Result<()> {
         match action {
             FaultAction::SlowTailMs(ms) => {
                 if ms > 0 {
@@ -277,6 +297,7 @@ impl FaultInjector {
             ))),
             FaultAction::Enospc => Err(KallimaError::Io(enospc_io_error(point, key))),
             FaultAction::AlreadyExists => Err(KallimaError::AlreadyExists(key.to_string())),
+            FaultAction::NotFound => Err(KallimaError::Storage(format!("missing {key}"))),
             FaultAction::FlipBitRead { .. } => Ok(()),
         }
     }
@@ -303,6 +324,7 @@ impl FaultInjector {
                 "injected HTTP 503 at cache_atomic_rename ({key})"
             ))),
             FaultAction::AlreadyExists => Err(KallimaError::AlreadyExists(key.into_owned())),
+            FaultAction::NotFound => Err(KallimaError::Storage(format!("missing {key}"))),
             FaultAction::SlowTailMs(_) | FaultAction::FlipBitRead { .. } => Ok(()),
         }
     }

@@ -613,6 +613,8 @@ impl PhysicalPlanNode {
         if analyze {
             if let Some(act) = self.actual_rows {
                 let _ = write!(out, ", act_rows={act}");
+            } else {
+                out.push_str(", act_rows=?");
             }
             if let Some(us) = self.actual_time_us {
                 let _ = write!(out, ", time_us={us}");
@@ -626,43 +628,10 @@ impl PhysicalPlanNode {
 
     /// Annotates operator nodes with observed runtime metrics from an executed [`QueryProfile`].
     pub fn annotate_from_profile(&mut self, profile: &QueryProfile, actual_result_rows: u64) {
-        match self.operator.as_str() {
-            "HybridRrfFuse" => {
-                self.actual_rows = Some(actual_result_rows);
-                self.actual_time_us = Some(profile.total_us);
-            }
-            "ScalarIndexDirectRowRange"
-            | "PartitionBloomPrunedVectorScan"
-            | "VectorFastScanLateMaterializedPostFilter" => {
-                let vec_us = profile
-                    .vec_coarse_us
-                    .saturating_add(profile.vec_part_io_us)
-                    .saturating_add(profile.vec_fastscan_us)
-                    .saturating_add(profile.rerank_io_us)
-                    .saturating_add(profile.rerank_cpu_us);
-                self.actual_rows = Some(actual_result_rows);
-                self.actual_time_us = Some(vec_us);
-            }
-            "Bm25FullTextScan" => {
-                self.actual_rows = Some(actual_result_rows);
-                self.actual_time_us = Some(profile.bm25_us);
-            }
-            "ScalarFilterEval" => {
-                self.actual_time_us = Some(profile.filter_us);
-            }
-            "ColumnarScan" | "EmptyResult" => {
-                self.actual_rows = Some(actual_result_rows);
-                self.actual_time_us = Some(profile.total_us);
-            }
-            _ => {
-                if self.actual_rows.is_none() {
-                    self.actual_rows = Some(actual_result_rows);
-                }
-            }
-        }
-        for child in &mut self.children {
-            child.annotate_from_profile(profile, actual_result_rows);
-        }
+        // QueryProfile records the final result count, not individual branch cardinalities.
+        // Stage timings are aggregated across vector spaces and belong in the execution summary.
+        self.actual_rows = Some(actual_result_rows);
+        self.actual_time_us = Some(profile.total_us);
     }
 }
 
@@ -772,6 +741,25 @@ fn build_physical_node(
                 actual_time_us: None,
                 children: Vec::new(),
             }
+        }
+        LogicalPlan::VectorSpace {
+            name,
+            weight,
+            input,
+        } => {
+            let mut space_stats = stats.clone();
+            if let LogicalPlan::VectorSearch { query_vector, .. } = input.as_ref() {
+                space_stats.vector_dim = query_vector.len();
+            }
+            let mut node = build_physical_node(
+                input,
+                &space_stats,
+                oracle,
+                chosen_vec_strategy,
+                extra_rules,
+            );
+            node.detail = format!("space={name}, weight={weight}, {}", node.detail);
+            node
         }
         LogicalPlan::VectorSearch {
             table,

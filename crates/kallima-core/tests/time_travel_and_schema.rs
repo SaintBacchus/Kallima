@@ -1008,3 +1008,220 @@ async fn test_conditional_occ_doc_version_and_strict_schema_evolution() {
         AttrValue::String("sg".into())
     );
 }
+
+fn history_docs(n: usize) -> Vec<UpsertDoc> {
+    (0..n)
+        .map(|i| UpsertDoc {
+            id: format!("id{i}"),
+            text: Some(format!("historical document {i}")),
+            ..UpsertDoc::default()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_manifest_response_lost_and_uncertain_readback_preserve_committed_data() {
+    use kallima_core::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    let tmp = tempfile::tempdir().unwrap();
+    let obj = tmp.path().join("obj");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let (eng, _) = open_test_engine(obj.clone(), tmp.path().join("writer"), clock.clone());
+    let ns = "lost_ack";
+    eng.upsert(ns, history_docs(10)).await.unwrap();
+    let injector = eng.fault_injector();
+    injector.add_rule(FaultRule::once(
+        FailpointKind::ManifestCasResponse,
+        FaultAction::Http503,
+    ));
+    let committed = eng.compact(ns).await.unwrap();
+    assert_eq!(injector.fired_count(FailpointKind::ManifestCasResponse), 1);
+    assert_eq!(committed.live_docs, 10);
+    let (cold, _) = open_test_engine(obj.clone(), tmp.path().join("cold"), clock.clone());
+    assert!(
+        cold.verify_namespace(ns, VerifyOptions::default())
+            .await
+            .unwrap()
+            .healthy
+    );
+    assert_eq!(
+        cold.count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        10
+    );
+
+    eng.delete(ns, vec!["id0".into()]).await.unwrap();
+    injector.add_rule(FaultRule::once(
+        FailpointKind::ManifestCasResponse,
+        FaultAction::Http503,
+    ));
+    injector.add_rule(
+        FaultRule::once(
+            FailpointKind::ReadGet,
+            FaultAction::StorageError("readback unavailable".into()),
+        )
+        .with_key_contains("manifests/000000000002.json"),
+    );
+    let err = eng.compact(ns).await.unwrap_err();
+    assert!(err.to_string().contains("outcome unknown"), "{err}");
+    assert_eq!(injector.fired_count(FailpointKind::ManifestCasResponse), 2);
+    assert_eq!(injector.fired_count(FailpointKind::ReadGet), 1);
+    let (cold, _) = open_test_engine(obj, tmp.path().join("cold_2"), clock);
+    assert_eq!(
+        cold.count(ns, None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        9
+    );
+    // The failed readback also prevented immediate GC of the prior epoch and WAL.
+    // Only those two objects may be swept. The newly referenced bitmap must survive.
+    let swept = cold.sweep_orphans(ns, 0).await.unwrap();
+    assert_eq!(swept.orphan_objects_deleted, 2);
+    assert!(
+        cold.verify_namespace(ns, VerifyOptions::default())
+            .await
+            .unwrap()
+            .healthy
+    );
+}
+
+#[tokio::test]
+async fn test_restore_allocates_an_independent_deletion_bitmap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let obj = tmp.path().join("obj");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let (eng, _) = open_test_engine(obj.clone(), tmp.path().join("writer"), clock.clone());
+    let ns = "bitmap";
+    eng.upsert(ns, history_docs(10)).await.unwrap();
+    eng.compact(ns).await.unwrap();
+    eng.pin_snapshot(ns, "A", None).await.unwrap();
+    eng.delete(ns, vec!["id1".into()]).await.unwrap();
+    assert_eq!(eng.compact(ns).await.unwrap().updated_del_bitmaps, 1);
+    eng.pin_snapshot(ns, "B", None).await.unwrap();
+    eng.restore_namespace(ns, SnapshotRef::Tag("A".into()))
+        .await
+        .unwrap();
+    eng.delete(ns, vec!["id2".into()]).await.unwrap();
+    assert_eq!(eng.compact(ns).await.unwrap().updated_del_bitmaps, 1);
+    let (cold, _) = open_test_engine(obj, tmp.path().join("cold"), clock);
+    for (tag, expected) in [
+        (Some("A"), vec!["id1", "id2"]),
+        (Some("B"), vec!["id2"]),
+        (None, vec!["id1"]),
+    ] {
+        let rows = cold
+            .get_at(
+                ns,
+                &["id1".into(), "id2".into()],
+                tag.map(|s| SnapshotRef::Tag(s.into())),
+                false,
+                ConsistencyLevel::Strong,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert!(
+        cold.verify_namespace(ns, VerifyOptions::default())
+            .await
+            .unwrap()
+            .healthy
+    );
+}
+
+#[tokio::test]
+async fn test_wal_only_snapshot_rejects_expired_cursor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (eng, _) = open_test_engine(
+        tmp.path().join("obj"),
+        tmp.path().join("cache"),
+        Arc::new(ManualClock::new(1_700_000_000_000)),
+    );
+    let ns = "cursor";
+    eng.upsert(ns, history_docs(2)).await.unwrap();
+    let page = eng
+        .scan(
+            ns,
+            ScanRequest {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.next_cursor.is_some());
+    assert_eq!(page.snapshot.as_ref().unwrap().epoch, 0);
+    eng.compact(ns).await.unwrap();
+    let err = eng
+        .scan(
+            ns,
+            ScanRequest {
+                limit: 1,
+                after_id: page.next_cursor,
+                snapshot: page.snapshot,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "KLM-1006");
+    assert_eq!(
+        eng.count(ns, None, ConsistencyLevel::Strong).await.unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn test_branch_aborts_on_listed_manifest_or_wal_disappearing() {
+    use kallima_core::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    let tmp = tempfile::tempdir().unwrap();
+    let (eng, store) = open_test_engine(
+        tmp.path().join("obj"),
+        tmp.path().join("cache"),
+        Arc::new(ManualClock::new(1_700_000_000_000)),
+    );
+    let ns = "source";
+    eng.upsert(ns, history_docs(2)).await.unwrap();
+    eng.compact(ns).await.unwrap();
+    for doc in history_docs(4).into_iter().skip(2) {
+        eng.upsert(ns, vec![doc]).await.unwrap();
+    }
+    for missing in [
+        "source/manifests/000000000001.json",
+        "source/wal/000000000003.wal",
+    ] {
+        eng.fault_injector().add_rule(
+            FaultRule::once(FailpointKind::ReadGet, FaultAction::NotFound)
+                .with_key_contains(missing),
+        );
+        let err = eng.branch_namespace(ns, "copy").await.unwrap_err();
+        assert_eq!(err.code(), "KLM-1006");
+        let state = store.inspect_namespace("copy").await.unwrap();
+        assert!(
+            !state.has_tombstone
+                && state.latest_manifest_epoch.is_none()
+                && state.wal_seqs.is_empty()
+        );
+        assert_eq!(eng.list_namespaces(None).await.unwrap(), vec![ns]);
+    }
+    // An error while staging the second WAL cannot publish the first WAL by itself.
+    eng.fault_injector().add_rule(
+        FaultRule::once(FailpointKind::WalPut, FaultAction::Enospc)
+            .with_key_contains("copy/wal/000000000003.wal"),
+    );
+    assert!(eng.branch_namespace(ns, "copy").await.is_err());
+    assert!(store.inspect_namespace("copy").await.unwrap().has_tombstone);
+    assert_eq!(eng.list_namespaces(None).await.unwrap(), vec![ns]);
+    eng.delete_namespace("copy").await.unwrap();
+    let report = eng.branch_namespace(ns, "copy").await.unwrap();
+    assert_eq!(report.copied_wal_count, 2);
+    assert_eq!(
+        eng.count("copy", None, ConsistencyLevel::Strong)
+            .await
+            .unwrap(),
+        4
+    );
+}

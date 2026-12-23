@@ -39,6 +39,13 @@ create_exception!(
 
 create_exception!(
     _kallima,
+    SnapshotExpiredError,
+    PyRuntimeError,
+    "Raised when the data for a read snapshot is no longer available. Start a fresh scan."
+);
+
+create_exception!(
+    _kallima,
     ResourceExhaustedError,
     PyRuntimeError,
     "Raised when a unified MemoryManager pool or bounded CPU queue budget is exhausted."
@@ -63,6 +70,7 @@ fn to_py_err(err: KallimaError) -> PyErr {
         KallimaError::InvalidArgument(_) | KallimaError::DimensionMismatch { .. } => {
             PyValueError::new_err(err.to_string())
         }
+        KallimaError::SnapshotExpired(_) => SnapshotExpiredError::new_err(err.to_string()),
         KallimaError::QuotaExceeded { .. } => QuotaExceededError::new_err(err.to_string()),
         KallimaError::PreconditionFailed(_) => PreconditionFailedError::new_err(err.to_string()),
         KallimaError::ResourceExhausted { .. } => ResourceExhaustedError::new_err(err.to_string()),
@@ -404,6 +412,10 @@ fn parse_read_snapshot(snapshot: Option<&Bound<'_, PyAny>>) -> PyResult<Option<R
         .ok_or_else(|| PyValueError::new_err("snapshot missing 'eval_ts_ms'"))?
         .extract()?;
     Ok(Some(ReadSnapshot {
+        generation: d
+            .get_item("generation")?
+            .map(|v| v.extract::<String>())
+            .transpose()?,
         namespace,
         epoch,
         wal_seq,
@@ -2075,6 +2087,7 @@ impl NativeEngine {
         vector_col = Some("vector"),
         ttl_col = None,
         created_at_col = None,
+        chunk_size = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn upsert_arrow(
@@ -2087,22 +2100,49 @@ impl NativeEngine {
         vector_col: Option<&str>,
         ttl_col: Option<&str>,
         created_at_col: Option<&str>,
+        chunk_size: Option<usize>,
     ) -> PyResult<PyWriteResult> {
-        let parsed_docs = import_arrow_c_stream(
+        let mut committed = 0usize;
+        let mut last_seq = None;
+        let result = import_arrow_c_stream(
             stream_obj,
             id_col,
             text_col,
             vector_col,
             ttl_col,
             created_at_col,
-        )?;
-        let ns = namespace.to_string();
-        let eng = self.engine.clone();
-        let rt = self.rt.clone();
-        let res = py
-            .allow_threads(move || rt.block_on(eng.upsert(&ns, parsed_docs)))
-            .map_err(to_py_err)?;
-        Ok(PyWriteResult { inner: res })
+            chunk_size,
+            |docs, expirations| {
+                let res = py
+                    .allow_threads(|| {
+                        self.rt.block_on(self.engine.upsert_with_expirations(
+                            namespace,
+                            docs,
+                            expirations,
+                        ))
+                    })
+                    .map_err(to_py_err)?;
+                committed += res.affected_count;
+                last_seq = Some(res.wal_seq);
+                Ok(())
+            },
+        );
+        if let Err(err) = result {
+            if chunk_size.is_some() {
+                // Preserve the original exception class and traceback.
+                err.value(py).setattr("committed_rows", committed)?;
+                err.value(py).setattr("last_wal_seq", last_seq)?;
+            }
+            return Err(err);
+        }
+        let wal_seq = last_seq.ok_or_else(|| PyValueError::new_err("empty Arrow input"))?;
+        Ok(PyWriteResult {
+            inner: WriteResult {
+                namespace: namespace.to_owned(),
+                wal_seq,
+                affected_count: committed,
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3865,6 +3905,10 @@ fn _kallima(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "PreconditionFailedError",
         m.py().get_type::<PreconditionFailedError>(),
+    )?;
+    m.add(
+        "SnapshotExpiredError",
+        m.py().get_type::<SnapshotExpiredError>(),
     )?;
     m.add(
         "ResourceExhaustedError",

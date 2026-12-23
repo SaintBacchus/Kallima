@@ -1,5 +1,8 @@
+ERR KLM-3002
+ERR KLM-3002
 COMPACT ns docs=3 epoch=1
 OOM_REJECTIONS >= 2 ok
+ERR KLM-3002
 GET d1(text="oom resilient",attrs={}) | d2(text="second",attrs={}) | d3(text="graceful under inflight oom",attrs={})
 OOM_REJECTIONS >= 1 ok
 COUNT ns=3

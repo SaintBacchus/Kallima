@@ -527,12 +527,12 @@ async fn test_multi_instance_occ_zero_loss_and_single_flight_stampede() {
         r.await.unwrap();
     }
 
-    // Single-Flight invariant: 64 concurrent cold queries issued ONLY 1 LIST + 2 GETs (manifest + .kseg)!
+    // Single-Flight invariant: 64 concurrent cold queries issued ONLY 1 LIST + 3 GETs (generation + manifest + .kseg)!
     let sm = delayed_store.metrics();
     assert_eq!(sm.lists, 1, "expected 1 LIST, got {}", sm.lists);
     assert_eq!(
-        sm.gets, 2,
-        "expected 2 GETs (manifest + kseg), got {}",
+        sm.gets, 3,
+        "expected 3 GETs (generation + manifest + kseg), got {}",
         sm.gets
     );
 }

@@ -203,6 +203,15 @@ impl<'a> BindState<'a> {
                     limit,
                 })
             }
+            LogicalPlan::VectorSpace {
+                name,
+                weight,
+                input,
+            } => Ok(LogicalPlan::VectorSpace {
+                name,
+                weight,
+                input: Box::new(self.bind_plan(*input)?),
+            }),
             LogicalPlan::VectorSearch {
                 table,
                 query_vector,

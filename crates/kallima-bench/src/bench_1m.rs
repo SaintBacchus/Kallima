@@ -31,6 +31,9 @@ const TOP_K_1M: usize = 10;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct OneMillionBenchReport {
+    pub measurement_scope: &'static str,
+    pub storage_backend: &'static str,
+    pub num_threads: usize,
     pub num_vecs: usize,
     pub dim: usize,
     pub engine_id: String,
@@ -41,6 +44,7 @@ pub(crate) struct OneMillionBenchReport {
     pub fixture_and_oracle_secs: f64,
     pub streaming_build_secs: f64,
     pub peak_rss_after_build_mib: f64,
+    // Keep the original JSON keys. "download" counts bytes returned by Local.
     pub cold_q1_download_mib: f64,
     pub cold_q1_download_pct: f64,
     pub cold_q1_latency_ms: f64,
@@ -199,11 +203,11 @@ fn slot_recall(hits: &[(u32, f32)], gt: &HashSet<u32>, k: usize) -> f64 {
     matched as f64 / gt.len().min(k) as f64
 }
 
-/// Runs the strict 2C2G-bounded **1,000,000 × 768d** streaming benchmark:
-/// 1. Single-pass zero-RAM streaming fixture (`docs_vec.bin`, 3.07 GiB) + exact `f32` Oracle ground truth
-/// 2. 3-pass out-of-core streaming `ivf-rabitq-v1` build (`BuildBudget::default()`, 15 MiB spill cap)
-/// 3. Cold Partition-Level HTTP `Range` + RaBitQ Error-Bound Random-Row `docs_vec.bin` Rerank on ~3.62 GiB segment
-/// 4. Local `mmap` `IvfRabitqVectorReader` warm/hot throughput & `VmHWM` check
+/// Local vector component benchmark over 1,000,000 synthetic 768d vectors.
+/// Builds the vector index directly and reads a concatenated two-entry fixture
+/// through the local storage backend. The first query starts with an empty
+/// partition cache. OS page cache state is uncontrolled. Engine ingestion,
+/// compaction, HTTP requests and remote egress are outside this measurement.
 pub(crate) async fn run_1m_streaming_bench(
 ) -> Result<OneMillionBenchReport, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -212,11 +216,11 @@ pub(crate) async fn run_1m_streaming_bench(
             .map(|n| n.get().min(4))
             .unwrap_or(1),
         ..BuildBudget::default()
-    }; // 15 MiB writer budget (2C2G safe)
+    };
     let registry = default_registry();
     let backend = registry.get_vector("ivf-rabitq-v1")?;
 
-    println!("=== Kallima Suite 1B-1M: Million-Scale Streaming IVF-RaBitQ & Partition-Range ===");
+    println!("=== Kallima Suite 1B-1M: Local vector index build and partition reads ===");
     println!(
         "Scale: {} x {}d | Engine: {} | Writer Budget: {:.1} MiB | Threads: {} | Active SIMD: {}",
         NUM_VECS_1M,
@@ -226,10 +230,11 @@ pub(crate) async fn run_1m_streaming_bench(
         budget.num_threads,
         kallima_core::simd::active_simd_isa()
     );
+    println!("Local files, empty initial partition cache, uncontrolled OS page cache. Excludes engine ingestion, compaction and network IO.");
     println!("Initial RSS: {:.1} MiB", read_rss_mib());
 
     // -------------------------------------------------------------------------
-    // Step 1: Single-pass streaming generation of `docs_vec.bin` (3.07 GiB) + exact Oracle
+    // Step 1: Single-pass streaming generation of `docs_vec.bin` + exact Oracle
     // -------------------------------------------------------------------------
     let t_fix = Instant::now();
     let mut rng = Rng::new(SEED ^ 0x0001_0000_0000_0001);
@@ -360,7 +365,7 @@ pub(crate) async fn run_1m_streaming_bench(
     let vec_index_mib = art.size_bytes as f64 / (1024.0 * 1024.0);
     let peak_rss_after_build_mib = read_hwm_mib();
     println!(
-        "[Step 2] Streaming 1M build done in {:.2}s | vec.idx: {:.1} MiB ({:.1}x vs f32) | VmHWM: {:.1} MiB",
+        "[Step 2] Streaming vector index built in {:.2}s | vec.idx: {:.1} MiB ({:.1}x vs f32) | Process VmHWM through build: {:.1} MiB",
         streaming_build_secs,
         vec_index_mib,
         raw_docs_vec_mib / vec_index_mib.max(1e-6),
@@ -368,7 +373,7 @@ pub(crate) async fn run_1m_streaming_bench(
     );
 
     // -------------------------------------------------------------------------
-    // Step 3: Pack streaming Raw `.kseg v2`-layout object & run Cold Partition Range + Rerank
+    // Step 3: Concatenate raw files and supply entry offsets directly to the lazy reader.
     // -------------------------------------------------------------------------
     let obj_root = dir.path().join("object_store");
     fs::create_dir_all(&obj_root)?;
@@ -567,7 +572,7 @@ pub(crate) async fn run_1m_streaming_bench(
     let _ = fs::remove_dir_all(&cold_cache_dir);
 
     println!(
-        "[Step 3] Cold Partition-Range ({:.1} MiB seg): Q1 dl={:.2} MiB ({:.2}%), {:.1} ms, R@10={:.3} | 20Q avg R@10={:.4}, prune={:.1}%, max_err={:.2e} | 1% Bloom-pruned={:.1}%",
+        "[Step 3] Local partition reads ({:.1} MiB fixture): Q1 bytes read={:.2} MiB ({:.2}%), {:.1} ms, R@10={:.3} | 20Q avg R@10={:.4}, prune={:.1}%, max_err={:.2e} | 1% Bloom-pruned={:.1}%",
         combined_seg_mib,
         cold_q1_download_mib,
         cold_q1_download_pct,
@@ -622,6 +627,9 @@ pub(crate) async fn run_1m_streaming_bench(
     let final_peak_hwm_mib = read_hwm_mib();
 
     let report = OneMillionBenchReport {
+        measurement_scope: "vector_backend_and_lazy_reader",
+        storage_backend: "local",
+        num_threads: budget.num_threads,
         num_vecs: NUM_VECS_1M,
         dim: DIM_1M,
         engine_id: backend.engine_id().to_string(),
@@ -659,9 +667,9 @@ pub(crate) async fn run_1m_streaming_bench(
         final_peak_hwm_mib,
     };
 
-    println!("\n### 1M x 768d Summary Table");
+    println!("\n### 1M x 768d local vector component results");
     println!(
-        "| Metric | Value |\n| :--- | ---: |\n| Scale / Segment Size | 1,000,000 x 768d ({:.1} MiB raw f32 + {:.1} MiB KRBQ = {:.1} MiB) |\n| Streaming Build (15 MiB budget) | {:.2} s (VmHWM after build: {:.1} MiB) |\n| Cold Query #1 HTTP Range Download | {:.2} MiB / {:.1} MiB ({:.2}%, saved {:.2}%) |\n| Cold Query #1 Latency / Recall@10 | {:.2} ms / {:.4} |\n| 20Q Partition-Range Rerank Recall@10 | {:.4} (pruned {:.1}% candidates, max_err {:.2e}) |\n| Warm Partition-Cache P50 / P99 | {:.2} ms / {:.2} ms |\n| Range 10% Filter P99 / Recall@10 | {:.2} ms / {:.4} |\n| Range 1% Filter P99 / Recall@10 (Bloom pruned) | {:.2} ms / {:.4} ({:.1}% parts pruned) |\n| Local mmap All P50 / P99 (Raw R@10) | {:.2} ms / {:.2} ms ({:.4}) |\n| Local mmap 1% Filter P99 (Raw R@10) | {:.2} ms ({:.4}) |\n| Final Whole-Process Peak RSS (VmHWM) | {:.1} MiB |",
+        "| Metric | Value |\n| :--- | ---: |\n| Scale / Local Fixture Size | 1,000,000 x 768d ({:.1} MiB raw f32 + {:.1} MiB KRBQ = {:.1} MiB) |\n| Streaming Index Build (15 MiB writer budget) | {:.2} s (process VmHWM through build: {:.1} MiB) |\n| Query #1 Local Bytes Read | {:.2} MiB / {:.1} MiB ({:.2}%, skipped {:.2}%) |\n| Query #1 Local Latency / Recall@10 | {:.2} ms / {:.4} |\n| 20Q Partition-Range Rerank Recall@10 | {:.4} (pruned {:.1}% candidates, max_err {:.2e}) |\n| Warm Partition-Cache P50 / P99 | {:.2} ms / {:.2} ms |\n| Range 10% Filter P99 / Recall@10 | {:.2} ms / {:.4} |\n| Range 1% Filter P99 / Recall@10 (Bloom pruned) | {:.2} ms / {:.4} ({:.1}% parts pruned) |\n| Local mmap All P50 / P99 (Raw R@10) | {:.2} ms / {:.2} ms ({:.4}) |\n| Local mmap 1% Filter P99 (Raw R@10) | {:.2} ms ({:.4}) |\n| Final Whole-Process Peak RSS (VmHWM) | {:.1} MiB |",
         report.raw_docs_vec_mib,
         report.vec_index_mib,
         report.combined_seg_mib,

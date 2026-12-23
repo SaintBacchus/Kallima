@@ -22,41 +22,13 @@ use crate::error::{KallimaError, Result};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{parse_kseg_v2_footer, parse_kseg_v2_trailer, KSEG_V2_TRAILER_LEN};
 use crate::storage::manifest::Manifest;
-use crate::storage::wal::decode_wal_batch;
+use crate::storage::wal::decode_for_generation;
 use crate::storage::StorageClient;
 
 const QPS_WINDOW_MS: i64 = 1_000;
 const EGRESS_WINDOW_MS: i64 = 60_000;
 
-/// Per-namespace multi-tenant resource caps (persisted in `Manifest.quota` or `EngineConfig.default_quota`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NamespaceQuota {
-    /// Maximum live document count allowed in this namespace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_docs: Option<u64>,
-    /// Maximum total remote storage bytes (compacted `.kseg` + pending WAL bytes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_storage_bytes: Option<u64>,
-    /// Maximum uncompacted WAL bytes allowed before writes are rejected until compaction runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_wal_pending_bytes: Option<u64>,
-    /// Maximum read operations (`query` / `scan` / `aggregate` / `get` / `count`) per sliding 1-second window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_qps: Option<u32>,
-    /// Maximum object-storage egress bytes downloaded for this namespace per sliding 60-second window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_egress_bytes_per_min: Option<u64>,
-}
-
-impl NamespaceQuota {
-    pub fn is_empty(&self) -> bool {
-        self.max_docs.is_none()
-            && self.max_storage_bytes.is_none()
-            && self.max_wal_pending_bytes.is_none()
-            && self.max_qps.is_none()
-            && self.max_egress_bytes_per_min.is_none()
-    }
-}
+pub use crate::config::NamespaceQuota;
 
 /// Cumulative per-namespace metering snapshot for chargeback, billing, or observability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +65,6 @@ pub trait UsageSink: Send + Sync {
 struct UsageEntry {
     snapshot: NamespaceUsageSnapshot,
     last_touch_seq: u64,
-    qps_window: VecDeque<i64>,
-    egress_window: VecDeque<(i64, u64)>,
-    egress_window_bytes: u64,
     cached_quota: Option<NamespaceQuota>,
 }
 
@@ -107,34 +76,77 @@ impl UsageEntry {
                 ..Default::default()
             },
             last_touch_seq: touch_seq,
-            qps_window: VecDeque::new(),
-            egress_window: VecDeque::new(),
-            egress_window_bytes: 0,
             cached_quota: None,
-        }
-    }
-
-    fn prune_qps(&mut self, now_ms: i64) {
-        let cutoff = now_ms.saturating_sub(QPS_WINDOW_MS);
-        while self.qps_window.front().is_some_and(|&ts| ts <= cutoff) {
-            self.qps_window.pop_front();
-        }
-    }
-
-    fn prune_egress(&mut self, now_ms: i64) {
-        let cutoff = now_ms.saturating_sub(EGRESS_WINDOW_MS);
-        while let Some(&(ts, bytes)) = self.egress_window.front() {
-            if ts <= cutoff {
-                self.egress_window.pop_front();
-                self.egress_window_bytes = self.egress_window_bytes.saturating_sub(bytes);
-            } else {
-                break;
-            }
         }
     }
 }
 
+// Rate windows are per-engine enforcement state. LRU billing evictions and
+// drain_usage_events must never clear an active request or byte charge.
+#[derive(Default)]
+struct RateWindow {
+    samples: VecDeque<(i64, u64)>,
+    total: u64,
+    cached_egress_limit: Option<u64>,
+    untracked_until: Option<i64>,
+}
+
+impl RateWindow {
+    fn prune(&mut self, cutoff: i64) {
+        while self.samples.front().is_some_and(|&(ts, _)| ts <= cutoff) {
+            if let Some((_, count)) = self.samples.pop_front() {
+                self.total = self.total.saturating_sub(count);
+            }
+        }
+    }
+
+    fn charge(&mut self, now_ms: i64, count: u64) {
+        self.total = self.total.saturating_add(count);
+        // At most one sample per millisecond, even for concurrent requests
+        // observing the clock out of order.
+        if let Some((ts, current)) = self.samples.back_mut() {
+            if *ts >= now_ms {
+                *current = current.saturating_add(count);
+                return;
+            }
+        }
+        self.samples.push_back((now_ms, count));
+    }
+}
+
+#[derive(Default)]
+struct RateTable {
+    windows: HashMap<String, RateWindow>,
+}
+
+impl RateTable {
+    fn reserve(&mut self, ns: &str, cap: usize, cutoff: i64) -> Option<&mut RateWindow> {
+        if !self.windows.contains_key(ns) && self.windows.len() >= cap {
+            self.windows
+                .retain(|_, w| w.samples.back().is_some_and(|&(ts, _)| ts > cutoff));
+            if self.windows.len() >= cap {
+                return None;
+            }
+        }
+        let window = self.windows.entry(ns.to_owned()).or_default();
+        window.prune(cutoff);
+        Some(window)
+    }
+
+    fn current(&mut self, ns: &str, cutoff: i64) -> u64 {
+        self.windows.get_mut(ns).map_or(0, |window| {
+            window.prune(cutoff);
+            window.total
+        })
+    }
+}
+
 struct LedgerState {
+    qps: RateTable,
+    egress: RateTable,
+    // Downloads may precede the first quota check on cold hydration. If we
+    // cannot attribute one, fail closed for untracked tenants for its lifetime.
+    untracked_egress_until: Option<i64>,
     entries: HashMap<String, UsageEntry>,
     evicted_queue: VecDeque<NamespaceUsageSnapshot>,
     touch_seq: u64,
@@ -143,6 +155,7 @@ struct LedgerState {
 /// Bounded LRU per-namespace usage ledger & sliding-window quota enforcer.
 pub struct UsageLedger {
     max_tracked: usize,
+    max_windows: usize,
     state: Mutex<LedgerState>,
     sink: Mutex<Option<Arc<dyn UsageSink>>>,
     quota_rejections: AtomicU64,
@@ -153,7 +166,12 @@ impl UsageLedger {
     pub fn new(max_tracked_namespaces: usize) -> Self {
         Self {
             max_tracked: max_tracked_namespaces.max(1),
+            // Budget for the active billing set and one full turnover of that set.
+            max_windows: max_tracked_namespaces.max(1).saturating_mul(2),
             state: Mutex::new(LedgerState {
+                qps: RateTable::default(),
+                egress: RateTable::default(),
+                untracked_egress_until: None,
                 entries: HashMap::new(),
                 evicted_queue: VecDeque::new(),
                 touch_seq: 0,
@@ -210,13 +228,19 @@ impl UsageLedger {
     pub fn cache_quota(&self, ns: &str, quota: Option<NamespaceQuota>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self.get_or_insert(&mut st, ns);
+        let limit = quota.as_ref().and_then(|q| q.max_egress_bytes_per_min);
         entry.cached_quota = quota;
+        if let Some(window) = st.egress.windows.get_mut(ns) {
+            window.cached_egress_limit = limit;
+        }
     }
 
     /// Removes a deleted namespace from the ledger (0 residual memory).
     pub fn remove_namespace(&self, ns: &str) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.entries.remove(ns);
+        st.qps.windows.remove(ns);
+        st.egress.windows.remove(ns);
     }
 
     /// Attributes object-storage download bytes directly to `ns`.
@@ -227,9 +251,24 @@ impl UsageLedger {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self.get_or_insert(&mut st, ns);
         entry.snapshot.oss_egress_bytes = entry.snapshot.oss_egress_bytes.saturating_add(bytes);
-        entry.prune_egress(now_ms);
-        entry.egress_window.push_back((now_ms, bytes));
-        entry.egress_window_bytes = entry.egress_window_bytes.saturating_add(bytes);
+        let limit = entry
+            .cached_quota
+            .as_ref()
+            .and_then(|q| q.max_egress_bytes_per_min);
+        let cutoff = now_ms.saturating_sub(EGRESS_WINDOW_MS);
+        let unknown = st.untracked_egress_until;
+        if let Some(window) = st.egress.reserve(ns, self.max_windows, cutoff) {
+            if window.samples.is_empty() {
+                window.untracked_until = unknown;
+            }
+            window.charge(now_ms, bytes);
+            if limit.is_some() {
+                window.cached_egress_limit = limit;
+            }
+        } else {
+            let until = now_ms.saturating_add(EGRESS_WINDOW_MS);
+            st.untracked_egress_until = Some(st.untracked_egress_until.unwrap_or(until).max(until));
+        }
     }
 
     /// Records a completed read operation (`query`, `scan`, `aggregate`, `get`, `count`).
@@ -281,37 +320,46 @@ impl UsageLedger {
             .and_then(|q| q.max_egress_bytes_per_min)
             .or_else(|| {
                 st.entries
-                    .get(ns)
-                    .and_then(|e| e.cached_quota.as_ref())
-                    .and_then(|q| q.max_egress_bytes_per_min)
+                    .get(ns)?
+                    .cached_quota
+                    .as_ref()?
+                    .max_egress_bytes_per_min
             })
+            .or_else(|| st.egress.windows.get(ns)?.cached_egress_limit)
             .or_else(|| default_quota.and_then(|q| q.max_egress_bytes_per_min));
 
         let Some(limit) = effective_limit else {
             return Ok(());
         };
-        if let Some(entry) = st.entries.get_mut(ns) {
-            entry.prune_egress(now_ms);
-            let current = entry.egress_window_bytes;
-            if current >= limit && (current > 0 || limit == 0) {
-                self.quota_rejections.fetch_add(1, Ordering::Relaxed);
-                return Err(KallimaError::QuotaExceeded {
-                    namespace: ns.to_string(),
-                    resource: "max_egress_bytes_per_min",
-                    current,
-                    limit,
-                });
-            }
-        } else if limit == 0 {
+        let cutoff = now_ms.saturating_sub(EGRESS_WINDOW_MS);
+        let current = st.egress.current(ns, cutoff);
+        if current >= limit {
             self.quota_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(KallimaError::QuotaExceeded {
                 namespace: ns.to_string(),
                 resource: "max_egress_bytes_per_min",
-                current: 0,
-                limit: 0,
+                current,
+                limit,
             });
         }
+        let unknown = st
+            .egress
+            .windows
+            .get(ns)
+            .map_or(st.untracked_egress_until, |w| w.untracked_until);
+        if unknown.is_some_and(|until| until > now_ms) {
+            return Err(self.rate_capacity_error());
+        }
         Ok(())
+    }
+
+    fn rate_capacity_error(&self) -> KallimaError {
+        self.record_quota_rejection();
+        KallimaError::ResourceExhausted {
+            pool: "namespace_rate_windows",
+            requested: std::mem::size_of::<RateWindow>() as u64,
+            available: 0,
+        }
     }
 
     /// Checks and records 1 request against the sliding 1-second `max_qps` window.
@@ -325,9 +373,12 @@ impl UsageLedger {
             return Ok(());
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = self.get_or_insert(&mut st, ns);
-        entry.prune_qps(now_ms);
-        let current = entry.qps_window.len() as u64;
+        self.get_or_insert(&mut st, ns);
+        let window = st
+            .qps
+            .reserve(ns, self.max_windows, now_ms.saturating_sub(QPS_WINDOW_MS))
+            .ok_or_else(|| self.rate_capacity_error())?;
+        let current = window.total;
         if current >= limit as u64 {
             self.quota_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(KallimaError::QuotaExceeded {
@@ -337,7 +388,7 @@ impl UsageLedger {
                 limit: limit as u64,
             });
         }
-        entry.qps_window.push_back(now_ms);
+        window.charge(now_ms, 1);
         Ok(())
     }
 
@@ -387,9 +438,13 @@ impl UsageLedger {
     ) -> Vec<UsageIntrospectionRow> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<UsageIntrospectionRow> = Vec::with_capacity(st.entries.len());
-        for entry in st.entries.values_mut() {
-            entry.prune_qps(now_ms);
-            entry.prune_egress(now_ms);
+        let LedgerState {
+            entries,
+            qps,
+            egress,
+            ..
+        } = &mut *st;
+        for (ns, entry) in entries.iter() {
             let eff = entry.cached_quota.as_ref().or(default_quota);
             let storage_util_pct = eff
                 .and_then(|q| q.max_storage_bytes)
@@ -397,8 +452,8 @@ impl UsageLedger {
                 .map(|lim| (entry.snapshot.storage_bytes as f64 / lim as f64) * 100.0);
             out.push(UsageIntrospectionRow {
                 snapshot: entry.snapshot.clone(),
-                current_qps: entry.qps_window.len() as u64,
-                egress_last_min_bytes: entry.egress_window_bytes,
+                current_qps: qps.current(ns, now_ms.saturating_sub(QPS_WINDOW_MS)),
+                egress_last_min_bytes: egress.current(ns, now_ms.saturating_sub(EGRESS_WINDOW_MS)),
                 quota_max_docs: eff.and_then(|q| q.max_docs),
                 quota_max_storage_bytes: eff.and_then(|q| q.max_storage_bytes),
                 quota_max_qps: eff.and_then(|q| q.max_qps.map(u64::from)),
@@ -574,7 +629,7 @@ pub async fn verify_namespace_storage_at(
     manifest_epochs.sort_unstable();
     wal_seqs.sort_by_key(|(seq, _)| *seq);
 
-    if manifest_epochs.is_empty() {
+    if manifest_epochs.is_empty() && wal_seqs.is_empty() {
         issues.push(VerifyIssue::MissingManifest);
         return Ok(VerifyReport {
             namespace: ns.to_string(),
@@ -588,35 +643,41 @@ pub async fn verify_namespace_storage_at(
         });
     }
 
-    let latest_epoch = manifest_epochs[manifest_epochs.len() - 1];
+    // A first write does not create a manifest. Verify this state exactly as cold
+    // hydration replays it, including gaps from sequence 1 and orphan detection.
+    let latest_epoch = manifest_epochs.last().copied().unwrap_or(0);
     let latest_key = storage.manifest_epoch_key(ns, latest_epoch);
-    let latest_manifest = match storage.get_bytes(&latest_key).await? {
-        None => {
-            issues.push(VerifyIssue::MissingManifest);
-            None
-        }
-        Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-            Ok(mut m) => {
-                m.normalize();
-                if m.epoch != latest_epoch {
-                    issues.push(VerifyIssue::CorruptManifest {
-                        epoch: latest_epoch,
-                        message: format!(
-                            "manifest epoch field {} != filename epoch {latest_epoch}",
-                            m.epoch
-                        ),
-                    });
-                }
-                Some(m)
-            }
-            Err(e) => {
-                issues.push(VerifyIssue::CorruptManifest {
-                    epoch: latest_epoch,
-                    message: e.to_string(),
-                });
+    let latest_manifest = if manifest_epochs.is_empty() {
+        Some(Manifest::new_empty(ns, now_ms))
+    } else {
+        match storage.get_bytes(&latest_key).await? {
+            None => {
+                issues.push(VerifyIssue::MissingManifest);
                 None
             }
-        },
+            Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
+                Ok(mut m) => {
+                    m.normalize();
+                    if m.epoch != latest_epoch {
+                        issues.push(VerifyIssue::CorruptManifest {
+                            epoch: latest_epoch,
+                            message: format!(
+                                "manifest epoch field {} != filename epoch {latest_epoch}",
+                                m.epoch
+                            ),
+                        });
+                    }
+                    Some(m)
+                }
+                Err(e) => {
+                    issues.push(VerifyIssue::CorruptManifest {
+                        epoch: latest_epoch,
+                        message: e.to_string(),
+                    });
+                    None
+                }
+            },
+        }
     };
 
     let Some(manifest) = latest_manifest else {
@@ -665,6 +726,11 @@ pub async fn verify_namespace_storage_at(
     }
 
     // 2. Check uncompacted WAL continuity & CRC32
+    let generation = if opts.verify_checksums && !wal_seqs.is_empty() {
+        storage.inspect_namespace(ns).await?.generation
+    } else {
+        None
+    };
     let mut checked_wals = 0usize;
     let mut expected_next_wal = manifest.compacted_wal_seq.saturating_add(1);
     for (seq, rel_key) in &wal_seqs {
@@ -688,7 +754,7 @@ pub async fn verify_namespace_storage_at(
                     seq: *seq,
                     message: "WAL object disappeared during verify".into(),
                 }),
-                Some(bytes) => match decode_wal_batch(&bytes) {
+                Some(bytes) => match decode_for_generation(&bytes, generation.as_deref()) {
                     Ok((batch, _crc)) => {
                         if batch.seq != *seq {
                             issues.push(VerifyIssue::CorruptWal {
@@ -844,7 +910,7 @@ pub async fn verify_namespace_storage_at(
     Ok(VerifyReport {
         namespace: ns.to_string(),
         healthy: issues.is_empty(),
-        manifest_epoch: Some(latest_epoch),
+        manifest_epoch: manifest_epochs.last().copied(),
         checked_segments,
         checked_wals,
         checked_del_bitmaps,
@@ -1319,6 +1385,83 @@ pub fn render_prometheus_text_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_rate_windows_survive_billing_eviction_and_expire_independently() {
+        let ledger = UsageLedger::new(1);
+        let quota = NamespaceQuota {
+            max_qps: Some(1),
+            max_egress_bytes_per_min: Some(100),
+            ..Default::default()
+        };
+        ledger.cache_quota("A", Some(quota.clone()));
+        ledger.record_egress("A", 60, 1000);
+        ledger.record_egress("A", 40, 1000);
+        let admit = |ns: &str, now| ledger.check_and_record_qps(ns, Some(&quota), now);
+        admit("A", 1000).unwrap();
+        assert!(admit("A", 1000).is_err());
+        admit("B", 1000).unwrap();
+        assert!(ledger.snapshot("A").is_none());
+        ledger.drain_usage_events();
+        assert!(matches!(
+            ledger.check_egress_quota("A", None, None, 1000),
+            Err(KallimaError::QuotaExceeded { current: 100, .. })
+        ));
+        assert!(matches!(
+            admit("A", 1000),
+            Err(KallimaError::QuotaExceeded { .. })
+        ));
+        assert!(matches!(
+            admit("C", 1000),
+            Err(KallimaError::ResourceExhausted { .. })
+        ));
+        assert!(matches!(
+            admit("A", 1999),
+            Err(KallimaError::QuotaExceeded { .. })
+        ));
+        admit("C", 2000).unwrap();
+        admit("A", 2000).unwrap();
+        assert_eq!(ledger.tracked_len(), 1);
+        let current = ledger.all_active_detailed(None, 2000);
+        assert_eq!(current[0].current_qps, 1);
+        assert_eq!(current[0].egress_last_min_bytes, 100);
+        assert!(ledger
+            .check_egress_quota("A", Some(&quota), None, 60_999)
+            .is_err());
+        assert!(ledger
+            .check_egress_quota("A", Some(&quota), None, 61_000)
+            .is_ok());
+        ledger.remove_namespace("A");
+        admit("A", 61_000).unwrap();
+        ledger.remove_namespace("A");
+        admit("A", 61_000).unwrap();
+    }
+
+    #[test]
+    fn untracked_egress_cannot_reset_a_live_window() {
+        let ledger = UsageLedger::new(1);
+        let quota = NamespaceQuota {
+            max_egress_bytes_per_min: Some(100),
+            ..Default::default()
+        };
+        ledger.record_egress("A", 100, 0);
+        ledger.record_egress("B", 20, 100);
+        ledger.record_egress("C", 150, 1000);
+        let admit = |ns, now| ledger.check_egress_quota(ns, Some(&quota), None, now);
+        assert!(matches!(
+            admit("A", 1000),
+            Err(KallimaError::QuotaExceeded { .. })
+        ));
+        assert!(admit("B", 1000).is_ok());
+        assert!(matches!(
+            admit("C", 1000),
+            Err(KallimaError::ResourceExhausted { .. })
+        ));
+        // A's expiration frees a slot while C's unattributed egress is still live.
+        ledger.record_egress("C", 1, 60_000);
+        assert!(admit("C", 60_999).is_err());
+        assert!(admit("C", 61_000).is_ok());
+    }
 
     #[test]
     fn test_usage_ledger_bounded_lru_and_sliding_windows() {

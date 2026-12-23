@@ -480,16 +480,11 @@ impl IoScheduler {
         };
 
         let mem_res = if let Some((mem, _)) = self.runtime_hooks() {
-            let cap = if self.cfg.max_inflight_bytes > 0 {
-                est_bytes.min(self.cfg.max_inflight_bytes)
-            } else {
-                est_bytes
-            };
-            let reserve_bytes = cap.min(mem.budget_bytes() / 2);
+            // The semaphore limits concurrent transfers. A single large buffer still
+            // needs a reservation for its entire estimated size.
+            let reserve_bytes = est_bytes;
             if reserve_bytes > 0 {
-                // Best-effort reservation for InflightIo so accounting is accurate; falls back if oversized.
-                mem.try_reserve(MemoryPoolKind::InflightIo, reserve_bytes)
-                    .ok()
+                Some(mem.try_reserve(MemoryPoolKind::InflightIo, reserve_bytes)?)
             } else {
                 None
             }

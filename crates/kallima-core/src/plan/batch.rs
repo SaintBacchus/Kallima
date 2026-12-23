@@ -562,6 +562,15 @@ impl ColumnBatch {
         group_by: &[String],
         metrics: &[crate::plan::logical::AggMetric],
     ) -> Result<Self> {
+        self.aggregate_with_unwind(group_by, metrics, false)
+    }
+
+    pub(crate) fn aggregate_with_unwind(
+        &self,
+        group_by: &[String],
+        metrics: &[crate::plan::logical::AggMetric],
+        unwind_list: bool,
+    ) -> Result<Self> {
         use std::collections::HashMap;
 
         let effective_metrics = if metrics.is_empty() {
@@ -619,29 +628,43 @@ impl ColumnBatch {
                 .iter()
                 .map(|&ci| self.columns[ci].get_scalar(phys))
                 .collect();
-            let kstr = serde_json::to_string(&key_vals).unwrap_or_default();
-            let entry = buckets.entry(kstr).or_insert_with(|| {
-                let accs = effective_metrics
+            let mut observe_group = |key_vals: Vec<ScalarValue>| {
+                let kstr = serde_json::to_string(&key_vals).unwrap_or_default();
+                let entry = buckets.entry(kstr).or_insert_with(|| {
+                    let accs = effective_metrics
+                        .iter()
+                        .map(|m| crate::plan::logical::AggAccumulator::new(m.op))
+                        .collect();
+                    (key_vals, 0, accs)
+                });
+                entry.1 += 1;
+                for ((m, ci_opt), acc) in effective_metrics
                     .iter()
-                    .map(|m| crate::plan::logical::AggAccumulator::new(m.op))
-                    .collect();
-                (key_vals, 0, accs)
-            });
-            entry.1 += 1;
-            for ((m, ci_opt), acc) in effective_metrics
-                .iter()
-                .zip(metric_col_indices.iter())
-                .zip(entry.2.iter_mut())
-            {
-                match (m.op, ci_opt) {
-                    (crate::plan::logical::AggOp::Count, None) => acc.observe_row_count(),
-                    (_, Some(ci)) => {
-                        let val = self.columns[*ci].get_scalar(phys);
-                        acc.observe(&val);
+                    .zip(metric_col_indices.iter())
+                    .zip(entry.2.iter_mut())
+                {
+                    match (m.op, ci_opt) {
+                        (crate::plan::logical::AggOp::Count, None) => acc.observe_row_count(),
+                        (_, Some(ci)) => {
+                            let val = self.columns[*ci].get_scalar(phys);
+                            acc.observe(&val);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+            };
+            if unwind_list && key_vals.len() == 1 {
+                if let [ScalarValue::List(items)] = key_vals.as_slice() {
+                    if items.is_empty() {
+                        observe_group(vec![ScalarValue::Null]);
+                    }
+                    for item in items {
+                        observe_group(vec![item.clone()]);
+                    }
+                    continue;
                 }
             }
+            observe_group(key_vals);
         }
 
         if group_by.is_empty() && buckets.is_empty() {

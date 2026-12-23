@@ -551,6 +551,15 @@ impl LazyRabitqHandle {
         let profile = current_profile();
         let mut wrote_cache = false;
         let slots_map = self.ensure_slots_map(&mut wrote_cache).await?;
+        // A warmed primary sidecar says nothing about availability or scores in another space.
+        let local_lossless = match self.space.as_deref() {
+            Some(space) => docs.has_named_lossless_vectors(space),
+            None => docs.has_lossless_vectors(),
+        };
+        let score_local = |id: &str| match self.space.as_deref() {
+            Some(space) => docs.score_doc_exact_named(space, id, q_prepared, metric),
+            None => docs.score_doc_exact(id, q_prepared, metric),
+        };
 
         // =====================================================================
         // Step 1: Cost-guided ultra-selective filter fast-path -> skip ALL partitions,
@@ -561,10 +570,9 @@ impl LazyRabitqHandle {
                 self.coarse.header.num_vecs,
                 self.coarse.header.dim,
                 self.coarse.header.nlist,
-                !docs.has_lossless_vectors(),
+                !local_lossless,
             );
-            if allow_set.len() <= direct_cutoff
-                && (docs.has_lossless_vectors() || self.docs_vec_entry.is_some())
+            if allow_set.len() <= direct_cutoff && (local_lossless || self.docs_vec_entry.is_some())
             {
                 if let Some(ref p) = profile {
                     p.add_partitions_pruned(self.coarse.header.nlist as u64);
@@ -597,11 +605,11 @@ impl LazyRabitqHandle {
                     return Ok((Vec::new(), wrote_cache));
                 }
 
-                let mut scored = if docs.has_lossless_vectors() {
+                let mut scored = if local_lossless {
                     let t_cpu = Instant::now();
                     let mut out = Vec::with_capacity(rows.len());
                     for (id, _) in rows {
-                        if let Some(s) = docs.score_doc_exact(&id, q_prepared, metric) {
+                        if let Some(s) = score_local(&id) {
                             out.push(VectorHit {
                                 doc_id: id,
                                 score: s,
@@ -765,7 +773,7 @@ impl LazyRabitqHandle {
         }
 
         // Subcase 3a: Local `docs_vec.bin` already mmap'd -> online error-bound pruning!
-        if docs.has_lossless_vectors() {
+        if local_lossless {
             let t_cpu = Instant::now();
             let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(candidate_k + 1);
             let mut reranked = 0u64;
@@ -780,9 +788,7 @@ impl LazyRabitqHandle {
                 }
                 reranked += 1;
                 let doc_id = slot_to_doc_id(cand.vec_slot);
-                let exact = docs
-                    .score_doc_exact(&doc_id, q_prepared, metric)
-                    .unwrap_or(cand.est_score);
+                let exact = score_local(&doc_id).unwrap_or(cand.est_score);
                 push_top_k(&mut heap, candidate_k, exact, idx);
             }
             if let Some(ref p) = profile {

@@ -5,14 +5,14 @@
 //! without adding `arrow-*` or `datafusion` crates to the 2C2G Cargo build!
 
 use std::alloc::{self, Layout};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::sync::Arc;
 
 use kallima_core::{
     AttrValue, ColumnBatch, ConsistencyLevel, DType, Document, Filter, FloatWidth, IntWidth,
-    KallimaEngine, ScalarValue, ScanRequest, ScoredDoc, UIntWidth, UpsertDoc,
+    KallimaEngine, ScalarValue, ScanRequest, ScanResponse, ScoredDoc, UIntWidth, UpsertDoc,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -690,55 +690,73 @@ impl ExportAttrKind {
     }
 }
 
-fn infer_attr_columns<'a, I>(
-    attr_maps: I,
-    requested_cols: Option<&[String]>,
-) -> Vec<(String, ExportAttrKind)>
-where
-    I: IntoIterator<Item = &'a BTreeMap<String, AttrValue>>,
-{
-    let reserved = [
-        "id",
-        "score",
-        "bm25_score",
-        "vector_score",
-        "text",
-        "vector",
-        "created_at_ms",
-        "updated_at_ms",
-        "expires_at_ms",
-    ];
-    let allow: Option<BTreeSet<&str>> =
-        requested_cols.map(|cs| cs.iter().map(String::as_str).collect());
-    let mut inferred: BTreeMap<String, ExportAttrKind> = BTreeMap::new();
+const RESERVED_COLUMNS: &[&str] = &[
+    "id",
+    "score",
+    "bm25_score",
+    "vector_score",
+    "text",
+    "vector",
+    "created_at_ms",
+    "updated_at_ms",
+    "expires_at_ms",
+];
 
-    for m in attr_maps {
-        for (k, v) in m {
-            if reserved.contains(&k.as_str()) {
-                continue;
-            }
-            if let Some(ref set) = allow {
-                if !set.contains(k.as_str()) {
-                    continue;
-                }
-            }
-            let kind = ExportAttrKind::from_attr(v);
-            inferred
-                .entry(k.clone())
-                .and_modify(|prev| *prev = prev.merge(kind))
-                .or_insert(kind);
-        }
-    }
-
-    if let Some(cols) = requested_cols {
-        for c in cols {
-            if !reserved.contains(&c.as_str()) {
-                inferred.entry(c.clone()).or_insert(ExportAttrKind::Utf8);
+fn collect_attr_columns<'a>(
+    inferred: &mut BTreeMap<String, ExportAttrKind>,
+    attr_maps: impl IntoIterator<Item = &'a BTreeMap<String, AttrValue>>,
+) {
+    for attrs in attr_maps {
+        for (name, value) in attrs {
+            if !RESERVED_COLUMNS.contains(&name.as_str()) {
+                let kind = ExportAttrKind::from_attr(value);
+                inferred
+                    .entry(name.clone())
+                    .and_modify(|prev| *prev = prev.merge(kind))
+                    .or_insert(kind);
             }
         }
     }
+}
 
-    inferred.into_iter().collect()
+/// Arrow fixes its schema before streaming rows. Inspect projected attributes
+/// page by page using the same immutable snapshot as the data pass.
+async fn scan_schema(
+    engine: &KallimaEngine,
+    namespace: &str,
+    req: &ScanRequest,
+) -> kallima_core::Result<(ScanResponse, Vec<(String, ExportAttrKind)>)> {
+    let first = engine.scan(namespace, req.clone()).await?;
+    let mut inferred = BTreeMap::new();
+    collect_attr_columns(&mut inferred, first.documents.iter().map(|d| &d.attributes));
+    let mut cursor = first.next_cursor.clone();
+    if !req.attribute_projection.as_ref().is_some_and(Vec::is_empty) {
+        while let Some(after_id) = cursor {
+            let page = engine
+                .scan(
+                    namespace,
+                    ScanRequest {
+                        after_id: Some(after_id),
+                        snapshot: first.snapshot.clone(),
+                        include_text: false,
+                        include_vectors: false,
+                        ..req.clone()
+                    },
+                )
+                .await?;
+            collect_attr_columns(&mut inferred, page.documents.iter().map(|d| &d.attributes));
+            cursor = page.next_cursor;
+        }
+    }
+    // Delay the fallback until the last page so sparse numbers stay numeric.
+    if let Some(columns) = &req.attribute_projection {
+        for name in columns {
+            if !RESERVED_COLUMNS.contains(&name.as_str()) {
+                inferred.entry(name.clone()).or_insert(ExportAttrKind::Utf8);
+            }
+        }
+    }
+    Ok((first, inferred.into_iter().collect()))
 }
 
 fn encode_attr_column(
@@ -798,16 +816,9 @@ enum StreamSource {
         rt: Arc<Runtime>,
         engine: KallimaEngine,
         namespace: String,
-        filter: Option<Filter>,
-        batch_size: usize,
-        include_text: bool,
-        include_vectors: bool,
-        consistency: ConsistencyLevel,
-        attr_projection: Option<Vec<String>>,
+        request: Box<ScanRequest>,
         attr_cols: Vec<(String, ExportAttrKind)>,
         first_batch: Option<Vec<Document>>,
-        next_cursor: Option<String>,
-        finished: bool,
         last_err: Option<CString>,
     },
     Batch {
@@ -846,16 +857,13 @@ impl StreamSource {
                 }
             }
             StreamSource::NamespaceScan {
-                include_text,
-                include_vectors,
-                attr_cols,
-                ..
+                request, attr_cols, ..
             } => {
                 children.push(build_c_schema("u", "id", false, Vec::new()));
-                if *include_text {
+                if request.include_text {
                     children.push(build_c_schema("u", "text", true, Vec::new()));
                 }
-                if *include_vectors {
+                if request.include_vectors {
                     children.push(build_c_schema(
                         "+l",
                         "vector",
@@ -941,71 +949,38 @@ impl StreamSource {
                 rt,
                 engine,
                 namespace,
-                filter,
-                batch_size,
-                include_text,
-                include_vectors,
-                consistency,
-                attr_projection,
+                request,
                 attr_cols,
                 first_batch,
-                next_cursor,
-                finished,
                 ..
             } => {
-                if *finished {
-                    return Ok(None);
-                }
                 let batch_docs = if let Some(prefetched) = first_batch.take() {
-                    if next_cursor.is_none() {
-                        *finished = true;
-                    }
                     prefetched
-                } else {
-                    let Some(cur) = next_cursor.clone() else {
-                        *finished = true;
-                        return Ok(None);
-                    };
-                    let req = ScanRequest {
-                        filter: filter.clone(),
-                        after_id: Some(cur),
-                        limit: *batch_size,
-                        include_text: *include_text,
-                        include_vectors: *include_vectors,
-                        include_attributes: true,
-                        attribute_projection: attr_projection.clone(),
-                        consistency: *consistency,
-                        as_of: None,
-                        ..ScanRequest::default()
-                    };
+                } else if request.after_id.is_some() {
                     let resp = rt
-                        .block_on(engine.scan(namespace, req))
+                        .block_on(engine.scan(namespace, (**request).clone()))
                         .map_err(|e| e.to_string())?;
-                    *next_cursor = resp.next_cursor;
-                    if next_cursor.is_none() {
-                        *finished = true;
-                    }
+                    request.after_id = resp.next_cursor;
                     resp.documents
+                } else {
+                    return Ok(None);
                 };
-
                 if batch_docs.is_empty() {
-                    *finished = true;
                     return Ok(None);
                 }
-
                 let len = batch_docs.len();
                 let mut cols = Vec::new();
                 cols.push(encode_utf8_col(
                     batch_docs.iter().map(|d| Some(d.id.as_str())),
                     len,
                 ));
-                if *include_text {
+                if request.include_text {
                     cols.push(encode_utf8_col(
                         batch_docs.iter().map(|d| d.text.as_deref()),
                         len,
                     ));
                 }
-                if *include_vectors {
+                if request.include_vectors {
                     cols.push(encode_f32_list_col(
                         batch_docs.iter().map(|d| d.vector.as_deref()),
                         len,
@@ -1253,7 +1228,9 @@ impl PyArrowStream {
                 docs,
                 include_vectors,
             } => {
-                let attr_cols = infer_attr_columns(docs.iter().map(|d| &d.attributes), None);
+                let mut inferred = BTreeMap::new();
+                collect_attr_columns(&mut inferred, docs.iter().map(|d| &d.attributes));
+                let attr_cols = inferred.into_iter().collect();
                 StreamSource::QueryResults {
                     docs: docs.clone(),
                     include_vectors: *include_vectors,
@@ -1276,44 +1253,27 @@ impl PyArrowStream {
                 consistency,
                 columns,
             } => {
-                // Prefetch first page (releasing GIL!) to infer dynamic attribute column types cleanly.
-                let rt_cl = rt.clone();
-                let eng_cl = engine.clone();
-                let ns_cl = namespace.clone();
-                let req = ScanRequest {
+                let mut request = ScanRequest {
                     filter: filter.clone(),
-                    after_id: None,
                     limit: *batch_size,
                     include_text: *include_text,
                     include_vectors: *include_vectors,
-                    include_attributes: true,
                     attribute_projection: columns.clone(),
                     consistency: *consistency,
-                    as_of: None,
                     ..ScanRequest::default()
                 };
-                let first_resp = py
-                    .allow_threads(move || rt_cl.block_on(eng_cl.scan(&ns_cl, req)))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                let attr_cols = infer_attr_columns(
-                    first_resp.documents.iter().map(|d| &d.attributes),
-                    columns.as_deref(),
-                );
-                let finished = first_resp.documents.is_empty();
+                let (first, attr_cols) = py
+                    .allow_threads(|| rt.block_on(scan_schema(engine, namespace, &request)))
+                    .map_err(crate::to_py_err)?;
+                request.snapshot = first.snapshot;
+                request.after_id = first.next_cursor;
                 StreamSource::NamespaceScan {
                     rt: rt.clone(),
                     engine: engine.clone(),
                     namespace: namespace.clone(),
-                    filter: filter.clone(),
-                    batch_size: *batch_size,
-                    include_text: *include_text,
-                    include_vectors: *include_vectors,
-                    consistency: *consistency,
-                    attr_projection: columns.clone(),
+                    request: Box::new(request),
                     attr_cols,
-                    first_batch: Some(first_resp.documents),
-                    next_cursor: first_resp.next_cursor,
-                    finished,
+                    first_batch: Some(first.documents),
                     last_err: None,
                 }
             }
@@ -1501,6 +1461,17 @@ unsafe fn is_valid_at(arr: &ArrowArray, logical_row: usize) -> bool {
     }
 }
 
+/// Upper bound for estimated decoded bytes awaiting a single WAL submission.
+/// The producer still owns its current Arrow record batch.
+const MAX_ARROW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn check_field_size(bytes: usize) -> Result<(), String> {
+    if bytes > MAX_ARROW_BATCH_BYTES {
+        return Err("Arrow field exceeds the 16 MiB import limit".into());
+    }
+    Ok(())
+}
+
 unsafe fn read_arrow_str(
     arr: &ArrowArray,
     fmt: &str,
@@ -1517,6 +1488,7 @@ unsafe fn read_arrow_str(
                 let data = *arr.buffers.add(2) as *const u8;
                 let start = (*offsets.add(phys)) as usize;
                 let end = (*offsets.add(phys + 1)) as usize;
+                check_field_size(end.saturating_sub(start))?;
                 let bytes = if end > start {
                     std::slice::from_raw_parts(data.add(start), end - start)
                 } else {
@@ -1531,6 +1503,7 @@ unsafe fn read_arrow_str(
                 let data = *arr.buffers.add(2) as *const u8;
                 let start = (*offsets.add(phys)) as usize;
                 let end = (*offsets.add(phys + 1)) as usize;
+                check_field_size(end.saturating_sub(start))?;
                 let bytes = if end > start {
                     std::slice::from_raw_parts(data.add(start), end - start)
                 } else {
@@ -1549,6 +1522,7 @@ unsafe fn read_arrow_str(
                     return Ok(Some(String::new()));
                 }
                 let len = slen as usize;
+                check_field_size(len)?;
                 let bytes = if len <= 12 {
                     std::slice::from_raw_parts(vptr.add(4), len)
                 } else {
@@ -1666,6 +1640,7 @@ unsafe fn read_arrow_vector(
         };
 
         let len = end.saturating_sub(start);
+        check_field_size(len.saturating_mul(std::mem::size_of::<f32>()))?;
         let mut out = Vec::with_capacity(len);
         let child_base = (child_arr.offset as usize) + start;
         let data_ptr = *child_arr.buffers.add(1);
@@ -1728,9 +1703,14 @@ unsafe fn read_arrow_attr(
                         (*offsets.add(phys + 1)) as usize,
                     )
                 };
-                let mut items = Vec::with_capacity(end.saturating_sub(start));
+                let item_count = end.saturating_sub(start);
+                let mut bytes = item_count.saturating_mul(std::mem::size_of::<String>());
+                check_field_size(bytes)?;
+                let mut items = Vec::with_capacity(item_count);
                 for idx in start..end {
                     if let Some(s) = read_arrow_str(child_arr, child_fmt.as_ref(), idx)? {
+                        bytes = bytes.saturating_add(s.len());
+                        check_field_size(bytes)?;
                         items.push(s);
                     }
                 }
@@ -1743,6 +1723,7 @@ unsafe fn read_arrow_attr(
 
 /// Consumes any Python object implementing `__arrow_c_stream__` (`pyarrow.Table`, `polars.DataFrame`,
 /// `pandas.DataFrame`, `duckdb.DuckDBPyRelation`, or `kallima.ArrowStream`) directly in C-ABI memory!
+#[allow(clippy::too_many_arguments)]
 pub fn import_arrow_c_stream(
     obj: &Bound<'_, PyAny>,
     id_col: &str,
@@ -1750,7 +1731,12 @@ pub fn import_arrow_c_stream(
     vector_col: Option<&str>,
     ttl_col: Option<&str>,
     created_at_col: Option<&str>,
-) -> PyResult<Vec<UpsertDoc>> {
+    chunk_size: Option<usize>,
+    mut commit: impl FnMut(Vec<UpsertDoc>, Vec<Option<i64>>) -> PyResult<()>,
+) -> PyResult<()> {
+    if chunk_size == Some(0) {
+        return Err(PyValueError::new_err("chunk_size must be positive"));
+    }
     if !obj.hasattr("__arrow_c_stream__")? {
         return Err(PyTypeError::new_err(
             "object does not implement '__arrow_c_stream__'",
@@ -1824,6 +1810,7 @@ pub fn import_arrow_c_stream(
         let created_idx =
             created_at_col.and_then(|cc| col_specs.iter().position(|(n, _, _)| n == cc));
 
+        let expires_idx = col_specs.iter().position(|(n, _, _)| n == "expires_at_ms");
         let skip_attr_names = [
             "score",
             "bm25_score",
@@ -1833,6 +1820,8 @@ pub fn import_arrow_c_stream(
         ];
 
         let mut docs_out = Vec::new();
+        let mut expirations = Vec::new();
+        let mut pending_bytes = 0usize;
         loop {
             let mut raw_arr: ArrowArray = std::mem::zeroed();
             let rc = get_next(stream_ptr, &mut raw_arr);
@@ -1897,6 +1886,23 @@ pub fn import_arrow_c_stream(
                     None => None,
                 };
 
+                // Preserve absolute deadlines even if this row is already
+                // expired. Recomputing seconds from now could resurrect it.
+                let expires_at_ms = match expires_idx {
+                    Some(i) => {
+                        let arr = &*(*arr_guard.0.children.add(i));
+                        read_arrow_i64(arr, &col_specs[i].1, r).map_err(PyValueError::new_err)?
+                    }
+                    None => None,
+                };
+
+                let mut row_bytes = std::mem::size_of::<UpsertDoc>()
+                    + 128
+                    + id.len()
+                    + text.as_ref().map_or(0, String::len)
+                    + vector
+                        .as_ref()
+                        .map_or(0, |v| v.len() * std::mem::size_of::<f32>());
                 let mut attributes = BTreeMap::new();
                 for (c_idx, (cname, cfmt, csch)) in col_specs.iter().enumerate() {
                     if c_idx == id_idx
@@ -1912,10 +1918,29 @@ pub fn import_arrow_c_stream(
                     if let Some(av) =
                         read_arrow_attr(c_arr, &**csch, cfmt, r).map_err(PyValueError::new_err)?
                     {
+                        row_bytes += 96
+                            + cname.len()
+                            + kallima_core::cache::delta::estimate_attr_heap_bytes(&av);
+                        check_field_size(row_bytes).map_err(PyValueError::new_err)?;
                         attributes.insert(cname.clone(), av);
                     }
                 }
 
+                check_field_size(row_bytes).map_err(PyValueError::new_err)?;
+                if pending_bytes + row_bytes > MAX_ARROW_BATCH_BYTES {
+                    if chunk_size.is_none() {
+                        return Err(PyValueError::new_err(
+                            "Atomic Arrow import exceeds 16 MiB. Set chunk_size to opt in to separate commits."
+                        ));
+                    }
+                    commit(
+                        std::mem::take(&mut docs_out),
+                        std::mem::take(&mut expirations),
+                    )?;
+                    pending_bytes = 0;
+                }
+                pending_bytes += row_bytes;
+                expirations.push(expires_at_ms);
                 docs_out.push(UpsertDoc {
                     id,
                     text,
@@ -1925,8 +1950,18 @@ pub fn import_arrow_c_stream(
                     created_at_ms,
                     ..Default::default()
                 });
+                if chunk_size == Some(docs_out.len()) {
+                    commit(
+                        std::mem::take(&mut docs_out),
+                        std::mem::take(&mut expirations),
+                    )?;
+                    pending_bytes = 0;
+                }
             }
         }
-        Ok(docs_out)
+        if !docs_out.is_empty() {
+            commit(docs_out, expirations)?;
+        }
+        Ok(())
     }
 }

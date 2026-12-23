@@ -1,3 +1,5 @@
+pub mod expr;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 

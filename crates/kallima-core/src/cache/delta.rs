@@ -122,6 +122,73 @@ impl DeltaOverlay {
             .saturating_add(e_del)
     }
 
+    /// Project the exact metered footprint without cloning the resident overlay. Staging
+    /// only touched keys also handles repeated operations and segment-backed patches.
+    pub(crate) fn projected_heap_bytes(
+        &self,
+        batch: &WalBatch,
+        segments: &[ActiveSegment],
+        catalog: &crate::schema::ColumnCatalog,
+    ) -> usize {
+        let mut touched = Self::new(self.latest_wal_seq);
+        let seed_doc = |dst: &mut Self, id: &str| {
+            if let Some(doc) = self.upserts.get(id) {
+                dst.upserts
+                    .entry(id.to_owned())
+                    .or_insert_with(|| doc.clone());
+            } else if self.deleted_ids.contains(id) {
+                dst.deleted_ids.insert(id.to_owned());
+            }
+        };
+        let seed_edge = |dst: &mut Self, id: &str| {
+            if let Some(edge) = self.upserted_edges.get(id) {
+                dst.upserted_edges
+                    .entry(id.to_owned())
+                    .or_insert_with(|| edge.clone());
+            } else if self.deleted_edge_ids.contains(id) {
+                dst.deleted_edge_ids.insert(id.to_owned());
+            }
+        };
+        for op in &batch.ops {
+            match op {
+                WalOp::Upsert { document } => seed_doc(&mut touched, &document.id),
+                WalOp::Patch { patch } => seed_doc(&mut touched, &patch.id),
+                WalOp::Delete { id } => seed_doc(&mut touched, id),
+                WalOp::Supersede {
+                    old_id,
+                    new_document,
+                    idempotency_key,
+                    ..
+                } => {
+                    seed_doc(&mut touched, old_id);
+                    seed_doc(&mut touched, &new_document.id);
+                    if let Some(k) = idempotency_key {
+                        if let Some(v) = self.idempotency_keys.get(k) {
+                            touched.idempotency_keys.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                WalOp::RecordAccess { .. } => {}
+                WalOp::UpsertEdges { edges } => {
+                    for edge in edges {
+                        seed_edge(&mut touched, &edge.id);
+                    }
+                }
+                WalOp::DeleteEdges { edge_ids } => {
+                    for id in edge_ids {
+                        seed_edge(&mut touched, id);
+                    }
+                }
+            }
+        }
+        let before = touched.recompute_heap_bytes();
+        touched.estimated_heap_bytes = before;
+        touched.apply_wal_batch_with_catalog(batch, 0, 0, segments, Some(catalog));
+        self.estimated_heap_bytes
+            .saturating_sub(before)
+            .saturating_add(touched.estimated_heap_bytes)
+    }
+
     pub fn apply_wal_batch(
         &mut self,
         batch: &WalBatch,

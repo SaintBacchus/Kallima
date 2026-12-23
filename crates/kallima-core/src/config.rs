@@ -31,13 +31,43 @@ pub struct EngineConfig {
     pub default_tokenizer: String,
     /// Optional global fallback quota applied to namespaces without a per-namespace Manifest quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_quota: Option<crate::governance::NamespaceQuota>,
+    pub default_quota: Option<NamespaceQuota>,
     /// Bounded LRU capacity for per-namespace usage metering & sliding rate windows (default: 4096).
     #[serde(default = "default_usage_max_tracked_namespaces")]
     pub usage_max_tracked_namespaces: usize,
     /// Optional client-side `KENC v1` chunked AES-256-GCM BYOK encryption configuration.
     #[serde(default)]
     pub encryption: EncryptionConfig,
+}
+
+/// Per-namespace multi-tenant resource caps (persisted in `Manifest.quota` or `EngineConfig.default_quota`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceQuota {
+    /// Maximum live document count allowed in this namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_docs: Option<u64>,
+    /// Maximum total remote storage bytes (compacted `.kseg` + pending WAL bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    /// Maximum uncompacted WAL bytes allowed before writes are rejected until compaction runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wal_pending_bytes: Option<u64>,
+    /// Maximum read operations (`query` / `scan` / `aggregate` / `get` / `count`) per sliding 1-second window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_qps: Option<u32>,
+    /// Maximum object-storage egress bytes downloaded for this namespace per sliding 60-second window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_egress_bytes_per_min: Option<u64>,
+}
+
+impl NamespaceQuota {
+    pub fn is_empty(&self) -> bool {
+        self.max_docs.is_none()
+            && self.max_storage_bytes.is_none()
+            && self.max_wal_pending_bytes.is_none()
+            && self.max_qps.is_none()
+            && self.max_egress_bytes_per_min.is_none()
+    }
 }
 
 /// Optional client-side envelope encryption (`KENC v1`, 64 KiB AES-256-GCM block framing).
@@ -100,48 +130,6 @@ impl EngineConfig {
             },
             ..Self::default()
         }
-    }
-
-    /// Container-aware zero-config sizing (reads Linux `cgroup v2`/`v1` memory & CPU limits
-    /// before host `/proc/meminfo` & `available_parallelism()`).
-    pub fn auto_detect() -> Self {
-        let limits = crate::runtime::env::detect_container_limits();
-        Self::from_container_limits(&limits)
-    }
-
-    /// Derives safe memory, thread, cache, and background bandwidth settings from detected limits.
-    /// On a 2C2G container, preserves the exact 2C2G red-line defaults.
-    pub fn from_container_limits(limits: &crate::runtime::env::ContainerLimits) -> Self {
-        let mut cfg = Self::default();
-        let mem = limits.effective_memory_bytes;
-        let cpus = limits.effective_cpus.max(1);
-
-        // 2C2G and smaller containers stay strictly within AGENTS.md low-resource red lines.
-        let two_gib = 2u64 * 1024 * 1024 * 1024;
-        if mem <= two_gib + (512 * 1024 * 1024) && cpus <= 2 {
-            // 70% of container RAM capped at 512 MiB for 2C2G, floor 128 MiB for tiny 256-512 MiB pods.
-            let budget = ((mem as f64) * 0.70) as u64;
-            cfg.runtime.memory_budget_bytes = budget.clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
-            cfg.runtime.query_cpu_threads = cpus.min(2);
-            cfg.runtime.bg_cpu_threads = 1;
-            cfg.runtime.block_cache_bytes =
-                (cfg.runtime.memory_budget_bytes / 8).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
-            return cfg;
-        }
-
-        // Larger nodes scale proportionally (~70% memory budget, bounded CPU & IO pools).
-        let budget = (((mem as f64) * 0.70) as u64).max(128 * 1024 * 1024);
-        cfg.runtime.memory_budget_bytes = budget;
-        cfg.runtime.query_cpu_threads = cpus.clamp(2, 16);
-        cfg.runtime.bg_cpu_threads = (cpus / 4).clamp(1, 4);
-        cfg.runtime.block_cache_bytes =
-            (budget / 4).clamp(64 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
-        cfg.cache.max_hot_namespaces = ((mem / (32 * 1024 * 1024)) as usize).clamp(64, 512);
-        cfg.compaction.concurrency = (cpus / 4).clamp(1, 4);
-        cfg.io.max_bg_bytes_per_sec =
-            ((cpus as u64) * 16 * 1024 * 1024).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
-        cfg.io.max_inflight_bytes = (budget / 8).clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
-        cfg
     }
 
     pub fn from_toml_str(s: &str) -> crate::error::Result<Self> {
@@ -549,7 +537,7 @@ pub struct WriteConfig {
     /// Flush a coalescing group immediately once queued estimated bytes reach this cap (default: 1 MiB).
     #[serde(default = "default_group_commit_max_bytes")]
     pub group_commit_max_bytes: usize,
-    /// Per-namespace `DeltaOverlay` heap soft limit in bytes (2C2G default: 16 MiB; `0` disables).
+    /// Per-namespace `DeltaOverlay` write admission limit in bytes (2C2G default: 16 MiB; `0` disables).
     /// When exceeded with uncompacted WALs present, triggers synchronous compaction backpressure.
     #[serde(default = "default_max_delta_bytes_per_ns")]
     pub max_delta_bytes_per_ns: usize,

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::config::NamespaceQuota;
 use crate::error::{KallimaError, Result};
-use crate::governance::NamespaceQuota;
 pub use crate::schema::{ColumnCatalog, NamespaceSchema, PinnedSnapshot};
 use crate::storage::wal::Setsum;
 use crate::storage::StorageClient;
@@ -241,6 +241,13 @@ pub async fn create_initial_manifest(
             "initial manifest must have epoch 0".into(),
         ));
     }
+    let listing = store.inspect_namespace(ns).await?;
+    if listing.has_tombstone {
+        return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+    }
+    if listing.generation.is_none() && listing.wal_seqs.is_empty() {
+        store.ensure_generation(ns).await?;
+    }
     let key = store.manifest_epoch_key(ns, 0);
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| KallimaError::Serialization(e.to_string()))?;
@@ -249,7 +256,8 @@ pub async fn create_initial_manifest(
 }
 
 /// Atomically commits the next manifest epoch (`expected_prev_epoch + 1`) using `PutMode::Create`.
-/// If another writer or compactor already committed that epoch, returns `KallimaError::PreconditionFailed`.
+/// A lost response may turn into AlreadyExists when the IO scheduler retries the PUT.
+/// Only report a CAS loss if a different commit is durably visible at this epoch.
 pub async fn commit_next_manifest(
     store: &StorageClient,
     ns: &str,
@@ -264,12 +272,52 @@ pub async fn commit_next_manifest(
         )));
     }
     let key = store.manifest_epoch_key(ns, target_epoch);
-    let bytes = serde_json::to_vec_pretty(next_manifest)
-        .map_err(|e| KallimaError::Serialization(e.to_string()))?;
-    match store.put_create(&key, Bytes::from(bytes)).await {
+    // The id belongs to this PUT, never to the in-memory Manifest cloned for the next epoch.
+    // Legacy readers ignore the extra field. Retries share the same serialized payload.
+    #[derive(Serialize, Deserialize)]
+    struct Commit<T> {
+        commit_id: Option<String>,
+        #[serde(flatten)]
+        manifest: T,
+    }
+    let commit = Commit {
+        commit_id: Some(ulid::Ulid::new().to_string()),
+        manifest: next_manifest,
+    };
+    let bytes = Bytes::from(
+        serde_json::to_vec_pretty(&commit)
+            .map_err(|e| KallimaError::Serialization(e.to_string()))?,
+    );
+    match store.put_create(&key, bytes.clone()).await {
         Ok(_) => Ok(next_manifest.clone()),
-        Err(KallimaError::AlreadyExists(p)) => Err(KallimaError::PreconditionFailed(p)),
-        Err(e) => Err(e),
+        // InflightIo admission happens before the first transport attempt.
+        Err(
+            e @ KallimaError::ResourceExhausted {
+                pool: "inflight_io",
+                ..
+            },
+        ) => Err(e),
+        Err(err) => match store.get_bytes(&key).await {
+            Ok(Some(stored)) if stored == bytes => Ok(next_manifest.clone()),
+            Ok(Some(stored)) => {
+                let winner: Commit<Manifest> = serde_json::from_slice(&stored).map_err(|e| {
+                    KallimaError::CorruptArtifact(format!("unreadable CAS winner {key}: {e}"))
+                })?;
+                if winner.commit_id == commit.commit_id
+                    || winner.manifest.epoch != target_epoch
+                    || winner.manifest.namespace_id != ns
+                {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "unexpected CAS winner at {key}"
+                    )));
+                }
+                Err(KallimaError::PreconditionFailed(key.to_string()))
+            }
+            // A delayed PUT might still commit. The caller must keep staged objects until GC.
+            Ok(None) | Err(_) => Err(KallimaError::Storage(format!(
+                "manifest commit outcome unknown for {key}: {err}"
+            ))),
+        },
     }
 }
 

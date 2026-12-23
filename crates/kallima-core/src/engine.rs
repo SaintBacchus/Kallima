@@ -12,7 +12,7 @@ use crate::cache::delta::{
 };
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
-    NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache, SnapshotHandle,
+    NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
@@ -48,7 +48,7 @@ use crate::runtime::{
     check_current_interrupt, check_current_interrupt_now, check_current_result_rows,
     estimate_query_working_set_bytes, record_current_rows_read, reserve_current_query_memory,
     with_exec_context, CircuitBreakerRegistry, CircuitBreakerStats, ExecutionContext,
-    ExecutorStats, MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryStats,
+    ExecutorStats, MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryReservation, MemoryStats,
     QueryGuardrailTracker, RuntimeExecutor,
 };
 use crate::schema::{
@@ -63,7 +63,7 @@ use crate::storage::manifest::{
     load_latest_manifest, load_manifest_epoch, write_tombstone, Manifest, PendingGcObject,
     SegmentRef, MANIFEST_SCHEMA_VERSION,
 };
-use crate::storage::wal::{append_wal_conditional, read_wal_batch, WalBatch, WalOp};
+use crate::storage::wal::{append_for_generation, read_for_generation, WalBatch, WalOp};
 use crate::storage::{
     validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
 };
@@ -928,7 +928,7 @@ pub struct EngineMetrics {
 }
 
 enum WriteReqKind {
-    Upsert(Vec<UpsertDoc>),
+    Upsert(Vec<UpsertDoc>, Vec<Option<i64>>),
     Patch(Vec<PatchDoc>),
     Delete(Vec<String>),
     Supersede(Box<SupersedeRequest>),
@@ -939,7 +939,7 @@ enum WriteReqKind {
 impl WriteReqKind {
     fn op_count(&self) -> usize {
         match self {
-            WriteReqKind::Upsert(v) => v.len(),
+            WriteReqKind::Upsert(v, _) => v.len(),
             WriteReqKind::Patch(v) => v.len(),
             WriteReqKind::Delete(v) => v.len(),
             WriteReqKind::Supersede(_) => 2,
@@ -950,7 +950,7 @@ impl WriteReqKind {
 
     fn estimated_bytes(&self) -> usize {
         match self {
-            WriteReqKind::Upsert(docs) => docs
+            WriteReqKind::Upsert(docs, _) => docs
                 .iter()
                 .map(|d| {
                     let mut b = std::mem::size_of::<Document>() + 64 + d.id.len();
@@ -961,7 +961,7 @@ impl WriteReqKind {
                         b += v.len() * std::mem::size_of::<f32>();
                     }
                     for (sp, v) in &d.named_vectors {
-                        b += sp.len() + 32 + v.len() * std::mem::size_of::<f32>();
+                        b += sp.len() + 48 + v.len() * std::mem::size_of::<f32>();
                     }
                     for (k, v) in &d.attributes {
                         b += k.len() + 48 + estimate_attr_heap_bytes(v);
@@ -997,7 +997,7 @@ impl WriteReqKind {
                     b += v.len() * std::mem::size_of::<f32>();
                 }
                 for (sp, v) in &d.named_vectors {
-                    b += sp.len() + 32 + v.len() * std::mem::size_of::<f32>();
+                    b += sp.len() + 48 + v.len() * std::mem::size_of::<f32>();
                 }
                 for (k, v) in &d.attributes {
                     b += k.len() + 48 + estimate_attr_heap_bytes(v);
@@ -1128,8 +1128,6 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
-        self.memory
-            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, 0);
         if let Some(ref dir) = self.ephemeral_cache_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1479,10 +1477,6 @@ impl KallimaEngine {
 
     /// Per-pool and global unified memory accounting snapshot.
     pub fn memory_stats(&self) -> MemoryStats {
-        let (delta_total, _) = self.inner.cache.delta_memory_snapshot();
-        self.inner
-            .memory
-            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
         self.inner.memory.stats()
     }
 
@@ -1918,12 +1912,7 @@ impl KallimaEngine {
 
             if let Some(handle) = self.inner.cache.peek_hot(ns) {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                if committed.epoch >= st.manifest.epoch {
-                    st.manifest.epoch = committed.epoch;
-                    st.manifest.quota = committed.quota.clone();
-                    st.manifest.pending_gc = committed.pending_gc.clone();
-                    st.manifest.updated_at_ms = committed.updated_at_ms;
-                }
+                st.install_metadata(&committed);
             }
             // Only update the cached quota if `ns` is already tracked in UsageLedger (0 RAM for dormant!).
             if self.inner.usage.snapshot(ns).is_some() {
@@ -2012,12 +2001,7 @@ impl KallimaEngine {
 
             if let Some(handle) = self.inner.cache.peek_hot(ns) {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                if committed.epoch >= st.manifest.epoch {
-                    st.manifest.epoch = committed.epoch;
-                    st.manifest.retention_ms = committed.retention_ms;
-                    st.manifest.pending_gc = committed.pending_gc.clone();
-                    st.manifest.updated_at_ms = committed.updated_at_ms;
-                }
+                st.install_metadata(&committed);
             }
             return Ok(committed.epoch);
         }
@@ -2134,13 +2118,7 @@ impl KallimaEngine {
 
             if let Some(handle) = self.inner.cache.peek_hot(ns) {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                if committed.epoch >= st.manifest.epoch {
-                    st.manifest.epoch = committed.epoch;
-                    st.manifest.schema = committed.schema.clone();
-                    st.manifest.column_catalog = committed.column_catalog.clone();
-                    st.manifest.pending_gc = committed.pending_gc.clone();
-                    st.manifest.updated_at_ms = committed.updated_at_ms;
-                }
+                st.install_metadata(&committed);
             }
             return Ok(committed.epoch);
         }
@@ -2285,13 +2263,7 @@ impl KallimaEngine {
 
             if let Some(handle) = self.inner.cache.peek_hot(ns) {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                if committed.epoch >= st.manifest.epoch {
-                    st.manifest.epoch = committed.epoch;
-                    st.manifest.schema = committed.schema.clone();
-                    st.manifest.column_catalog = committed.column_catalog.clone();
-                    st.manifest.pending_gc = committed.pending_gc.clone();
-                    st.manifest.updated_at_ms = committed.updated_at_ms;
-                }
+                st.install_metadata(&committed);
             }
             return Ok(committed.epoch);
         }
@@ -2398,13 +2370,7 @@ impl KallimaEngine {
                 Ok(committed) => {
                     if let Some(ref handle) = hot_handle {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        if committed.epoch >= st.manifest.epoch {
-                            st.manifest.epoch = committed.epoch;
-                            st.manifest.schema = committed.schema.clone();
-                            st.manifest.column_catalog = committed.column_catalog.clone();
-                            st.manifest.pending_gc = committed.pending_gc.clone();
-                            st.manifest.updated_at_ms = committed.updated_at_ms;
-                        }
+                        st.install_metadata(&committed);
                     }
                     return Ok(committed.epoch);
                 }
@@ -2518,13 +2484,7 @@ impl KallimaEngine {
                 Ok(committed) => {
                     if let Some(ref handle) = hot_handle {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        if committed.epoch >= st.manifest.epoch {
-                            st.manifest.epoch = committed.epoch;
-                            st.manifest.schema = committed.schema.clone();
-                            st.manifest.column_catalog = committed.column_catalog.clone();
-                            st.manifest.pending_gc = committed.pending_gc.clone();
-                            st.manifest.updated_at_ms = committed.updated_at_ms;
-                        }
+                        st.install_metadata(&committed);
                     }
                     return Ok(committed.epoch);
                 }
@@ -2692,12 +2652,7 @@ impl KallimaEngine {
                 Ok(committed) => {
                     if let Some(handle) = self.inner.cache.peek_hot(ns) {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        if committed.epoch >= st.manifest.epoch {
-                            st.manifest.epoch = committed.epoch;
-                            st.manifest.pinned_snapshots = committed.pinned_snapshots.clone();
-                            st.manifest.pending_gc = committed.pending_gc.clone();
-                            st.manifest.updated_at_ms = committed.updated_at_ms;
-                        }
+                        st.install_metadata(&committed);
                     }
                     return Ok(pin);
                 }
@@ -2751,12 +2706,7 @@ impl KallimaEngine {
                 Ok(committed) => {
                     if let Some(handle) = self.inner.cache.peek_hot(ns) {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        if committed.epoch >= st.manifest.epoch {
-                            st.manifest.epoch = committed.epoch;
-                            st.manifest.pinned_snapshots = committed.pinned_snapshots.clone();
-                            st.manifest.pending_gc = committed.pending_gc.clone();
-                            st.manifest.updated_at_ms = committed.updated_at_ms;
-                        }
+                        st.install_metadata(&committed);
                     }
                     return Ok(true);
                 }
@@ -3092,9 +3042,7 @@ impl KallimaEngine {
                     .saturating_add(st.delta.uncompacted_wal_bytes as u64),
             )
         };
-        if manifest_quota.is_some() {
-            self.inner.usage.cache_quota(ns, manifest_quota.clone());
-        }
+        self.inner.usage.cache_quota(ns, manifest_quota.clone());
         let effective = manifest_quota
             .as_ref()
             .or(self.inner.cfg.default_quota.as_ref());
@@ -3110,14 +3058,16 @@ impl KallimaEngine {
         Ok(storage_bytes)
     }
 
-    fn enforce_snapshot_read_quota(
+    async fn enforce_snapshot_read_quota(
         &self,
         ns: &str,
-        handle: &SnapshotHandle,
+        manifest: &Manifest,
         now_ms: i64,
     ) -> Result<u64> {
-        let manifest_quota = handle.manifest.quota.clone();
-        let storage_bytes = handle.manifest.total_segment_bytes();
+        // Data travels through time. Rate limits always apply to the current tenant.
+        let manifest_quota = self.get_namespace_quota(ns).await?;
+        self.inner.usage.cache_quota(ns, manifest_quota.clone());
+        let storage_bytes = manifest.total_segment_bytes();
         let effective = manifest_quota
             .as_ref()
             .or(self.inner.cfg.default_quota.as_ref());
@@ -3158,6 +3108,40 @@ impl KallimaEngine {
         Ok(res)
     }
 
+    async fn hydrate_read(
+        &self,
+        ns: &str,
+        needs: SegmentNeeds,
+        consistency: ConsistencyLevel,
+    ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
+        for _ in 0..2 {
+            let Some((handle, status)) = self.hydrate(ns, false, needs.clone()).await? else {
+                return Ok(None);
+            };
+            if status == CacheStatus::Hot {
+                let t = Instant::now();
+                let sync = self
+                    .inner
+                    .cache
+                    .refresh_if_needed_with(
+                        &handle,
+                        consistency == ConsistencyLevel::Strong,
+                        needs.clone(),
+                    )
+                    .await;
+                if let Some(prof) = crate::runtime::context::current_profile() {
+                    prof.add_manifest_us(t.elapsed().as_micros() as u64);
+                }
+                if matches!(sync, Err(KallimaError::NamespaceDeleted(_))) {
+                    continue;
+                }
+                sync?;
+            }
+            return Ok(Some((handle, status)));
+        }
+        Err(KallimaError::NamespaceDeleted(ns.to_string()))
+    }
+
     fn note_ns_activity(&self, ns: &str, handle: &Arc<HotNamespace>, observe: bool) {
         if handle.deleted.load(Ordering::Acquire) {
             return;
@@ -3188,6 +3172,32 @@ impl KallimaEngine {
         ns: &str,
         docs: Vec<UpsertDoc>,
         condition: WriteCondition,
+    ) -> Result<WriteResult> {
+        self.upsert_inner(ns, docs, condition, Vec::new()).await
+    }
+
+    /// Arrow round-trips absolute deadlines without restarting TTLs at import time.
+    pub async fn upsert_with_expirations(
+        &self,
+        ns: &str,
+        docs: Vec<UpsertDoc>,
+        expirations: Vec<Option<i64>>,
+    ) -> Result<WriteResult> {
+        if expirations.len() != docs.len() {
+            return Err(KallimaError::InvalidArgument(
+                "one expiration per document required".into(),
+            ));
+        }
+        self.upsert_inner(ns, docs, WriteCondition::None, expirations)
+            .await
+    }
+
+    async fn upsert_inner(
+        &self,
+        ns: &str,
+        docs: Vec<UpsertDoc>,
+        condition: WriteCondition,
+        expirations: Vec<Option<i64>>,
     ) -> Result<WriteResult> {
         validate_namespace_id(ns)?;
         reject_sys_table_mutation(ns, "upsert")?;
@@ -3227,7 +3237,12 @@ impl KallimaEngine {
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
 
         let out = self
-            .submit_write(ns, handle, WriteReqKind::Upsert(docs), condition)
+            .submit_write(
+                ns,
+                handle,
+                WriteReqKind::Upsert(docs, expirations),
+                condition,
+            )
             .await?;
         Ok(WriteResult {
             namespace: ns.to_string(),
@@ -3377,7 +3392,9 @@ impl KallimaEngine {
                 .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_AND_GRAPH)
                 .await?;
             let quota_now_ms = self.inner.clock.now_ms();
-            let _ = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+            let _ = self
+                .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                .await?;
             let segs = snap_handle
                 .segments
                 .read()
@@ -3387,21 +3404,12 @@ impl KallimaEngine {
             (cs, segs, empty_delta, eval_ts)
         } else {
             let Some((handle, cs)) = self
-                .hydrate(ns, false, SegmentNeeds::DOCS_AND_GRAPH)
+                .hydrate_read(ns, SegmentNeeds::DOCS_AND_GRAPH, req.consistency)
                 .await?
             else {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             };
-            if cs == CacheStatus::Hot {
-                self.inner
-                    .cache
-                    .refresh_if_needed_with(
-                        &handle,
-                        req.consistency == ConsistencyLevel::Strong,
-                        SegmentNeeds::DOCS_AND_GRAPH,
-                    )
-                    .await?;
-            }
+
             let now_ms = self.inner.clock.now_ms();
             let _ = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
             let (segs, delta) = {
@@ -3411,32 +3419,23 @@ impl KallimaEngine {
             (cs, segs, delta, now_ms)
         };
 
-        let max_docs = req
-            .options
-            .max_expanded_docs
-            .clamp(1, MAX_GRAPH_EXPANDED_DOCS);
         let opts = req.options;
         let validity = req.validity;
-        let (entities, mut doc_hits, edges) = self
+        let (entities, doc_hits, edges) = self
             .inner
             .executor
             .spawn_query_cpu(move || {
-                let (ents, mut hits, edges) =
-                    expand_graph_over_state(&segments, &delta, &opts, &[], validity, eval_now_ms);
-                hits.retain(|h| {
-                    is_candidate_alive_and_valid(
-                        &h.doc_id,
-                        &segments,
-                        &delta,
-                        eval_now_ms,
-                        validity,
-                    )
-                });
-                Ok((ents, hits, edges))
+                Ok(expand_graph_over_state(
+                    &segments,
+                    &delta,
+                    &opts,
+                    &[],
+                    validity,
+                    eval_now_ms,
+                    |id| is_candidate_alive_and_valid(id, &segments, &delta, eval_now_ms, validity),
+                ))
             })
             .await?;
-
-        doc_hits.truncate(max_docs);
 
         Ok(GraphExpandResponse {
             namespace: ns.to_string(),
@@ -3638,19 +3637,13 @@ impl KallimaEngine {
             ));
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
-        let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+        let Some((handle, cs)) = self
+            .hydrate_read(ns, SegmentNeeds::DOCS_ONLY, consistency)
+            .await?
+        else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
-        if cs == CacheStatus::Hot {
-            self.inner
-                .cache
-                .refresh_if_needed_with(
-                    &handle,
-                    consistency == ConsistencyLevel::Strong,
-                    SegmentNeeds::DOCS_ONLY,
-                )
-                .await?;
-        }
+
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (schema, catalog, segments, delta) = {
@@ -4355,7 +4348,9 @@ impl KallimaEngine {
                 .get_or_open_snapshot(ns, snap_manifest, needs)
                 .await?;
             let quota_now_ms = self.inner.clock.now_ms();
-            let storage_bytes = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+            let storage_bytes = self
+                .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                .await?;
             let segments = snap_handle
                 .segments
                 .read()
@@ -4403,7 +4398,8 @@ impl KallimaEngine {
             });
         }
 
-        let Some((handle, cache_status)) = self.hydrate(ns, false, needs.clone()).await? else {
+        let Some((handle, cache_status)) = self.hydrate_read(ns, needs, req.consistency).await?
+        else {
             if require_exists {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             }
@@ -4418,16 +4414,6 @@ impl KallimaEngine {
                 profile: if req.profile { Some(prof) } else { None },
             });
         };
-
-        // If already Hot in RAM, honor Strong vs Eventual consistency sync policy.
-        if cache_status == CacheStatus::Hot {
-            let t_sync = Instant::now();
-            self.inner
-                .cache
-                .refresh_if_needed_with(&handle, req.consistency == ConsistencyLevel::Strong, needs)
-                .await?;
-            collector.add_manifest_us(t_sync.elapsed().as_micros() as u64);
-        }
 
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
@@ -5024,25 +5010,25 @@ impl KallimaEngine {
                             extra_seeds.push(did);
                         }
                     }
-                    let (_, mut hits, _) = expand_graph_over_state(
+                    let (_, hits, _) = expand_graph_over_state(
                         &segments,
                         &delta,
                         g_opts,
                         &extra_seeds,
                         req.validity,
                         now_ms,
+                        |id| {
+                            doc_matches_filter_and_validity(
+                                id,
+                                &segments,
+                                &delta,
+                                req.filter.as_ref(),
+                                now_ms,
+                                req.validity,
+                                Some(&catalog),
+                            )
+                        },
                     );
-                    hits.retain(|h| {
-                        doc_matches_filter_and_validity(
-                            &h.doc_id,
-                            &segments,
-                            &delta,
-                            req.filter.as_ref(),
-                            now_ms,
-                            req.validity,
-                            Some(&catalog),
-                        )
-                    });
                     hits
                 } else {
                     Vec::new()
@@ -5306,7 +5292,9 @@ impl KallimaEngine {
                     .get_or_open_snapshot(ns, snap_manifest, needs)
                     .await?;
                 let quota_now_ms = self.inner.clock.now_ms();
-                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let sb = self
+                    .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                    .await?;
                 let segs = snap_handle
                     .segments
                     .read()
@@ -5324,19 +5312,10 @@ impl KallimaEngine {
                     None,
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, needs.clone()).await? else {
+                let Some((handle, cs)) = self.hydrate_read(ns, needs, consistency).await? else {
                     return Ok(Vec::new());
                 };
-                if cs == CacheStatus::Hot {
-                    self.inner
-                        .cache
-                        .refresh_if_needed_with(
-                            &handle,
-                            consistency == ConsistencyLevel::Strong,
-                            needs,
-                        )
-                        .await?;
-                }
+
                 let now_ms = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
                 let (sc, cat, segs, d) = {
@@ -5408,7 +5387,9 @@ impl KallimaEngine {
                     .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
                     .await?;
                 let quota_now_ms = self.inner.clock.now_ms();
-                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let sb = self
+                    .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                    .await?;
                 let segs = snap_handle
                     .segments
                     .read()
@@ -5424,20 +5405,13 @@ impl KallimaEngine {
                     empty_delta,
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
+                let Some((handle, cs)) = self
+                    .hydrate_read(ns, SegmentNeeds::DOCS_ONLY, consistency)
+                    .await?
                 else {
                     return Ok(0);
                 };
-                if cs == CacheStatus::Hot {
-                    self.inner
-                        .cache
-                        .refresh_if_needed_with(
-                            &handle,
-                            consistency == ConsistencyLevel::Strong,
-                            SegmentNeeds::DOCS_ONLY,
-                        )
-                        .await?;
-                }
+
                 let now_ms = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
                 let (cat, segs, d) = {
@@ -5474,30 +5448,26 @@ impl KallimaEngine {
     ) -> Result<ReadSnapshot> {
         validate_namespace_id(ns)?;
         self.enforce_pre_hydrate_read_quota(ns)?;
-        let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await? else {
+        let Some((handle, _)) = self
+            .hydrate_read(ns, SegmentNeeds::DOCS_ONLY, consistency)
+            .await?
+        else {
             return Ok(ReadSnapshot {
+                generation: None,
                 namespace: ns.to_string(),
                 epoch: 0,
                 wal_seq: 0,
                 eval_ts_ms: self.inner.clock.now_ms(),
             });
         };
-        if cs == CacheStatus::Hot {
-            self.inner
-                .cache
-                .refresh_if_needed_with(
-                    &handle,
-                    consistency == ConsistencyLevel::Strong,
-                    SegmentNeeds::DOCS_ONLY,
-                )
-                .await?;
-        }
+
         let eval_ts_ms = self.inner.clock.now_ms();
         let (epoch, wal_seq) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.manifest.epoch, st.delta.latest_wal_seq)
         };
         Ok(ReadSnapshot {
+            generation: handle.generation.clone(),
             namespace: ns.to_string(),
             epoch,
             wal_seq,
@@ -5541,11 +5511,18 @@ impl KallimaEngine {
             ));
         }
 
+        let head = self.inner.storage.inspect_namespace(ns).await?;
+        if head.has_tombstone || head.generation != snapshot.generation {
+            return Err(KallimaError::SnapshotExpired(format!(
+                "namespace '{ns}' has been deleted or recreated"
+            )));
+        }
         // Fast-path: Hot handle still at exact `(epoch, wal_seq)` with required components loaded!
         if let Some(handle) = self.inner.cache.peek_hot(ns) {
             let hot_hit = {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-                if st.manifest.epoch == snapshot.epoch
+                if handle.generation == snapshot.generation
+                    && st.manifest.epoch == snapshot.epoch
                     && st.delta.latest_wal_seq == snapshot.wal_seq
                     && st.segments.iter().all(|s| s.reader.satisfies(&needs))
                 {
@@ -5561,7 +5538,15 @@ impl KallimaEngine {
             };
             if let Some((sc, cat, segs, d)) = hot_hit {
                 let live_now = self.inner.clock.now_ms();
-                let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
+                let manifest = handle
+                    .state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .manifest
+                    .clone();
+                let sb = self
+                    .enforce_snapshot_read_quota(ns, &manifest, live_now)
+                    .await?;
                 return Ok((CacheStatus::Hot, sb, snapshot.eval_ts_ms, sc, cat, segs, d));
             }
         }
@@ -5573,8 +5558,8 @@ impl KallimaEngine {
             load_manifest_epoch(&self.inner.storage, ns, snapshot.epoch)
                 .await?
                 .ok_or_else(|| {
-                    KallimaError::InvalidArgument(format!(
-                        "ReadSnapshot epoch {} not found for namespace '{ns}'",
+                    KallimaError::SnapshotExpired(format!(
+                        "manifest epoch {} no longer available for namespace '{ns}'",
                         snapshot.epoch
                     ))
                 })?
@@ -5582,17 +5567,37 @@ impl KallimaEngine {
 
         let mut pending_wals = Vec::new();
         let mut has_patch = false;
-        for seq in (snap_manifest.compacted_wal_seq + 1)..=snapshot.wal_seq {
-            if let Some((batch, len, crc)) = read_wal_batch(&self.inner.storage, ns, seq).await? {
-                if batch
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op, WalOp::Patch { .. } | WalOp::Supersede { .. }))
-                {
-                    has_patch = true;
-                }
-                pending_wals.push((batch, len, crc));
+        if snapshot.wal_seq < snap_manifest.compacted_wal_seq {
+            return Err(KallimaError::InvalidArgument(format!(
+                "snapshot WAL {} precedes compacted WAL {} for '{ns}'",
+                snapshot.wal_seq, snap_manifest.compacted_wal_seq
+            )));
+        }
+        for prev in snap_manifest.compacted_wal_seq..snapshot.wal_seq {
+            let seq = prev + 1;
+            let (batch, len, crc) =
+                read_for_generation(&self.inner.storage, ns, seq, snapshot.generation.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::SnapshotExpired(format!(
+                            "WAL {seq} no longer available for namespace '{ns}', epoch {}",
+                            snapshot.epoch
+                        ))
+                    })?;
+            if batch.seq != seq {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "snapshot WAL sequence {} does not match key {seq} for '{ns}'",
+                    batch.seq
+                )));
             }
+            if batch
+                .ops
+                .iter()
+                .any(|op| matches!(op, WalOp::Patch { .. } | WalOp::Supersede { .. }))
+            {
+                has_patch = true;
+            }
+            pending_wals.push((batch, len, crc));
         }
         let open_needs = if has_patch {
             needs.union(&SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
@@ -5603,7 +5608,8 @@ impl KallimaEngine {
         let (cs, sb, segs, schema, catalog) = if snap_manifest.segments.is_empty() {
             (
                 CacheStatus::Warm,
-                snap_manifest.total_segment_bytes(),
+                self.enforce_snapshot_read_quota(ns, &snap_manifest, self.inner.clock.now_ms())
+                    .await?,
                 Vec::new(),
                 snap_manifest.schema.clone(),
                 snap_manifest.column_catalog.clone(),
@@ -5615,7 +5621,9 @@ impl KallimaEngine {
                 .get_or_open_snapshot(ns, snap_manifest.clone(), open_needs)
                 .await?;
             let quota_now_ms = self.inner.clock.now_ms();
-            let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+            let sb = self
+                .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                .await?;
             let segs = snap_handle
                 .segments
                 .read()
@@ -5799,7 +5807,9 @@ impl KallimaEngine {
                     .get_or_open_snapshot(ns, snap_manifest, SegmentNeeds::DOCS_ONLY)
                     .await?;
                 let quota_now_ms = self.inner.clock.now_ms();
-                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let sb = self
+                    .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                    .await?;
                 let segs = snap_handle
                     .segments
                     .read()
@@ -5816,7 +5826,9 @@ impl KallimaEngine {
                     empty_delta,
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, SegmentNeeds::DOCS_ONLY).await?
+                let Some((handle, cs)) = self
+                    .hydrate_read(ns, SegmentNeeds::DOCS_ONLY, req.consistency)
+                    .await?
                 else {
                     return Ok(AggregateResponse {
                         namespace: ns.to_string(),
@@ -5826,16 +5838,7 @@ impl KallimaEngine {
                         took_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
                 };
-                if cs == CacheStatus::Hot {
-                    self.inner
-                        .cache
-                        .refresh_if_needed_with(
-                            &handle,
-                            req.consistency == ConsistencyLevel::Strong,
-                            SegmentNeeds::DOCS_ONLY,
-                        )
-                        .await?;
-                }
+
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
                 let (sc, cat, segs, d) = {
@@ -6369,6 +6372,7 @@ impl KallimaEngine {
             } else if let Some(ref target) = req.as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let snap_meta = ReadSnapshot {
+                    generation: self.inner.storage.inspect_namespace(ns).await?.generation,
                     namespace: ns.to_string(),
                     epoch: snap_manifest.epoch,
                     wal_seq: snap_manifest.compacted_wal_seq,
@@ -6380,7 +6384,9 @@ impl KallimaEngine {
                     .get_or_open_snapshot(ns, snap_manifest, needs)
                     .await?;
                 let quota_now_ms = self.inner.clock.now_ms();
-                let sb = self.enforce_snapshot_read_quota(ns, &snap_handle, quota_now_ms)?;
+                let sb = self
+                    .enforce_snapshot_read_quota(ns, &snap_handle.manifest, quota_now_ms)
+                    .await?;
                 let segs = snap_handle
                     .segments
                     .read()
@@ -6398,7 +6404,8 @@ impl KallimaEngine {
                     Some(snap_meta),
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate(ns, false, needs.clone()).await? else {
+                let Some((handle, cs)) = self.hydrate_read(ns, needs, req.consistency).await?
+                else {
                     return Ok(ScanResponse {
                         namespace: ns.to_string(),
                         documents: Vec::new(),
@@ -6408,21 +6415,13 @@ impl KallimaEngine {
                         took_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
                 };
-                if cs == CacheStatus::Hot {
-                    self.inner
-                        .cache
-                        .refresh_if_needed_with(
-                            &handle,
-                            req.consistency == ConsistencyLevel::Strong,
-                            needs,
-                        )
-                        .await?;
-                }
+
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
                 let (sc, cat, segs, d, snap_meta) = {
                     let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                     let snap = ReadSnapshot {
+                        generation: handle.generation.clone(),
                         namespace: ns.to_string(),
                         epoch: st.manifest.epoch,
                         wal_seq: st.delta.latest_wal_seq,
@@ -7266,7 +7265,9 @@ impl KallimaEngine {
                     LogicalPlan::Scan {
                         ref table,
                         ref filter,
-                        ..
+                        snapshot: None,
+                        limit: None,
+                        projection: None,
                     } if !is_sys_table_name(&table.namespace) => {
                         let ns = table.storage_namespace();
                         let agg = self
@@ -7327,8 +7328,9 @@ impl KallimaEngine {
                         ColumnBatch::new(final_schema, final_cols)
                     }
                     other_input => {
+                        // Pushdown cannot discard the scan's snapshot, limit, or projection.
                         let child = self.execute_plan(other_input).await?;
-                        child.aggregate(&group_by, &metrics)
+                        child.aggregate_with_unwind(&group_by, &metrics, unwind_list)
                     }
                 },
                 LogicalPlan::Empty { .. } => Ok(ColumnBatch::empty()),
@@ -7373,118 +7375,158 @@ impl KallimaEngine {
         }
 
         let now_ms = self.inner.clock.now_ms();
+        let store = &self.inner.storage;
         let src_manifest = match src_listing.latest_manifest_epoch {
-            Some(ep) => load_manifest_epoch(&self.inner.storage, source_ns, ep)
-                .await?
-                .unwrap_or_else(|| Manifest::new_empty(source_ns, now_ms)),
-            None => Manifest::new_empty(source_ns, now_ms),
-        };
-
-        let mut copied_bytes = 0u64;
-        let mut copied_segment_id = None;
-        let mut copied_segment_count = 0usize;
-
-        for seg_ref in &src_manifest.segments {
-            let src_seg_key = self.inner.storage.segment_key(source_ns, &seg_ref.seg_id);
-            let seg_bytes = self
-                .inner
-                .storage
-                .get_bytes(&src_seg_key)
+            Some(ep) => load_manifest_epoch(store, source_ns, ep)
                 .await?
                 .ok_or_else(|| {
-                    KallimaError::CorruptArtifact(format!(
-                        "missing source segment '{}' while branching '{source_ns}'",
-                        seg_ref.seg_id
+                    KallimaError::SnapshotExpired(format!(
+                        "branch source '{source_ns}' lost manifest epoch {ep}"
                     ))
-                })?;
-            copied_bytes += seg_bytes.len() as u64;
-            let dst_seg_key = self.inner.storage.segment_key(target_ns, &seg_ref.seg_id);
-            let _ = self
-                .inner
-                .storage
-                .put_create(&dst_seg_key, seg_bytes)
-                .await?;
-
-            if seg_ref.del_gen > 0 {
-                let src_del_key =
-                    self.inner
-                        .storage
-                        .del_bitmap_key(source_ns, &seg_ref.seg_id, seg_ref.del_gen);
-                let del_bytes = self
-                    .inner
-                    .storage
-                    .get_bytes(&src_del_key)
-                    .await?
-                    .ok_or_else(|| {
-                        KallimaError::CorruptArtifact(format!(
-                            "missing source deletion bitmap '{}.{:06}.del' while branching '{source_ns}'",
-                            seg_ref.seg_id, seg_ref.del_gen
-                        ))
-                    })?;
-                copied_bytes += del_bytes.len() as u64;
-                let dst_del_key =
-                    self.inner
-                        .storage
-                        .del_bitmap_key(target_ns, &seg_ref.seg_id, seg_ref.del_gen);
-                let _ = self
-                    .inner
-                    .storage
-                    .put_create(&dst_del_key, del_bytes)
-                    .await?;
-            }
-
-            copied_segment_id = Some(seg_ref.seg_id.clone());
-            copied_segment_count += 1;
-        }
-
-        let mut copied_wal_count = 0usize;
-        for &seq in &src_listing.wal_seqs {
-            if seq > src_manifest.compacted_wal_seq {
-                let src_wal_key = self.inner.storage.wal_key(source_ns, seq);
-                if let Some(wal_bytes) = self.inner.storage.get_bytes(&src_wal_key).await? {
-                    copied_bytes += wal_bytes.len() as u64;
-                    let dst_wal_key = self.inner.storage.wal_key(target_ns, seq);
-                    let _ = self
-                        .inner
-                        .storage
-                        .put_create(&dst_wal_key, wal_bytes)
-                        .await?;
-                    copied_wal_count += 1;
-                }
-            }
-        }
-
-        let target_manifest = Manifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            namespace_id: target_ns.to_string(),
-            epoch: 1,
-            compacted_wal_seq: src_manifest.compacted_wal_seq,
-            segments: src_manifest.segments.clone(),
-            active_segment: None,
-            vector_dim: src_manifest.vector_dim,
-            named_vector_dims: src_manifest.named_vector_dims.clone(),
-            distance_metric: src_manifest.distance_metric,
-            compacted_setsum: src_manifest.compacted_setsum,
-            pending_gc: Vec::new(),
-            quota: src_manifest.quota.clone(),
-            retention_ms: src_manifest.retention_ms,
-            pinned_snapshots: BTreeMap::new(),
-            schema: src_manifest.schema.clone(),
-            column_catalog: src_manifest.column_catalog.clone(),
-            recent_idempotency_keys: src_manifest.recent_idempotency_keys.clone(),
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
+                })?,
+            None => Manifest::new_empty(source_ns, now_ms),
         };
-        let _ = commit_next_manifest(&self.inner.storage, target_ns, &target_manifest, 0).await?;
+        let mut plan = Vec::new();
+        for seg in &src_manifest.segments {
+            plan.push((
+                store.segment_key(source_ns, &seg.seg_id),
+                store.segment_key(target_ns, &seg.seg_id),
+                None,
+            ));
+            if seg.del_gen > 0 {
+                plan.push((
+                    store.del_bitmap_key(source_ns, &seg.seg_id, seg.del_gen),
+                    store.del_bitmap_key(target_ns, &seg.seg_id, seg.del_gen),
+                    None,
+                ));
+            }
+        }
+        let mut last_seq = src_manifest.compacted_wal_seq;
+        let mut copied_wal_count = 0;
+        for &seq in &src_listing.wal_seqs {
+            if seq <= src_manifest.compacted_wal_seq {
+                continue;
+            }
+            if last_seq.checked_add(1) != Some(seq) {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "branch source '{source_ns}' has a WAL gap between {last_seq} and {seq}"
+                )));
+            }
+            plan.push((
+                store.wal_key(source_ns, seq),
+                store.wal_key(target_ns, seq),
+                Some(seq),
+            ));
+            copied_wal_count += 1;
+            last_seq = seq;
+        }
 
-        Ok(BranchReport {
-            source_namespace: source_ns.to_string(),
-            target_namespace: target_ns.to_string(),
-            copied_segment_id,
-            copied_segment_count,
-            copied_wal_count,
-            copied_bytes,
-        })
+        // Uncompacted WALs alone make a namespace readable. Reserve the destination
+        // exclusively and keep it hidden until the entire view has been committed.
+        let guard_key = store.tombstone_key(target_ns);
+        let guard = bytes::Bytes::from(
+            serde_json::json!({
+                "namespace_id": target_ns,
+                "deleted_at_ms": now_ms,
+                "branch_id": ulid::Ulid::new().to_string(),
+            })
+            .to_string(),
+        );
+        store.put_create(&guard_key, guard.clone()).await?;
+        let mut uploaded = Vec::new();
+        let mut put_in_flight = false;
+        let result = async {
+            let reserved = store.inspect_namespace(target_ns).await?;
+            if !reserved.has_tombstone
+                || reserved.latest_manifest_epoch.is_some()
+                || !reserved.wal_seqs.is_empty()
+            {
+                return Err(KallimaError::AlreadyExists(target_ns.to_string()));
+            }
+            let generation = store.ensure_generation(target_ns).await?;
+            let mut copied_bytes = 0;
+            for (src, dst, wal_seq) in plan {
+                let mut data = store.get_bytes(&src).await?.ok_or_else(|| {
+                    KallimaError::SnapshotExpired(format!("branch source lost {src}"))
+                })?;
+                if let Some(seq) = wal_seq {
+                    let (batch, _) = crate::storage::wal::decode_for_generation(
+                        &data,
+                        src_listing.generation.as_deref(),
+                    )?;
+                    data = crate::storage::wal::encode_for_generation(&batch, Some(&generation))?.0;
+                    if batch.seq != seq {
+                        return Err(KallimaError::CorruptArtifact(format!(
+                            "branch WAL {} does not match key {src}",
+                            batch.seq
+                        )));
+                    }
+                }
+                copied_bytes += data.len() as u64;
+                // An unacknowledged WAL write could become visible after rollback. Keep
+                // the reservation in that case, just as for an uncertain manifest commit.
+                put_in_flight = true;
+                store.put_create(&dst, data).await?;
+                put_in_flight = false;
+                uploaded.push(dst);
+            }
+            let source = store.inspect_namespace(source_ns).await?;
+            if source.has_tombstone || source.generation != src_listing.generation {
+                return Err(KallimaError::SnapshotExpired(format!(
+                    "branch source '{source_ns}' was deleted or replaced"
+                )));
+            }
+            let target = store.inspect_namespace(target_ns).await?;
+            if target.generation.as_ref() != Some(&generation)
+                || target.latest_manifest_epoch.is_some()
+                || target.wal_seqs.len() != copied_wal_count
+                || store.get_bytes(&guard_key).await?.as_ref() != Some(&guard)
+            {
+                return Err(KallimaError::PreconditionFailed(format!(
+                    "branch destination '{target_ns}' changed while copying"
+                )));
+            }
+            let target_manifest = Manifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                namespace_id: target_ns.to_string(),
+                epoch: 1,
+                active_segment: None,
+                pending_gc: Vec::new(),
+                pinned_snapshots: BTreeMap::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                ..src_manifest
+            };
+            put_in_flight = true;
+            commit_next_manifest(store, target_ns, &target_manifest, 0).await?;
+            Ok(BranchReport {
+                source_namespace: source_ns.to_string(),
+                target_namespace: target_ns.to_string(),
+                copied_segment_id: target_manifest.segments.last().map(|s| s.seg_id.clone()),
+                copied_segment_count: target_manifest.segments.len(),
+                copied_wal_count,
+                copied_bytes,
+            })
+        }
+        .await;
+
+        // Never purge a prefix owned by someone else. A failed cleanup or uncertain
+        // manifest outcome keeps the destination fenced for explicit deletion.
+        if store.get_bytes(&guard_key).await?.as_ref() != Some(&guard) {
+            return Err(KallimaError::PreconditionFailed(format!(
+                "branch reservation for '{target_ns}' lost"
+            )));
+        }
+        if result.is_err() {
+            if put_in_flight {
+                return result;
+            }
+            for key in uploaded.iter().rev() {
+                store.delete_key(key).await?;
+            }
+        }
+        store.delete_key(&guard_key).await?;
+        result
     }
 
     /// Manually triggers a bounded tiered LSM compaction for `ns`.
@@ -7510,10 +7552,6 @@ impl KallimaEngine {
         if let Some(handle) = self.inner.cache.peek_hot(ns) {
             self.note_ns_activity(ns, &handle, true);
         }
-        let (delta_total, _) = self.inner.cache.delta_memory_snapshot();
-        self.inner
-            .memory
-            .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
     }
 
     /// Sweeps unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `ns` older than `min_age_secs`.
@@ -7973,7 +8011,16 @@ async fn run_group_commit_flusher(
 ) {
     let window_ms = inner.cfg.write.group_commit_ms;
     let max_ops = inner.cfg.write.group_commit_max_ops;
-    let max_bytes = inner.cfg.write.group_commit_max_bytes;
+    // A single oversized caller must not make unrelated writes fail admission.
+    let max_bytes = [
+        inner.cfg.write.group_commit_max_bytes,
+        inner.cfg.write.max_delta_bytes_per_ns,
+        inner.cfg.write.max_total_delta_bytes,
+    ]
+    .into_iter()
+    .filter(|&v| v > 0)
+    .min()
+    .unwrap_or(0);
 
     loop {
         // 1. Wait up to `window_ms` (breaking early on threshold hit, namespace deletion, or
@@ -8014,11 +8061,14 @@ async fn run_group_commit_flusher(
         // 2. Drain one bounded batch (always taking at least 1 caller request to preserve atomicity).
         let batch: Vec<QueuedWrite> = {
             let mut qst = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut drained = Vec::new();
+            let mut drained: Vec<QueuedWrite> = Vec::new();
             let mut drained_ops = 0usize;
             let mut drained_bytes = 0usize;
             while let Some(front) = qst.pending.front() {
-                if !drained.is_empty() {
+                if let Some(first) = drained.first() {
+                    if first.handle.generation != front.handle.generation {
+                        break;
+                    }
                     if max_ops > 0 && drained_ops.saturating_add(front.op_count) > max_ops {
                         break;
                     }
@@ -8042,6 +8092,7 @@ async fn run_group_commit_flusher(
             let handle = inner
                 .cache
                 .peek_hot(&ns)
+                .filter(|h| h.generation == batch[0].handle.generation)
                 .unwrap_or_else(|| batch[0].handle.clone());
             commit_coalesced_writes(&inner, &ns, handle, batch, true).await;
         }
@@ -8121,9 +8172,6 @@ async fn enforce_delta_backpressure(
         let soft_total = ((max_total as f64) * soft_ratio) as usize;
         for _ in 0..4 {
             let (total_bytes, heaviest) = inner.cache.delta_memory_snapshot();
-            inner
-                .memory
-                .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, total_bytes as u64);
             let projected = total_bytes.saturating_add(incoming_bytes);
             if projected <= max_total {
                 if projected > soft_total {
@@ -8165,6 +8213,126 @@ async fn enforce_delta_backpressure(
     Ok(())
 }
 
+/// Preserve actionable errors across group-commit waiters, especially admission failures.
+fn fail_writes(requests: Vec<QueuedWrite>, err: KallimaError) {
+    let mut items = requests.into_iter();
+    if let Some(first) = items.next() {
+        for item in items {
+            let copy = match &err {
+                KallimaError::NamespaceDeleted(ns) => KallimaError::NamespaceDeleted(ns.clone()),
+                KallimaError::ResourceExhausted {
+                    pool,
+                    requested,
+                    available,
+                } => KallimaError::ResourceExhausted {
+                    pool,
+                    requested: *requested,
+                    available: *available,
+                },
+                KallimaError::PreconditionFailed(s) => KallimaError::PreconditionFailed(s.clone()),
+                _ => KallimaError::Storage(err.to_string()),
+            };
+            let _ = item.resp_tx.send(Err(copy));
+        }
+        let _ = first.resp_tx.send(Err(err));
+    }
+}
+
+/// While holding this namespace's writer lock, charge net growth before sending a WAL PUT.
+/// Other namespaces see pending reservations as well as committed overlays.
+fn reserve_delta_growth(
+    inner: &EngineInner,
+    handle: &HotNamespace,
+    batch: &WalBatch,
+) -> Result<MemoryReservation> {
+    let (current, projected) = {
+        let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+        (
+            st.delta.estimated_heap_bytes,
+            st.delta
+                .projected_heap_bytes(batch, &st.segments, &st.manifest.column_catalog),
+        )
+    };
+    let growth = projected.saturating_sub(current) as u64;
+    let limit = inner.cfg.write.max_delta_bytes_per_ns;
+    if limit > 0 && projected > limit && growth > 0 {
+        return Err(KallimaError::ResourceExhausted {
+            pool: "delta_overlay",
+            requested: growth,
+            available: limit.saturating_sub(current) as u64,
+        });
+    }
+    let res = inner
+        .memory
+        .try_reserve(MemoryPoolKind::DeltaOverlay, growth)?;
+    let global = inner.cfg.write.max_total_delta_bytes as u64;
+    let used = inner.memory.pool_bytes(MemoryPoolKind::DeltaOverlay);
+    if global > 0 && used > global && growth > 0 {
+        return Err(KallimaError::ResourceExhausted {
+            pool: "delta_overlay",
+            requested: growth,
+            available: global.saturating_sub(used.saturating_sub(growth)),
+        });
+    }
+    Ok(res)
+}
+
+/// A create can succeed at an already compacted sequence if GC raced our preflight LIST.
+/// Only acknowledge it when it is still replayable or the committed checksum covers this batch.
+async fn verify_wal_position(
+    inner: &EngineInner,
+    handle: &HotNamespace,
+    batch: &WalBatch,
+    crc: u32,
+) -> Result<()> {
+    let ns = &handle.namespace_id;
+    let listing = inner.storage.inspect_namespace(ns).await?;
+    inner.cache.check_generation(handle, &listing)?;
+    let previous = {
+        let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+        st.manifest_persisted.then_some(st.manifest.epoch)
+    };
+    if let Some(epoch) = listing
+        .latest_manifest_epoch
+        .filter(|&e| Some(e) != previous)
+    {
+        let head = load_manifest_epoch(&inner.storage, ns, epoch)
+            .await?
+            .ok_or_else(|| {
+                KallimaError::PreconditionFailed(format!(
+                    "manifest {epoch} changed while confirming WAL {}",
+                    batch.seq
+                ))
+            })?;
+        if head.compacted_wal_seq >= batch.seq {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut expected = st.manifest.compacted_setsum;
+            expected.insert(st.delta.uncompacted_setsum);
+            expected.insert(crate::storage::wal::Setsum::from_wal(
+                batch.seq,
+                batch.ops.len(),
+                crc,
+            ));
+            if head.compacted_wal_seq == batch.seq && head.compacted_setsum == expected {
+                return Ok(());
+            }
+            return Err(KallimaError::PreconditionFailed(format!(
+                "cannot confirm WAL {} after concurrent compaction through {}",
+                batch.seq, head.compacted_wal_seq
+            )));
+        }
+    }
+    if listing.latest_manifest_epoch < previous
+        || listing.wal_seqs.binary_search(&batch.seq).is_err()
+    {
+        return Err(KallimaError::PreconditionFailed(format!(
+            "WAL {} no longer visible in {ns}",
+            batch.seq
+        )));
+    }
+    Ok(())
+}
+
 /// Linearizably commits 1 or more queued write requests (`Upsert` / `Patch` / `Delete` / `Supersede`)
 /// into a SINGLE Conditional Put WAL object with per-caller validation error isolation and
 /// piggybacked ACT-R `AccessBuffer` flushing.
@@ -8172,7 +8340,7 @@ async fn commit_coalesced_writes(
     inner: &Arc<EngineInner>,
     ns: &str,
     handle: Arc<HotNamespace>,
-    mut requests: Vec<QueuedWrite>,
+    requests: Vec<QueuedWrite>,
     from_group_commit: bool,
 ) {
     struct PerReqCommit {
@@ -8198,10 +8366,7 @@ async fn commit_coalesced_writes(
     // 1. Enforce DeltaOverlay memory backpressure BEFORE acquiring `handle.write_lock`.
     let total_incoming_bytes: usize = requests.iter().map(|r| r.est_bytes).sum();
     if let Err(err) = enforce_delta_backpressure(inner, ns, &handle, total_incoming_bytes).await {
-        let msg = err.to_string();
-        for r in requests {
-            let _ = r.resp_tx.send(Err(KallimaError::Storage(msg.clone())));
-        }
+        fail_writes(requests, err);
         return;
     }
 
@@ -8215,23 +8380,10 @@ async fn commit_coalesced_writes(
         return;
     }
 
-    // For conditional writes (`IfManifestEpochEq` / `IfDocUpdatedAtEq`) or atomic `Supersede`,
-    // sync the latest remote Manifest & WALs inside the serialized write critical section first.
-    let needs_remote_sync = requests
-        .iter()
-        .any(|r| !r.condition.is_none() || matches!(r.req, WriteReqKind::Supersede(_)));
-    if needs_remote_sync {
+    // Even unconditional writes must see remote GC watermarks and metadata-only changes.
+    {
         if let Err(e) = inner.cache.refresh_while_write_locked(&handle).await {
-            let msg = e.to_string();
-            let is_deleted = matches!(e, KallimaError::NamespaceDeleted(_));
-            for item in requests.drain(..) {
-                let err = if is_deleted {
-                    KallimaError::NamespaceDeleted(ns.to_string())
-                } else {
-                    KallimaError::Storage(msg.clone())
-                };
-                let _ = item.resp_tx.send(Err(err));
-            }
+            fail_writes(requests, e);
             return;
         }
     }
@@ -8430,7 +8582,7 @@ async fn commit_coalesced_writes(
                 }
 
                 match &item.req {
-                    WriteReqKind::Upsert(docs) => {
+                    WriteReqKind::Upsert(docs, expirations) => {
                         // Validate all primary + named vectors in this caller's request atomically before mutating `dim`/`ops`.
                         let mut req_dim = dim;
                         let mut req_named_dims = named_dims.clone();
@@ -8556,7 +8708,7 @@ async fn commit_coalesced_writes(
                             pending_wal_projected.saturating_add(item.est_bytes as u64);
                         dim = req_dim;
                         named_dims = req_named_dims;
-                        for (ud, attrs) in docs.iter().zip(normalized_attrs) {
+                        for (idx, (ud, attrs)) in docs.iter().zip(normalized_attrs).enumerate() {
                             let existing = lookup_alive(&ud.id, &batch_overlay);
                             let prev_created = ud
                                 .created_at_ms
@@ -8567,9 +8719,12 @@ async fn commit_coalesced_writes(
                                 (None, Some(explicit_ts)) => explicit_ts,
                                 _ => batch_ts,
                             };
-                            let expires_at_ms = ud.ttl_secs.map(|secs| {
-                                batch_ts.saturating_add((secs as i64).saturating_mul(1000))
-                            });
+                            let expires_at_ms =
+                                expirations.get(idx).copied().flatten().or_else(|| {
+                                    ud.ttl_secs.map(|secs| {
+                                        batch_ts.saturating_add((secs as i64).saturating_mul(1000))
+                                    })
+                                });
                             ops.push(WalOp::Upsert {
                                 document: Document {
                                     id: ud.id.clone(),
@@ -9019,7 +9174,7 @@ async fn commit_coalesced_writes(
 
         // Opportunistically piggyback buffered ACT-R accesses onto this WAL batch (0 extra PUTs!).
         // Placed at index 0 so prior read accesses apply BEFORE any overwrite/delete in this batch.
-        // RAII `access_guard` rolls back automatically if `append_wal_conditional` conflicts or fails.
+        // RAII `access_guard` rolls back automatically if `append_for_generation` conflicts or fails.
         let committed_op_count = wal_ops.len() as u64;
         let access_guard = handle.begin_access_flush();
         if !access_guard.is_empty() {
@@ -9037,13 +9192,24 @@ async fn commit_coalesced_writes(
             ops: wal_ops,
         };
 
+        let growth = match reserve_delta_growth(inner, &handle, &batch) {
+            Ok(res) => res,
+            Err(e) => {
+                fail_writes(requests, e);
+                return;
+            }
+        };
         match with_io_priority(
             IoPriority::Critical,
-            append_wal_conditional(&inner.storage, ns, &batch),
+            append_for_generation(&inner.storage, ns, &batch, handle.generation.as_deref()),
         )
         .await
         {
             Ok((encoded_len, crc)) => {
+                if let Err(e) = verify_wal_position(inner, &handle, &batch, crc).await {
+                    fail_writes(requests, e);
+                    return;
+                }
                 let (should_compact, snapshot, storage_bytes) = {
                     let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                     if st.manifest.vector_dim.is_none() {
@@ -9061,6 +9227,13 @@ async fn commit_coalesced_writes(
                         &segs_clone,
                         Some(&cat_clone),
                     );
+                    st.delta_res.absorb(growth);
+                    let excess = st
+                        .delta_res
+                        .bytes()
+                        .saturating_sub(st.delta.estimated_heap_bytes as u64);
+                    st.delta_res.shrink(excess);
+                    debug_assert_eq!(st.delta_res.bytes(), st.delta.estimated_heap_bytes as u64);
                     st.last_sync_ms = now_ms;
                     let total_storage = st
                         .manifest
@@ -9076,10 +9249,6 @@ async fn commit_coalesced_writes(
                 // with zero transient drop and zero double-counting.
                 access_guard.commit();
                 drop(_wguard);
-                let (delta_total, _) = inner.cache.delta_memory_snapshot();
-                inner
-                    .memory
-                    .set_external_pool_bytes(MemoryPoolKind::DeltaOverlay, delta_total as u64);
                 inner.scheduler.note_write(ns, snapshot);
                 inner
                     .usage
@@ -9112,28 +9281,17 @@ async fn commit_coalesced_writes(
                 return;
             }
             Err(KallimaError::AlreadyExists(_)) => {
+                drop(growth);
                 drop(access_guard);
                 occ_conflict_backoff(attempt, Arc::as_ptr(inner) as usize).await;
                 if let Err(e) = inner.cache.refresh_while_write_locked(&handle).await {
-                    let msg = e.to_string();
-                    let is_deleted = matches!(e, KallimaError::NamespaceDeleted(_));
-                    for item in requests.drain(..) {
-                        let err = if is_deleted {
-                            KallimaError::NamespaceDeleted(ns.to_string())
-                        } else {
-                            KallimaError::Storage(msg.clone())
-                        };
-                        let _ = item.resp_tx.send(Err(err));
-                    }
+                    fail_writes(requests, e);
                     return;
                 }
             }
             Err(e) => {
                 drop(access_guard);
-                let msg = e.to_string();
-                for item in requests.drain(..) {
-                    let _ = item.resp_tx.send(Err(KallimaError::Storage(msg.clone())));
-                }
+                fail_writes(requests, e);
                 return;
             }
         }
@@ -9212,6 +9370,7 @@ fn load_effective_live_doc_projected(
         }
         if !include_vectors {
             cloned.vector = None;
+            cloned.named_vectors.clear();
         }
         if !include_attributes {
             cloned.attributes.clear();
@@ -9881,6 +10040,7 @@ fn expand_graph_over_state(
     extra_seeds: &[String],
     validity: ValidityScope,
     now_ms: i64,
+    eligible: impl Fn(&str) -> bool,
 ) -> (Vec<ExpandedEntity>, Vec<GraphHit>, Vec<EdgeRecord>) {
     let hops = opts.hops.clamp(1, 2);
     let hop_decay = if opts.hop_decay.is_finite() && opts.hop_decay > 0.0 {
@@ -10144,8 +10304,12 @@ fn expand_graph_over_state(
             .then_with(|| a.hops.cmp(&b.hops))
             .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
-    doc_hits.truncate(max_docs);
-
+    // Stop checking lower-ranked evidence as soon as we have enough visible documents.
+    let doc_hits = doc_hits
+        .into_iter()
+        .filter(|hit| eligible(&hit.doc_id))
+        .take(max_docs)
+        .collect();
     (entities, doc_hits, traversed_edges.into_values().collect())
 }
 
