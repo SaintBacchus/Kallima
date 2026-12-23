@@ -591,6 +591,7 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
         vector_engine: "flat-sq8-v1".into(),
         tokenizer_id: kallima_core::DEFAULT_TOKENIZER_ID.into(),
         size_bytes: v1_len,
+        docs_tail_bytes: None,
         doc_count: docs.len(),
         level: 1,
         del_gen: 0,

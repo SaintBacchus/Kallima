@@ -38,6 +38,10 @@ fn corrupt(message: &str) -> KallimaError {
 }
 
 impl DocsRanges {
+    pub(super) fn suffix_len(&self) -> Option<u64> {
+        self.0.last().map(|frame| frame.0)
+    }
+
     /// Verify coverage and the combined entry CRC before issuing any Range GETs.
     pub fn frames(&self, entry: &KsegEntrySpec) -> Result<Vec<DocsFrame>> {
         if entry.name != DOCS_KCOL_FILE
@@ -130,12 +134,12 @@ impl DocsFrame {
     }
 }
 
-pub(super) fn append_docs(
-    out: &mut BufWriter<File>,
-    cursor: &mut u64,
-    path: &Path,
-    entries: &mut Vec<KsegEntrySpec>,
-) -> Result<Option<DocsRanges>> {
+pub(super) struct DocsPlan {
+    raw_len: u64,
+    chunks: Vec<Range<u64>>,
+}
+
+pub(super) fn plan(path: &Path) -> Result<Option<DocsPlan>> {
     let meta = path.metadata()?;
     let raw_len = meta.len();
     let chunks = if meta.is_file() && raw_len >= MIN_TEXT_BYTES {
@@ -146,9 +150,22 @@ pub(super) fn append_docs(
     if chunks.len() < MIN_TEXT_CHUNKS
         || chunks[chunks.len() - 1].end.saturating_sub(chunks[0].start) < MIN_TEXT_BYTES
     {
-        append_v2_path(out, cursor, DOCS_KCOL_FILE, path, 3, entries)?;
         return Ok(None);
     }
+    Ok(Some(DocsPlan { raw_len, chunks }))
+}
+
+pub(super) fn append_docs(
+    out: &mut BufWriter<File>,
+    cursor: &mut u64,
+    path: &Path,
+    entries: &mut Vec<KsegEntrySpec>,
+    plan: Option<DocsPlan>,
+) -> Result<Option<DocsRanges>> {
+    let Some(DocsPlan { raw_len, chunks }) = plan else {
+        append_v2_path(out, cursor, DOCS_KCOL_FILE, path, 3, entries)?;
+        return Ok(None);
+    };
 
     let mut frames = Vec::with_capacity(chunks.len() + 2);
     let prefix = 0..chunks[0].start;
@@ -300,6 +317,33 @@ mod tests {
         let mut truncated = index.clone();
         truncated.0.pop();
         assert!(truncated.frames(entry).is_err());
+
+        // A seekable KCOL alone must not disturb a mixed segment's order.
+        let artifact = tmp.path().join("index");
+        fs::write(&artifact, b"opaque index")?;
+        let packed = crate::storage::kseg::pack_staged_segment(
+            &meta,
+            &path,
+            None,
+            Some(&artifact),
+            Some(&artifact),
+            None,
+            &Default::default(),
+            &kseg,
+        )?;
+        assert_eq!(packed.docs_tail_bytes, None);
+        let bytes = fs::read(&kseg)?;
+        let (offset, len, crc) = parse_kseg_v2_trailer(&bytes).unwrap();
+        let mixed = parse_kseg_v2_footer(&bytes[offset as usize..][..len as usize], crc)?;
+        assert!(mixed.docs_ranges.is_some());
+        assert_eq!(
+            mixed
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["seg_meta.json", DOCS_KCOL_FILE, "ft.idx", "vec.idx"]
+        );
         Ok(())
     }
 
@@ -346,7 +390,9 @@ mod tests {
             let mut out = BufWriter::new(File::create(&encoded)?);
             let mut cursor = 0;
             let mut entries = Vec::new();
-            assert!(append_docs(&mut out, &mut cursor, &path, &mut entries)?.is_none());
+            assert!(
+                append_docs(&mut out, &mut cursor, &path, &mut entries, plan(&path)?)?.is_none()
+            );
             out.flush()?;
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].compressed_len, cursor);

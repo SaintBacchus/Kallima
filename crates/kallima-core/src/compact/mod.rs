@@ -26,10 +26,10 @@ use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::edges::{write_edges_kcol, EdgesKcolReader};
 use crate::storage::kcol::{write_kcol_with_catalog, KcolReader};
 use crate::storage::kseg::{
-    edges_kcol_path, named_docs_vec_file, named_vec_artifact_file,
-    pack_kseg_from_staged_files_extended, read_cached_kseg_v2_footer, unpack_kseg_file_atomic,
-    write_docs_vec_bin_streaming, SegmentMeta, StreamingDocsVecReader, DOCS_VEC_FILE,
-    DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
+    edges_kcol_path, named_docs_vec_file, named_vec_artifact_file, pack_staged_segment,
+    read_cached_kseg_v2_footer, unpack_kseg_file_atomic, write_docs_vec_bin_streaming,
+    PackedSegment, SegmentMeta, StreamingDocsVecReader, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE,
+    DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
 };
 use crate::storage::manifest::{
     commit_next_manifest, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
@@ -1490,7 +1490,7 @@ impl Compactor {
 
             let built = self
                 .executor
-                .spawn_bg_cpu(move || -> Result<(PathBuf, u64, usize)> {
+                .spawn_bg_cpu(move || -> Result<(PathBuf, PackedSegment, usize)> {
                     let doc_count = suffix_live_docs.len();
                     let kcol_out = scratch_path.join("docs.kcol");
                     let edges_out = scratch_path.join(EDGES_KCOL_FILE);
@@ -1859,7 +1859,7 @@ impl Compactor {
                     };
 
                     // 7e. Stream all staged files into `bundle.kseg` (`64 KiB` constant buffer).
-                    let sz = pack_kseg_from_staged_files_extended(
+                    let packed = pack_staged_segment(
                         &meta,
                         &kcol_out,
                         edges_path_opt,
@@ -1885,7 +1885,7 @@ impl Compactor {
                     }
                     maybe_trim_heap();
 
-                    Ok((kseg_out, sz, doc_count))
+                    Ok((kseg_out, packed, doc_count))
                 })
                 .await?;
             Some(built)
@@ -1977,18 +1977,19 @@ impl Compactor {
                 }
             }
 
-            if let Some((kseg_path, sz, count)) = build_result {
+            if let Some((kseg_path, packed, count)) = build_result {
                 let seg_key = self.storage.segment_key(&physical, &new_seg_id);
                 self.storage.put_create_file(&seg_key, &kseg_path).await?;
                 uploaded_keys.push(seg_key);
-                written_bytes += sz;
+                written_bytes += packed.size_bytes;
 
                 let sref = SegmentRef {
                     seg_id: new_seg_id.clone(),
                     fulltext_engine: self.ft_engine_id.clone(),
                     vector_engine: self.vec_engine_id.clone(),
                     tokenizer_id: self.tokenizer_id.clone(),
-                    size_bytes: sz,
+                    size_bytes: packed.size_bytes,
+                    docs_tail_bytes: packed.docs_tail_bytes,
                     doc_count: count,
                     level: new_seg_level,
                     del_gen: 0,

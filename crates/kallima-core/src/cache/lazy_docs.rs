@@ -102,7 +102,10 @@ fn directory(footer: &KsegV2Footer) -> Result<Vec<DocsFrame>> {
 // The scheduler can merge adjacent frames. Slice out exactly the bytes covered
 // by this frame's CRC before decoding or publishing them.
 fn frame_bytes<'a>(spans: &'a [RangeFetch], frame: &DocsFrame) -> Result<&'a [u8]> {
-    let range = &frame.range;
+    range_bytes(spans, &frame.range)
+}
+
+fn range_bytes<'a>(spans: &'a [RangeFetch], range: &Range<u64>) -> Result<&'a [u8]> {
     spans
         .iter()
         .find_map(|s| {
@@ -118,32 +121,99 @@ fn frame_bytes<'a>(spans: &'a [RangeFetch], frame: &DocsFrame) -> Result<&'a [u8
         })
 }
 
-/// Download only the two frames surrounding the independently compressed text.
-/// The checksum on this compact cache file covers both uncompressed sections.
-pub(super) async fn ensure_metadata(
-    storage: &StorageClient,
-    key: &ObjPath,
-    dir: &Path,
-    footer: &KsegV2Footer,
-) -> Result<bool> {
-    let path = dir.join(META_FILE);
-    if dir.join(DOCS_KCOL_FILE).exists() || path.exists() {
-        return Ok(true);
+pub(super) fn metadata_cached(dir: &Path) -> bool {
+    dir.join(DOCS_KCOL_FILE).exists() || dir.join(META_FILE).exists()
+}
+
+/// The manifest only sizes the tail GET. Use the checked frame directory to
+/// decide whether its response actually contains the complete last frame.
+pub(super) struct MetadataRead<'a> {
+    first: DocsFrame,
+    last: DocsFrame,
+    suffix: &'a [u8],
+    missing: Range<u64>,
+}
+
+impl<'a> MetadataRead<'a> {
+    pub(super) fn plan(
+        dir: &Path,
+        footer: Option<&KsegV2Footer>,
+        tail: Option<(u64, &'a [u8])>,
+    ) -> Result<Option<Self>> {
+        let Some(footer) = footer.filter(|f| f.docs_ranges.is_some() && !metadata_cached(dir))
+        else {
+            return Ok(None);
+        };
+        let frames = directory(footer)?;
+        let first = frames[0].clone();
+        let last = frames[frames.len() - 1].clone();
+        let suffix = tail
+            .and_then(|(start, bytes)| {
+                let s = usize::try_from(last.range.start.saturating_sub(start)).ok()?;
+                let e = usize::try_from(last.range.end.checked_sub(start)?).ok()?;
+                bytes.get(s..e)
+            })
+            .unwrap_or_default();
+        let missing = last.range.start..last.range.end - suffix.len() as u64;
+        Ok(Some(Self {
+            first,
+            last,
+            suffix,
+            missing,
+        }))
     }
-    let frames = directory(footer)?;
-    let first = &frames[0];
-    let last = &frames[frames.len() - 1];
-    let ranges = [first.range.clone(), last.range.clone()];
-    let spans = storage
-        .get_ranges_exact(key, &ranges, current_io_priority())
-        .await?;
-    check_current_interrupt_now()?;
-    let mut data = first.decode(frame_bytes(&spans, first)?)?;
-    last.decode_into(frame_bytes(&spans, last)?, &mut data)?;
-    check_current_interrupt_now()?;
-    data.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
-    write_file_atomic(storage, &path, &data)?;
-    Ok(false)
+
+    /// Only join a required, immediately adjacent index read. If the tail
+    /// missed the suffix, leave all independent requests free to run in parallel.
+    pub(super) fn join_index(&self, index: Range<u64>) -> Option<Range<u64>> {
+        (self.missing.is_empty() && !index.is_empty() && index.end == self.first.range.start)
+            .then_some(index.start..self.first.range.end)
+    }
+
+    /// Fetch the missing frames. An optional adjacent index probe precedes
+    /// the first frame in the response and is returned without copying.
+    pub(super) async fn fetch(
+        &self,
+        storage: &StorageClient,
+        key: &ObjPath,
+        dir: &Path,
+        joined: Option<Range<u64>>,
+    ) -> Result<bytes::Bytes> {
+        let mut ranges = vec![joined.unwrap_or_else(|| self.first.range.clone())];
+        if !self.missing.is_empty() {
+            ranges.push(self.missing.clone());
+        }
+        let spans = storage
+            .get_ranges_exact(key, &ranges, current_io_priority())
+            .await?;
+        check_current_interrupt_now()?;
+        let mut data = self.first.decode(frame_bytes(&spans, &self.first)?)?;
+        if self.missing.is_empty() {
+            self.last.decode_into(self.suffix, &mut data)?;
+        } else {
+            let rest = range_bytes(&spans, &self.missing)?;
+            if self.suffix.is_empty() {
+                self.last.decode_into(rest, &mut data)?;
+            } else {
+                // A short probe may already have part of the frame. Reassemble
+                // before CRC and Zstd validation, without re-reading the overlap.
+                self.last
+                    .decode_into(&[rest, self.suffix].concat(), &mut data)?;
+            }
+        }
+        check_current_interrupt_now()?;
+        data.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
+        write_file_atomic(storage, &dir.join(META_FILE), &data)?;
+        // frame_bytes already checked that the first frame lies inside this
+        // response, including the bytes up to its starting offset.
+        let index_len = self.first.range.start - ranges[0].start;
+        match spans.first().and_then(|s| s.data.as_ref()) {
+            Some(bytes) if index_len <= bytes.len() as u64 => Ok(bytes.slice(..index_len as usize)),
+            _ => Err(KallimaError::CorruptArtifact(
+                "missing adjacent index probe".into(),
+            )),
+        }
+    }
 }
 
 pub(super) struct LazyDocs {

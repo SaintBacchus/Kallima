@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–29）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–30）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -869,6 +869,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [建段探测](crates/kallima-core/src/index/fulltext/term_hotcache.rs)复用 Slice 28 的正文 FST 适用范围。先保留头尾、根和一级分支，再按文档频率选出最多 32 个出现在多篇文档中的词，每条路径最多取前 64 字节，最后补充第二个字节之后不超过 24 个节点的单分支短链。文档频率来自建段时的一次词典遍历，无需查询日志。节点预算为 8 KiB，合并相邻区间后保留最多 192 段 FST 切片，另存字段的 16 字节尾部。
     - [KSP2 打包](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)按文件名和偏移写入原始 KHOT v1 切片。若 JSON 目录、压缩后的热缓存和尾标合计超过 32 KiB，舍弃新增切片并保留原有缓存。无需修改存储格式或客户端配置。新建及重新合并的段可以获得这些切片，既有段继续按原计划读取。
     - [查词](crates/kallima-core/src/index/fulltext/sparse_terms.rs)按节点检查完整覆盖，部分片段不会使整块被视为已缓存。缺少节点时仍通过原有 Range 调度读取。缓存中的导航路径能确认所有正文词缺失且允许提前返回时，跳过词频及倒排位置表的下载。命中时仍使用原始词编号和 Tantivy 评分。详见 [MinIO 对比](BENCHMARKS.md#28-slice-29-fst-导航节点热缓存)。
+  - **Slice 30（段尾与文档元数据合读）**
+    - [KSG2 写入](crates/kallima-core/src/storage/kseg.rs)对带 `docs_ranges` 和全文索引、没有向量和边的段按 `seg_meta.json → ft.idx → docs.kcol → 目录 → 24 B 尾标` 排列。正文页仍夹在两帧元数据之间。Manifest v3 的 `SegmentRef.docs_tail_bytes` 可选，表示从最后一帧起到段末的明文字节数。写入与读取都限制为 1 MiB 和段大小 1/4 的较小值。KSG2 和 KCOL 版本不变，旧读端仍按目录中的名称与偏移寻址。Rust 端手写 `SegmentRef` 字面量时，未知长度填 `None`。
+    - [冷启动](crates/kallima-core/src/cache/mod.rs)在需要文档元数据且本地缺失时按提示读取段尾，以实际尾标、目录校验和帧表为准。缺少提示或预算不足时仍可按原路径探测，短尾提示也能防止补目录时读入末页正文。[元数据读取](crates/kallima-core/src/cache/lazy_docs.rs)复用后帧已有字节，遇到部分覆盖只补缺失部分。完整覆盖后，若前帧紧邻本次必读的 KSP2 尾部或完整全文索引，合成一个不跨间隙的 Range。合读上限 1 MiB，受在途字节、内存和查询限额约束。
+    - 每帧仍按原始边界验证 CRC32 和 Zstd 长度。KSP2 打开包保留校验、缺失前缀补读及完整块缓存。各读取继续经过 StorageClient，复用限流、计量和 KENC 明文偏移转换。既有段无需迁移，新布局在新建段或重新合并后生效。详见 [MinIO 实测](BENCHMARKS.md#29-slice-30-段尾与文档元数据合读)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

@@ -69,6 +69,19 @@ pub async fn ensure_ksp2_hotcache(
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
 ) -> Result<bool> {
+    hydrate_ksp2_hotcache(storage, seg_key, ft_entry, seg_dir, None).await
+}
+
+/// A neighbouring KCOL metadata read can supply the exact initial probe.
+/// In either path validate the bundle and admit complete blocks identically.
+#[cfg(feature = "ft-tantivy")]
+pub(super) async fn hydrate_ksp2_hotcache(
+    storage: &StorageClient,
+    seg_key: &ObjPath,
+    ft_entry: &KsegEntrySpec,
+    seg_dir: &Path,
+    prefetched: Option<bytes::Bytes>,
+) -> Result<bool> {
     if ft_entry.encoding != EntryEncoding::Raw || ft_entry.compressed_len != ft_entry.raw_len {
         return Err(KallimaError::CorruptArtifact(
             "lazy KSPL v2 Hotcache requires Raw ft.idx entry".into(),
@@ -85,14 +98,17 @@ pub async fn ensure_ksp2_hotcache(
         .ok_or_else(|| KallimaError::CorruptArtifact("KSP2 ft.idx entry offset overflow".into()))?;
     let probe_len = ft_entry.raw_len.min(KSP2_INITIAL_TAIL_PROBE_BYTES);
     let probe_start = ft_end.saturating_sub(probe_len);
-    let probe = storage
-        .get_range_with_priority(seg_key, probe_start..ft_end, current_io_priority())
-        .await?
-        .ok_or_else(|| {
-            KallimaError::CorruptArtifact(format!(
-                "missing KSP2 tail range {probe_start}..{ft_end} in {seg_key}"
-            ))
-        })?;
+    let probe = match prefetched {
+        Some(bytes) => bytes,
+        None => storage
+            .get_range_with_priority(seg_key, probe_start..ft_end, current_io_priority())
+            .await?
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing KSP2 tail range {probe_start}..{ft_end} in {seg_key}"
+                ))
+            })?,
+    };
     if probe.len() as u64 != probe_len {
         return Err(KallimaError::CorruptArtifact(format!(
             "invalid KSP2 tail probe length in {seg_key}"
@@ -525,7 +541,8 @@ pub(super) fn open_tracked_lazy_ft(
     open_lazy_tantivy_split_v2(bundle, fetcher, tokenizer_id)
 }
 
-#[cfg(all(test, feature = "ft-tantivy"))]
+#[cfg(test)]
+#[cfg(feature = "ft-tantivy")]
 mod tests {
     use super::*;
     use crate::cache::NamespaceCacheManager;

@@ -370,7 +370,7 @@ struct RankedTiers {
     ft_data: BTreeMap<String, Range<u64>>,
 }
 
-async fn build_ranked_tiers() -> RankedTiers {
+async fn build_ranked_tiers(tiers: &[usize]) -> RankedTiers {
     let store = Arc::new(RecordingObjectStore::new());
     let storage = Arc::new(StorageClient::new(store.clone(), None));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
@@ -392,10 +392,10 @@ async fn build_ranked_tiers() -> RankedTiers {
     )
     .unwrap();
 
-    // Three retained tiers, one match apiece. Punctuation keeps each compressed
+    // One match per retained tier. Punctuation keeps each compressed
     // text section above 256 KiB while every document has exactly two tokens.
     let mut seed = 13u32;
-    for tier in [4usize, 2, 1] {
+    for &tier in tiers {
         for page in 0..4 * tier {
             let docs = (0..KCOL_BLOCK_SIZE)
                 .map(|i| {
@@ -433,7 +433,7 @@ async fn build_ranked_tiers() -> RankedTiers {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.segments.len(), 3);
+    assert_eq!(manifest.segments.len(), tiers.len());
     let mut pages = BTreeMap::new();
     #[cfg(feature = "ft-tantivy")]
     let mut ft_data = BTreeMap::new();
@@ -471,6 +471,137 @@ async fn build_ranked_tiers() -> RankedTiers {
     }
 }
 
+#[cfg(feature = "ft-tantivy")]
+#[tokio::test]
+async fn lazy_metadata_pairs_ranges_and_treats_tail_length_as_a_hint() {
+    use kallima_core::storage::manifest::commit_next_manifest;
+
+    let RankedTiers {
+        dir,
+        store,
+        clock,
+        mut cfg,
+        ..
+    } = build_ranked_tiers(&[1]).await;
+    let storage = StorageClient::new(store.clone(), None);
+    let mut manifest = load_latest_manifest(&storage, "tiers")
+        .await
+        .unwrap()
+        .unwrap();
+    let seg = &manifest.segments[0];
+    let key = storage.segment_key("tiers", &seg.seg_id);
+    let bytes = store.raw_get(&key).await;
+    let size = bytes.len() as u64;
+    let (offset, len, crc) = parse_kseg_v2_trailer(&bytes).unwrap();
+    let footer =
+        parse_kseg_v2_footer(&bytes[offset as usize..offset as usize + len as usize], crc).unwrap();
+    let ft = footer.entry(FT_ARTIFACT_FILE).unwrap();
+    let docs = footer.entry(DOCS_KCOL_FILE).unwrap();
+    let frames = footer.docs_ranges.as_ref().unwrap().frames(docs).unwrap();
+    assert_eq!(ft.end(), docs.offset);
+    assert_eq!(docs.end(), offset);
+    let tail = frames.last().unwrap().range.start..size;
+    let prefix = ft.end() - KSP2_INITIAL_TAIL_PROBE_BYTES..frames[0].range.end;
+    let hint = size - tail.start;
+    assert_eq!(seg.docs_tail_bytes, Some(hint));
+
+    // Each epoch points at the same immutable segment. A missing or stale
+    // hint must never override the checksummed frame directory.
+    for (case, value) in [
+        ("exact", Some(hint)),
+        ("bad-prefix", Some(hint)),
+        ("bad-suffix", Some(hint)),
+        ("small-budget", Some(hint)),
+        ("absent", None),
+        ("short", Some(hint - 1)),
+        ("almost-full", Some(size - 1)),
+        ("oversized", Some(u64::MAX)),
+    ] {
+        if value != Some(hint) {
+            let prev = manifest.epoch;
+            manifest.epoch += 1;
+            manifest.segments[0].docs_tail_bytes = value;
+            commit_next_manifest(&storage, "tiers", &manifest, prev)
+                .await
+                .unwrap();
+        }
+        cfg.cache.dir = dir.path().join(case);
+        let mut io = cfg.io.clone();
+        if case == "small-budget" {
+            io.max_inflight_bytes = 4096;
+        }
+        let reader = KallimaEngine::open_with(
+            cfg.clone(),
+            default_registry(),
+            clock.clone(),
+            Arc::new(StorageClient::new_with_io(store.clone(), None, io)),
+        )
+        .unwrap();
+        store.clear_reads();
+        let request = QueryRequest {
+            text: Some("needle".into()),
+            top_k: 1,
+            ..QueryRequest::default()
+        };
+        if matches!(case, "bad-prefix" | "bad-suffix") {
+            let mut corrupted = bytes.clone();
+            let pos = if case == "bad-prefix" {
+                docs.offset
+            } else {
+                tail.start
+            };
+            corrupted[pos as usize] ^= 1;
+            store.raw_put_overwrite(&key, corrupted).await;
+            let result = reader.query("tiers", request).await;
+            store.raw_put_overwrite(&key, bytes.clone()).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(kallima_core::error::KallimaError::CorruptArtifact(_))
+                ),
+                "{case}"
+            );
+            let local = cfg
+                .cache
+                .dir
+                .join("ns/tiers")
+                .join(format!("seg_{}", manifest.segments[0].seg_id));
+            assert!(!local.join("docs.kcol.meta").exists());
+            assert!(!local.join(FT_HOTCACHE_FILE).exists());
+            continue;
+        }
+        let hits = reader.query("tiers", request).await.unwrap().results;
+        assert_eq!(hits.len(), 1, "{case}");
+        assert_eq!(hits[0].id, "1-0000");
+        assert_eq!(hits[0].text.as_deref(), Some("needle tier1"));
+        let reads: Vec<_> = store
+            .snapshot_reads()
+            .into_iter()
+            .filter(|r| r.path == key.as_ref())
+            .map(|r| r.range)
+            .collect();
+        assert!(!reads.is_empty(), "{case}");
+        assert!(reads.iter().all(|r| r.start > 0 && r.end <= size), "{case}");
+        let winner = &frames[1].range;
+        let fetched: u64 = reads.iter().map(|r| range_overlap(r, winner)).sum();
+        assert_eq!(fetched, winner.end - winner.start, "{case}");
+        for metadata in [&frames[0].range, &frames.last().unwrap().range] {
+            let fetched: u64 = reads.iter().map(|r| range_overlap(r, metadata)).sum();
+            assert_eq!(fetched, metadata.end - metadata.start, "{case}");
+        }
+        if case == "small-budget" {
+            assert!(!reads.contains(&prefix));
+            assert!(reads.contains(&frames[0].range));
+        }
+        if case == "exact" {
+            // Keep requests covering the KSP2 trailer or anything after it.
+            // There should be no duplicate probe or adjacent text overlap.
+            let ranges: Vec<_> = reads.iter().filter(|r| r.end >= ft.end()).collect();
+            assert_eq!(ranges, [&tail, &prefix, winner]);
+        }
+    }
+}
+
 // Equal term frequencies and lengths give the largest tier the highest IDF.
 fn assert_ranked_tiers(hits: &[ScoredDoc]) {
     assert_eq!(hits.len(), 3);
@@ -490,7 +621,7 @@ async fn cold_bm25_blocks_overlap_only_with_range_slots_and_query_workers() {
         mut cfg,
         ft_data,
         ..
-    } = build_ranked_tiers().await;
+    } = build_ranked_tiers(&[4, 2, 1]).await;
     let request = QueryRequest {
         text: Some("needle".into()),
         top_k: 3,
@@ -577,7 +708,7 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
         mut cfg,
         pages,
         ..
-    } = build_ranked_tiers().await;
+    } = build_ranked_tiers(&[4, 2, 1]).await;
     let request = QueryRequest {
         text: Some("needle".into()),
         top_k: 3,

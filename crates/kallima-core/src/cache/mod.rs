@@ -31,7 +31,10 @@ use crate::config::CacheConfig;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{EngineRegistry, FullTextReader, VectorReader};
 use crate::runtime::context::current_profile;
-use crate::runtime::{MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryReservation};
+use crate::runtime::{
+    current_guardrails, reserve_current_query_memory, MemoryEvictor, MemoryManager, MemoryPoolKind,
+    MemoryReservation, QueryMemoryGuard,
+};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::edges::EdgesKcolReader;
 use crate::storage::kseg::{
@@ -39,8 +42,8 @@ use crate::storage::kseg::{
     named_vec_artifact_file, named_vec_artifact_path, parse_kseg_v2_footer, parse_kseg_v2_trailer,
     read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
     write_cached_kseg_v2_footer_atomic, EntryEncoding, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE,
-    DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE,
-    VEC_ARTIFACT_FILE,
+    DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN,
+    MAX_METADATA_PROBE_BYTES, SEG_META_FILE, VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch_in, Manifest, SegmentRef};
 use crate::storage::wal::read_for_generation;
@@ -2086,6 +2089,34 @@ impl NamespaceCacheManager {
         Ok(())
     }
 
+    // Budget retained responses separately from the scheduler's transfer
+    // buffer. Both reservations survive subsequent awaits and release on cancel.
+    fn reserve_metadata_probe(&self, bytes: u64) -> Option<(QueryMemoryGuard, MemoryReservation)> {
+        let limit = self.storage.io_config().max_inflight_bytes;
+        if bytes > MAX_METADATA_PROBE_BYTES
+            || (limit != 0 && bytes > limit)
+            || bytes > self.memory.available_bytes() / 2
+        {
+            return None;
+        }
+        if let Some(tracker) = current_guardrails() {
+            let limits = tracker.limits();
+            let usage = tracker.usage();
+            let fits = |max: u64, used| max == 0 || bytes <= max.saturating_sub(used);
+            if !fits(limits.max_memory_per_query, usage.memory_bytes)
+                || !fits(limits.max_bytes_to_read, usage.bytes_read)
+            {
+                return None;
+            }
+        }
+        let query = reserve_current_query_memory(bytes).ok()?;
+        let retained = self
+            .memory
+            .try_reserve(MemoryPoolKind::InflightIo, bytes)
+            .ok()?;
+        Some((query, retained))
+    }
+
     /// Ensures the requested components (`docs.kcol`, optional `ft.idx`, `vec.idx`, `docs_vec.bin`)
     /// of `seg_ref` exist in local disk cache.
     ///
@@ -2177,6 +2208,7 @@ impl NamespaceCacheManager {
                     &seg_dir,
                     needs.lazy_docs_ok.then_some(&footer),
                     footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+                    None,
                 )
                 .await?;
             if use_lazy_primary {
@@ -2267,7 +2299,16 @@ impl NamespaceCacheManager {
             return Ok(false);
         }
 
-        let tail_start = total_size.saturating_sub(4096);
+        let hint = seg_ref.docs_tail_bytes.filter(|&n| {
+            n > KSEG_V2_TRAILER_LEN as u64 && n <= crate::storage::kseg::docs_tail_limit(total_size)
+        });
+        // A short tail bounds the ordinary probe too. After footer eviction
+        // a full 4 KiB could otherwise reach into the final text page.
+        let ordinary = hint.unwrap_or(4096).min(4096);
+        let hinted = hint
+            .filter(|_| needs.lazy_docs_ok && !lazy_docs::metadata_cached(&seg_dir))
+            .and_then(|n| self.reserve_metadata_probe(n).map(|guard| (n, guard)));
+        let tail_start = total_size - hinted.as_ref().map_or(ordinary, |(len, _)| *len);
         let tail = self
             .storage
             .get_range(&key, tail_start..total_size)
@@ -2279,6 +2320,11 @@ impl NamespaceCacheManager {
                 ))
             })?;
 
+        if tail.len() as u64 != total_size - tail_start {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "invalid tail length in {key}"
+            )));
+        }
         let Some((footer_offset, footer_len, footer_crc)) = parse_kseg_v2_trailer(&tail) else {
             // Legacy `.kseg v1` (`tar.zst`) — transparently fall back to full GET + unpack!
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
@@ -2293,8 +2339,13 @@ impl NamespaceCacheManager {
             return Ok(false);
         };
 
-        let footer_end = footer_offset.saturating_add(footer_len as u64);
-        let footer = if footer_offset >= tail_start && footer_end <= total_size {
+        let footer_end = total_size - KSEG_V2_TRAILER_LEN as u64;
+        if footer_offset.checked_add(u64::from(footer_len)) != Some(footer_end) {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "invalid footer extent in {key}"
+            )));
+        }
+        let footer = if footer_offset >= tail_start {
             let s = (footer_offset - tail_start) as usize;
             let e = (footer_end - tail_start) as usize;
             parse_kseg_v2_footer(&tail[s..e], footer_crc)?
@@ -2321,7 +2372,7 @@ impl NamespaceCacheManager {
         );
         let lazy_named = wants_lazy_named(&footer);
 
-        // Extract requested entries directly from `tail` if they fit inside the 4 KiB tail,
+        // Extract requested entries directly from `tail` if they fit inside the probe,
         // otherwise fetch ONLY the requested entries via coalesced HTTP Range GETs!
         let wanted = missing_entries_for_needs(
             &footer,
@@ -2334,7 +2385,7 @@ impl NamespaceCacheManager {
         hydration.dirty = true;
         let mut remote_needed = Vec::new();
         for entry in wanted {
-            if entry.offset >= tail_start && entry.end() <= total_size {
+            if entry.offset >= tail_start && entry.end() <= footer_offset {
                 let s = (entry.offset - tail_start) as usize;
                 let e = (entry.end() - tail_start) as usize;
                 extract_kseg_v2_entry_atomic(&entry, &tail[s..e], &seg_dir)?;
@@ -2348,8 +2399,14 @@ impl NamespaceCacheManager {
             &seg_dir,
             needs.lazy_docs_ok.then_some(&footer),
             footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+            Some((
+                tail_start,
+                &tail[..footer_offset.saturating_sub(tail_start) as usize],
+            )),
         )
         .await?;
+        drop(tail);
+        drop(hinted);
         if use_lazy_primary {
             if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
                 let _ =
@@ -2383,11 +2440,55 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         lazy_docs: Option<&KsegV2Footer>,
         lazy_ft: Option<&KsegEntrySpec>,
+        tail: Option<(u64, &[u8])>,
     ) -> Result<bool> {
+        let metadata = lazy_docs::MetadataRead::plan(seg_dir, lazy_docs, tail)?;
+        #[cfg(feature = "ft-tantivy")]
+        let probe_bytes = lazy_ft.map_or(0, |ft| {
+            ft.raw_len
+                .min(crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES)
+        });
+        #[cfg(not(feature = "ft-tantivy"))]
+        let probe_bytes = 0;
+
+        // No competing entry reads on the paired path. A split-v2 probe or
+        // one requested whole index can share a GET with the first KCOL frame.
+        let adjacent = match (entries, lazy_ft) {
+            ([], Some(ft))
+                if ft.raw_len == ft.compressed_len && !seg_dir.join(FT_HOTCACHE_FILE).exists() =>
+            {
+                Some((ft, probe_bytes))
+            }
+            ([ft], None) if ft.name == FT_ARTIFACT_FILE => Some((ft, ft.compressed_len)),
+            _ => None,
+        };
+        if let (Some(docs), Some((ft, len))) = (&metadata, adjacent) {
+            let joined = ft
+                .offset
+                .checked_add(ft.compressed_len)
+                .and_then(|end| docs.join_index(end.checked_sub(len)?..end))
+                .and_then(|span| {
+                    self.reserve_metadata_probe(span.end - span.start)
+                        .map(|guard| (span, guard))
+                });
+            if let Some((span, _reservation)) = joined {
+                let bytes = docs.fetch(&self.storage, key, seg_dir, Some(span)).await?;
+                #[cfg(feature = "ft-tantivy")]
+                if lazy_ft.is_some() {
+                    lazy_ft::hydrate_ksp2_hotcache(&self.storage, key, ft, seg_dir, Some(bytes))
+                        .await?;
+                    return Ok(false);
+                }
+                self.storage.check_cache_rename(&seg_dir.join(&ft.name))?;
+                extract_kseg_v2_entry_atomic(ft, &bytes, seg_dir)?;
+                return Ok(false);
+            }
+        }
         let entries_read = self.fetch_kseg_v2_entries_coalesced(key, entries, seg_dir);
         let docs = async {
-            if let Some(footer) = lazy_docs.filter(|f| f.docs_ranges.is_some()) {
-                return lazy_docs::ensure_metadata(&self.storage, key, seg_dir, footer).await;
+            if let Some(read) = metadata {
+                read.fetch(&self.storage, key, seg_dir, None).await?;
+                return Ok(false);
             }
             Ok(true)
         };
@@ -2400,13 +2501,6 @@ impl NamespaceCacheManager {
             let _ = lazy_ft;
             Ok(true)
         };
-        #[cfg(feature = "ft-tantivy")]
-        let probe_bytes = lazy_ft.map_or(0, |ft| {
-            ft.raw_len
-                .min(crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES)
-        });
-        #[cfg(not(feature = "ft-tantivy"))]
-        let probe_bytes = 0;
         let parallel = entries.len() <= 1
             && self.storage.io_config().max_parallel_ranges >= 2
             && self.memory.available_bytes()

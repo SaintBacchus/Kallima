@@ -1089,6 +1089,11 @@ fn test_golden_segment_ref_serde_defaults() {
         "doc_count": 1
     }"#;
     let r: SegmentRef = serde_json::from_str(minimal).unwrap();
+    assert_eq!(r.docs_tail_bytes, None);
+    assert!(serde_json::to_value(&r)
+        .unwrap()
+        .get("docs_tail_bytes")
+        .is_none());
     assert_eq!(r.tokenizer_id, "bilingual-bigram-v1");
     assert_eq!(r.level, 0);
     assert_eq!(r.del_gen, 0);

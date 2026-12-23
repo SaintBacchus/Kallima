@@ -17,6 +17,14 @@ pub use doc_ranges::{DocsFrame, DocsRanges};
 pub const KSEG_SCHEMA_VERSION: u32 = 2;
 pub const KSEG_V2_MAGIC: &[u8; 4] = b"KSG2";
 pub const KSEG_V2_TRAILER_LEN: usize = 24;
+/// Cap speculative metadata reads even when a manifest comes from another writer.
+pub(crate) const MAX_METADATA_PROBE_BYTES: u64 = 1024 * 1024;
+
+/// A stale manifest hint should never turn a small segment probe into an
+/// almost full download. Both writers and readers apply the same limit.
+pub(crate) fn docs_tail_limit(segment_size: u64) -> u64 {
+    MAX_METADATA_PROBE_BYTES.min(segment_size / 4)
+}
 pub const KSEG_V2_FOOTER_CACHE_FILE: &str = "kseg_v2_footer.json";
 pub const SEG_META_FILE: &str = "seg_meta.json";
 pub const DOCS_KCOL_FILE: &str = "docs.kcol";
@@ -563,6 +571,35 @@ pub fn pack_kseg_from_staged_files_extended(
     named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
     output_kseg: &Path,
 ) -> Result<u64> {
+    Ok(pack_staged_segment(
+        meta,
+        kcol_path,
+        edges_kcol,
+        ft_artifact,
+        vec_artifact,
+        docs_vec_path,
+        named_vec_artifacts,
+        output_kseg,
+    )?
+    .size_bytes)
+}
+
+pub(crate) struct PackedSegment {
+    pub size_bytes: u64,
+    pub docs_tail_bytes: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_staged_segment(
+    meta: &SegmentMeta,
+    kcol_path: &Path,
+    edges_kcol: Option<&Path>,
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    docs_vec_path: Option<&Path>,
+    named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
+    output_kseg: &Path,
+) -> Result<PackedSegment> {
     if let Some(parent) = output_kseg.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -586,7 +623,20 @@ pub fn pack_kseg_from_staged_files_extended(
         &meta_bytes,
         &mut entries,
     )?;
-    let docs_ranges = doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries)?;
+    // Only move seekable, text-only segments. This makes both metadata frames
+    // adjacent to required probes without changing KCOL or vector placement.
+    let mut plan = doc_ranges::plan(kcol_path)?;
+    let docs_last = plan.is_some()
+        && ft_artifact.is_some()
+        && edges_kcol.is_none()
+        && vec_artifact.is_none()
+        && docs_vec_path.is_none()
+        && named_vec_artifacts.is_empty();
+    let mut docs_ranges = None;
+    if !docs_last {
+        docs_ranges =
+            doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries, plan.take())?;
+    }
     if let Some(edges_path) = edges_kcol {
         if edges_path.exists() {
             append_v2_path(
@@ -682,6 +732,10 @@ pub fn pack_kseg_from_staged_files_extended(
         }
     }
 
+    if docs_last {
+        docs_ranges =
+            doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries, plan)?;
+    }
     let footer = KsegV2Footer {
         schema_version: KSEG_SCHEMA_VERSION,
         meta: v2_meta,
@@ -708,12 +762,21 @@ pub fn pack_kseg_from_staged_files_extended(
     cursor = cursor.saturating_add(KSEG_V2_TRAILER_LEN as u64);
 
     out.flush()?;
-    Ok(cursor)
+    let docs_tail_bytes = footer
+        .docs_ranges
+        .as_ref()
+        .filter(|_| docs_last)
+        .and_then(DocsRanges::suffix_len)
+        .and_then(|len| len.checked_add(cursor - footer_offset))
+        .filter(|&len| len <= docs_tail_limit(cursor));
+    Ok(PackedSegment {
+        size_bytes: cursor,
+        docs_tail_bytes,
+    })
 }
 
-/// Packs a `.kseg v2` (`KSG2`) indexed container containing independently HTTP-Range-addressable
-/// components in coalescing-friendly order:
-/// `seg_meta.json` -> `docs.kcol` -> `ft.idx` -> `vec.idx` -> `docs_vec.bin` -> JSON footer -> 24B trailer.
+/// Packs independently HTTP-Range-addressable KSG2 components. Seekable text-only
+/// segments put `ft.idx` before `docs.kcol`. Other segments keep docs first.
 pub fn pack_kseg(
     meta: &SegmentMeta,
     docs: &[Document],

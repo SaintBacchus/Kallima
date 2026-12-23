@@ -22,6 +22,10 @@ pub struct SegmentRef {
     #[serde(default = "crate::types::default_tokenizer_id")]
     pub tokenizer_id: String,
     pub size_bytes: u64,
+    /// Optional plaintext probe length from the last docs frame through the
+    /// KSG2 trailer. Only a read hint, never a substitute for the directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_tail_bytes: Option<u64>,
     pub doc_count: usize,
     /// LSM tier level (`0` = freshly flushed WAL mini-segment, `1+` = merged tiers).
     #[serde(default)]
