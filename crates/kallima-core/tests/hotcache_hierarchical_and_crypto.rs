@@ -432,6 +432,48 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     assert!(seg2_cache_dir.join(FT_BLOCKS_CACHE_DIR).exists());
     assert!(!seg2_cache_dir.join(FT_ARTIFACT_FILE).exists());
 
+    // The first query creates lazy blocks after hydration. The metrics must reflect
+    // them immediately, without a vector query, a rescan, or a restart.
+    let file_bytes = |path: &std::path::Path| -> u64 {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    };
+    let base = file_bytes(&seg2_cache_dir);
+    let block_bytes = file_bytes(&seg2_cache_dir.join(FT_BLOCKS_CACHE_DIR));
+    assert!(block_bytes > 0);
+    assert_eq!(cold_v2.metrics().cache.disk_cache_bytes, base + block_bytes);
+
+    // Give a separate cold reader room for metadata only. Evict every lazy
+    // block immediately while still returning all matching document IDs.
+    {
+        let tight_dir = tempdir().unwrap();
+        let mut cfg = cfg_v2.clone();
+        cfg.cache.dir = tight_dir.path().to_owned();
+        cfg.cache.max_disk_bytes = base;
+        cfg.runtime.block_cache_bytes = 0;
+        let tight =
+            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
+                .unwrap();
+        let hits = tight.query("ns_v2", q_rare.clone()).await.unwrap();
+        assert_eq!(
+            hits.results.iter().map(|h| &h.id).collect::<Vec<_>>(),
+            r_v2_rare.results.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+        let stats = tight.metrics().cache;
+        assert!(stats.disk_block_evictions > 0);
+        assert_eq!(stats.disk_cache_bytes, base);
+        let dir = tight_dir
+            .path()
+            .join("ns/ns_v2")
+            .join(format!("seg_{}", seg2.seg_id));
+        assert!(dir.join(FT_HOTCACHE_FILE).exists());
+        assert_eq!(file_bytes(&dir.join(FT_BLOCKS_CACHE_DIR)), 0);
+    }
+
     // Exact score & ranking parity between `tantivy-split-v2` (lazy) and `tantivy-split-v1` (mmap)!
     assert_eq!(r_v1_rare.results.len(), 3);
     assert_eq!(r_v2_rare.results.len(), r_v1_rare.results.len());

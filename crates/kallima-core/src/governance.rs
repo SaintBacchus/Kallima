@@ -494,6 +494,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VerifyOptions {
+    /// When disabled, check references against the generation inventory without fetching data files.
     /// Verify `.kseg v2` Trailer + Footer CRC32 + entry CRC32s, `.del` KDEL CRC32, and WAL CRC32.
     #[serde(default = "default_true")]
     pub verify_checksums: bool,
@@ -606,7 +607,7 @@ pub async fn verify_namespace_storage_at(
     let physical = crate::storage::generation_ns(ns, generation.as_deref());
     let mut manifest_epochs: Vec<u64> = Vec::new();
     let mut wal_seqs: Vec<(u64, String)> = Vec::new();
-    let mut all_segment_and_wal_keys: Vec<String> = Vec::new();
+    let mut all_segment_and_wal_keys = HashSet::new();
     let mut issues: Vec<VerifyIssue> = Vec::new();
 
     let ns_prefix = format!("ns/{ns}/");
@@ -621,14 +622,14 @@ pub async fn verify_namespace_storage_at(
                 }
             }
         } else if let Some(fname) = sub.strip_prefix("wal/") {
-            all_segment_and_wal_keys.push(m.rel_key.clone());
+            all_segment_and_wal_keys.insert(m.rel_key.clone());
             if let Some(stem) = fname.strip_suffix(".wal") {
                 if let Ok(seq) = stem.parse::<u64>() {
                     wal_seqs.push((seq, m.rel_key.clone()));
                 }
             }
         } else if sub.starts_with("segments/") {
-            all_segment_and_wal_keys.push(m.rel_key.clone());
+            all_segment_and_wal_keys.insert(m.rel_key.clone());
         }
     }
 
@@ -833,31 +834,47 @@ pub async fn verify_namespace_storage_at(
         }
     }
 
+    // Fast verification uses the same generation-scoped inventory as the
+    // reachability check. Avoid an extra HEAD (or a full GET) per reference.
+    let listed = (!opts.verify_checksums).then_some(&all_segment_and_wal_keys);
     for seg in &segs_to_verify {
         let seg_rel = StorageClient::segment_rel_key(ns, &seg.seg_id);
-        reachable.insert(seg_rel);
         if verified_segs.insert(seg.seg_id.clone()) {
             checked_segments += 1;
-            let seg_key = storage.segment_key(&physical, &seg.seg_id);
-            match storage.get_bytes(&seg_key).await? {
-                None => {
-                    issues.push(VerifyIssue::MissingSegment {
-                        seg_id: seg.seg_id.clone(),
-                    });
+            let present = if let Some(keys) = &listed {
+                keys.contains(seg_rel.as_str())
+            } else {
+                let key = storage.segment_key(&physical, &seg.seg_id);
+                if let Some(bytes) = storage.get_bytes(&key).await? {
+                    verify_kseg_bytes(&seg.seg_id, seg.doc_count, &bytes, &mut issues);
+                    true
+                } else {
+                    false
                 }
-                Some(bytes) => {
-                    if opts.verify_checksums {
-                        verify_kseg_bytes(&seg.seg_id, seg.doc_count, &bytes, &mut issues);
-                    }
-                }
+            };
+            if !present {
+                issues.push(VerifyIssue::MissingSegment {
+                    seg_id: seg.seg_id.clone(),
+                });
             }
         }
+        reachable.insert(seg_rel);
 
         if seg.del_gen > 0 {
             let del_rel = StorageClient::del_bitmap_rel_key(ns, &seg.seg_id, seg.del_gen);
+            let is_listed = listed.as_ref().map(|keys| keys.contains(del_rel.as_str()));
             reachable.insert(del_rel);
             if verified_dels.insert((seg.seg_id.clone(), seg.del_gen)) {
                 checked_del_bitmaps += 1;
+                if let Some(present) = is_listed {
+                    if !present {
+                        issues.push(VerifyIssue::MissingDelBitmap {
+                            seg_id: seg.seg_id.clone(),
+                            del_gen: seg.del_gen,
+                        });
+                    }
+                    continue;
+                }
                 let del_key = storage.del_bitmap_key(&physical, &seg.seg_id, seg.del_gen);
                 match storage.get_bytes(&del_key).await? {
                     None => {

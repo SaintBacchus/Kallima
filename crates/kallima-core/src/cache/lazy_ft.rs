@@ -23,6 +23,8 @@ use object_store::path::Path as ObjPath;
 use ulid::Ulid;
 
 #[cfg(feature = "ft-tantivy")]
+use super::LazyDiskTracker;
+#[cfg(feature = "ft-tantivy")]
 use crate::cache::block_cache::{BlockCacheKey, SegmentedBlockCache};
 #[cfg(feature = "ft-tantivy")]
 use crate::error::{KallimaError, Result};
@@ -140,14 +142,21 @@ pub async fn ensure_ksp2_hotcache(
 }
 
 #[cfg(feature = "ft-tantivy")]
-type InflightWaiter = Arc<(Mutex<bool>, Condvar)>;
+#[derive(Default)]
+struct InflightResult {
+    done: bool,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[cfg(feature = "ft-tantivy")]
+type InflightWaiter = Arc<(Mutex<InflightResult>, Condvar)>;
 #[cfg(feature = "ft-tantivy")]
 type InflightMap = Mutex<HashMap<u64, InflightWaiter>>;
 
 #[cfg(feature = "ft-tantivy")]
 struct InflightBlockGuard<'a> {
     map: &'a InflightMap,
-    claimed: Vec<(u64, InflightWaiter)>,
+    claimed: Vec<(usize, u64, InflightWaiter)>,
 }
 
 #[cfg(feature = "ft-tantivy")]
@@ -155,13 +164,12 @@ impl Drop for InflightBlockGuard<'_> {
     fn drop(&mut self) {
         {
             let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            for (b, _) in &self.claimed {
+            for (_, b, _) in &self.claimed {
                 g.remove(b);
             }
         }
-        for (_, notify) in &self.claimed {
-            let mut done = notify.0.lock().unwrap_or_else(|e| e.into_inner());
-            *done = true;
+        for (_, _, notify) in &self.claimed {
+            notify.0.lock().unwrap_or_else(|e| e.into_inner()).done = true;
             notify.1.notify_all();
         }
     }
@@ -180,6 +188,7 @@ pub struct KsegFtBlockFetcher {
     block_cache: Arc<SegmentedBlockCache>,
     rt_handle: tokio::runtime::Handle,
     inflight: InflightMap,
+    disk: Option<LazyDiskTracker>,
 }
 
 #[cfg(feature = "ft-tantivy")]
@@ -215,6 +224,11 @@ impl KsegFtBlockFetcher {
         let disk_path = self.block_disk_path(block_idx);
         if let Ok(bytes) = fs::read(&disk_path) {
             if !bytes.is_empty() {
+                if !bypass_cache {
+                    if let Some(disk) = &self.disk {
+                        disk.touch(&disk_path);
+                    }
+                }
                 let arc: Arc<[u8]> = Arc::from(bytes);
                 self.block_cache
                     .insert(self.block_cache_key(block_idx), arc.clone(), bypass_cache);
@@ -259,31 +273,30 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
             }
 
             // Single-Flight partition missing blocks into blocks we own vs blocks being fetched by a peer.
-            let mut to_fetch: Vec<(usize, u64)> = Vec::new();
-            let mut to_wait: Vec<(usize, u64, InflightWaiter)> = Vec::new();
-            let mut claimed: Vec<(u64, InflightWaiter)> = Vec::new();
+            let mut to_wait: Vec<(usize, InflightWaiter)> = Vec::new();
+            let mut claimed: Vec<(usize, u64, InflightWaiter)> = Vec::new();
             {
                 let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
                 for (slot, b) in missing {
                     if let Some(peer) = map.get(&b) {
-                        to_wait.push((slot, b, peer.clone()));
+                        to_wait.push((slot, peer.clone()));
                     } else {
-                        let notify = Arc::new((Mutex::new(false), Condvar::new()));
+                        let notify =
+                            Arc::new((Mutex::new(InflightResult::default()), Condvar::new()));
                         map.insert(b, notify.clone());
-                        claimed.push((b, notify));
-                        to_fetch.push((slot, b));
+                        claimed.push((slot, b, notify));
                     }
                 }
             }
-            let _guard = InflightBlockGuard {
+            let guard = InflightBlockGuard {
                 map: &self.inflight,
                 claimed,
             };
 
-            if !to_fetch.is_empty() {
+            if !guard.claimed.is_empty() {
                 // Build coalesced contiguous byte ranges inside `.kseg v2` for all owned blocks.
-                let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(to_fetch.len());
-                for &(_, b) in &to_fetch {
+                let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(guard.claimed.len());
+                for &(_, b, _) in &guard.claimed {
                     let rel_start = b.saturating_mul(FT_RANGE_BLOCK_SIZE);
                     let rel_end = rel_start
                         .saturating_add(FT_RANGE_BLOCK_SIZE)
@@ -304,7 +317,7 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                     priority,
                 ))?;
 
-                for &(slot, b) in &to_fetch {
+                for &(slot, b, ref notify) in &guard.claimed {
                     let rel_start = b.saturating_mul(FT_RANGE_BLOCK_SIZE);
                     let rel_end = rel_start
                         .saturating_add(FT_RANGE_BLOCK_SIZE)
@@ -335,25 +348,31 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                         )));
                     }
                     let blk_bytes = &data[s..e];
-                    let _ = write_file_atomic(&self.storage, &self.block_disk_path(b), blk_bytes);
+                    let path = self.block_disk_path(b);
+                    if write_file_atomic(&self.storage, &path, blk_bytes).is_ok() {
+                        if let Some(disk) = &self.disk {
+                            disk.published(path);
+                        }
+                    }
                     let arc: Arc<[u8]> = Arc::from(blk_bytes);
                     self.block_cache
                         .insert(self.block_cache_key(b), arc.clone(), bypass);
+                    // A tight budget may evict this block immediately, even before
+                    // peers wake up. Hand them the same bytes without a cache reread.
+                    notify.0.lock().unwrap_or_else(|e| e.into_inner()).bytes = Some(arc.clone());
                     results[slot] = Some(arc);
                 }
             }
 
             // Release our owned inflight entries before waiting on peer blocks to avoid any cycle.
-            drop(_guard);
+            drop(guard);
 
-            for (slot, b, notify) in to_wait {
-                let mut done = notify.0.lock().unwrap_or_else(|e| e.into_inner());
-                while !*done {
-                    done = notify.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            for (slot, notify) in to_wait {
+                let mut result = notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !result.done {
+                    result = notify.1.wait(result).unwrap_or_else(|e| e.into_inner());
                 }
-                if let Some(local) = self.try_read_local(b, bypass) {
-                    results[slot] = Some(local);
-                }
+                results[slot] = result.bytes.clone();
             }
         }
 
@@ -374,7 +393,7 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
 }
 
 /// Opens a lazy `tantivy-split-v2` [`FullTextReader`] (`LazyTantivyHandle`) from local
-/// `seg_dir/ft_hotcache.bin` with on-demand `64 KiB` block caching.
+/// `seg_dir/ft_hotcache.bin` with on-demand `16 KiB` block caching.
 #[cfg(feature = "ft-tantivy")]
 #[allow(clippy::too_many_arguments)]
 pub fn open_lazy_ft_from_cached_hotcache(
@@ -385,6 +404,30 @@ pub fn open_lazy_ft_from_cached_hotcache(
     ft_entry: &KsegEntrySpec,
     tokenizer_id: &str,
     rt_handle: tokio::runtime::Handle,
+) -> Result<Box<dyn FullTextReader>> {
+    open_tracked_lazy_ft(
+        seg_dir,
+        seg_key,
+        storage,
+        block_cache,
+        ft_entry,
+        tokenizer_id,
+        rt_handle,
+        None,
+    )
+}
+
+#[cfg(feature = "ft-tantivy")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_tracked_lazy_ft(
+    seg_dir: PathBuf,
+    seg_key: ObjPath,
+    storage: Arc<StorageClient>,
+    block_cache: Arc<SegmentedBlockCache>,
+    ft_entry: &KsegEntrySpec,
+    tokenizer_id: &str,
+    rt_handle: tokio::runtime::Handle,
+    disk: Option<LazyDiskTracker>,
 ) -> Result<Box<dyn FullTextReader>> {
     let hot_bytes = fs::read(seg_dir.join(FT_HOTCACHE_FILE))?;
     let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&hot_bytes)?;
@@ -399,6 +442,103 @@ pub fn open_lazy_ft_from_cached_hotcache(
         block_cache,
         rt_handle,
         inflight: Mutex::new(HashMap::new()),
+        disk,
     });
     open_lazy_tantivy_split_v2(bundle, fetcher, tokenizer_id)
+}
+
+#[cfg(all(test, feature = "ft-tantivy"))]
+mod tests {
+    use super::*;
+    use crate::cache::NamespaceCacheManager;
+    use crate::clock::ManualClock;
+    use crate::config::CacheConfig;
+    use crate::index::default_registry;
+    use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn lazy_ft_disk_accounts_once_and_evicts_without_losing_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Arc::new(StorageClient::new(Arc::new(InMemory::new()), None));
+        let clock = Arc::new(ManualClock::new(1));
+        let b = FT_RANGE_BLOCK_SIZE;
+        let cache = NamespaceCacheManager::new(
+            CacheConfig {
+                dir: dir.path().to_owned(),
+                max_disk_bytes: 2 * b + 4,
+                ..Default::default()
+            },
+            storage.clone(),
+            Arc::new(default_registry()),
+            clock.clone(),
+        )?;
+        let ns = "books/g/r-2";
+        let seg_dir = cache.seg_cache_dir(ns, "s");
+        fs::create_dir_all(&seg_dir)?;
+        let header = seg_dir.join(FT_HOTCACHE_FILE);
+        fs::write(&header, b"head")?;
+        cache.record_disk_usage(ns);
+        let key = storage.segment_key(ns, "s");
+        let len = 3 * b + 7;
+        storage
+            .put_create(&key, vec![3u8; len as usize].into())
+            .await?;
+        let fetcher = KsegFtBlockFetcher {
+            seg_dir,
+            seg_key_str: key.to_string(),
+            seg_key: key,
+            ft_entry_offset: 0,
+            ft_entry_len: len,
+            storage: storage.clone(),
+            block_cache: SegmentedBlockCache::new(0, cache.memory.clone()),
+            rt_handle: tokio::runtime::Handle::current(),
+            inflight: Mutex::new(HashMap::new()),
+            disk: Some(LazyDiskTracker::new(&cache.residency, ns)),
+        };
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            storage.fault_injector().add_rule(FaultRule::once(
+                FailpointKind::CacheAtomicRename,
+                FaultAction::Enospc,
+            ));
+            assert_eq!(fetcher.fetch_blocks(0, 0)?[0].len(), b as usize);
+            assert!(!fetcher.block_disk_path(0).exists());
+            assert_eq!(cache.metrics().disk_cache_bytes, 4);
+            fetcher.fetch_blocks(0, 1)?;
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + 2 * b);
+            // Re-publish a missing file whose old size is still in the ledger.
+            fs::remove_file(fetcher.block_disk_path(1))?;
+            fetcher.fetch_blocks(1, 1)?;
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + 2 * b);
+            assert_eq!(cache.metrics().disk_block_evictions, 0);
+
+            clock.advance_ms(1);
+            fetcher.fetch_blocks(0, 0)?; // refresh block 0's disk recency
+            clock.advance_ms(1);
+            fetcher.fetch_blocks(2, 2)?;
+            assert!(fetcher.block_disk_path(0).exists());
+            assert!(!fetcher.block_disk_path(1).exists());
+            let blocks = fetcher.fetch_blocks(3, 3)?;
+            assert_eq!(blocks[0].as_ref(), &[3u8; 7]);
+            assert_eq!(cache.metrics().disk_block_evictions, 2);
+            assert!(!fetcher.block_disk_path(1).exists());
+            assert!(fetcher.block_disk_path(2).exists());
+            assert!(header.exists());
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + b + 7);
+            cache.record_disk_usage("books");
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + b + 7);
+            assert_eq!(cache.metrics().warm_namespaces, 1);
+
+            cache.pin_namespace("books")?;
+            fetcher.fetch_blocks(0, 0)?;
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + 2 * b + 7);
+            assert!(cache.unpin_namespace("books"));
+            cache.enforce_disk_budget(None);
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + b + 7);
+            assert_eq!(cache.disk_blocks_snapshot().len(), 3);
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
 }

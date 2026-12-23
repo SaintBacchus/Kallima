@@ -1870,6 +1870,24 @@ impl KallimaEngine {
         Ok(listing)
     }
 
+    // A metadata publication must not move the local cursor in the middle
+    // of a refresh or a post-append position check.
+    async fn install_hot_metadata(&self, ns: &str, committed: &Manifest) {
+        if let Some(handle) = self
+            .inner
+            .cache
+            .peek_hot(ns)
+            .filter(|h| h.generation == committed.generation)
+        {
+            let _guard = handle.write_lock.lock().await;
+            handle
+                .state
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .install_metadata(committed);
+        }
+    }
+
     /// Persists (or clears when `None`) a per-namespace quota inside `Manifest` via atomic CAS.
     /// Creates epoch 0 for an empty namespace and competes for epoch 1 with the first WAL compaction; consumes 0 B RAM when dormant.
     pub async fn set_namespace_quota(
@@ -1929,15 +1947,7 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self
-                .inner
-                .cache
-                .peek_hot(ns)
-                .filter(|h| h.generation == committed.generation)
-            {
-                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                st.install_metadata(&committed);
-            }
+            self.install_hot_metadata(ns, &committed).await;
             // Only update the cached quota if `ns` is already tracked in UsageLedger (0 RAM for dormant!).
             if self.inner.usage.snapshot(ns).is_some() {
                 self.inner.usage.cache_quota(ns, committed.quota.clone());
@@ -2022,15 +2032,7 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self
-                .inner
-                .cache
-                .peek_hot(ns)
-                .filter(|h| h.generation == committed.generation)
-            {
-                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                st.install_metadata(&committed);
-            }
+            self.install_hot_metadata(ns, &committed).await;
             return Ok(committed.epoch);
         }
 
@@ -2139,15 +2141,7 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self
-                .inner
-                .cache
-                .peek_hot(ns)
-                .filter(|h| h.generation == committed.generation)
-            {
-                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                st.install_metadata(&committed);
-            }
+            self.install_hot_metadata(ns, &committed).await;
             return Ok(committed.epoch);
         }
 
@@ -2284,15 +2278,7 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self
-                .inner
-                .cache
-                .peek_hot(ns)
-                .filter(|h| h.generation == committed.generation)
-            {
-                let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                st.install_metadata(&committed);
-            }
+            self.install_hot_metadata(ns, &committed).await;
             return Ok(committed.epoch);
         }
 
@@ -2661,15 +2647,7 @@ impl KallimaEngine {
 
             match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
-                    if let Some(handle) = self
-                        .inner
-                        .cache
-                        .peek_hot(ns)
-                        .filter(|h| h.generation == committed.generation)
-                    {
-                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        st.install_metadata(&committed);
-                    }
+                    self.install_hot_metadata(ns, &committed).await;
                     return Ok(pin);
                 }
                 Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
@@ -2719,15 +2697,7 @@ impl KallimaEngine {
 
             match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
-                    if let Some(handle) = self
-                        .inner
-                        .cache
-                        .peek_hot(ns)
-                        .filter(|h| h.generation == committed.generation)
-                    {
-                        let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
-                        st.install_metadata(&committed);
-                    }
+                    self.install_hot_metadata(ns, &committed).await;
                     return Ok(true);
                 }
                 Err(KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_)) => {
@@ -8404,12 +8374,15 @@ async fn verify_wal_position(
     crc: u32,
 ) -> Result<()> {
     let ns = &handle.namespace_id;
-    let listing = inner.storage.inspect_namespace(ns).await?;
-    inner.cache.check_generation(handle, &listing)?;
     let previous = {
         let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
         st.manifest_persisted.then_some(st.manifest.epoch)
     };
+    let listing = inner
+        .storage
+        .inspect_hot_namespace(ns, handle.generation.as_deref(), previous, batch.seq)
+        .await?;
+    inner.cache.check_generation(handle, &listing)?;
     if let Some(epoch) = listing
         .latest_manifest_epoch
         .filter(|&e| Some(e) != previous)

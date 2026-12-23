@@ -3,6 +3,7 @@ pub mod del_bitmap;
 pub mod edges;
 #[cfg(any(test, feature = "failpoints"))]
 pub mod fault_inject;
+mod head;
 pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
@@ -283,6 +284,7 @@ enum CachedKencEntry {
 
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
+    s3_heads: Option<head::S3Heads>,
     prefix: Option<String>,
     simulated_get_delay: Option<Duration>,
     io: IoScheduler,
@@ -442,10 +444,16 @@ impl StorageClient {
                 if let Some(sk) = secret_access_key {
                     builder = builder.with_secret_access_key(sk);
                 }
+                let ordered = builder
+                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express)
+                    .is_some_and(|v| v == "false");
                 let s3 = builder
                     .build()
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
-                (Arc::new(s3), prefix.clone())
+                let s3 = Arc::new(s3);
+                let mut client = Self::new_with_io(s3.clone(), prefix.clone(), io_cfg);
+                client.s3_heads = Some(head::S3Heads::new(s3, ordered));
+                return Ok(client);
             }
             StorageConfig::Memory => (Arc::new(InMemory::new()), None),
         };
@@ -468,6 +476,7 @@ impl StorageClient {
         Self {
             store,
             prefix: clean_prefix,
+            s3_heads: None,
             simulated_get_delay: None,
             io: IoScheduler::new(io_cfg),
             gets: AtomicU64::new(0),
@@ -914,12 +923,23 @@ impl StorageClient {
         }
     }
 
-    /// Resolve the data prefix and inventory from the same LIST. Never mix
-    /// the old WALs / manifests with the new generation, even after a late PUT.
+    /// Keep maintenance inventories complete. S3 head discovery may instead
+    /// use a bounded page or scan the active logs with generation checks.
     async fn inventory(&self, ns: &str, include_objects: bool) -> Result<NamespaceInventory> {
         let prefix = self.ns_prefix(ns);
         let strip = format!("{prefix}/");
-        let keys = self.list_metas(&prefix).await?;
+        let keys = match &self.s3_heads {
+            Some(s3) if !include_objects => match s3.small_head(self, ns, &strip).await? {
+                Some(keys) => keys,
+                None => {
+                    return Ok(NamespaceInventory {
+                        head: self.large_head(ns, None).await?,
+                        ..Default::default()
+                    })
+                }
+            },
+            _ => self.list_metas(&prefix).await?,
+        };
         let current = keys
             .iter()
             .filter_map(|m| fence_number(m.location.as_ref().strip_prefix(&strip)?))

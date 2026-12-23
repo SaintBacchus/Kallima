@@ -19,7 +19,7 @@ pub use crate::cache::block_cache::{BlockCacheKey, BlockCacheStats, SegmentedBlo
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 #[cfg(feature = "ft-tantivy")]
-use crate::cache::lazy_ft::{ensure_ksp2_hotcache, open_lazy_ft_from_cached_hotcache};
+use crate::cache::lazy_ft::{ensure_ksp2_hotcache, open_tracked_lazy_ft};
 use crate::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
 use crate::cache::lazy_rabitq::{
     ensure_krbq_coarse_header_for, vec_header_cache_file_for, LazyRabitqHandle,
@@ -57,7 +57,7 @@ pub struct SegmentNeeds {
     pub vector: bool,
     pub lossless_vec: bool,
     /// When true, `tantivy-split-v2` (`KSPL v2`) `.kseg v2` segments satisfy `fulltext`
-    /// via `ft_hotcache.bin` + on-demand `64 KiB` block HTTP `Range` GETs without downloading
+    /// via `ft_hotcache.bin` + on-demand `16 KiB` block HTTP `Range` GETs without downloading
     /// the full `ft.idx`.
     pub lazy_ft_ok: bool,
     /// When true, large `ivf-rabitq*` `.kseg v2` segments satisfy `vector` + `lossless_vec`
@@ -693,7 +693,7 @@ struct DiskBlockEntry {
     size_bytes: u64,
     last_access_ms: i64,
     tier: DiskBlockTier,
-    /// `true` for lazy KRBQ partition blobs (`partitions/p_*.bin`), which can be evicted independently
+    /// `true` for lazy KRBQ partitions and full-text blocks, which can be evicted independently
     /// even while the namespace is Hot without wiping the segment directory or breaking open mmaps.
     evictable_while_hot: bool,
 }
@@ -783,6 +783,231 @@ type SnapshotInflightMap = Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<
 const HOT_HANDLE_ESTIMATED_BYTES: u64 = 16 * 1024;
 const HOT_SEGMENT_ESTIMATED_BYTES: u64 = 16 * 1024;
 
+// Physical generation paths share the logical namespace's disk quota and pin.
+fn logical_namespace(ns: &str) -> &str {
+    ns.split_once('/').map_or(ns, |(logical, _)| logical)
+}
+
+#[derive(Default)]
+struct DiskUsage {
+    namespaces: HashMap<String, DiskCacheEntry>,
+    blocks: HashMap<PathBuf, DiskBlockEntry>,
+    total_bytes: u64,
+    evictions: u64,
+    block_evictions: u64,
+}
+
+impl DiskUsage {
+    fn set_size(&mut self, ns: &str, size_bytes: u64, now: i64) {
+        let old = if size_bytes == 0 {
+            self.namespaces.remove(ns)
+        } else {
+            self.namespaces.insert(
+                ns.to_string(),
+                DiskCacheEntry {
+                    size_bytes,
+                    last_access_ms: now,
+                },
+            )
+        };
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old.map_or(0, |e| e.size_bytes))
+            .saturating_add(size_bytes);
+    }
+
+    // Serialize a full refresh with incremental publication and eviction. In particular
+    // a snapshot taken before a concurrent lazy fetch must not erase its accounting.
+    fn scan_namespace(&mut self, ns: &str, dir: &Path, now: i64) {
+        let mut files = Vec::new();
+        collect_files_recursive(dir, &mut files);
+        if self.namespaces.contains_key(ns) {
+            let present: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
+            self.blocks
+                .retain(|p, e| e.ns != ns || present.contains(p.as_path()));
+        }
+        let mut size = 0u64;
+        for (path, size_bytes) in files {
+            size = size.saturating_add(size_bytes);
+            if self
+                .blocks
+                .get(&path)
+                .is_some_and(|old| old.size_bytes == size_bytes)
+            {
+                continue;
+            }
+            let (tier, evictable_while_hot) = classify_disk_block(&path);
+            self.blocks.insert(
+                path,
+                DiskBlockEntry {
+                    ns: ns.to_string(),
+                    size_bytes,
+                    last_access_ms: now,
+                    tier,
+                    evictable_while_hot,
+                },
+            );
+        }
+        self.set_size(ns, size, now);
+    }
+}
+
+// The reader lives inside a resident handle. Only a weak link may point back to
+// this state, otherwise dropping an engine would leak every lazy full-text reader.
+struct CacheResidency {
+    hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
+    pinned: Mutex<HashSet<String>>,
+    snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
+    disk: Mutex<DiskUsage>,
+    max_disk_bytes: u64,
+    metadata_disk_reserve_ratio: f64,
+    #[cfg(feature = "ft-tantivy")]
+    clock: Arc<dyn Clock>,
+}
+
+impl CacheResidency {
+    fn disk(&self) -> std::sync::MutexGuard<'_, DiskUsage> {
+        self.disk.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn hot(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<HotNamespace>>> {
+        self.hot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn snapshots(&self) -> std::sync::MutexGuard<'_, HashMap<(String, u64), Arc<SnapshotHandle>>> {
+        self.snapshots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pinned(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.pinned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn enforce_budget(&self, disk: &mut DiskUsage, protected_ns: Option<&str>) {
+        if disk.total_bytes <= self.max_disk_bytes {
+            return;
+        }
+        // Lock order is disk -> hot -> snapshots -> pinned. Snapshot just the IDs
+        // so no resident handle mutex is held across filesystem operations.
+        let mut active: HashSet<String> = self.hot().keys().cloned().collect();
+        active.extend(self.snapshots().values().map(|h| h.namespace_id.clone()));
+        let pinned = self.pinned().clone();
+
+        let mut failed = HashSet::new();
+        let reserve = (self.max_disk_bytes as f64 * self.metadata_disk_reserve_ratio) as u64;
+        let mut metadata: u64 = disk
+            .blocks
+            .values()
+            .filter(|b| b.tier == DiskBlockTier::Metadata)
+            .map(|b| b.size_bytes)
+            .sum();
+        while disk.total_bytes > self.max_disk_bytes {
+            let victim = disk
+                .blocks
+                .iter()
+                .filter_map(|(path, block)| {
+                    if pinned.contains(&block.ns) || failed.contains(path) {
+                        return None;
+                    }
+                    let cold =
+                        protected_ns != Some(block.ns.as_str()) && !active.contains(&block.ns);
+                    let priority = match block.tier {
+                        DiskBlockTier::Data if cold => 0,
+                        DiskBlockTier::Data if block.evictable_while_hot => 1,
+                        DiskBlockTier::Metadata if cold && metadata > reserve => 2,
+                        // Protected data alone may leave less than the soft metadata reserve.
+                        DiskBlockTier::Metadata if cold => 3,
+                        _ => return None,
+                    };
+                    Some((priority, block.last_access_ms, path))
+                })
+                .min()
+                .map(|(_, _, path)| path.clone());
+            let Some(path) = victim else { break };
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    // A failed unlink still consumes budget. Try other victims.
+                    failed.insert(path);
+                    continue;
+                }
+            }
+            let Some(block) = disk.blocks.remove(&path) else {
+                continue;
+            };
+            if block.tier == DiskBlockTier::Metadata {
+                metadata = metadata.saturating_sub(block.size_bytes);
+            }
+            disk.block_evictions += 1;
+            disk.total_bytes = disk.total_bytes.saturating_sub(block.size_bytes);
+            if let Some(entry) = disk.namespaces.get_mut(&block.ns) {
+                entry.size_bytes = entry.size_bytes.saturating_sub(block.size_bytes);
+                if entry.size_bytes == 0 {
+                    disk.namespaces.remove(&block.ns);
+                    disk.evictions += 1;
+                    // Do not recursively delete a directory where a concurrent
+                    // lazy fetch may have just published a still-unregistered file.
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ft-tantivy")]
+struct LazyDiskTracker {
+    owner: Weak<CacheResidency>,
+    ns: String,
+}
+
+#[cfg(feature = "ft-tantivy")]
+impl LazyDiskTracker {
+    fn new(owner: &Arc<CacheResidency>, ns: &str) -> Self {
+        Self {
+            owner: Arc::downgrade(owner),
+            ns: logical_namespace(ns).to_string(),
+        }
+    }
+
+    fn touch(&self, path: &Path) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let mut disk = owner.disk();
+        if let Some(entry) = disk.blocks.get_mut(path) {
+            entry.last_access_ms = owner.clock.now_ms();
+        }
+    }
+
+    fn published(&self, path: PathBuf) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let mut disk = owner.disk();
+        // Another reader may already have accounted for, replaced, or evicted
+        // this path since the successful atomic rename. Only charge what exists.
+        let Ok(meta) = fs::metadata(&path) else {
+            return;
+        };
+        let now = owner.clock.now_ms();
+        let old = disk.blocks.insert(
+            path,
+            DiskBlockEntry {
+                ns: self.ns.clone(),
+                size_bytes: meta.len(),
+                last_access_ms: now,
+                tier: DiskBlockTier::Data,
+                evictable_while_hot: true,
+            },
+        );
+        let size = disk
+            .namespaces
+            .get(&self.ns)
+            .map_or(0, |ns| ns.size_bytes)
+            .saturating_sub(old.map_or(0, |entry| entry.size_bytes))
+            .saturating_add(meta.len());
+        disk.set_size(&self.ns, size, now);
+        owner.enforce_budget(&mut disk, Some(&self.ns));
+    }
+}
+
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
     storage: Arc<StorageClient>,
@@ -790,22 +1015,14 @@ pub struct NamespaceCacheManager {
     clock: Arc<dyn Clock>,
     memory: Arc<MemoryManager>,
     block_cache: Arc<SegmentedBlockCache>,
-    metadata_disk_reserve_ratio: f64,
-
-    hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
-    pinned: Mutex<HashSet<String>>,
+    residency: Arc<CacheResidency>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-    snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
     snapshot_inflight: SnapshotInflightMap,
-    disk_lru: Mutex<HashMap<String, DiskCacheEntry>>,
-    disk_blocks: Mutex<HashMap<PathBuf, DiskBlockEntry>>,
 
     hits_hot: AtomicU64,
     hits_warm: AtomicU64,
     hits_cold: AtomicU64,
     hot_evictions: AtomicU64,
-    disk_evictions: AtomicU64,
-    disk_block_evictions: AtomicU64,
 }
 
 impl NamespaceCacheManager {
@@ -831,26 +1048,28 @@ impl NamespaceCacheManager {
     ) -> Result<Self> {
         fs::create_dir_all(&cfg.dir)?;
         let mgr = Self {
+            residency: Arc::new(CacheResidency {
+                hot: Mutex::new(HashMap::new()),
+                pinned: Mutex::new(HashSet::new()),
+                snapshots: Mutex::new(HashMap::new()),
+                disk: Mutex::new(DiskUsage::default()),
+                max_disk_bytes: cfg.max_disk_bytes,
+                metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
+                #[cfg(feature = "ft-tantivy")]
+                clock: clock.clone(),
+            }),
             cfg,
             storage,
             registry,
             clock,
             memory,
             block_cache,
-            metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
-            hot: Mutex::new(HashMap::new()),
-            pinned: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
             snapshot_inflight: Mutex::new(HashMap::new()),
-            disk_lru: Mutex::new(HashMap::new()),
-            disk_blocks: Mutex::new(HashMap::new()),
             hits_hot: AtomicU64::new(0),
             hits_warm: AtomicU64::new(0),
             hits_cold: AtomicU64::new(0),
             hot_evictions: AtomicU64::new(0),
-            disk_evictions: AtomicU64::new(0),
-            disk_block_evictions: AtomicU64::new(0),
         };
         mgr.scan_existing_disk_cache();
         Ok(mgr)
@@ -860,7 +1079,7 @@ impl NamespaceCacheManager {
     /// Enforces `CacheConfig::max_pinned_namespaces` (`default = 8`). Returns `Ok(true)` if newly
     /// pinned or `Ok(false)` if already pinned.
     pub fn pin_namespace(&self, ns: &str) -> Result<bool> {
-        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pinned = self.residency.pinned();
         if pinned.contains(ns) {
             return Ok(false);
         }
@@ -879,28 +1098,16 @@ impl NamespaceCacheManager {
 
     /// Unpins `ns`, returning `true` if it was previously pinned.
     pub fn unpin_namespace(&self, ns: &str) -> bool {
-        self.pinned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ns)
+        self.residency.pinned().remove(ns)
     }
 
     #[inline]
     pub fn is_pinned(&self, ns: &str) -> bool {
-        self.pinned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(ns)
+        self.residency.pinned().contains(ns)
     }
 
     pub fn pinned_namespaces(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .pinned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
+        let mut out: Vec<String> = self.residency.pinned().iter().cloned().collect();
         out.sort_unstable();
         out
     }
@@ -924,38 +1131,12 @@ impl NamespaceCacheManager {
             return;
         };
         let now = self.clock.now_ms();
-        let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-        let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut disk = self.residency.disk();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(ns) = path.file_name().and_then(|s| s.to_str()) {
-                    let mut files = Vec::new();
-                    collect_files_recursive(&path, &mut files);
-                    let mut ns_total = 0u64;
-                    for (fpath, fsz) in files {
-                        ns_total = ns_total.saturating_add(fsz);
-                        let (tier, evictable_while_hot) = classify_disk_block(&fpath);
-                        blocks.insert(
-                            fpath,
-                            DiskBlockEntry {
-                                ns: ns.to_string(),
-                                size_bytes: fsz,
-                                last_access_ms: now,
-                                tier,
-                                evictable_while_hot,
-                            },
-                        );
-                    }
-                    if ns_total > 0 {
-                        disk.insert(
-                            ns.to_string(),
-                            DiskCacheEntry {
-                                size_bytes: ns_total,
-                                last_access_ms: now,
-                            },
-                        );
-                    }
+                    disk.scan_namespace(ns, &path, now);
                 }
             }
         }
@@ -981,7 +1162,7 @@ impl NamespaceCacheManager {
     /// Returns `(total_delta_heap_bytes, heaviest_uncompacted_ns)` across all currently Hot namespaces.
     pub fn delta_memory_snapshot(&self) -> (usize, Option<(String, usize)>) {
         let handles: Vec<(String, Arc<HotNamespace>)> = {
-            let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let hot = self.residency.hot();
             hot.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         let mut total = 0usize;
@@ -1002,11 +1183,11 @@ impl NamespaceCacheManager {
 
     pub fn metrics(&self) -> CacheMetrics {
         let (delta_heap_bytes, _) = self.delta_memory_snapshot();
-        let disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-        let total_disk: u64 = disk.values().map(|e| e.size_bytes).sum();
-        let hot_guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        let disk = self.residency.disk();
+        let hot_guard = self.residency.hot();
         let hot_len = hot_guard.len();
         let warm_count = disk
+            .namespaces
             .keys()
             .filter(|ns| !hot_guard.contains_key(*ns))
             .count();
@@ -1015,14 +1196,14 @@ impl NamespaceCacheManager {
         CacheMetrics {
             hot_namespaces: hot_len,
             warm_namespaces: warm_count,
-            disk_cache_bytes: total_disk,
+            disk_cache_bytes: disk.total_bytes,
             delta_heap_bytes: delta_heap_bytes as u64,
             hits_hot: self.hits_hot.load(Ordering::Relaxed),
             hits_warm: self.hits_warm.load(Ordering::Relaxed),
             hits_cold: self.hits_cold.load(Ordering::Relaxed),
             hot_evictions: self.hot_evictions.load(Ordering::Relaxed),
-            disk_evictions: self.disk_evictions.load(Ordering::Relaxed),
-            disk_block_evictions: self.disk_block_evictions.load(Ordering::Relaxed),
+            disk_evictions: disk.evictions,
+            disk_block_evictions: disk.block_evictions,
         }
     }
 
@@ -1324,19 +1505,14 @@ impl NamespaceCacheManager {
 
     /// Returns the currently Hot handle for `ns` without hydrating or altering LRU state.
     pub fn peek_hot(&self, ns: &str) -> Option<Arc<HotNamespace>> {
-        self.hot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(ns)
-            .cloned()
+        self.residency.hot().get(ns).cloned()
     }
 
     /// Snapshot of the currently Hot handles (bounded by `max_hot_namespaces`) — the only namespaces
     /// the maintenance scheduler may inspect, so it never performs a dormant scan.
     pub fn hot_handles(&self) -> Vec<(String, Arc<HotNamespace>)> {
-        self.hot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.residency
+            .hot()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
@@ -1348,7 +1524,7 @@ impl NamespaceCacheManager {
         handle.deleted.store(true, Ordering::Release);
         let ns = &handle.namespace_id;
         {
-            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hot = self.residency.hot();
             if hot
                 .get(ns)
                 .is_some_and(|h| std::ptr::eq(h.as_ref(), handle))
@@ -1357,9 +1533,8 @@ impl NamespaceCacheManager {
                 self.unpin_namespace(ns);
             }
         }
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.residency
+            .snapshots()
             .retain(|_, h| h.namespace_id != *ns || h.manifest.generation != handle.generation);
         let physical = generation_ns(ns, handle.generation.as_deref());
         self.block_cache
@@ -1409,9 +1584,6 @@ impl NamespaceCacheManager {
         }
 
         let ns = &handle.namespace_id;
-        let pre_listing = self.storage.inspect_namespace(ns).await?;
-        self.check_generation(handle, &pre_listing)?;
-
         let (pre_epoch, pre_wal_seq) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -1420,6 +1592,11 @@ impl NamespaceCacheManager {
             )
         };
 
+        let pre_listing = self
+            .storage
+            .inspect_hot_namespace(ns, handle.generation.as_deref(), pre_epoch, pre_wal_seq)
+            .await?;
+        self.check_generation(handle, &pre_listing)?;
         let remote_epoch = pre_listing.latest_manifest_epoch;
         let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);
 
@@ -1459,7 +1636,22 @@ impl NamespaceCacheManager {
         if handle.deleted.load(Ordering::Acquire) {
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
         }
-        let listing = self.storage.inspect_namespace(&handle.namespace_id).await?;
+        let (epoch, seq) = {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                st.manifest_persisted.then_some(st.manifest.epoch),
+                st.delta.latest_wal_seq,
+            )
+        };
+        let listing = self
+            .storage
+            .inspect_hot_namespace(
+                &handle.namespace_id,
+                handle.generation.as_deref(),
+                epoch,
+                seq,
+            )
+            .await?;
         self.apply_remote_listing_locked(handle, listing, SegmentNeeds::DOCS_ONLY)
             .await
     }
@@ -2241,7 +2433,7 @@ impl NamespaceCacheManager {
                             if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
                                 if ft_entry.encoding == EntryEncoding::Raw {
                                     let seg_key = self.storage.segment_key(ns, seg_id);
-                                    let reader = open_lazy_ft_from_cached_hotcache(
+                                    let reader = open_tracked_lazy_ft(
                                         seg_dir.to_path_buf(),
                                         seg_key,
                                         self.storage.clone(),
@@ -2249,6 +2441,7 @@ impl NamespaceCacheManager {
                                         ft_entry,
                                         &seg_ref.tokenizer_id,
                                         rt_handle,
+                                        Some(LazyDiskTracker::new(&self.residency, ns)),
                                     )?;
                                     (Some(reader), true)
                                 } else {
@@ -2470,13 +2663,7 @@ impl NamespaceCacheManager {
         let now = self.clock.now_ms();
 
         // 1. Fast path: already open in bounded snapshot LRU with all requested components.
-        let fast_hit = {
-            self.snapshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .cloned()
-        };
+        let fast_hit = { self.residency.snapshots().get(&key).cloned() };
         if let Some(handle) = fast_hit.filter(same_snapshot) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
@@ -2508,13 +2695,7 @@ impl NamespaceCacheManager {
         let _guard = flight_lock.lock().await;
 
         let now = self.clock.now_ms();
-        let locked_hit = {
-            self.snapshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .cloned()
-        };
+        let locked_hit = { self.residency.snapshots().get(&key).cloned() };
         if let Some(handle) = locked_hit.filter(same_snapshot) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
@@ -2621,7 +2802,7 @@ impl NamespaceCacheManager {
     }
 
     fn insert_snapshot_with_lru(&self, key: (String, u64), handle: Arc<SnapshotHandle>) {
-        let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snaps = self.residency.snapshots();
         snaps.insert(key.clone(), handle);
 
         let cap = self.cfg.max_snapshot_handles.max(1);
@@ -2640,8 +2821,8 @@ impl NamespaceCacheManager {
     }
 
     fn insert_hot_with_lru(&self, ns: &str, handle: Arc<HotNamespace>) {
-        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-        let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hot = self.residency.hot();
+        let pinned = self.residency.pinned();
         hot.insert(ns.to_string(), handle);
 
         let cap = self.cfg.max_hot_namespaces.max(1);
@@ -2664,8 +2845,8 @@ impl NamespaceCacheManager {
         let now = self.clock.now_ms();
         let idle_ms = (self.cfg.idle_unload_secs as i64) * 1000;
         let count = {
-            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-            let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hot = self.residency.hot();
+            let pinned = self.residency.pinned();
             let victims: Vec<String> = hot
                 .iter()
                 .filter(|(k, h)| {
@@ -2682,7 +2863,7 @@ impl NamespaceCacheManager {
             c
         };
         {
-            let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snaps = self.residency.snapshots();
             snaps.retain(|_, h| now - h.last_access_ms.load(Ordering::Relaxed) < idle_ms);
         }
         count
@@ -2690,30 +2871,22 @@ impl NamespaceCacheManager {
 
     pub fn unload_all_hot(&self) -> usize {
         let count = {
-            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hot = self.residency.hot();
             let c = hot.len();
             hot.clear();
             self.hot_evictions.fetch_add(c as u64, Ordering::Relaxed);
             c
         };
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.residency.snapshots().clear();
         count
     }
 
     fn touch_disk_lru(&self, ns: &str, now_ms: i64) {
-        if let Some(entry) = self
-            .disk_lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(ns)
-        {
+        let mut disk = self.residency.disk();
+        if let Some(entry) = disk.namespaces.get_mut(ns) {
             entry.last_access_ms = now_ms;
         }
-        let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
-        for b in blocks.values_mut() {
+        for b in disk.blocks.values_mut() {
             if b.ns == ns && b.tier == DiskBlockTier::Metadata {
                 b.last_access_ms = now_ms;
             }
@@ -2721,60 +2894,10 @@ impl NamespaceCacheManager {
     }
 
     pub fn record_disk_usage(&self, ns: &str) {
-        // A logical name cannot contain '/'. Aggregate all generation directories
-        // under the same LRU entry, just as the startup scan does.
-        let ns = ns.split_once('/').map_or(ns, |(logical, _)| logical);
-        let ns_dir = self.ns_cache_dir(ns);
-        let now = self.clock.now_ms();
-        let mut files = Vec::new();
-        collect_files_recursive(&ns_dir, &mut files);
-        let mut total_sz = 0u64;
-        let present: HashSet<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-
-        {
-            let mut blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
-            blocks.retain(|p, e| e.ns != ns || present.contains(p));
-            for (fpath, fsz) in files {
-                total_sz = total_sz.saturating_add(fsz);
-                let (tier, evictable_while_hot) = classify_disk_block(&fpath);
-                match blocks.get_mut(&fpath) {
-                    Some(existing) => {
-                        if existing.size_bytes != fsz {
-                            existing.size_bytes = fsz;
-                            existing.last_access_ms = now;
-                        }
-                    }
-                    None => {
-                        blocks.insert(
-                            fpath,
-                            DiskBlockEntry {
-                                ns: ns.to_string(),
-                                size_bytes: fsz,
-                                last_access_ms: now,
-                                tier,
-                                evictable_while_hot,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        {
-            let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-            if total_sz > 0 {
-                disk.insert(
-                    ns.to_string(),
-                    DiskCacheEntry {
-                        size_bytes: total_sz,
-                        last_access_ms: now,
-                    },
-                );
-            } else {
-                disk.remove(ns);
-            }
-        }
-        self.enforce_disk_budget(Some(ns));
+        let ns = logical_namespace(ns);
+        let mut disk = self.residency.disk();
+        disk.scan_namespace(ns, &self.ns_cache_dir(ns), self.clock.now_ms());
+        self.residency.enforce_budget(&mut disk, Some(ns));
     }
 
     /// Cleans up obsolete unpacked `seg_*` directories and old `del_*` bitmap files under `{cache.dir}/ns/{ns}/`.
@@ -2792,7 +2915,7 @@ impl NamespaceCacheManager {
             .collect();
 
         {
-            let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let snaps = self.residency.snapshots();
             for ((snap_ns, _), handle) in snaps.iter() {
                 if snap_ns == ns {
                     for s in &handle.manifest.segments {
@@ -2825,100 +2948,9 @@ impl NamespaceCacheManager {
     /// 2. Preserves high-priority `Metadata` blocks up to `metadata_disk_reserve_ratio`, evicting
     ///    cold non-Hot namespace `Metadata` only when no evictable `Data` blocks remain.
     pub fn enforce_disk_budget(&self, protected_ns: Option<&str>) {
-        loop {
-            let victim: Option<(PathBuf, String, u64)> = {
-                let hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-                let snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-                let blocks = self.disk_blocks.lock().unwrap_or_else(|e| e.into_inner());
-                let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-                let total: u64 = blocks.values().map(|e| e.size_bytes).sum();
-                if total <= self.cfg.max_disk_bytes {
-                    None
-                } else {
-                    let is_cold_ns = |ns: &str| {
-                        !hot.contains_key(ns)
-                            && !pinned.contains(ns)
-                            && !snaps.values().any(|h| h.namespace_id == ns)
-                            && protected_ns != Some(ns)
-                    };
-
-                    // Pass 1a: Evict coldest `Data` block belonging to a cold/non-protected namespace.
-                    let data_cold = blocks
-                        .iter()
-                        .filter(|(_, e)| e.tier == DiskBlockTier::Data && is_cold_ns(&e.ns))
-                        .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
-                        .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes));
-
-                    // Pass 1b: Evict coldest `evictable_while_hot` `Data` block (e.g. `partitions/p_*.bin`)
-                    // belonging to unpinned namespaces so a 2 GiB NVMe cache gracefully pages out cold
-                    // partitions of a 3.5 GiB segment while keeping metadata & pinned namespaces intact!
-                    let data_hot_part = if data_cold.is_none() {
-                        blocks
-                            .iter()
-                            .filter(|(_, e)| {
-                                e.tier == DiskBlockTier::Data
-                                    && e.evictable_while_hot
-                                    && !pinned.contains(e.ns.as_str())
-                            })
-                            .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
-                            .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes))
-                    } else {
-                        None
-                    };
-
-                    // Pass 2: Only if no evictable `Data` block remains, evict coldest cold-namespace `Metadata`.
-                    data_cold.or(data_hot_part).or_else(|| {
-                        let meta_total: u64 = blocks
-                            .values()
-                            .filter(|e| e.tier == DiskBlockTier::Metadata)
-                            .map(|e| e.size_bytes)
-                            .sum();
-                        let meta_reserve = ((self.cfg.max_disk_bytes as f64)
-                            * self.metadata_disk_reserve_ratio)
-                            as u64;
-                        let any_cold_meta = blocks
-                            .iter()
-                            .filter(|(_, e)| e.tier == DiskBlockTier::Metadata && is_cold_ns(&e.ns))
-                            .min_by_key(|(p, e)| (e.last_access_ms, p.as_os_str()))
-                            .map(|(p, e)| (p.clone(), e.ns.clone(), e.size_bytes));
-                        if meta_total > meta_reserve || any_cold_meta.is_some() {
-                            any_cold_meta
-                        } else {
-                            None
-                        }
-                    })
-                }
-            };
-
-            let Some((victim_path, v_ns, v_sz)) = victim else {
-                break;
-            };
-            let _ = fs::remove_file(&victim_path);
-            self.disk_blocks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&victim_path);
-            self.disk_block_evictions.fetch_add(1, Ordering::Relaxed);
-
-            let ns_became_empty = {
-                let mut disk = self.disk_lru.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = disk.get_mut(&v_ns) {
-                    entry.size_bytes = entry.size_bytes.saturating_sub(v_sz);
-                    if entry.size_bytes == 0 {
-                        disk.remove(&v_ns);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-            if ns_became_empty {
-                let _ = fs::remove_dir_all(self.ns_cache_dir(&v_ns));
-                self.disk_evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        let mut disk = self.residency.disk();
+        self.residency
+            .enforce_budget(&mut disk, protected_ns.map(logical_namespace));
     }
 
     /// Lock-safe read-only introspection snapshot of all Hot and Warm namespaces and their segments
@@ -2927,19 +2959,11 @@ impl NamespaceCacheManager {
         &self,
     ) -> (Vec<NamespaceCacheSnapshot>, Vec<SegmentCacheSnapshot>) {
         let hot_handles: Vec<(String, Arc<HotNamespace>)> = {
-            let guard = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.residency.hot();
             guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
-        let pinned_set: HashSet<String> = self
-            .pinned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let disk_map: HashMap<String, DiskCacheEntry> = self
-            .disk_lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let pinned_set: HashSet<String> = self.residency.pinned().clone();
+        let disk_map = self.residency.disk().namespaces.clone();
 
         let mut ns_rows: Vec<NamespaceCacheSnapshot> = Vec::new();
         let mut seg_rows: Vec<SegmentCacheSnapshot> = Vec::new();
@@ -3063,36 +3087,26 @@ impl NamespaceCacheManager {
     }
 
     pub fn purge_local(&self, ns: &str) {
-        self.hot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ns);
-        self.pinned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ns);
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.residency.hot().remove(ns);
+        self.residency.pinned().remove(ns);
+        self.residency
+            .snapshots()
             .retain(|_, h| h.namespace_id != ns);
-        self.disk_lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ns);
-        self.disk_blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, e| e.ns != ns);
         self.block_cache
             .invalidate_prefix(&format!("{}/", self.storage.ns_prefix(ns)));
+        let mut disk = self.residency.disk();
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
+        disk.blocks.retain(|_, e| e.ns != ns);
+        if let Some(old) = disk.namespaces.remove(ns) {
+            disk.total_bytes = disk.total_bytes.saturating_sub(old.size_bytes);
+        }
     }
 
     /// Returns a snapshot of currently tracked disk blocks `(path, size_bytes, tier)` for diagnostics & tests.
     pub fn disk_blocks_snapshot(&self) -> Vec<(PathBuf, u64, DiskBlockTier)> {
-        self.disk_blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.residency
+            .disk()
+            .blocks
             .iter()
             .map(|(p, e)| (p.clone(), e.size_bytes, e.tier))
             .collect()
@@ -3108,7 +3122,7 @@ impl MemoryEvictor for NamespaceCacheManager {
         let mut freed = 0u64;
         // 1. Evict coldest historical snapshot handles first.
         {
-            let mut snaps = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snaps = self.residency.snapshots();
             while freed < target_bytes {
                 let victim = snaps
                     .iter()
@@ -3127,8 +3141,8 @@ impl MemoryEvictor for NamespaceCacheManager {
         // 2. Evict coldest UNPINNED Hot namespace handles (releasing their RAII MemoryReservation on drop).
         while freed < target_bytes {
             let removed = {
-                let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
-                let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hot = self.residency.hot();
+                let pinned = self.residency.pinned();
                 let victim = hot
                     .iter()
                     .filter(|(k, h)| !pinned.contains(k.as_str()) && Arc::strong_count(h) == 1)
@@ -3161,7 +3175,11 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
         if path.is_dir() {
             collect_files_recursive(&path, out);
         } else if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
+            // Atomic writes stage b_*.tmp.<ulid> beside the final b_*.bin.
+            // A concurrent namespace refresh must never charge a staging file.
+            let staged_ft_block = dir.ends_with(FT_BLOCKS_CACHE_DIR)
+                && path.extension().is_none_or(|ext| ext != "bin");
+            if meta.is_file() && !staged_ft_block {
                 out.push((path, meta.len()));
             }
         }

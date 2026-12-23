@@ -448,6 +448,48 @@ async fn test_verify_namespace_detects_corrupt_kseg_del_and_orphans() {
     let orig_seg = storage.get_bytes(&seg_key).await.unwrap().unwrap();
     let orig_del = storage.get_bytes(&del_key).await.unwrap().unwrap();
 
+    // Fast checks read manifests, but no segment, deletion bitmap or WAL bodies.
+    let fast = VerifyOptions {
+        verify_checksums: false,
+        ..Default::default()
+    };
+    let gets = storage.metrics().gets;
+    let quick = engine.verify_namespace("fsck_ns", fast).await.unwrap();
+    assert!(quick.healthy);
+    assert_eq!(
+        (
+            quick.checked_segments,
+            quick.checked_del_bitmaps,
+            quick.checked_wals
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        storage.metrics().gets - gets,
+        1,
+        "only the current manifest"
+    );
+    storage.delete_key(&seg_key).await.unwrap();
+    storage.delete_key(&del_key).await.unwrap();
+    let missing = engine.verify_namespace("fsck_ns", fast).await.unwrap();
+    assert!(!missing.healthy);
+    assert!(missing
+        .issues
+        .iter()
+        .any(|i| matches!(i, VerifyIssue::MissingSegment { .. })));
+    assert!(missing
+        .issues
+        .iter()
+        .any(|i| matches!(i, VerifyIssue::MissingDelBitmap { .. })));
+    storage
+        .put_overwrite(&seg_key, orig_seg.clone())
+        .await
+        .unwrap();
+    storage
+        .put_overwrite(&del_key, orig_del.clone())
+        .await
+        .unwrap();
+
     // 2. Inject an unreachable orphan `.kseg` object -> detected without deleting it!
     let orphan_key = storage.segment_key("fsck_ns", "ORPHAN_CRASH_SEG");
     storage

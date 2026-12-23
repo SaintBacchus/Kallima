@@ -238,7 +238,7 @@ sequenceDiagram
             Engine-->>Caller: WriteResult { wal_seq, affected_count }
         else Verified different winner
             Obj-->>Engine: Conflict (Another writer committed next_seq)
-            Engine->>Obj: Single-LIST ns/{ns}/ & GET missing WALs / Manifest
+            Engine->>Obj: Refresh log positions and GET missing WALs / Manifest
             Engine->>Engine: Replay Missing WALs into Local State
         else Cannot establish the outcome
             Engine-->>Caller: Error without advancing to another sequence
@@ -261,10 +261,12 @@ sequenceDiagram
    - 在获取写锁前按估计大小触发同步压缩。获得锁并刷新后，仅对本批涉及的键模拟变更，在发送 WAL 前按净增加量预留内存。单租户上限 `max_delta_bytes_per_ns` 默认 `16 MiB`，全局上限 `max_total_delta_bytes` 默认 `64 MiB`。无法容纳的批次返回 `KLM-3002`。并发写入中的预留也占用全局额度，失败时自动释放。这里统计文档、边和删除标记的估计常驻字节，进程 RSS 还包括序列化缓冲、分配器和其他开销。
    - 热句柄、历史读句柄、Delta、已知大小的在途 I/O 和压缩构建预算均要求内存预留成功。热句柄和压缩构建使用估算值，未预知大小的整对象读取不会预先计入 I/O 预算。
 4. **一致性级别（Query Consistency）**：
-   - **`strong`（默认）**：查询前检查本地状态；若处于多节点或跨请求强一致要求下，通过轻量级单次 `LIST` 确认无更新 WAL / Manifest 后执行查询，保证严格的 **Read-After-Write**。
+   - **`strong`（默认）** 在查询前核对代际、最新清单和 WAL 水位。原生 S3 首次用一次最多 128 个键的 LIST 探测，小空间通常一次即可完成。若响应被截断，丢弃该页，改为按代际分别读取 WAL、清单和控制对象。对按字典序返回的 S3，请求从 `ns/{ns}/g` 之后开始，覆盖 `g/`、`generation`、`incarnations/`、`manifests/`、`tombstone.json` 和 `wal/`。
+   - 大空间的热刷新从本地水位附近读取，先查 WAL 再核对清单，避免在压缩回收前读到旧清单、回收后又漏读 WAL。代际、墓碑状态或清单版本变化时重新读取该代的完整日志位置。只在内存保留有界的扫描策略提示。较多的定向请求可以减少大前缀的分页和响应量，额外往返仍需按目标网络评估。
+   - GC、孤儿扫描和完整性检查使用完整对象清单，不使用热刷新游标。快速校验（`verify_checksums=false`）读取清单，检查 WAL 序号、段与删除位图的引用和存在性。它不会下载这些数据对象，无法发现内容损坏。深度校验仍会读取数据并校验内容。
    - **`eventual`（低延迟模式）**：在可配置窗口（如 5 秒）内直接信任本地缓存执行查询，**零对象存储网络 RTT**，适合高频对话读取场景。
 5. **崩溃恢复与幂等性**：
-   - 写入 API 仅在对象存储 `PUT wal/...` 返回成功后才向客户端确认成功；
+   - 写入 API 在条件创建成功或回读确认同一帧后，继续核验当前代际与 WAL 位置，确认可见性后才向客户端返回成功。
    - WAL 对象一旦写入即不可变，节点崩溃重启不会损坏已提交数据。
 
 ---
@@ -304,7 +306,7 @@ stateDiagram-v2
    - 维护一个轻量的 `inflight_hydrations` 映射表（`HashMap<NamespaceId, Arc<Notify / OnceCell>>`）。当 100 个并发请求同时命中一个沉睡的 Namespace 时，只向对象存储发起 1 次拉取，其余 99 个请求挂起等待并共享结果。
 2. **双维度容量治理与后台自动休眠**：
    - **Hot 句柄数上限**（`max_hot_namespaces`，2C2G 默认 64）+ **后台空闲收割协程**（`idle_unload_secs`，默认 45s，持有 `Weak<EngineInner>` 随引擎 `Drop` 自动退出）：超过阈值或空闲超时立即关闭 Reader 与 `mmap` 句柄，降级为 Warm 态（0 额外 FD、释放内存页）。
-   - **本地磁盘缓存上限**（`max_disk_bytes`，默认 2 GiB）：按 Namespace 目录粒度 LRU 淘汰最久未访问的 Warm 缓存。
+   - **本地磁盘缓存上限**（`max_disk_bytes`，默认 2 GiB）：按文件跟踪数据块和元数据。全文懒加载块成功原子落盘后按路径增量记账，按逻辑命名空间汇总各代目录，立即执行预算检查。优先淘汰冷数据块，再处理热空间中可以重新拉取的块。固定空间与在用的必要文件受保护，必要时会超过预算。并发等待同一块的读取者可以共享已取回的结果，即使该文件已被逐出。
 3. **写路径的原子目录切换与并发刷新串行化**：
    - 下载并解包 `.kseg` 时始终先写入临时目录 `.tmp_{seg_id}_{nanos}`，全量边界与魔数校验通过后再 `rename` 原子就位；
    - Hot 态增量追赶（`refresh_if_needed`）慢路径与 `delete_namespace` 均串行获取单租户 `write_lock` 并检查原子 `deleted` 墓碑位，彻底消除读写交错导致的本地 `DeltaOverlay` 覆盖或僵尸句柄竞态。
