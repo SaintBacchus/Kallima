@@ -54,6 +54,11 @@
 - [ ] **自动化发布流水线（`.github/workflows/release.yml`）**：Tag 触发多平台 Python wheel（`manylinux_2_28 x86_64/aarch64`、`macOS arm64`、`sdist`）PyPI OIDC 发布 + `kallima-core` crates.io 发布 + 静态 `kallima-cli` Release。
 - [ ] **定时 / 手动重度回归与性能防退化流水线（`.github/workflows/nightly-regression.yml`）**：全量 `tests/regression/1_matrix/`、`2_chaos/`、`--profile large-100k`/`1m`、热力图趋势防退化与阿里云 OSS 真云定时回归。
 - [ ] **可选查询前端（基于 Slice 12 `LogicalPlan`/`Expr`，零内核重构）**：按需挂载轻量 SQL 前端、自定义高阶检索 DSL 或 DataFusion `TableProvider`。
+- [ ] **平滑分布式扩展（「可小 · 可多 · 可大」三态合一，兼容千万级 Namespace 与单表十亿级）**：
+  - **自适应两态 Sharding（`Manifest v4`）**：99.9% 小/中租户维持 `sharding = None`（零额外 RTT / 零迁移 / 沉睡 0 内存）；超大租户（`> 10M`）按需拆分 `N` 个逻辑 Shard（`hash(doc_id) % N`，单 Shard 控制在 `~5M–10M` 最佳甜点区），读路径并行 Scatter-Gather（Global RRF + 两阶段聚合 + HLL10 跨片归并），写路径按 `(ns_id, shard_id)` 无状态一致性哈希路由吃满 Group Commit；
+  - **单段全流式 K-路归并 & 容量封顶**：将 `compact/mod.rs` 的 `suffix_live_docs: Vec<Document>` 升级为基于有序 `docs.kcol` 的 K-路流式归并迭代器；单段达容量上限自动封存为只读 Frozen Base Segment，并将 `KRBQ` `doc_id` 偏移放宽至 `u64`；
+  - **存算彻底解耦的无状态弹性构建 Worker**：独立无状态 `kallima-worker`（可用 Spot 机 / K8s Job / Ray）通过对象存储原生条件写 Lease 租约认领脏 Shard 异步 Compaction，并支持 `1B+` 离线按 Shard 并行建库与零停机在线 Resharding；
+  - **千万 Namespace 防翻车三红线**：① 严禁中心化全量元数据表（坚持无状态公式哈希路由 + 按需懒加载 Manifest LRU）；② 严禁全桶 `LIST` 扫脏（坚持事件驱动脏任务投递，沉睡租户 0 扫描）；③ 大表与小租户计算池/缓存/IO 物理隔离防噪声邻居。
 
 ---
 
