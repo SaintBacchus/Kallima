@@ -663,7 +663,7 @@ gc_grace_period_secs = 300     # 旧段、旧 Manifest 与已合并 WAL 延迟�
 max_foreground_concurrency = 16   # 前台并发读 / 元数据调用上限
 max_prewarm_concurrency = 4       # 预热 / 预取并发上限
 max_background_concurrency = 2    # 后台并发 IO 上限（2C2G 安全档位，后台重 IO 永不饿死前台 P99）
-max_parallel_ranges = 4           # 多段 LSM 冷唤醒并发 Range GET 扇出上限（`buffer_unordered`）
+max_parallel_ranges = 4           # 单次查询共享的并行 Range 上限，覆盖多段冷启动和批量预取
 range_coalesce_gap_bytes = 8192   # `.kseg v2` 相邻 Range 条目间隔 <= 8 KiB 时合并为单次请求
 max_retries = 3                   # 瞬时 429/5xx/网络错误指数退避重试次数（0 关闭；绝不重试 OCC 冲突）
 retry_base_ms = 25                # 退避基数（带抖动）
@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–21 全部收官）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–23）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -831,6 +831,12 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 在 [`crates/kallima-cli`](crates/kallima-cli/Cargo.toml) 内置纯 Rust JSON-RPC 2.0 `stdio` MCP Server（[`mcp.rs`](crates/kallima-cli/src/mcp.rs) + [`memory.rs`](crates/kallima-cli/src/memory.rs)，仅复用 workspace 已有 `reqwest`/`ulid`/`tokio`，保持 `kallima-core` 零网络/模型依赖，静态二进制体积维持 **`24 MiB`**）：由宿主按需拉起、EOF 优雅停机、零常驻端口；提供 `10` 个高语义记忆工具（`memory_remember`/`memory_recall`/`memory_supersede`/`memory_lineage`/`memory_relate`/`memory_graph`/`memory_forget`/`memory_namespaces`/`memory_snapshot`/`memory_stats`）、MCP Resources/Prompts 与可选 Fail-Open OpenAI/百炼/Ollama Embedding 桥接（断网/超时自动降级至 `BM25 + edges.kcol Graph + Bi-Temporal + ACT-R`）；
     - 新增严格 Fail-Open 生命周期钩子 [`hooks.rs`](crates/kallima-cli/src/hooks.rs)（`kallima hook session-start|pre-invocation|stop`）：完整对齐 Antigravity protojson 契约，`PreInvocation` 严格门控 `invocationNum == 0` 并按会话去抖，`Stop` 仅读取受限 `64 KiB` transcript 尾部记录 30 天 TTL 轻量 episode 且永不阻塞回合结束；任何存储异常、损坏 URI、超时或非法 JSON 均内部捕获并返回精确 `{}` 与退出码 `0`（绝不破坏宿主主任务）；
     - 新增一键插件安装器 [`install.rs`](crates/kallima-cli/src/install.rs)（`kallima mcp install --target antigravity|claude|codex`）与便携模板 [`integrations/`](integrations/README.md)，并在本机真实 Antigravity 工作区完成端到端联调（MCP 冷启握手 **`7.10 ms`**、`SessionStart` **`16.62 ms`**、`PreInvocation` 召回 **`23.94 ms`**、去抖 **`10.94 ms`**、`Stop` **`16.76 ms`**、断连故障 Fail-Open **`6.99 ms`**）。
+
+  - **Slice 23（查询级 Range 合并与受控并行预取）**
+    - 冷开 `tantivy-split-v2` 时，拿到 KSG2 目录后可同时取 `docs.kcol` 和 KSP2 尾部。校验并发布 Hotcache 后，将探测中完整覆盖且含索引数据的 16 KiB 块复用到磁盘缓存。旧段可直接读取，默认引擎仍为 `tantivy-split-v1`。
+    - [查询批次](crates/kallima-core/src/index/fulltext/query_ranges.rs)在同步查询线程上通过 Tantivy 的实际读取定位范围。对多个词先收集倒排块，短语再收集位置块。Top-K 确定后每 64 个候选收集一次压缩文档块。Hotcache 或 Tantivy 已返回的数据直接使用，缺页时仅在探测作用域内返回专用的延迟读取信号。读取完成后按原排名取回文档，真实错误向上传递。
+    - 每批对齐、去重后最多 64 块（1 MiB），受 `io.max_inflight_bytes` 和查询可用内存约束。响应缓冲和块引用按两倍逻辑块大小预留，批次结束释放。超预算、绕过缓存或无法提前定位时沿用按需读取。缓存与在途去重沿用 [lazy_ft](crates/kallima-core/src/cache/lazy_ft.rs)，仅合并连续缺块，不跨空洞。启用 KENC 时实际下载量仍按密文范围计费。
+    - [I/O 调度器](crates/kallima-core/src/storage/io_scheduler.rs)在 Range 去重后让同一执行上下文中的各段共享 `io.max_parallel_ranges`（默认 4），也限制对冲副本。全局优先级和在途字节配额继续生效。不同查询可独立使用各自的并行额度。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

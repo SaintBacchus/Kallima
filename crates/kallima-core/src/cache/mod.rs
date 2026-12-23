@@ -2069,6 +2069,26 @@ impl NamespaceCacheManager {
             set
         };
 
+        // Either arm of a concurrent hydration can publish files before the
+        // other errors or is cancelled. Reconcile those files on every exit.
+        struct TrackHydration<'a> {
+            cache: &'a NamespaceCacheManager,
+            ns: &'a str,
+            dirty: bool,
+        }
+        impl Drop for TrackHydration<'_> {
+            fn drop(&mut self) {
+                if self.dirty {
+                    self.cache.record_disk_usage(self.ns);
+                }
+            }
+        }
+        let mut hydration = TrackHydration {
+            cache: self,
+            ns,
+            dirty: false,
+        };
+
         // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
         if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
             let use_lazy_ft = can_footer_use_lazy_ft(&footer, wants_lazy_ft);
@@ -2087,22 +2107,15 @@ impl NamespaceCacheManager {
                 use_lazy_primary,
                 &lazy_named,
             );
-            let mut all_warm = true;
-            if !missing.is_empty() {
-                self.fetch_kseg_v2_entries_coalesced(&key, &missing, &seg_dir)
-                    .await?;
-                all_warm = false;
-            }
-            #[cfg(feature = "ft-tantivy")]
-            if use_lazy_ft {
-                if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
-                    let ft_warm =
-                        ensure_ksp2_hotcache(&self.storage, &key, ft_entry, &seg_dir).await?;
-                    if !ft_warm {
-                        all_warm = false;
-                    }
-                }
-            }
+            hydration.dirty = true;
+            let mut all_warm = self
+                .hydrate_query_entries(
+                    &key,
+                    &missing,
+                    &seg_dir,
+                    footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+                )
+                .await?;
             if use_lazy_primary {
                 if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
                     let (_, hdr_warm) = ensure_krbq_coarse_header_for(
@@ -2134,9 +2147,7 @@ impl NamespaceCacheManager {
                     }
                 }
             }
-            if !all_warm {
-                self.record_disk_usage(ns);
-            }
+            hydration.dirty = !all_warm;
             return Ok(all_warm);
         }
 
@@ -2254,6 +2265,7 @@ impl NamespaceCacheManager {
             use_lazy_primary,
             &lazy_named,
         );
+        hydration.dirty = true;
         let mut remote_needed = Vec::new();
         for entry in wanted {
             if entry.offset >= tail_start && entry.end() <= total_size {
@@ -2264,16 +2276,13 @@ impl NamespaceCacheManager {
                 remote_needed.push(entry);
             }
         }
-        if !remote_needed.is_empty() {
-            self.fetch_kseg_v2_entries_coalesced(&key, &remote_needed, &seg_dir)
-                .await?;
-        }
-        #[cfg(feature = "ft-tantivy")]
-        if use_lazy_ft {
-            if let Some(ft_entry) = footer.entry(FT_ARTIFACT_FILE) {
-                let _ = ensure_ksp2_hotcache(&self.storage, &key, ft_entry, &seg_dir).await?;
-            }
-        }
+        self.hydrate_query_entries(
+            &key,
+            &remote_needed,
+            &seg_dir,
+            footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+        )
+        .await?;
         if use_lazy_primary {
             if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
                 let _ =
@@ -2295,8 +2304,41 @@ impl NamespaceCacheManager {
             }
         }
         write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
-        self.record_disk_usage(ns);
         Ok(false)
+    }
+
+    /// Once the footer is known, the column file and KSP2 probe are independent.
+    /// Overlap only a single entry with the probe so their combined fan-out
+    /// cannot exceed the per-batch range limit. Both use the global scheduler.
+    async fn hydrate_query_entries(
+        &self,
+        key: &object_store::path::Path,
+        entries: &[KsegEntrySpec],
+        seg_dir: &Path,
+        lazy_ft: Option<&KsegEntrySpec>,
+    ) -> Result<bool> {
+        let entries_read = self.fetch_kseg_v2_entries_coalesced(key, entries, seg_dir);
+        #[cfg(feature = "ft-tantivy")]
+        if let Some(ft) = lazy_ft {
+            let hotcache = ensure_ksp2_hotcache(&self.storage, key, ft, seg_dir);
+            let parallel = entries.len() == 1
+                && self.storage.io_config().max_parallel_ranges >= 2
+                && self.memory.available_bytes()
+                    >= entries[0].compressed_len.saturating_add(
+                        crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES,
+                    );
+            let warm = if parallel {
+                tokio::try_join!(entries_read, hotcache)?.1
+            } else {
+                entries_read.await?;
+                hotcache.await?
+            };
+            return Ok(warm && entries.is_empty());
+        }
+        #[cfg(not(feature = "ft-tantivy"))]
+        let _ = lazy_ft;
+        entries_read.await?;
+        Ok(entries.is_empty())
     }
 
     /// Fetches `.kseg v2` entries via `StorageClient::get_ranges_coalesced`: adjacent entries (gap

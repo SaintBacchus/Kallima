@@ -106,6 +106,11 @@ impl SegmentedBlockCache {
         })
     }
 
+    #[cfg(feature = "ft-tantivy")]
+    pub(super) fn memory_headroom(&self) -> u64 {
+        self.memory.available_bytes()
+    }
+
     /// Looks up `key`. If `bypass_cache` is `false`, a hit in `Probation` promotes to `Protected`.
     pub fn get(&self, key: &BlockCacheKey, bypass_cache: bool) -> Option<Arc<[u8]>> {
         if self.capacity_bytes == 0 {

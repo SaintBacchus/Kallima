@@ -9,9 +9,9 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use ulid::Ulid;
 
 use crate::clock::{Clock, SystemClock};
@@ -86,6 +86,7 @@ pub struct ExecutionContext {
     pub profile: Option<Arc<QueryProfileCollector>>,
     pub guardrails: Option<Arc<QueryGuardrailTracker>>,
     clock: Arc<dyn Clock>,
+    range_slots: OnceLock<Semaphore>,
 }
 
 impl ExecutionContext {
@@ -98,6 +99,7 @@ impl ExecutionContext {
             profile: None,
             guardrails: None,
             clock,
+            range_slots: OnceLock::new(),
         })
     }
 
@@ -110,6 +112,7 @@ impl ExecutionContext {
             profile: None,
             guardrails: None,
             clock,
+            range_slots: OnceLock::new(),
         })
     }
 
@@ -123,6 +126,12 @@ impl ExecutionContext {
             guardrails: None,
             clock,
         }
+    }
+
+    /// One fan-out limit shared by segment hydration and synchronous CPU workers.
+    pub(crate) fn range_slots(&self, limit: usize) -> &Semaphore {
+        self.range_slots
+            .get_or_init(|| Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
     }
 
     pub fn default_system() -> Arc<Self> {
@@ -223,6 +232,7 @@ impl ExecutionContextBuilder {
             profile: self.profile,
             guardrails: self.guardrails,
             clock: self.clock,
+            range_slots: OnceLock::new(),
         })
     }
 }

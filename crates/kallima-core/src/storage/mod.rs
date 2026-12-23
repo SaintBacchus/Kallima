@@ -629,23 +629,7 @@ impl StorageClient {
 
         // 1-RTT speculative prefix read (256B covers the full KENC v1 header for key_ids <= 140B).
         let probe_range = 0..crypto::KENC_INITIAL_HEADER_PROBE_BYTES;
-        let probe_opt = self
-            .io
-            .execute(priority, || async {
-                self.gets.fetch_add(1, Ordering::Relaxed);
-                self.range_gets.fetch_add(1, Ordering::Relaxed);
-                match self.store.get_range(path, probe_range.clone()).await {
-                    Ok(bytes) => {
-                        let len = bytes.len() as u64;
-                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                        self.record_egress(path, len);
-                        Ok(Some(bytes))
-                    }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(e) => Err(KallimaError::Storage(e.to_string())),
-                }
-            })
-            .await?;
+        let probe_opt = self.get_physical_range(path, probe_range, priority).await?;
         let Some(probe) = probe_opt else {
             return Ok(None);
         };
@@ -659,23 +643,7 @@ impl StorageClient {
             probe.to_vec()
         } else {
             let rem_range = (probe.len() as u64)..(header_len as u64);
-            let rem_opt = self
-                .io
-                .execute(priority, || async {
-                    self.gets.fetch_add(1, Ordering::Relaxed);
-                    self.range_gets.fetch_add(1, Ordering::Relaxed);
-                    match self.store.get_range(path, rem_range.clone()).await {
-                        Ok(bytes) => {
-                            let len = bytes.len() as u64;
-                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                            self.record_egress(path, len);
-                            Ok(Some(bytes))
-                        }
-                        Err(object_store::Error::NotFound { .. }) => Ok(None),
-                        Err(e) => Err(KallimaError::Storage(e.to_string())),
-                    }
-                })
-                .await?;
+            let rem_opt = self.get_physical_range(path, rem_range, priority).await?;
             let Some(rem) = rem_opt else {
                 return Ok(None);
             };
@@ -1123,50 +1091,11 @@ impl StorageClient {
                     else {
                         return Ok(Some(Bytes::new()));
                     };
-                    let delay = self.simulated_get_delay;
-                    let path_key = path.as_ref().to_string();
-                    let phys_opt = self
-                        .io
-                        .execute_range_dedup(path_key, phys_range.clone(), priority, || async {
-                            #[cfg(any(test, feature = "failpoints"))]
-                            self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
-                                .await?;
-                            self.gets.fetch_add(1, Ordering::Relaxed);
-                            self.range_gets.fetch_add(1, Ordering::Relaxed);
-                            let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
-                            self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
-                            let _inflight = RangeInflightGuard {
-                                inflight: &self.range_inflight,
-                            };
-                            if let Some(delay) = delay {
-                                tokio::time::sleep(delay).await;
-                            }
-                            match self.store.get_range(path, phys_range.clone()).await {
-                                Ok(bytes) => {
-                                    #[cfg(any(test, feature = "failpoints"))]
-                                    let bytes = self.maybe_corrupt_read_bytes(
-                                        fault_inject::FailpointKind::ReadRange,
-                                        path,
-                                        bytes,
-                                    );
-                                    let len = bytes.len() as u64;
-                                    self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                                    self.record_egress(path, len);
-                                    Ok(Some(bytes))
-                                }
-                                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                                Err(e) => Err(KallimaError::Storage(e.to_string())),
-                            }
-                        })
-                        .await?;
-                    let Some(phys_bytes) = phys_opt else {
+                    let Some(phys_bytes) =
+                        self.get_physical_range(path, phys_range, priority).await?
+                    else {
                         return Ok(None);
                     };
-                    if let Some(prof) = crate::runtime::current_profile() {
-                        prof.add_range_gets(1);
-                        prof.add_bytes_downloaded(phys_bytes.len() as u64);
-                    }
-                    crate::runtime::record_current_bytes_read(phys_bytes.len() as u64)?;
                     let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
                     let plain = crypto::decrypt_kenc_v1_blocks(
                         &header,
@@ -1182,55 +1111,66 @@ impl StorageClient {
                 }
             }
 
-            let delay = self.simulated_get_delay;
-            let path_key = path.as_ref().to_string();
-            let out = self
-                .io
-                .execute_range_dedup(path_key, range.clone(), priority, || async {
-                    #[cfg(any(test, feature = "failpoints"))]
-                    self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
-                        .await?;
-                    self.gets.fetch_add(1, Ordering::Relaxed);
-                    self.range_gets.fetch_add(1, Ordering::Relaxed);
-                    let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
-                    let _inflight = RangeInflightGuard {
-                        inflight: &self.range_inflight,
-                    };
-                    if let Some(delay) = delay {
-                        tokio::time::sleep(delay).await;
-                    }
-                    match self.store.get_range(path, range.clone()).await {
-                        Ok(bytes) => {
-                            #[cfg(any(test, feature = "failpoints"))]
-                            let bytes = self.maybe_corrupt_read_bytes(
-                                fault_inject::FailpointKind::ReadRange,
-                                path,
-                                bytes,
-                            );
-                            let len = bytes.len() as u64;
-                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                            self.record_egress(path, len);
-                            Ok(Some(bytes))
-                        }
-                        Err(object_store::Error::NotFound { .. }) => Ok(None),
-                        Err(e) => Err(KallimaError::Storage(e.to_string())),
-                    }
-                })
-                .await?;
-            if let Some(prof) = crate::runtime::current_profile() {
-                prof.add_range_gets(1);
-                if let Some(ref b) = out {
-                    prof.add_bytes_downloaded(b.len() as u64);
-                }
-            }
-            if let Some(ref b) = out {
-                crate::runtime::record_current_bytes_read(b.len() as u64)?;
-            }
-            Ok(out)
+            self.get_physical_range(path, range, priority).await
         }
         .instrument(span)
         .await
+    }
+
+    /// All physical reads, including KENC header probes, share range dedup,
+    /// concurrency limits, byte accounting and cancellation.
+    async fn get_physical_range(
+        &self,
+        path: &ObjPath,
+        range: Range<u64>,
+        priority: IoPriority,
+    ) -> Result<Option<Bytes>> {
+        let delay = self.simulated_get_delay;
+        let path_key = path.as_ref().to_string();
+        let out = self
+            .io
+            .execute_range_dedup(path_key, range.clone(), priority, || async {
+                #[cfg(any(test, feature = "failpoints"))]
+                self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
+                    .await?;
+                self.gets.fetch_add(1, Ordering::Relaxed);
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
+                let _inflight = RangeInflightGuard {
+                    inflight: &self.range_inflight,
+                };
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                match self.store.get_range(path, range.clone()).await {
+                    Ok(bytes) => {
+                        #[cfg(any(test, feature = "failpoints"))]
+                        let bytes = self.maybe_corrupt_read_bytes(
+                            fault_inject::FailpointKind::ReadRange,
+                            path,
+                            bytes,
+                        );
+                        let len = bytes.len() as u64;
+                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                        self.record_egress(path, len);
+                        Ok(Some(bytes))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(KallimaError::Storage(e.to_string())),
+                }
+            })
+            .await?;
+        if let Some(prof) = crate::runtime::current_profile() {
+            prof.add_range_gets(1);
+            if let Some(ref b) = out {
+                prof.add_bytes_downloaded(b.len() as u64);
+            }
+        }
+        if let Some(ref b) = out {
+            crate::runtime::record_current_bytes_read(b.len() as u64)?;
+        }
+        Ok(out)
     }
 
     /// Coalesces `ranges` whose gap is `<= io.range_coalesce_gap_bytes` into minimal contiguous
@@ -1242,7 +1182,35 @@ impl StorageClient {
         ranges: &[Range<u64>],
         priority: IoPriority,
     ) -> Result<Vec<RangeFetch>> {
-        let spans = coalesce_ranges(ranges, self.io.config().range_coalesce_gap_bytes);
+        self.fetch_merged_ranges(
+            path,
+            ranges,
+            priority,
+            self.io.config().range_coalesce_gap_bytes,
+        )
+        .await
+    }
+
+    /// Sparse query batches are charged by aligned block. Never bridge an
+    /// unrequested gap, even when ordinary entry reads allow overfetch.
+    #[cfg(feature = "ft-tantivy")]
+    pub(crate) async fn get_ranges_exact(
+        &self,
+        path: &ObjPath,
+        ranges: &[Range<u64>],
+        priority: IoPriority,
+    ) -> Result<Vec<RangeFetch>> {
+        self.fetch_merged_ranges(path, ranges, priority, 0).await
+    }
+
+    async fn fetch_merged_ranges(
+        &self,
+        path: &ObjPath,
+        ranges: &[Range<u64>],
+        priority: IoPriority,
+        max_gap: u64,
+    ) -> Result<Vec<RangeFetch>> {
+        let spans = coalesce_ranges(ranges, max_gap);
         if spans.is_empty() {
             return Ok(Vec::new());
         }

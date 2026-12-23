@@ -2,11 +2,11 @@
 //! (`KSPL v2` `Hotcache`).
 //!
 //! Strictly obeys the 5-layer isolation invariant: contains ZERO `tantivy::*` imports.
-//! Hydrates ONLY `seg_dir/ft_hotcache.bin` on cold BM25 wakeup (`1%–3%` of `ft.idx`) and
-//! serves on-demand `16 KiB` block misses via:
+//! Hydrates `seg_dir/ft_hotcache.bin` on cold BM25 wakeup and reuses complete probed blocks.
+//! Serves on-demand `16 KiB` block misses via:
 //! 1. Scan-resistant in-memory [`SegmentedBlockCache`] (`MemoryPoolKind::BlockAndPartitionCache`)
 //! 2. Local evictable disk cache `seg_dir/ft_blocks/b_{id:08}.bin`
-//! 3. Per-block Single-Flight dedup + `StorageClient::get_ranges_coalesced` (`IoScheduler v2`)
+//! 3. Per-block single-flight dedup with coalesced demand reads and exact sparse prefetches.
 
 #[cfg(feature = "ft-tantivy")]
 use std::collections::HashMap;
@@ -16,6 +16,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ft-tantivy")]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "ft-tantivy")]
+use std::time::Duration;
 
 #[cfg(feature = "ft-tantivy")]
 use object_store::path::Path as ObjPath;
@@ -69,6 +71,18 @@ fn write_file_atomic(storage: &StorageClient, path: &Path, bytes: &[u8]) -> Resu
     Ok(())
 }
 
+#[cfg(feature = "ft-tantivy")]
+fn block_cache_key(seg_key: &str, block_idx: u64) -> BlockCacheKey {
+    BlockCacheKey::new(seg_key, format!("ft2_b_{block_idx:08}"))
+}
+
+#[cfg(feature = "ft-tantivy")]
+fn block_disk_path(seg_dir: &Path, block_idx: u64) -> PathBuf {
+    seg_dir
+        .join(FT_BLOCKS_CACHE_DIR)
+        .join(format!("b_{block_idx:08}.bin"))
+}
+
 /// Ensures `seg_dir/ft_hotcache.bin` exists locally by downloading ONLY the `KSP2` tail
 /// (`[SplitV2Footer JSON][hotcache_zstd][32B KSP2 trailer]`) from `ft.idx` via 1–2 bounded
 /// HTTP `Range` GETs. Returns `Ok(true)` if `ft_hotcache.bin` was already Warm on disk.
@@ -79,7 +93,7 @@ pub async fn ensure_ksp2_hotcache(
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
 ) -> Result<bool> {
-    if ft_entry.encoding != EntryEncoding::Raw {
+    if ft_entry.encoding != EntryEncoding::Raw || ft_entry.compressed_len != ft_entry.raw_len {
         return Err(KallimaError::CorruptArtifact(
             "lazy KSPL v2 Hotcache requires Raw ft.idx entry".into(),
         ));
@@ -89,7 +103,10 @@ pub async fn ensure_ksp2_hotcache(
         return Ok(true);
     }
 
-    let ft_end = ft_entry.end();
+    let ft_end = ft_entry
+        .offset
+        .checked_add(ft_entry.raw_len)
+        .ok_or_else(|| KallimaError::CorruptArtifact("KSP2 ft.idx entry offset overflow".into()))?;
     let probe_len = ft_entry.raw_len.min(KSP2_INITIAL_TAIL_PROBE_BYTES);
     let probe_start = ft_end.saturating_sub(probe_len);
     let probe = storage
@@ -100,6 +117,11 @@ pub async fn ensure_ksp2_hotcache(
                 "missing KSP2 tail range {probe_start}..{ft_end} in {seg_key}"
             ))
         })?;
+    if probe.len() as u64 != probe_len {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "invalid KSP2 tail probe length in {seg_key}"
+        )));
+    }
 
     let trailer = parse_ksp2_trailer(&probe).ok_or_else(|| {
         KallimaError::CorruptArtifact(format!(
@@ -138,6 +160,20 @@ pub async fn ensure_ksp2_hotcache(
     // Validate trailer CRC32 + zstd Hotcache integrity before persisting to local disk.
     let _ = Ksp2HotcacheBundle::from_bundle_bytes(&bundle_bytes)?;
     write_file_atomic(storage, &hot_path, &bundle_bytes)?;
+
+    // The first probe block may be partial. Keep only complete entry-relative
+    // blocks with data preceding the bundle, including a short final block.
+    // The caller's post-hydration disk scan accounts for successful writes.
+    if !current_bypass_cache() {
+        let start = ft_entry.raw_len - probe_len;
+        let first = start.div_ceil(FT_RANGE_BLOCK_SIZE);
+        let end = (ft_entry.raw_len - bundle_len).div_ceil(FT_RANGE_BLOCK_SIZE);
+        for b in first..end {
+            let offset = (b * FT_RANGE_BLOCK_SIZE - start) as usize;
+            let limit = (offset + FT_RANGE_BLOCK_SIZE as usize).min(probe.len());
+            let _ = write_file_atomic(storage, &block_disk_path(seg_dir, b), &probe[offset..limit]);
+        }
+    }
     Ok(false)
 }
 
@@ -176,7 +212,7 @@ impl Drop for InflightBlockGuard<'_> {
 }
 
 /// Layer 3 aligned `16 KiB` block fetcher backed by `SegmentedBlockCache` + `ft_blocks/` disk LRU
-/// + per-block Single-Flight dedup + `StorageClient::get_ranges_coalesced`.
+/// + per-block single-flight dedup shared by demand and sparse reads.
 #[cfg(feature = "ft-tantivy")]
 pub struct KsegFtBlockFetcher {
     seg_dir: PathBuf,
@@ -204,64 +240,75 @@ impl std::fmt::Debug for KsegFtBlockFetcher {
 
 #[cfg(feature = "ft-tantivy")]
 impl KsegFtBlockFetcher {
-    fn block_cache_key(&self, block_idx: u64) -> BlockCacheKey {
-        BlockCacheKey::new(self.seg_key_str.clone(), format!("ft2_b_{block_idx:08}"))
+    fn prefetch_limit(&self) -> u64 {
+        if current_bypass_cache() {
+            return 0;
+        }
+        self.storage.io_config().max_inflight_bytes.min(1024 * 1024)
+    }
+
+    fn block_len(&self, block_idx: u64) -> u64 {
+        self.ft_entry_len
+            .saturating_sub(block_idx.saturating_mul(FT_RANGE_BLOCK_SIZE))
+            .min(FT_RANGE_BLOCK_SIZE)
     }
 
     fn block_disk_path(&self, block_idx: u64) -> PathBuf {
-        self.seg_dir
-            .join(FT_BLOCKS_CACHE_DIR)
-            .join(format!("b_{block_idx:08}.bin"))
+        block_disk_path(&self.seg_dir, block_idx)
     }
 
     fn try_read_local(&self, block_idx: u64, bypass_cache: bool) -> Option<Arc<[u8]>> {
-        if let Some(hit) = self
-            .block_cache
-            .get(&self.block_cache_key(block_idx), bypass_cache)
-        {
-            return Some(hit);
+        let expected = self.block_len(block_idx) as usize;
+        let key = block_cache_key(&self.seg_key_str, block_idx);
+        if let Some(hit) = self.block_cache.get(&key, bypass_cache) {
+            if hit.len() == expected {
+                return Some(hit);
+            }
         }
         let disk_path = self.block_disk_path(block_idx);
         if let Ok(bytes) = fs::read(&disk_path) {
-            if !bytes.is_empty() {
+            if bytes.len() == expected {
                 if !bypass_cache {
                     if let Some(disk) = &self.disk {
                         disk.touch(&disk_path);
                     }
                 }
                 let arc: Arc<[u8]> = Arc::from(bytes);
-                self.block_cache
-                    .insert(self.block_cache_key(block_idx), arc.clone(), bypass_cache);
+                self.block_cache.insert(key, arc.clone(), bypass_cache);
                 return Some(arc);
             }
         }
         None
     }
-}
 
-#[cfg(feature = "ft-tantivy")]
-impl Ksp2BlockFetcher for KsegFtBlockFetcher {
-    fn total_len(&self) -> u64 {
-        self.ft_entry_len
-    }
-
-    fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>> {
-        check_current_interrupt_now()?;
-        if first_block > last_block {
-            return Ok(Vec::new());
+    /// Both entry points validate their block IDs before allocating result slots or doing I/O.
+    fn fetch_batch(
+        &self,
+        count: usize,
+        block_at: impl Fn(usize) -> u64,
+        exact: bool,
+    ) -> Result<Vec<Arc<[u8]>>> {
+        if self
+            .ft_entry_offset
+            .checked_add(self.ft_entry_len)
+            .is_none()
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "KSP2 ft.idx entry offset overflow".into(),
+            ));
         }
-        let count = (last_block - first_block + 1) as usize;
         let bypass = current_bypass_cache();
         let mut results: Vec<Option<Arc<[u8]>>> = vec![None; count];
 
         // Loop handles the rare case where a peer inflight fetch failed and we take over cleanly.
         for _attempt in 0..3 {
+            check_current_interrupt_now()?;
             let mut missing: Vec<(usize, u64)> = Vec::new();
             for (slot, res) in results.iter_mut().enumerate() {
                 if res.is_some() {
                     continue;
                 }
-                let b = first_block + slot as u64;
+                let b = block_at(slot);
                 if let Some(local) = self.try_read_local(b, bypass) {
                     *res = Some(local);
                 } else {
@@ -297,36 +344,36 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                 // Build coalesced contiguous byte ranges inside `.kseg v2` for all owned blocks.
                 let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(guard.claimed.len());
                 for &(_, b, _) in &guard.claimed {
-                    let rel_start = b.saturating_mul(FT_RANGE_BLOCK_SIZE);
-                    let rel_end = rel_start
-                        .saturating_add(FT_RANGE_BLOCK_SIZE)
-                        .min(self.ft_entry_len);
-                    if rel_start >= rel_end {
-                        return Err(KallimaError::CorruptArtifact(format!(
-                            "KSP2 block {b} out of bounds for ft.idx len {}",
-                            self.ft_entry_len
-                        )));
-                    }
-                    ranges.push(self.ft_entry_offset + rel_start..self.ft_entry_offset + rel_end);
+                    let start = self.ft_entry_offset + b * FT_RANGE_BLOCK_SIZE;
+                    ranges.push(start..start + self.block_len(b));
                 }
 
                 let priority = current_io_priority();
-                let spans = self.rt_handle.block_on(self.storage.get_ranges_coalesced(
-                    &self.seg_key,
-                    &ranges,
-                    priority,
-                ))?;
+                let spans = if exact {
+                    self.rt_handle.block_on(self.storage.get_ranges_exact(
+                        &self.seg_key,
+                        &ranges,
+                        priority,
+                    ))?
+                } else {
+                    self.rt_handle.block_on(self.storage.get_ranges_coalesced(
+                        &self.seg_key,
+                        &ranges,
+                        priority,
+                    ))?
+                };
+                check_current_interrupt_now()?;
 
-                for &(slot, b, ref notify) in &guard.claimed {
-                    let rel_start = b.saturating_mul(FT_RANGE_BLOCK_SIZE);
-                    let rel_end = rel_start
-                        .saturating_add(FT_RANGE_BLOCK_SIZE)
-                        .min(self.ft_entry_len);
-                    let abs_s = self.ft_entry_offset + rel_start;
-                    let abs_e = self.ft_entry_offset + rel_end;
+                // Both the claims and the returned spans are sorted. Advance only when
+                // the next block lies beyond the span (adjacent blocks share one GET).
+                let mut spans = spans.iter().peekable();
+                for (&(slot, b, ref notify), range) in guard.claimed.iter().zip(ranges) {
+                    while spans.peek().is_some_and(|sp| sp.span.end <= range.start) {
+                        spans.next();
+                    }
                     let span = spans
-                        .iter()
-                        .find(|sp| abs_s >= sp.span.start && abs_e <= sp.span.end)
+                        .peek()
+                        .filter(|sp| range.start >= sp.span.start && range.end <= sp.span.end)
                         .ok_or_else(|| {
                             KallimaError::CorruptArtifact(format!(
                                 "missing coalesced range for KSP2 block {b} in {}",
@@ -339,8 +386,8 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                             self.seg_key_str
                         ))
                     })?;
-                    let s = (abs_s - span.span.start) as usize;
-                    let e = (abs_e - span.span.start) as usize;
+                    let s = (range.start - span.span.start) as usize;
+                    let e = (range.end - span.span.start) as usize;
                     if e > data.len() {
                         return Err(KallimaError::CorruptArtifact(format!(
                             "truncated KSP2 block {b} in {}",
@@ -355,8 +402,11 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                         }
                     }
                     let arc: Arc<[u8]> = Arc::from(blk_bytes);
-                    self.block_cache
-                        .insert(self.block_cache_key(b), arc.clone(), bypass);
+                    self.block_cache.insert(
+                        block_cache_key(&self.seg_key_str, b),
+                        arc.clone(),
+                        bypass,
+                    );
                     // A tight budget may evict this block immediately, even before
                     // peers wake up. Hand them the same bytes without a cache reread.
                     notify.0.lock().unwrap_or_else(|e| e.into_inner()).bytes = Some(arc.clone());
@@ -370,8 +420,14 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
             for (slot, notify) in to_wait {
                 let mut result = notify.0.lock().unwrap_or_else(|e| e.into_inner());
                 while !result.done {
-                    result = notify.1.wait(result).unwrap_or_else(|e| e.into_inner());
+                    check_current_interrupt_now()?;
+                    result = notify
+                        .1
+                        .wait_timeout(result, Duration::from_millis(10))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 }
+                check_current_interrupt_now()?;
                 results[slot] = result.bytes.clone();
             }
         }
@@ -383,12 +439,58 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
                 opt.ok_or_else(|| {
                     KallimaError::Storage(format!(
                         "failed to fetch KSP2 block {} from {}",
-                        first_block + i as u64,
+                        block_at(i),
                         self.seg_key_str
                     ))
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(feature = "ft-tantivy")]
+impl Ksp2BlockFetcher for KsegFtBlockFetcher {
+    fn total_len(&self) -> u64 {
+        self.ft_entry_len
+    }
+
+    fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>> {
+        check_current_interrupt_now()?;
+        if first_block > last_block {
+            return Ok(Vec::new());
+        }
+        if self.block_len(last_block) == 0 {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "KSP2 block {last_block} out of bounds for ft.idx len {}",
+                self.ft_entry_len
+            )));
+        }
+        let count = usize::try_from(last_block - first_block + 1)
+            .map_err(|_| KallimaError::CorruptArtifact("KSP2 block count overflow".into()))?;
+        self.fetch_batch(count, |slot| first_block + slot as u64, false)
+    }
+
+    fn prefetch_budget(&self) -> u64 {
+        self.prefetch_limit()
+            .min(self.block_cache.memory_headroom() / 2)
+    }
+
+    fn fetch_block_set(&self, blocks: &[u64]) -> Result<Vec<Arc<[u8]>>> {
+        check_current_interrupt_now()?;
+        // Headroom is a planning hint and may change between probe and fetch.
+        let mut remaining = self.prefetch_limit();
+        for (i, &b) in blocks.iter().enumerate() {
+            let len = self.block_len(b);
+            if len == 0 || (i > 0 && blocks[i - 1] >= b) {
+                return Err(KallimaError::InvalidArgument(format!(
+                    "KSP2 prefetch expects strictly increasing, in-bounds blocks, got {b} at {i}"
+                )));
+            }
+            remaining = remaining.checked_sub(len).ok_or_else(|| {
+                KallimaError::InvalidArgument("KSP2 prefetch exceeds byte budget".into())
+            })?;
+        }
+        self.fetch_batch(blocks.len(), |slot| blocks[slot], true)
     }
 }
 
@@ -452,10 +554,240 @@ mod tests {
     use super::*;
     use crate::cache::NamespaceCacheManager;
     use crate::clock::ManualClock;
-    use crate::config::CacheConfig;
+    use crate::config::{CacheConfig, IoConfig};
     use crate::index::default_registry;
+    use crate::index::fulltext::tantivy_hotcache::{Ksp2Trailer, KSP2_VERSION};
+    use crate::runtime::context::SyncExecContextGuard;
+    use crate::runtime::{with_exec_context, ExecutionContext, MemoryManager};
     use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    use crate::storage::IoPriority;
     use object_store::memory::InMemory;
+
+    fn test_fetcher(dir: &Path, cfg: IoConfig, len: u64) -> KsegFtBlockFetcher {
+        let storage = Arc::new(StorageClient::new_with_io(
+            Arc::new(InMemory::new()),
+            None,
+            cfg,
+        ));
+        let key = storage.segment_key("books/g/r-2", "s");
+        KsegFtBlockFetcher {
+            seg_dir: dir.to_owned(),
+            seg_key_str: key.to_string(),
+            seg_key: key,
+            ft_entry_offset: 13,
+            ft_entry_len: len,
+            storage,
+            block_cache: SegmentedBlockCache::new(1024 * 1024, MemoryManager::new(2 * 1024 * 1024)),
+            rt_handle: tokio::runtime::Handle::current(),
+            inflight: Mutex::new(HashMap::new()),
+            disk: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sparse_reads_are_exact_bounded_and_reusable_by_demand() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let b = FT_RANGE_BLOCK_SIZE;
+        let cfg = IoConfig {
+            max_inflight_bytes: 2 * b + 7,
+            range_coalesce_gap_bytes: 4 * b,
+            ..Default::default()
+        };
+        let f = test_fetcher(dir.path(), cfg, 3 * b + 7);
+        let mut data = vec![99; f.ft_entry_offset as usize];
+        data.extend((0..f.ft_entry_len).map(|i| (i / b) as u8));
+        f.storage.put_create(&f.seg_key, data.into()).await?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            assert_eq!(f.prefetch_budget(), 2 * b + 7);
+            assert!(f.fetch_block_set(&[])?.is_empty());
+            for invalid in [&[1, 0][..], &[1, 1], &[4], &[u64::MAX], &[0, 1, 2]] {
+                assert!(f.fetch_block_set(invalid).is_err());
+            }
+            assert!(f.fetch_blocks(0, u64::MAX).is_err());
+            {
+                let ctx = ExecutionContext::background(Arc::new(ManualClock::new(1)));
+                let _guard = SyncExecContextGuard::enter(Some(ctx));
+                assert_eq!(f.prefetch_budget(), 0);
+                assert!(f.fetch_block_set(&[0]).is_err());
+            }
+            assert_eq!(f.storage.metrics().range_gets, 0);
+            let blocks = f.fetch_block_set(&[0, 1, 3])?;
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[0].as_ref(), vec![0; b as usize]);
+            assert_eq!(blocks[1].as_ref(), vec![1; b as usize]);
+            assert_eq!(blocks[2].as_ref(), &[3; 7]);
+            assert_eq!(f.storage.metrics().range_gets, 2);
+            assert_eq!(f.storage.metrics().bytes_downloaded, 2 * b + 7);
+            assert!(!f.block_disk_path(2).exists());
+            assert!(Arc::ptr_eq(&blocks[0], &f.fetch_blocks(0, 0)?[0]));
+
+            f.storage.fault_injector().add_rule(FaultRule::once(
+                FailpointKind::ReadRange,
+                FaultAction::StorageError("failed range".into()),
+            ));
+            assert!(f.fetch_block_set(&[1, 2]).is_err());
+            assert!(f.inflight.lock().unwrap().is_empty());
+            let retry = f.fetch_blocks(1, 3)?;
+            assert_eq!(retry[1].as_ref(), vec![2; b as usize]);
+            assert_eq!(f.storage.metrics().bytes_downloaded, 3 * b + 7);
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sparse_and_demand_share_flights_and_allow_independent_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = IoConfig {
+            max_foreground_concurrency: 1,
+            ..Default::default()
+        };
+        let f = Arc::new(test_fetcher(dir.path(), cfg, 3 * FT_RANGE_BLOCK_SIZE));
+        let len = (f.ft_entry_offset + f.ft_entry_len) as usize;
+        f.storage
+            .put_create(&f.seg_key, vec![42; len].into())
+            .await?;
+        let permit = f.storage.acquire_io_permit(IoPriority::Foreground).await?;
+        let owner = f.clone();
+        let leader = tokio::task::spawn_blocking(move || owner.fetch_block_set(&[0, 2]));
+        let wait_for_claims = |refs| {
+            let f = f.clone();
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                loop {
+                    {
+                        let map = f.inflight.lock().unwrap();
+                        if map.len() == 2 && map.values().all(|v| Arc::strong_count(v) >= refs) {
+                            return;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        wait_for_claims(2).await.unwrap(); // map and owner
+        let reader = f.clone();
+        let follower = tokio::task::spawn_blocking(move || reader.fetch_blocks(0, 0));
+        let ctx = ExecutionContext::default_system();
+        let token = ctx.cancel_token.clone();
+        let other = f.clone();
+        let cancelled = tokio::task::spawn_blocking(move || {
+            let _guard = SyncExecContextGuard::enter(Some(ctx));
+            other.fetch_blocks(2, 2)
+        });
+        wait_for_claims(3).await.unwrap(); // one follower per block
+        token.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(5), cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(err, Err(KallimaError::Cancelled(_))));
+        drop(permit);
+        let fetched = leader.await.unwrap()?;
+        let shared = follower.await.unwrap()?;
+        assert!(Arc::ptr_eq(&fetched[0], &shared[0]));
+        assert!(f.inflight.lock().unwrap().is_empty());
+        assert_eq!(f.storage.metrics().range_gets, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_caches_only_complete_blocks_after_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let b = FT_RANGE_BLOCK_SIZE;
+        let f = test_fetcher(dir.path(), IoConfig::default(), 3 * b + 127);
+        assert_eq!(f.prefetch_budget(), 1024 * 1024);
+        let entry = KsegEntrySpec {
+            name: "ft.idx".into(),
+            offset: f.ft_entry_offset,
+            raw_len: f.ft_entry_len,
+            compressed_len: f.ft_entry_len,
+            encoding: EntryEncoding::Raw,
+            crc32: 0,
+        };
+        let invalid = KsegEntrySpec {
+            offset: u64::MAX,
+            ..entry.clone()
+        };
+        assert!(
+            ensure_ksp2_hotcache(&f.storage, &f.seg_key, &invalid, &f.seg_dir)
+                .await
+                .is_err()
+        );
+        assert_eq!(f.storage.metrics().range_gets, 0);
+        let hydrate = || ensure_ksp2_hotcache(&f.storage, &f.seg_key, &entry, &f.seg_dir);
+        let footer = br#"{"entries":{}}"#;
+        let hot = zstd::bulk::compress(b"KHOT\x01\0\0\0\0\0\0\0", 3)?;
+        let mut bundle = footer.to_vec();
+        bundle.extend_from_slice(&hot);
+        bundle.extend_from_slice(
+            &Ksp2Trailer {
+                footer_len: footer.len() as u64,
+                hotcache_len: hot.len() as u64,
+                payload_crc32: crc32fast::hash(&bundle),
+                version: KSP2_VERSION,
+            }
+            .to_bytes(),
+        );
+        let mut data = vec![11; entry.end() as usize - bundle.len()];
+        data.extend_from_slice(&bundle);
+        f.storage
+            .put_create(&f.seg_key, data.clone().into())
+            .await?;
+        f.storage.fault_injector().add_rule(FaultRule::once(
+            FailpointKind::CacheAtomicRename,
+            FaultAction::Enospc,
+        ));
+        assert!(hydrate().await.is_err());
+        assert!(!f.seg_dir.join(FT_BLOCKS_CACHE_DIR).exists());
+        let ctx = ExecutionContext::background(Arc::new(ManualClock::new(1)));
+        assert!(!with_exec_context(ctx, hydrate()).await?);
+        assert!(!f.seg_dir.join(FT_BLOCKS_CACHE_DIR).exists());
+        fs::remove_file(f.seg_dir.join(FT_HOTCACHE_FILE))?;
+        assert!(!hydrate().await?);
+        assert!(hydrate().await?);
+        assert_eq!(f.storage.metrics().range_gets, 3);
+        assert_eq!(f.block_cache.stats().entries, 0);
+        assert!(!f.block_disk_path(1).exists()); // probe starts 127 bytes into block 1
+        let start = (entry.offset + 2 * b) as usize;
+        assert_eq!(
+            f.try_read_local(2, false).unwrap().as_ref(),
+            &data[start..start + b as usize]
+        );
+        assert_eq!(
+            f.try_read_local(3, false).unwrap().as_ref(),
+            &data[start + b as usize..]
+        );
+
+        // When the bundle begins exactly on a block boundary, its own block
+        // already lives in ft_hotcache.bin and must not be copied again.
+        let aligned = test_fetcher(
+            &dir.path().join("aligned"),
+            IoConfig::default(),
+            3 * b + bundle.len() as u64,
+        );
+        let aligned_entry = KsegEntrySpec {
+            raw_len: aligned.ft_entry_len,
+            compressed_len: aligned.ft_entry_len,
+            ..entry
+        };
+        let mut data = vec![11; (aligned_entry.offset + 3 * b) as usize];
+        data.extend_from_slice(&bundle);
+        aligned
+            .storage
+            .put_create(&aligned.seg_key, data.into())
+            .await?;
+        ensure_ksp2_hotcache(
+            &aligned.storage,
+            &aligned.seg_key,
+            &aligned_entry,
+            &aligned.seg_dir,
+        )
+        .await?;
+        assert!(aligned.block_disk_path(2).exists());
+        assert!(!aligned.block_disk_path(3).exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn lazy_ft_disk_accounts_once_and_evicts_without_losing_results() -> Result<()> {

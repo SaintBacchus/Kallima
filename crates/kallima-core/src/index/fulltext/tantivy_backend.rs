@@ -23,6 +23,8 @@ use tantivy::schema::{
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
+use super::query_ranges::Batch;
+use super::tantivy_hotcache::Ksp2BlockFetcher;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{
     BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
@@ -441,7 +443,7 @@ impl FullTextBackend for TantivyBackend {
         };
 
         let resolved_tokenizer = stored_tokenizer.unwrap_or_else(|| tokenizer_id.to_string());
-        TantivyReader::from_opened_index(engine_id, index, resolved_tokenizer, unpacked_dir)
+        TantivyReader::from_opened_index(engine_id, index, resolved_tokenizer, unpacked_dir, None)
     }
 }
 
@@ -451,6 +453,7 @@ pub struct TantivyReader {
     fields: Fields,
     tokenizer_id: String,
     _unpacked_dir: Option<PathBuf>,
+    range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
 }
 
 impl TantivyReader {
@@ -459,6 +462,7 @@ impl TantivyReader {
         index: Index,
         tokenizer_id: String,
         unpacked_dir: Option<PathBuf>,
+        range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
     ) -> Result<Box<dyn FullTextReader>> {
         index
             .tokenizers()
@@ -480,6 +484,7 @@ impl TantivyReader {
             fields,
             tokenizer_id,
             _unpacked_dir: unpacked_dir,
+            range_fetcher,
         }))
     }
     fn build_ttl_and_filter_query(
@@ -768,27 +773,44 @@ impl FullTextReader for TantivyReader {
         };
 
         let gate_q = self.build_ttl_and_filter_query(&searcher, filter, now_ms)?;
+        let batch = Batch::new(self.range_fetcher.as_ref());
+        if let Some(batch) = &batch {
+            batch.postings(&searcher, text_q.as_ref())?;
+        }
         let full_q = BooleanQuery::new(vec![(Occur::Must, text_q), (Occur::Must, gate_q)]);
 
-        let top_docs = searcher
-            .search(&full_q, &TopDocs::with_limit(top_k))
-            .map_err(|e| KallimaError::Backend {
-                engine: self.engine_id,
-                message: e.to_string(),
-            })?;
+        let search = || searcher.search(&full_q, &TopDocs::with_limit(top_k));
+        let top_docs = match batch {
+            Some(batch) => {
+                let result = batch.replay(search);
+                crate::runtime::check_current_interrupt_now()?;
+                result
+            }
+            None => search(),
+        }
+        .map_err(|e| KallimaError::Backend {
+            engine: self.engine_id,
+            message: e.to_string(),
+        })?;
 
         let mut hits = Vec::with_capacity(top_docs.len());
-        for (score, doc_addr) in top_docs {
-            let doc: TantivyDocument =
-                searcher.doc(doc_addr).map_err(|e| KallimaError::Backend {
-                    engine: self.engine_id,
-                    message: e.to_string(),
-                })?;
+        let mut emit = |score, doc: TantivyDocument| {
             if let Some(id) = doc.get_first(self.fields.doc_id).and_then(|v| v.as_str()) {
                 hits.push(TextHit {
                     doc_id: id.to_string(),
                     score,
                 });
+            }
+        };
+        if let Some(fetcher) = &self.range_fetcher {
+            Batch::documents(fetcher, &searcher, &top_docs, emit)?;
+        } else {
+            for (score, doc_addr) in top_docs {
+                let doc = searcher.doc(doc_addr).map_err(|e| KallimaError::Backend {
+                    engine: self.engine_id,
+                    message: e.to_string(),
+                })?;
+                emit(score, doc);
             }
         }
         Ok(hits)

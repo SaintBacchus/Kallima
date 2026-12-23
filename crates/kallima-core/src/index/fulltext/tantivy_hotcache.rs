@@ -1,5 +1,5 @@
 //! Quickwit-style `KSPL v2` (`tantivy-split-v2`) single-file split with build-time-recorded
-//! zstd `Hotcache` + lazy 64 KiB block-cached `RangeCachedDirectory`.
+//! zstd `Hotcache` + lazy 16 KiB block-cached `RangeCachedDirectory`.
 //!
 //! # On-Disk Layout (`ft.idx` stored `EntryEncoding::Raw` inside `.kseg v2`)
 //! ```text
@@ -63,14 +63,28 @@ const HOTCACHE_TINY_FILE_BYTES: usize = 4096;
 /// `.term` FSTs compress cleanly into `Hotcache` while multi-MiB postings/store stay remote.
 const HOTCACHE_MAX_SINGLE_SLICE_BYTES: usize = 256 * 1024;
 
-/// Opaque 64 KiB aligned block fetcher implemented by Layer 3 (`cache/`).
+/// Opaque 16 KiB aligned block fetcher implemented by Layer 3 (`cache/`).
 pub trait Ksp2BlockFetcher: Send + Sync + std::fmt::Debug {
     /// Total byte length of the raw `ft.idx` entry inside `.kseg v2`.
     fn total_len(&self) -> u64;
 
     /// Fetches aligned `FT_RANGE_BLOCK_SIZE` blocks `first_block..=last_block` (inclusive).
-    /// Each returned `Arc<[u8]>` covers `[b * 64 KiB .. min((b + 1) * 64 KiB, total_len)]`.
+    /// Each returned `Arc<[u8]>` covers `[b * 16 KiB .. min((b + 1) * 16 KiB, total_len)]`.
     fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>>;
+
+    /// Maximum logical bytes pinned by one query batch. Zero disables planning.
+    fn prefetch_budget(&self) -> u64 {
+        0
+    }
+
+    /// Fetch sorted, unique block IDs, returning one buffer per ID in order.
+    fn fetch_block_set(&self, blocks: &[u64]) -> Result<Vec<Arc<[u8]>>> {
+        let mut out = Vec::with_capacity(blocks.len());
+        for &block in blocks {
+            out.extend(self.fetch_blocks(block, block)?);
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -761,7 +775,7 @@ impl FileHandle for RangeCachedFileHandle {
             return Ok(hit);
         }
 
-        // Slow path: aligned 64 KiB block fetch via Layer 3 cache/IoScheduler.
+        // Slow path: aligned 16 KiB block fetch via Layer 3 cache/IoScheduler.
         let abs_start = self
             .file_offset
             .checked_add(range.start as u64)
@@ -787,10 +801,18 @@ impl FileHandle for RangeCachedFileHandle {
 
         let first_block = abs_start / FT_RANGE_BLOCK_SIZE;
         let last_block = (abs_end - 1) / FT_RANGE_BLOCK_SIZE;
-        let blocks = self
-            .fetcher
-            .fetch_blocks(first_block, last_block)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let blocks = match super::query_ranges::intercept(
+            &self.fetcher,
+            &self.name,
+            first_block,
+            last_block,
+        )? {
+            Some(blocks) => blocks,
+            None => self
+                .fetcher
+                .fetch_blocks(first_block, last_block)
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        };
 
         let expected_blocks = (last_block - first_block + 1) as usize;
         if blocks.len() != expected_blocks {
@@ -821,7 +843,7 @@ impl FileHandle for RangeCachedFileHandle {
             )));
         }
 
-        // Stitch across multiple aligned 64 KiB blocks.
+        // Stitch across multiple aligned 16 KiB blocks.
         let mut out = Vec::with_capacity(range.len());
         for (idx, blk) in blocks.iter().enumerate() {
             let b_id = first_block + idx as u64;
@@ -940,11 +962,17 @@ pub fn open_lazy_tantivy_split_v2(
     let dir = RangeCachedDirectory {
         entries: Arc::new(bundle.footer.entries),
         hot_slices: bundle.hot_slices,
-        fetcher,
+        fetcher: fetcher.clone(),
     };
     let index = Index::open(dir).map_err(|e| KallimaError::Backend {
         engine: "tantivy-split-v2",
         message: format!("lazy KSP2 Index::open failed: {e}"),
     })?;
-    TantivyReader::from_opened_index("tantivy-split-v2", index, resolved_tokenizer, None)
+    TantivyReader::from_opened_index(
+        "tantivy-split-v2",
+        index,
+        resolved_tokenizer,
+        None,
+        Some(fetcher),
+    )
 }

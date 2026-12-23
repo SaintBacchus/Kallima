@@ -587,7 +587,7 @@ pub struct IoConfig {
     /// Max concurrent background compaction/GC IO calls (default: 2 on 2C2G).
     #[serde(default = "default_bg_io_concurrency")]
     pub max_background_concurrency: usize,
-    /// Max concurrent `get_range` requests fanned out across LSM segments (default: 4).
+    /// Max concurrent Range reads per execution context, shared across segments and prefetch batches (default: 4).
     #[serde(default = "default_max_parallel_ranges")]
     pub max_parallel_ranges: usize,
     /// Gap threshold in bytes for coalescing adjacent `.kseg v2` Range entries (default: 8 KiB).

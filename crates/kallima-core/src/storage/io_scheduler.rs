@@ -675,10 +675,10 @@ impl IoScheduler {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<Bytes>>>,
     {
-        check_current_interrupt_now()?;
         let dedup_key = (path_key, range.start, range.end);
 
         loop {
+            check_current_interrupt_now()?;
             enum Role {
                 Leader(Arc<InflightRangeEntry>),
                 Follower(watch::Receiver<Option<SharedRangeResult>>),
@@ -742,6 +742,13 @@ impl IoScheduler {
                         .await;
                     let shared: SharedRangeResult = match &res {
                         Ok(b) => Ok(b.clone()),
+                        // These failures belong to the leader's query. Close the
+                        // channel without publishing so other callers can retry.
+                        Err(
+                            KallimaError::Cancelled(_)
+                            | KallimaError::DeadlineExceeded { .. }
+                            | KallimaError::CircuitBreakerTripped { .. },
+                        ) => return res,
                         Err(e) => Err(e.to_string()),
                     };
                     let _ = entry.tx.send(Some(shared));
@@ -762,6 +769,32 @@ impl IoScheduler {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<Bytes>>>,
     {
+        // Acquire after single-flight election and before global IO permits.
+        // Independent segment batches must share the query's fan-out budget.
+        let ctx = current_exec_context();
+        let slots = ctx
+            .as_ref()
+            .map(|c| c.range_slots(self.cfg.max_parallel_ranges));
+        let _slot = if let (Some(ctx), Some(slots)) = (&ctx, slots) {
+            let start = Instant::now();
+            let acquire = slots.acquire();
+            tokio::pin!(acquire);
+            let permit = loop {
+                tokio::select! {
+                    res = &mut acquire => break res.map_err(|_| KallimaError::Storage("query range semaphore closed".into()))?,
+                    _ = ctx.cancel_token.cancelled() => return Err(KallimaError::Cancelled("query range wait cancelled".into())),
+                    _ = async {
+                        let ms = ctx.remaining_ms().unwrap_or(10).min(10);
+                        tokio::time::sleep(Duration::from_millis(ms)).await
+                    }, if ctx.deadline_ms.is_some() => ctx.check_interrupt_now()?,
+                }
+            };
+            self.record_io_queue_wait(start.elapsed().as_micros() as u64);
+            ctx.check_interrupt_now()?;
+            Some(permit)
+        } else {
+            None
+        };
         let hedge_delay = self.cfg.hedged_read_delay_ms;
         let can_hedge = hedge_delay > 0
             && priority == IoPriority::Foreground
@@ -784,7 +817,18 @@ impl IoScheduler {
         let res = tokio::select! {
             r1 = &mut fut1 => r1,
             _ = tokio::time::sleep(Duration::from_millis(hedge_delay)) => {
-                if self.try_consume_hedge_credit() {
+                // A hedge must never queue behind its own primary.
+                use futures::FutureExt;
+                let extra = (|| {
+                    if self.hedge_credits.load(Ordering::Relaxed) < HEDGE_TOKEN_COST {
+                        return None;
+                    }
+                    let slot = slots.map(Semaphore::try_acquire).transpose().ok()?;
+                    let permit = self.acquire(priority).now_or_never()?.ok()?;
+                    let bytes = self.acquire_inflight_bytes(est_bytes).now_or_never()?.ok()?;
+                    self.try_consume_hedge_credit().then_some((slot, permit, bytes))
+                })();
+                if let Some(_permits) = extra {
                     self.hedged_reads.fetch_add(1, Ordering::Relaxed);
                     let fut2 = self.run_with_retries(op);
                     tokio::pin!(fut2);
@@ -840,6 +884,44 @@ pub fn injected_transient_error() -> KallimaError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn separate_range_batches_share_slots_only_within_one_query() {
+        use crate::runtime::{with_exec_context, ExecutionContext};
+        let io = IoScheduler::new(IoConfig {
+            max_parallel_ranges: 1,
+            ..Default::default()
+        });
+        let ctx = ExecutionContext::default_system();
+        let read = |path: &str| {
+            io.execute_range_dedup(path.to_owned(), 0..1, IoPriority::Foreground, || async {
+                Ok(None)
+            })
+        };
+        let other = ExecutionContext::default_system();
+        let blocked = with_exec_context(
+            ctx.clone(),
+            io.execute_range_dedup(
+                "a".into(),
+                0..1,
+                IoPriority::Foreground,
+                futures::future::pending,
+            ),
+        );
+        let mut leader = Box::pin(blocked);
+        assert!(futures::poll!(&mut leader).is_pending());
+        let mut queued = Box::pin(with_exec_context(ctx.clone(), read("b")));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert!(futures::poll!(Box::pin(with_exec_context(other.clone(), read("c")))).is_ready());
+        let mut follower = Box::pin(with_exec_context(other, read("b")));
+        assert!(futures::poll!(&mut follower).is_pending());
+        ctx.cancel_token.cancel();
+        assert!(matches!(queued.await, Err(KallimaError::Cancelled(_))));
+        // Another query following the cancelled leader may acquire the same range.
+        follower.await.unwrap();
+        drop(leader);
+        assert_eq!(ctx.range_slots(1).available_permits(), 1);
+    }
 
     #[test]
     fn test_transient_classification_preserves_occ_semantics() {
