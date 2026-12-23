@@ -24,12 +24,14 @@
 
 ---
 
-## 2. 2C2G 低配环境红线（2C2G First）
+## 2. 按测试机资源选择构建并行度和基准
 
-所有编译、单元测试与默认基准（`--profile lite`）必须能在 **2 vCPU / 2 GiB RAM** 机器上稳定运行且无 OOM：
+从仓库根目录运行 `python3 scripts/dev.py` 查看本机选择。**2 vCPU / 2 GiB RAM** 是低配参考。性能和内存结果要同时记录实际资源、基准档位及显式覆盖项。
 
-- **编译约束**：使用 `CARGO_BUILD_JOBS=2`，dev profile 保持 `debug = "line-tables-only"`，release 默认 `lto = false`、`codegen-units = 4`，避免链接器内存峰值超过 `1.4 GiB`。
-- **运行约束**：默认配置 `max_hot_namespaces = 64`、`compaction.concurrency = 1`、`writer_memory_bytes = 15 MiB`、`max_disk_bytes = 2 GiB`。
+- **构建与测试**使用 `python3 scripts/dev.py <命令> ...`。脚本取可见 CPU 数和内存整 GiB 数的较小值，至少为 1，作为 Cargo 任务数和 Rust 测试线程数。Linux 下计入 CPU 亲和性和当前组及上级的资源限制，CPU 配额向下取整。脚本优先读取 cgroup v2 的 `cpu.max`、`memory.max`，缺少有效限额时分别回退到 v1 的 CPU 配额与周期、`memory.limit_in_bytes`。可分别用 `CARGO_BUILD_JOBS`、`RUST_TEST_THREADS` 覆盖。共享机器或并发链接有内存压力时可调低。
+- **本地基准**使用 `python3 scripts/dev.py bench`。至少 4 个 CPU 且内存至少 8 GiB 时选 `full`，其余选 `lite`。显式 `--profile` 优先于 `KALLIMA_BENCH_PROFILE` 和自动选择。CI 或历史对照要明确指定档位，例如 `python3 scripts/dev.py bench --profile lite`。
+- **前后版本对比**必须固定相同的参数、数据集、随机种子、查询序列和缓存状态，优先在同一台机器上运行。跨机器时须显式指定相同的 `--profile`、并发度、数据和查询，并列出两台机器的有效 CPU 和内存。构建任务数与 Rust 测试线程数均不控制基准内部的查询并发。
+- **引擎配置**独立于开发脚本。保留现有低内存 Cargo profile 和引擎默认值，如 `max_hot_namespaces = 64`、`compaction.concurrency = 1`、`writer_memory_bytes = 15 MiB`、`max_disk_bytes = 2 GiB`。
 - **测试夹具纪律**：生成 1 万～10 万级 Namespace 测试数据时必须流式写入并立刻释放内存，严禁全量常驻堆内存。
 
 ---
@@ -51,8 +53,8 @@
 - **注释与文档**：保持已有注释与文档完整性；变更架构契约或默认组件选型时，同步更新 `ARCHITECTURE.md` / `BENCHMARKS.md`。
 - **每次关键里程碑必跑命令**：
   ```bash
-  CARGO_BUILD_JOBS=2 cargo test --workspace
-  CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
+  python3 scripts/dev.py cargo test --workspace
+  python3 scripts/dev.py bench
   ```
 - **对抗式自审（关键持久化/并发代码合并前）**：
   - 逐一检查：崩溃点是否会留下半成品文件？ETag/Conditional Put 冲突是否安全重试且零丢数据？旧段 GC 是否存在并发 404 窗口？本地缓存与 FD 句柄是否存在泄漏？

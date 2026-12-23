@@ -13,10 +13,10 @@ Zero-daemon, fail-open long-term engineering memory powered directly by the sing
 
 ## Quick Install (Recommended)
 
-Build the single static binary (2C2G-friendly):
+Build the single static binary from the repository root.
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo build --release -p kallima-cli
+python3 scripts/dev.py cargo build --release -p kallima-cli
 ```
 
 ### 1. Antigravity (Full Automatic Plugin: MCP + Hooks + Rules + Skill)

@@ -22,7 +22,7 @@ pub(crate) const SEED: u64 = 2026_1219;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Profile {
-    /// 2C2G dev-safe profile (peak RSS < 512 MiB)
+    /// Lightweight reference profile for local comparisons
     Lite,
     /// Larger workstation / CI profile
     Full,
@@ -54,7 +54,7 @@ enum Suite {
 #[derive(Parser, Debug)]
 #[command(
     name = "kallima-bench",
-    about = "Kallima Benchmark & Cloud Object-Storage Verification Harness (2C2G Safe)"
+    about = "Kallima Benchmark & Cloud Object-Storage Verification Harness"
 )]
 struct Args {
     #[arg(long, value_enum, default_value_t = Suite::Component)]

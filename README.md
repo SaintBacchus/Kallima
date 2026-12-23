@@ -24,7 +24,7 @@
 - **Enterprise Multi-Tenant Governance, Time Travel & Optional Schema**:
   - Manifest-persisted per-namespace **Quotas** (`max_docs`, `max_storage_bytes`, `max_wal_pending_bytes`, `max_qps`, `max_egress_bytes_per_min`), bounded LRU **`UsageLedger`** with exact per-namespace OSS egress attribution, **`verify_namespace` (`fsck`)**, and zero-daemon **Prometheus text export**.
   - **Time Travel (`as_of` Epoch / Timestamp / Tag)**, GC-protected **named snapshots**, O(1) zero-rebuild **`restore_namespace`**, zero-rebuild **`branch_namespace`**, document/manifest-level **conditional OCC (`WriteCondition`)**, and default-schemaless optional **`NamespaceSchema`** with zero-rewrite read-time defaults & safe `I64 -> F64` widening.
-- **Strict 5-Layer Pluggable SPI & 2C2G-First**: Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines sit behind clean traits and `EngineRegistry` (`tantivy-split-v1`, `sqlite-fts5-v1`, `flat-sq8-v1`, `flat-f16-v1`, `flat-f32-v1`, `ivf-sq8-v1`, `ivf-rabitq-v1`, `ivf-rabitq-1bit-v1`) so backends can be swapped with zero downtime.
+- **Strict 5-Layer Pluggable SPI**. Full-text (`FullTextBackend`) and vector (`VectorBackend`) engines sit behind clean traits and `EngineRegistry` (`tantivy-split-v1`, `sqlite-fts5-v1`, `flat-sq8-v1`, `flat-f16-v1`, `flat-f32-v1`, `ivf-sq8-v1`, `ivf-rabitq-v1`, `ivf-rabitq-1bit-v1`) so backends can be swapped with zero downtime.
 
 ---
 
@@ -33,7 +33,7 @@
 Install directly from source via `pip` / `maturin` (compiles `kallima-core` into an in-process CPython wheel — no server to start):
 
 ```bash
-CARGO_BUILD_JOBS=2 pip install .
+python3 scripts/dev.py pip install .
 ```
 
 ```python
@@ -135,7 +135,7 @@ The [agent memory tools](integrations/README.md) now identify relationships by t
 
 ## Embedded Rust Quickstart
 
-This example uses the default features of `kallima-core` and Tokio with `macros` and `rt-multi-thread`. Run it from the workspace with `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --doc`.
+This example uses the default features of `kallima-core` and Tokio with `macros` and `rt-multi-thread`. Run it from the workspace with `python3 scripts/dev.py cargo test -p kallima-core --doc`.
 
 ```rust
 use std::collections::BTreeMap;
@@ -205,31 +205,38 @@ async fn main() -> kallima_core::Result<()> {
 - [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Phase 2 kernel deepening design spec (Slices 6–10, all delivered).
 - [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) — Phase 3 master architecture spec (Slices 11–21: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & Query IR, Guardrails & `__sys_*`, HLL Stats & `EXPLAIN`, `ColumnId`, Streaming Compaction, Bi-Temporal & Graph Memory, 10M Cold Search, `kallima-cli`, and ClickHouse-style Regression Fortress).
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Phase 3 Slices 11–21, P1 `cluster_by`/Release/Nightly CI & Phase 4 ecosystem).
-- [AGENTS.md](AGENTS.md) — Hard architectural invariants, 2C2G memory budget guardrails, and Harness-First engineering workflow.
+- [AGENTS.md](AGENTS.md) — Architectural invariants, development resource selection, and verification workflow.
 
 ---
 
-## Verification & Benchmarks (2C2G Safe)
+## Verification & Benchmarks
 
 Every PR / push to `main` is gated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`scripts/check_invariants.py`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and Python `maturin` + `pytest`).
+
+Run `python3 scripts/dev.py` at the repository root to see the detected CPU and memory limits. For commands run through the script, build jobs and Rust test threads default to one per visible CPU or whole GiB of RAM, whichever is lower, with a minimum of one. On Linux the script checks CPU affinity and cgroup v2 limits, including parent groups. It falls back to cgroup v1 separately for CPU and memory. Set `CARGO_BUILD_JOBS` or `RUST_TEST_THREADS` to override either value.
+
+The `bench` shortcut selects `full` with at least 4 CPUs and 8 GiB, otherwise `lite`. An explicit `--profile` takes precedence over `KALLIMA_BENCH_PROFILE` and automatic selection. A direct `kallima-bench` invocation still defaults to `lite`, the 2 CPU / 2 GiB reference profile.
+
+Compare revisions with identical parameters, data, query order and cache state on the same machine when possible. Across machines, explicitly pin the same `--profile`, concurrency, dataset and queries, and report each machine’s CPU and memory limits.
 
 ```bash
 # 1. Check architecture invariants and run Rust unit, integration and documentation tests
 python3 scripts/check_invariants.py
-CARGO_BUILD_JOBS=2 cargo test --workspace
+python3 -m unittest scripts.test_dev
+python3 scripts/dev.py cargo test --workspace
 
 # 2. Build and test the Python SDK, including both Python quickstarts
-CARGO_BUILD_JOBS=2 maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
+python3 scripts/dev.py maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
 pip install --force-reinstall --no-deps target/wheels/kallima-*.whl
 pytest -v python/tests
 
 # 3. Suite 1 component benchmarks (1m uses a local file and the vector backend)
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile lite
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile large-100k
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --profile 1m
+python3 scripts/dev.py bench
+python3 scripts/dev.py bench --profile large-100k
+python3 scripts/dev.py bench --profile 1m
 
 # 4. Suite 3 Scale-to-Zero multi-tenant benchmark (10,000 isolated namespaces, Peak RSS ~97 MiB)
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite scale --profile lite
+python3 scripts/dev.py bench --suite scale --profile lite
 
 # 5. Live Aliyun OSS / S3 / COS smoke & Suite 4 real-embedding benchmark (Keep Bucket Versioning DISABLED!)
 export KALLIMA_OSS_BUCKET="your-kallima-bucket"
@@ -237,8 +244,8 @@ export KALLIMA_OSS_REGION="oss-ap-southeast-1"
 export KALLIMA_OSS_ACCESS_KEY_ID="LTAI..."
 export KALLIMA_OSS_SECRET_ACCESS_KEY="..."
 export DASHSCOPE_API_KEY="sk-..." # Optional once fixture is cached on OSS
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
-CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite real-cloud --max-budget-rmb 1.0
+python3 scripts/dev.py bench --suite oss-smoke --profile lite
+python3 scripts/dev.py bench --suite real-cloud --profile lite --max-budget-rmb 1.0
 ```
 
 ---

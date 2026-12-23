@@ -18,10 +18,10 @@ Every bug fix MUST add a numbered `NNNNN_short_desc.ktest` + `NNNNN_short_desc.r
 
 ```bash
 # Run all declarative regression suites
-CARGO_BUILD_JOBS=2 cargo test -p kallima-core --test regression_runner
+python3 scripts/dev.py cargo test -p kallima-core --test regression_runner
 
 # Intentionally generate/update `.reference` files after adding new `.ktest` cases
-KALLIMA_UPDATE_GOLDEN=1 CARGO_BUILD_JOBS=2 cargo test -p kallima-core --test regression_runner
+KALLIMA_UPDATE_GOLDEN=1 python3 scripts/dev.py cargo test -p kallima-core --test regression_runner
 ```
 
 ## Supported `.ktest` Directives

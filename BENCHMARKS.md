@@ -1,20 +1,23 @@
 # Kallima Benchmarks & Test Suite Specification
 
-> **原则**：先定指标与测试套，再用同一把尺子实测拍板组件选型与架构演进。
-> 所有基准与测试套默认以 **2 vCPU / 2 GiB RAM（2C2G）开发机可稳定运行、零 OOM** 为硬性前提设计。
+> 测试规模可随机器调整，同一组对比的条件必须固定。**2 vCPU / 2 GiB RAM** 是低配参考，历史数据沿用当时的测试条件。
 
 ---
 
-## 1. 硬件基线与运行档位（2C2G First）
+## 1. 测试机资源与运行档位
 
-Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果连开发机 2C2G 都跑不动编译或基准测试，就违背了项目定位。因此所有测试套与压测脚本必须支持两档 Profile：
+在仓库根目录运行 `python3 scripts/dev.py` 查看有效 CPU、内存和默认设置。Linux 下综合 CPU 亲和性、主机资源和 cgroup v1/v2 限额。每个构建任务或 Rust 测试线程按一个可见 CPU 和 1 GiB 内存估算，取较小的并发数，至少 1。用 `CARGO_BUILD_JOBS` 和 `RUST_TEST_THREADS` 分别覆盖。引擎的运行时配置独立生效。
 
-| 运行档位 | 目标环境 | 进程内存上限预算 | 单租户规模档位 | 多租户沉睡规模 | 预计耗时 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`lite`（默认）** | **2C2G 开发机 / 低配 VPS** | 峰值 RSS `< 512 MiB` | `1k` / `10k` / `50k` docs (`384d` / `768d` + `10k × 1536d`) | `10,000` 个 Namespace（支持流式扩展至 `100,000` 轻量租户） | `< 3 min` |
-| **`full`（发布/CI）** | 4C8G+ / 云上压测机 | 峰值 RSS `< 2 GiB` | `1k` / `10k` / `50k` / `200k` docs (`768d` / `1536d`) | `100,000` 个 Namespace + 真实 MinIO / S3 | `10–20 min` |
+`python3 scripts/dev.py bench` 在至少 4 CPU 且内存至少 8 GiB 时运行 `full`，其他机器运行 `lite`。命令行 `--profile` 优先于环境变量 `KALLIMA_BENCH_PROFILE` 和自动选择。直接执行 `kallima-bench` 仍默认运行 `lite`。
 
-### 2C2G 防 OOM 工程铁律
+**版本对比固定相同参数**。优先在同一台机器交替运行，固定构建模式、档位、数据集、随机种子、查询序列、并发、缓存状态、网络延迟、带宽和重复次数。复测历史 `lite` 数据用 `python3 scripts/dev.py bench --profile lite`，并记录资源和覆盖项。跨机器复测还要列出双方实际 CPU 和内存。档位或条件不同的结果分开列出。
+
+| 档位 | 进程 RSS 参考 | Suite 1 全文文档数 | Suite 1 向量规模 | 单独运行 `--suite scale` 默认命名空间数 |
+| :--- | ---: | :--- | :--- | ---: |
+| `lite` | < 512 MiB | 1k / 10k / 50k | 1k / 10k / 50k × 768d，10k × 1536d | 10,000 |
+| `full` | < 2 GiB | 1k / 10k / 50k / 100k | 1k / 10k / 50k / 100k × 768d，10k × 1536d | 50,000 |
+
+### 低内存环境建议
 
 1. **流式数据生成与逐个释放**：构造 1 万～10 万个沉睡 Namespace 时，必须逐个或小批量写入对象存储后立刻释放内存，**严禁**在测试夹具中把所有文档/向量常驻堆内存。
 2. **Compaction 并发度受控**：2C2G 下默认 `compaction_concurrency = 1`，单次 `IndexWriter` 内存预算严格限制在最小安全值（如 Tantivy `15 MiB`），避免多路并发建索引叠加触发 OOM。
@@ -64,9 +67,9 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 ### 2.4 并发安全与故障恢复（Concurrency & Durability）
 
-运行 `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --lib -- governance::tests` 验证容量为 1 的计量 LRU 淘汰后仍执行 QPS 和下载限额，并检查容量耗尽和过期恢复路径。
+运行 `python3 scripts/dev.py cargo test -p kallima-core --lib -- governance::tests` 验证容量为 1 的计量 LRU 淘汰后仍执行 QPS 和下载限额，并检查容量耗尽和过期恢复路径。
 
-运行 `CARGO_BUILD_JOBS=2 cargo test -p kallima-core --test time_travel_and_schema --test regression_runner` 验证持久化与历史视图。测试覆盖 Manifest 已落盘后丢响应、读回结果不可知时冷开与 fsck、恢复快照后的位图隔离、分页所需 WAL 已回收，以及克隆期间源 Manifest 或 WAL 消失。
+运行 `python3 scripts/dev.py cargo test -p kallima-core --test time_travel_and_schema --test regression_runner` 验证持久化与历史视图。测试覆盖 Manifest 已落盘后丢响应、读回结果不可知时冷开与 fsck、恢复快照后的位图隔离、分页所需 WAL 已回收，以及克隆期间源 Manifest 或 WAL 消失。
 
 | 指标 ID | 说明 | 合格门禁 |
 | :--- | :--- | :--- |
@@ -104,7 +107,7 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 ### Suite 1：基础组件选型微基准（`crates/kallima-bench` — 选型拍板专用）
 
-**执行时机**：在锁定正式引擎底层实现之前立即运行，用真实 2C2G 数据决定最终默认组件。
+**执行时机**：选定默认组件前，在同一档位和同一台机器上复测所有候选，记录有效资源与峰值开销。
 
 #### 1A. 全文 + 标量过滤横向评测
 对比实现同一 `FullTextIndex` trait 的候选：
@@ -125,11 +128,11 @@ Kallima 的核心卖点之一是“单二进制极低资源自托管”。如果
 
 **评测矩阵**：
 - `lite`（2C2G）：`1k × 768d`、`10k × 768d`、`50k × 768d`、`10k × 1536d`
-- `full`：追加 `200k × 768d`、`100k × 1536d`
+- `full` 追加 `100k × 768d`
 **重点观察**：构建耗时、文件体积、`mmap` 冷打开耗时、无过滤 / 10% 过滤 / 1% 过滤三档下的 `P99` 延迟与 `Recall@10`、编译时间与二进制体积增量。
 
 #### 组件选型打分决策规则
-- 任一候选若在 2C2G 下触发编译或运行内存超预算（`> 1.4 GiB` 编译 / `> 512 MiB` 运行），直接降级为 optional feature，不得作为默认必选依赖；
+- 分别报告各档位的编译和运行峰值，结合部署目标、吞吐和召回评估默认依赖。
 - `N <= 50k` 档位下，优先选择**冷打开最快 + 1% 过滤召回 >= 0.95 + 体积最小 + 零 FFI 痛点**的组合作为 v0.1 默认内核。
 
 ---

@@ -26,7 +26,7 @@ Kallima 是一个开源、**纯嵌入式（Embedded）**、对象存储原生的
    - 引擎内核**不引入**独立 Server、Raft、Etcd、分布式分片调度或集群协调器。
    - 仅依赖所有对象存储与本地文件系统 100% 通用的原子创建原语（`PutMode::Create` / `If-None-Match: *`）实现 WAL 顺序追加与编号 Manifest CAS，天然支持无状态多进程 / Serverless 函数安全共享同一对象存储桶。
 5. **复用成熟组件，指标驱动选型，支持随时替换或手搓**
-   - 存储抽象复用 `object_store`，全文与向量检索分别通过 **`FullTextBackend`** 与 **`VectorBackend`** SPI 保持严格解耦，并由 [BENCHMARKS.md](file:///home/antigravity/SaintBacchus/Kallima/BENCHMARKS.md) 中的 Suite 1 微基准在 **2C2G 资源约束**下实测拍板 v0.1 默认内核（`tantivy-split-v1` + `flat-sq8-v1`）。
+   - 存储抽象复用 `object_store`，全文与向量检索分别通过 **`FullTextBackend`** 与 **`VectorBackend`** SPI 保持严格解耦，v0.1 基于 Suite 1 的低配实测选用 `tantivy-split-v1` 和 `flat-sq8-v1`。开发基准按测试机有效资源选择档位，版本对比固定相同参数，详见 [基准规范](BENCHMARKS.md)。
 6. **Agent 记忆原语一等公民与开源合规**
    - 原生支持 **BM25 + 向量检索 + 标量过滤 + RRF 融合排序 + Time-Decay 时间衰减 + TTL 自动遗忘**，以及 Namespace 级毫秒创建与彻底删除；Apache 2.0 协议，兼容 Local FS / MinIO / AWS S3 / Cloudflare R2 / OSS / COS / TOS。
 
@@ -598,7 +598,7 @@ engine.delete_namespace("agent_alice").await?;
 Kallima/
 ├── Cargo.toml                  # Rust Workspace 根清单（含 2C2G 友好编译 profile）
 ├── pyproject.toml              # Maturin + PyO3 Python SDK 构建与 pytest 配置
-├── AGENTS.md                   # 架构分层红线、2C2G 约束与 AI 协作工程规则
+├── AGENTS.md                   # 架构分层红线、测试机资源选择与 AI 协作工程规则
 ├── ARCHITECTURE.md             # 本文档
 ├── BENCHMARKS.md               # 指标体系、四层测试套与 Suite 1/3/4 实测记录
 ├── LICENSE                     # Apache 2.0
@@ -733,7 +733,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ### 10.2 阶段性压测目标
 
-完整指标定义、2C2G `lite` 与生产 `full` 两档规格以及 Suite 1 实测数据详见 [BENCHMARKS.md](file:///home/antigravity/SaintBacchus/Kallima/BENCHMARKS.md)：
+完整指标定义、`lite` 与 `full` 两档规格以及 Suite 1 实测数据详见 [BENCHMARKS.md](BENCHMARKS.md)。
 
 | 场景指标 | 目标基线（`full` / 2C2G `lite`） |
 | :--- | :--- |

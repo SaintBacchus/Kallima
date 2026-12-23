@@ -12,7 +12,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 2
   RUST_BACKTRACE: 1
 
 jobs:
@@ -32,6 +31,9 @@ jobs:
       - name: Check AGENTS.md architecture & safety invariants
         run: python3 scripts/check_invariants.py
 
+      - name: Check build and test resource selection
+        run: python3 -m unittest scripts.test_dev
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,10 +46,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lint workspace (cargo clippy)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: python3 scripts/dev.py cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace unit & integration tests
-        run: cargo test --workspace
+        run: python3 scripts/dev.py cargo test --workspace
 
   python-sdk:
     name: Python SDK Gate (Maturin Build & Pytest)
@@ -74,7 +76,7 @@ jobs:
           pip install maturin pytest numpy pyarrow polars duckdb
 
       - name: Build kallima-py wheel (release)
-        run: maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
+        run: python3 scripts/dev.py maturin build --release -m crates/kallima-py/Cargo.toml --out target/wheels
 
       - name: Install built wheel & run pytest suite
         run: |
