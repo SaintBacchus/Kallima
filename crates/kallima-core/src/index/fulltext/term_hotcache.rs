@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tantivy::directory::{Directory, MmapDirectory};
+use tantivy::postings::TermInfo;
 use tantivy::termdict::TermDictionary;
 use tantivy_fst::raw::Fst;
 
@@ -18,6 +19,8 @@ const NODE_BUDGET: usize = 8 * 1024;
 const TOP_TERMS: usize = 32;
 const PATH_LIMIT: usize = 64;
 const MAX_SLICES: usize = 192;
+const MAX_POSTING: usize = 4 * 1024;
+const POSTINGS_BUDGET: usize = 8 * 1024;
 
 pub(super) type Slice = (String, u64, Vec<u8>);
 
@@ -25,6 +28,32 @@ pub(super) type Slice = (String, u64, Vec<u8>);
 pub(super) struct Hints {
     pub navigation: Vec<Slice>,
     pub term_info: Vec<Slice>,
+    pub postings: Vec<Slice>,
+}
+
+// A short unbranched path can lead to a rare term. Prefer complete small
+// lists across both sources, so a few common terms cannot crowd them out.
+fn select_postings(mut candidates: Vec<TermInfo>) -> Vec<TermInfo> {
+    candidates.retain(|t| (1..=MAX_POSTING).contains(&t.postings_range.len()));
+    candidates.sort_unstable_by_key(|t| {
+        (
+            t.postings_range.len(),
+            Reverse(t.doc_freq),
+            t.postings_range.start,
+        )
+    });
+    // The same ordinal may be both frequent and reachable by a short path.
+    candidates.dedup_by_key(|t| t.postings_range.start);
+    let mut remaining = POSTINGS_BUDGET;
+    candidates.retain(|t| {
+        let Some(left) = remaining.checked_sub(t.postings_range.len()) else {
+            return false;
+        };
+        remaining = left;
+        true
+    });
+    candidates.sort_unstable_by_key(|t| t.postings_range.start);
+    candidates
 }
 
 /// The body probe runs first, before other field reads are recorded. Match
@@ -34,7 +63,7 @@ pub(super) fn collect(
     name: &str,
     reads: &[Range<usize>],
     terms: &TermDictionary,
-) -> Option<Hints> {
+) -> Option<(Hints, Vec<TermInfo>)> {
     let [kind, meta, map, ..] = reads else {
         return None;
     };
@@ -105,11 +134,15 @@ pub(super) fn collect(
         }
     }
     let mut popular = Vec::new();
+    let mut candidates = Vec::new();
     let mut key = Vec::new();
     for Reverse((_, Reverse(ord))) in top.into_sorted_vec() {
         popular.push(ord);
         if !terms.ord_to_term(ord, &mut key).ok()? {
             return None;
+        }
+        if let Ok(Some(info)) = terms.get(&key) {
+            candidates.push(info);
         }
         let mut node = root;
         for &b in key.iter().take(PATH_LIMIT) {
@@ -147,6 +180,9 @@ pub(super) fn collect(
                 key.extend(chain.iter().map(|&a| fst.node(a).transition(0).inp));
                 if let Some(ord) = fst.get(&key) {
                     short.push(ord.value());
+                    if let Ok(Some(info)) = terms.get(&key) {
+                        candidates.push(info);
+                    }
                 }
             }
         }
@@ -203,10 +239,19 @@ pub(super) fn collect(
             )
         })
         .unwrap_or_default();
-    Some(Hints {
-        navigation: out,
-        term_info,
-    })
+    let postings = if term_info.is_empty() {
+        Vec::new()
+    } else {
+        select_postings(candidates)
+    };
+    Some((
+        Hints {
+            navigation: out,
+            term_info,
+            ..Default::default()
+        },
+        postings,
+    ))
 }
 
 /// Translate file-relative KHOT offsets to offsets in one field FST.
@@ -253,5 +298,32 @@ impl<'a> Window<'a> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postings_prefer_complete_small_lists_and_deduplicate_paths() {
+        let list = |start, len, freq| TermInfo {
+            postings_range: start..start + len,
+            doc_freq: freq,
+            ..Default::default()
+        };
+        let a = list(10, MAX_POSTING, 50);
+        let b = list(6000, MAX_POSTING, 80);
+        let short = list(100_000, 3, 1);
+        let exact = list(50_000, POSTINGS_BUDGET - MAX_POSTING - 3, 25);
+        let chosen = select_postings(vec![
+            a,
+            b.clone(),
+            exact.clone(),
+            short.clone(),
+            short.clone(),
+        ]);
+        assert_eq!(chosen, vec![b, exact, short]);
+        assert!(select_postings(vec![list(10, 0, 0), list(20, MAX_POSTING + 1, 1)]).is_empty());
     }
 }

@@ -31,7 +31,9 @@ use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     Directory, FileHandle, MmapDirectory, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
 };
-use tantivy::{HasLen, Index, ReloadPolicy};
+use tantivy::postings::TermInfo;
+use tantivy::schema::IndexRecordOption;
+use tantivy::{HasLen, Index, InvertedIndexReader, ReloadPolicy};
 
 use crate::error::{KallimaError, Result};
 use crate::index::spi::FullTextReader;
@@ -294,6 +296,39 @@ impl RecordingDirectory {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn take_recorded(&self) -> HashMap<String, Vec<Range<usize>>> {
+        std::mem::take(&mut *self.recorded.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    // Run only after draining both earlier passes. Use Tantivy itself to
+    // translate field-local offsets to physical .idx ranges. These reads
+    // must never reach the ordinary gap coalescer or its much larger cap.
+    fn record_postings(&self, inv: &InvertedIndexReader, terms: &[TermInfo]) -> Option<Vec<Slice>> {
+        for info in terms {
+            inv.read_block_postings_from_terminfo(info, IndexRecordOption::WithFreqs)
+                .ok()?;
+        }
+        let mut recorded = self.take_recorded().into_iter();
+        let (name, ranges) = recorded.next()?;
+        if recorded.next().is_some() || !name.ends_with(".idx") || ranges.len() != terms.len() {
+            return None;
+        }
+        let file = self.inner.open_read(Path::new(&name)).ok()?;
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut end = 0;
+        for (span, info) in ranges.into_iter().zip(terms) {
+            if span.start < end || span.end > file.len() || span.len() != info.postings_range.len()
+            {
+                return None;
+            }
+            end = span.end;
+            let offset = span.start as u64;
+            let bytes = file.read_bytes_slice(span).ok()?;
+            out.push((name.clone(), offset, bytes.as_slice().to_vec()));
+        }
+        Some(out)
+    }
 }
 
 #[derive(Debug)]
@@ -411,6 +446,8 @@ fn coalesce_ranges_usize(mut ranges: Vec<Range<usize>>, file_len: usize) -> Vec<
 ///    (ALWAYS included in `Hotcache` so `open_lazy_tantivy_split_v2` executes with 0 remote IO).
 /// 2. `probe_ranges`: additional FST/fieldnorm/fast-field/store-checkpoint header ranges
 ///    (capped individually at `HOTCACHE_MAX_SINGLE_SLICE_BYTES` so `Hotcache` stays compact).
+/// 3. Optional navigation, term information and exact posting slices, dropped
+///    in reverse order if the final compressed bundle exceeds the tail probe.
 #[allow(clippy::type_complexity)]
 fn record_hotcache_ranges(
     src_dir: &Path,
@@ -439,24 +476,24 @@ fn record_hotcache_ranges(
             message: format!("hotcache probe IndexReader failed: {e}"),
         })?;
     let searcher = reader.searcher();
-    let open_ranges = rec_dir.snapshot_recorded();
-
-    // Clear recorded map before optional query-probe reads so open_ranges stay strictly isolated.
-    rec_dir
-        .recorded
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    let open_ranges = rec_dir.take_recorded();
 
     let mut hints = Hints::default();
+    let mut postings = None;
     for seg_reader in searcher.segment_readers() {
         // 1. Term dictionary FST / sstable index blocks (body, attr_body, attrs).
         if let Ok(inv) = seg_reader.inverted_index(fields.body) {
             if searcher.segment_readers().len() == 1 {
                 for (name, reads) in rec_dir.snapshot_recorded() {
                     if name.ends_with(".term") {
-                        hints = term_hotcache::collect(&rec_dir.inner, &name, &reads, inv.terms())
-                            .unwrap_or_default();
+                        if let Some((body, terms)) =
+                            term_hotcache::collect(&rec_dir.inner, &name, &reads, inv.terms())
+                        {
+                            hints = body;
+                            if !terms.is_empty() {
+                                postings = Some((inv.clone(), terms));
+                            }
+                        }
                     }
                 }
             }
@@ -484,7 +521,10 @@ fn record_hotcache_ranges(
         let _ = seg_reader.get_store_reader(0);
     }
 
-    let probe_ranges = rec_dir.snapshot_recorded();
+    let probe_ranges = rec_dir.take_recorded();
+    if let Some((inv, terms)) = postings {
+        hints.postings = rec_dir.record_postings(&inv, &terms).unwrap_or_default();
+    }
     Ok((open_ranges, probe_ranges, hints))
 }
 
@@ -701,12 +741,12 @@ fn encode_bundle(
     mut slices: Vec<Slice>,
     hints: Hints,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    // Never split or shadow an existing open-time slice. Navigation hints
-    // are optional; a partially covered hint can fall back to a Range read.
+    // Never split or shadow an existing open-time slice. A partially
+    // covered hint can fall back to a Range read.
     let base = slices.len();
     let mut fallback = Vec::new();
-    for group in [hints.navigation, hints.term_info] {
-        fallback.push((slices.len(), footer.raw_hotcache_bytes));
+    for group in [hints.navigation, hints.term_info, hints.postings] {
+        let before = (slices.len(), footer.raw_hotcache_bytes);
         for (name, start, bytes) in group {
             if slices[..base].iter().any(|(file, offset, data)| {
                 *file == name
@@ -718,6 +758,9 @@ fn encode_bundle(
             footer.raw_hotcache_bytes += bytes.len() as u64;
             slices.push((name, start, bytes));
         }
+        if slices.len() > before.0 {
+            fallback.push(before);
+        }
     }
     // Check the actual compressed wire size, including the JSON footer and
     // trailer. Never turn a one-probe open into two requests.
@@ -726,14 +769,13 @@ fn encode_bundle(
             serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
         let compressed = zstd::bulk::compress(&encode_hotcache_blob(&slices), 3)?;
         if fallback.is_empty()
-            || slices.len() == base
             || json.len() + compressed.len() + KSP2_TRAILER_LEN
                 <= KSP2_INITIAL_TAIL_PROBE_BYTES as usize
         {
             return Ok((json, compressed));
         }
-        // Drop term-info hints before navigation. The existing FST shortcuts
-        // must still fit whenever they would have fit without the new hints.
+        // Drop postings before term info, then navigation. Keep all older
+        // shortcuts whenever they would fit on their own.
         if let Some((count, raw_bytes)) = fallback.pop() {
             slices.truncate(count);
             footer.raw_hotcache_bytes = raw_bytes;
@@ -1107,12 +1149,34 @@ mod hotcache_tests {
             ("a.term".into(), 64, bytes(16)),
             ("a.term".into(), 12 * 1024, bytes(8)),
         ];
+        let info = vec![("a.term".into(), 128, bytes(32))];
+        let previous = encode_bundle(
+            footer.clone(),
+            base.clone(),
+            Hints {
+                navigation: small.clone(),
+                term_info: info.clone(),
+                ..Default::default()
+            },
+        )?;
+        // Oversized posting hints must not evict either older shortcut.
+        let with_postings = encode_bundle(
+            footer.clone(),
+            base.clone(),
+            Hints {
+                navigation: small.clone(),
+                term_info: info,
+                postings: vec![("a.idx".into(), 20, bytes(4096))],
+            },
+        )?;
+        assert_eq!(with_postings, previous);
         let with_info = encode_bundle(
             footer.clone(),
             base.clone(),
             Hints {
                 navigation: small.clone(),
                 term_info: large,
+                ..Default::default()
             },
         )?;
         let (json, zstd) = encode_bundle(

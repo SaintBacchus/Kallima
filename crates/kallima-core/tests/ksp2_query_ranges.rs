@@ -22,6 +22,7 @@ use kallima_core::types::{
 #[derive(Debug, Default)]
 struct Trace {
     blocks: BTreeSet<u64>,
+    requests: Vec<std::ops::Range<u64>>,
     batches: Vec<Vec<u64>>,
     truncate_next: bool,
 }
@@ -40,6 +41,9 @@ impl Ksp2BlockFetcher for Recording {
 
     fn fetch_blocks(&self, first: u64, last: u64) -> Result<Vec<Arc<[u8]>>> {
         let mut trace = self.trace.lock().unwrap();
+        trace
+            .requests
+            .push(first * BLOCK..((last + 1) * BLOCK).min(self.total_len()));
         Ok((first..=last)
             .map(|b| {
                 trace.blocks.insert(b);
@@ -217,9 +221,18 @@ fn with_hot_slices(
     Ksp2HotcacheBundle::from_bundle_bytes(&payload)
 }
 
-// Simulate Slice 30. The body's 16-byte field footer locates the TermInfoStore
+enum Omit {
+    TermInfo,
+    Postings,
+}
+
+// The body's 16-byte field footer locates the TermInfoStore
 // regardless of where Tantivy placed other dictionaries in the composite file.
-fn without_info_hints(split: &[u8], bundle: &Ksp2HotcacheBundle) -> Result<Ksp2HotcacheBundle> {
+fn without_hints(
+    split: &[u8],
+    bundle: &Ksp2HotcacheBundle,
+    omit: Omit,
+) -> Result<Ksp2HotcacheBundle> {
     use bytes::Buf;
 
     let trailer = parse_ksp2_trailer(split).unwrap();
@@ -231,22 +244,32 @@ fn without_info_hints(split: &[u8], bundle: &Ksp2HotcacheBundle) -> Result<Ksp2H
     while !remaining.is_empty() {
         let record = remaining;
         let name_len = remaining.get_u16_le() as usize;
-        let term = remaining[..name_len].ends_with(b".term");
+        let name = std::str::from_utf8(&remaining[..name_len]).unwrap();
         remaining.advance(name_len);
         let offset = remaining.get_u64_le();
         let len = remaining.get_u32_le() as usize;
-        if term && len == 16 && &remaining[8..16] == b"\x01\0\0\0\x01\0\0\0" {
+        if name.ends_with(".term") && len == 16 && &remaining[8..16] == b"\x01\0\0\0\x01\0\0\0" {
             info = offset - (&remaining[..8]).get_u64_le()..offset;
         }
         remaining.advance(len);
-        records.push((term, offset, len, &record[..record.len() - remaining.len()]));
+        records.push((name, offset, len, &record[..record.len() - remaining.len()]));
     }
     assert!(!info.is_empty());
     let mut kept = raw[..12].to_vec();
     let mut count = 0u32;
     let mut size = 0u64;
-    for (term, offset, len, record) in records {
-        if term && info.contains(&offset) {
+    for (name, offset, len, record) in records {
+        let remove = match omit {
+            Omit::TermInfo => name.ends_with(".term") && info.contains(&offset),
+            // Drop interior postings slices, preserving 8-byte token counts
+            // and the composite footer so opening the index stays free.
+            Omit::Postings => {
+                name.ends_with(".idx")
+                    && len != 8
+                    && offset + (len as u64) < bundle.footer.entries[name].1
+            }
+        };
+        if remove {
             continue;
         }
         kept.extend_from_slice(record);
@@ -277,6 +300,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         let suffix = match i {
             0..=2 => "alpha beta",
             3 => "beta alpha",
+            20 => "filler middlekey", // Unique term on a short, unbranched path.
             _ => "filler",
         };
         let mut attributes = std::collections::BTreeMap::new();
@@ -372,7 +396,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
 
     // With only the navigation hints, a hot FST path still reads all term
     // information. Ignore the boundary block potentially shared with .store.
-    let old = without_info_hints(&rec.split, &bundle)?;
+    let old = without_hints(&rec.split, &bundle, Omit::TermInfo)?;
     let cold_reads = |metadata, q: &str, count| -> Result<_> {
         check(open_bundle(metadata)?.as_ref(), q, Standard, None, count)?;
         let mut blocks = term_reads();
@@ -386,6 +410,46 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     let after = cold_reads(bundle.clone(), &a, 1)?;
     assert!(after.is_subset(&before) && after.len() < before.len());
     assert!((1..=2).contains(&after.intersection(&info).count()));
+
+    // Measure real aligned postings requests on the same physical split.
+    // Each single-term query takes the direct (non-batched) postings path.
+    let old = without_hints(&rec.split, &bundle, Omit::Postings)?;
+    let (_, &(start, size)) = bundle
+        .footer
+        .entries
+        .iter()
+        .find(|(name, _)| name.ends_with(".idx"))
+        .unwrap();
+    let postings = |metadata, q: &str, count| -> Result<_> {
+        let reader = open_bundle(metadata)?;
+        assert!(rec.trace.lock().unwrap().requests.is_empty());
+        check(reader.as_ref(), q, Standard, None, count)?;
+        let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        let mut stats = (0, 0);
+        for span in trace.requests {
+            if span.start < start + size && span.end > start {
+                stats.0 += 1;
+                stats.1 += span.end - span.start;
+            }
+        }
+        Ok(stats)
+    };
+    for (key, count) in [("87rapidfrequency", 10), ("middlekey", 1)] {
+        let (calls, bytes) = postings(old.clone(), key, count)?;
+        assert!(calls > 0 && bytes >= BLOCK, "{key}");
+        assert_eq!(postings(bundle.clone(), key, count)?, (0, 0), "{key}");
+    }
+    let cold = postings(old.clone(), &a, 1)?;
+    assert!(cold.0 > 0);
+    assert_eq!(postings(bundle.clone(), &a, 1)?, cold);
+    check(
+        open_bundle(old)?.as_ref(),
+        "87rapidfrequency alpha",
+        Phrase { slop: 0 },
+        None,
+        2,
+    )?;
+    term_reads();
 
     // Reject at the root, a high-fanout hex branch, and a deep node on a
     // high-document-frequency path in the middle of the dictionary.
@@ -424,6 +488,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     check(shared, &near_miss, Standard, None, 0)?;
     check(shared, &b, Standard, None, 1)?;
     check(shared, &format!("{a} {b}"), Standard, None, 2)?;
+    check(shared, &format!("middlekey {a}"), Standard, None, 2)?;
     check(shared, "alpha beta", Phrase { slop: 0 }, None, 2)?;
     check(
         shared,

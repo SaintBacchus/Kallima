@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–31）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–32）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -877,6 +877,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [建段](crates/kallima-core/src/index/fulltext/term_hotcache.rs)复用 Slice 29 的正文 FST 探测。在 `tantivy-split-v2` 的单段词典上，若 TermInfoStore 不超过 256 KiB，则尝试在 KHOT v1 中保留原始块目录。优先选取至多 32 个高文档频率词对应的块，再考虑至多 32 条已完成的短路径。按块去重，热块原始字节不超过 8 KiB，连目录不超过 16 KiB。若压缩后的 KSP2 打开包超出 32 KiB 探测范围，先去掉新增的 TermInfo 提示，再按原策略处理 FST 导航片段。
     - [块目录校验](crates/kallima-core/src/index/fulltext/term_info.rs)限定于 Tantivy 0.22 的布局。每 256 个词一组，核对词数、目录长度、逐块偏移、位宽、末块条数和总长度。目录中包含各组首词的完整信息。其他命中词复用完整的热块，剩余缺块取覆盖它们的最小连续区间，沿用 16 KiB 对齐读取、缓存与查询预算。多词之间可能包含未命中的块，避免为每个词单独请求。
     - [查询私有词典](crates/kallima-core/src/index/fulltext/sparse_terms.rs)只暴露命中词的原始编号。Tantivy 按这些编号解释词频、倒排表及位置偏移，继续使用原始评分和过滤逻辑。缺少完整目录、旧段或预算不足时保留原读法。存储格式和外部 API 保持兼容，已有段在重新合并后获得新提示。详见 [MinIO 对比](BENCHMARKS.md#30-slice-31-按命中词读取-terminfo)。
+
+  - **Slice 32（缓存短倒排表）**
+    - [建段时选择倒排表](crates/kallima-core/src/index/fulltext/term_hotcache.rs)。对能生成 TermInfo 目录的单段 v2 正文词典，复用前两轮选出的至多 32 个高文档频率词和 32 个短路径词。仅考虑长度在 1 B 至 4 KiB 之间的完整倒排表，优先选短表，同长度时优先选文档频率高的词。按物理起点去重，每段新增倒排数据最多 8 KiB。
+    - [独立记录读取范围](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)。在段打开和常规探测完成后，用 Tantivy 的 `WithFreqs` 读取选中的倒排表，取得 `.idx` 文件中的实际范围。只有文件、条数、边界、顺序和长度校验通过时才复制原始片段。相邻列表之间的空隙不计入缓存。压缩后的完整打开包超出 32 KiB 时，依次舍弃倒排表、TermInfo 和 FST 导航提示。
+    - 维持 KSP2 与 KHOT v1 格式。普通查询和批量预取先查完整缓存片段，未覆盖的部分仍由原有的 16 KiB 对齐块路径处理。短语查询所需的 `.pos` 仍按需读取。Slice 31 读端已经可以利用新片段，旧段无需迁移，新建段或重新合并后获得这项优化。详见 [MinIO 实测](BENCHMARKS.md#31-slice-32-缓存短倒排表)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
