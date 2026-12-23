@@ -5,6 +5,7 @@ use std::path::Path;
 use memmap2::Mmap;
 use serde::Deserialize;
 
+use super::lazy_docs::LazyDocs;
 use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
@@ -132,6 +133,7 @@ enum DocStoreBackend {
 /// - Plus lazy `docs_vec.bin` (`KDVC`) & independent `docs_vec.{space}.bin` sidecars for lossless `f32`
 ///   vectors and Stage-2 SIMD reranking.
 pub struct MmapDocStore {
+    remote: Option<LazyDocs>,
     backend: DocStoreBackend,
     vec_sidecar: Option<MmapVecSidecar>,
     named_vec_sidecars: std::collections::BTreeMap<String, MmapVecSidecar>,
@@ -171,15 +173,22 @@ impl MmapDocStore {
         if kcol_path.exists() {
             let reader = KcolReader::open(&kcol_path)?;
             return Ok(Self {
+                remote: None,
                 backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
                 named_vec_sidecars,
             });
         }
 
+        if seg_dir.join(super::lazy_docs::META_FILE).exists() {
+            return Err(KallimaError::CorruptArtifact(
+                "partial docs.kcol cache requires a range reader".into(),
+            ));
+        }
         let path = seg_dir.join(DOCS_JSONL_FILE);
         if !path.exists() {
             return Ok(Self {
+                remote: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
@@ -189,6 +198,7 @@ impl MmapDocStore {
         let file_len = file.metadata()?.len();
         if file_len == 0 {
             return Ok(Self {
+                remote: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
@@ -231,10 +241,34 @@ impl MmapDocStore {
         }
 
         Ok(Self {
+            remote: None,
             backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
             named_vec_sidecars,
         })
+    }
+
+    pub(super) fn open_lazy(seg_dir: &Path, source: LazyDocs) -> Result<Self> {
+        let reader = source.open_metadata(seg_dir)?;
+        Ok(Self {
+            backend: DocStoreBackend::Kcol(Box::new(reader)),
+            remote: Some(source),
+            vec_sidecar: MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?,
+            named_vec_sidecars: open_materialized_named_vec_sidecars(seg_dir)?,
+        })
+    }
+
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub(crate) fn load_text_batch(&self, indices: &[u32]) -> Result<Vec<Option<String>>> {
+        match (&self.remote, self.kcol()) {
+            (Some(source), Some(reader)) => source.load_text_batch(reader, indices),
+            _ => Err(KallimaError::InvalidArgument(
+                "missing lazy KCOL reader".into(),
+            )),
+        }
     }
 
     #[inline]

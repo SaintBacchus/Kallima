@@ -11,6 +11,9 @@ use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
 use crate::types::{DistanceMetric, Document, NamedVectorSpaceMeta};
 
+mod doc_ranges;
+pub use doc_ranges::{DocsFrame, DocsRanges};
+
 pub const KSEG_SCHEMA_VERSION: u32 = 2;
 pub const KSEG_V2_MAGIC: &[u8; 4] = b"KSG2";
 pub const KSEG_V2_TRAILER_LEN: usize = 24;
@@ -112,6 +115,9 @@ pub struct KsegV2Footer {
     pub schema_version: u32,
     pub meta: SegmentMeta,
     pub entries: Vec<KsegEntrySpec>,
+    /// Independent Zstd frames within `docs.kcol`. Absent on legacy and small segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_ranges: Option<DocsRanges>,
 }
 
 impl KsegV2Footer {
@@ -580,14 +586,7 @@ pub fn pack_kseg_from_staged_files_extended(
         &meta_bytes,
         &mut entries,
     )?;
-    append_v2_path(
-        &mut out,
-        &mut cursor,
-        DOCS_KCOL_FILE,
-        kcol_path,
-        3,
-        &mut entries,
-    )?;
+    let docs_ranges = doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries)?;
     if let Some(edges_path) = edges_kcol {
         if edges_path.exists() {
             append_v2_path(
@@ -687,11 +686,13 @@ pub fn pack_kseg_from_staged_files_extended(
         schema_version: KSEG_SCHEMA_VERSION,
         meta: v2_meta,
         entries,
+        docs_ranges,
     };
     let footer_bytes =
         serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
     let footer_offset = cursor;
-    let footer_len = footer_bytes.len() as u32;
+    let footer_len = u32::try_from(footer_bytes.len())
+        .map_err(|_| KallimaError::Serialization("kseg v2 footer length exceeds u32".into()))?;
     let footer_crc32 = crc32fast::hash(&footer_bytes);
 
     out.write_all(&footer_bytes)?;
@@ -900,8 +901,12 @@ pub fn write_cached_kseg_v2_footer_atomic(seg_dir: &Path, footer: &KsegV2Footer)
     }
     let tmp = seg_dir.join(format!(".tmp_footer_{}", Ulid::new()));
     fs::write(&tmp, &bytes)?;
-    let _ = fs::rename(&tmp, &target);
-    let _ = fs::remove_file(&tmp);
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        if !target.is_file() {
+            return Err(err.into());
+        }
+    }
 
     // Also persist `seg_meta.json` atomically so Warm cache checks & tools see standard metadata.
     let meta_target = seg_dir.join(SEG_META_FILE);

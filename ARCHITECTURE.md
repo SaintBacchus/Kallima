@@ -191,7 +191,7 @@ flowchart TD
 ├── [Entry 2] ft.idx          # 不透明全文索引单文件（Zstd/TarZstd，默认 tantivy-split-v1）
 ├── [Entry 3] vec.idx         # 不透明向量索引单文件（Zstd，默认 flat-sq8-v1 / ivf-sq8-v1）
 ├── [Entry 4] docs_vec.bin    # 无损原始 f32 向量二进制旁路文件（KDVC + Zstd(1)，按需懒加载）
-├── Footer JSON               # 各 Entry 的精确字节偏移、压缩长度、编码与 CRC32 校验和
+├── Footer JSON               # 各 Entry 的精确字节偏移、压缩长度、编码与 CRC32 校验和，可选 docs_ranges 帧目录
 └── Trailer (24B)             # "KSG2" | version=2 | footer_offset | footer_len | footer_crc32
 ```
 
@@ -200,7 +200,7 @@ flowchart TD
 > 1. **小段（`<= 64 KiB`）或全量混合查询（`SegmentNeeds::ALL`）**：单次整对象 `GET`（首次打开带代际标记的单段空间，通常为 `1 LIST + 3 GETs`，分别读取代际、Manifest 和段。缓存命中代际后可省去一次 GET）；
 > 2. **大向量段（`> 64 KiB`）的按需局部冷查询**：直接利用 `Manifest` 中记录的 `size_bytes` 发起 1 次尾部 `4 KiB` 有界 `Range`（免 `HEAD`、跨 S3/OSS/COS/R2/LocalFS 100% 通用）解析 Footer，再将所需相邻 Entry（间隔 `<= 8 KiB`）合并为最少次数的有界 `Range GET` 并增量落盘缓存：
 >    - 冷态 `count` / `aggregate` / 列裁剪 `scan` / `get(include_vectors=false)`：仅拉取 `Footer + docs.kcol`，直接经内置 Bitmap/ZoneMap 求值，**节省 `99.1%` 对象存储下行流量**（`10 KiB / 1,193 KiB`）；
->    - 冷态纯 `BM25`：合并单次 Range 拉取 `docs.kcol + ft.idx`，**节省 `98.3%` 流量**；
+>    - 冷态纯 `BM25` 先取文档元数据和需要的全文索引。带 `docs_ranges` 的段只补读最终命中的正文页。旧段仍取完整 `docs.kcol`，默认全文后端可将相邻的 `docs.kcol + ft.idx` 合并为单次 Range；
 >    - 冷态带过滤量化向量检索（`rerank_exact=false`）：过滤直走 `docs.kcol` Bitmap/ZoneMap，跳过 `ft.idx` 与 `docs_vec.bin`，**节省 `77.6%` 流量**；
 >    - 后续在同一热句柄上切换更重查询（如升级 BM25 -> Vector -> 无损 `f32` 重排）时，仅增量 Range 补齐缺失组件，绝不重复下载已缓存文件。
 
@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–23）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–24）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -837,6 +837,12 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [查询批次](crates/kallima-core/src/index/fulltext/query_ranges.rs)在同步查询线程上通过 Tantivy 的实际读取定位范围。对多个词先收集倒排块，短语再收集位置块。Top-K 确定后每 64 个候选收集一次压缩文档块。Hotcache 或 Tantivy 已返回的数据直接使用，缺页时仅在探测作用域内返回专用的延迟读取信号。读取完成后按原排名取回文档，真实错误向上传递。
     - 每批对齐、去重后最多 64 块（1 MiB），受 `io.max_inflight_bytes` 和查询可用内存约束。响应缓冲和块引用按两倍逻辑块大小预留，批次结束释放。超预算、绕过缓存或无法提前定位时沿用按需读取。缓存与在途去重沿用 [lazy_ft](crates/kallima-core/src/cache/lazy_ft.rs)，仅合并连续缺块，不跨空洞。启用 KENC 时实际下载量仍按密文范围计费。
     - [I/O 调度器](crates/kallima-core/src/storage/io_scheduler.rs)在 Range 去重后让同一执行上下文中的各段共享 `io.max_parallel_ranges`（默认 4），也限制对冲副本。全局优先级和在途字节配额继续生效。不同查询可独立使用各自的并行额度。
+
+  - **Slice 24（按需读取 `docs.kcol` 正文）**
+    - [KSG2 写入器](crates/kallima-core/src/storage/kseg/doc_ranges.rs)为 KCOL v1 中至少 4 个文本块且编码后正文合计至少 256 KiB 的新段生成可选的 `docs_ranges`。每个 Zstd 帧记录压缩长度、原始长度和压缩字节 CRC32。首帧覆盖头部、ID 和时间戳，中间每帧对应一个最多 256 行的文本块，末帧覆盖属性、有效期、ACT-R 和 KCOL 目录。顺序解压仍得到完整的原始文件，已有段无需迁移，重写时按同一规则判断。
+    - [按需读取器](crates/kallima-core/src/cache/lazy_docs.rs)校验帧长度、覆盖范围及合并 CRC32。无图遍历的查询可先读首尾帧，缓存为独立的 `docs.kcol.meta`，仅在私有读视图内调整列偏移。所有属性仍随元数据读取。全局排名后每 64 条结果按段和正文页分组，过滤被覆盖、删除、过期或不在有效期的行。只合并连续缺页，按原顺序返回结果和摘要。
+    - 正文批读沿用查询级并行上限，单批压缩字节目标取 1 MiB、在途字节上限和查询剩余内存的最小值。单页不可拆分，仍需通过内存预留。内存块缓存与磁盘 `docs_blocks/` 共用现有淘汰机制，磁盘页校验失败可重新下载。点查、图查询、需要原文的写入和压缩会补齐完整文件。没有帧目录的段继续整项读取。
+    - 散布在不同页的 Top-K 会增加 Range 数和排名后的等待时间。下载量、请求数与耗时的取舍见 [MinIO 实测](BENCHMARKS.md#23-slice-24-docskcol-按需-range-读取)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

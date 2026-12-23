@@ -1,6 +1,7 @@
 pub mod block_cache;
 pub mod delta;
 pub mod doc_store;
+mod lazy_docs;
 pub mod lazy_ft;
 pub mod lazy_rabitq;
 
@@ -53,6 +54,9 @@ use crate::types::Document;
 /// ONLY the exact bytes they need!
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SegmentNeeds {
+    /// Final ranked hits may fetch KCOL text after scoring. Maintenance and
+    /// replay paths that need whole documents always require a full local file.
+    pub lazy_docs_ok: bool,
     pub fulltext: bool,
     pub vector: bool,
     pub lossless_vec: bool,
@@ -76,6 +80,7 @@ pub struct SegmentNeeds {
 
 impl SegmentNeeds {
     pub const DOCS_ONLY: Self = Self {
+        lazy_docs_ok: false,
         fulltext: false,
         vector: false,
         lossless_vec: false,
@@ -86,6 +91,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const BM25: Self = Self {
+        lazy_docs_ok: false,
         fulltext: true,
         vector: false,
         lossless_vec: false,
@@ -96,6 +102,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const VECTOR_QUANTIZED: Self = Self {
+        lazy_docs_ok: false,
         fulltext: false,
         vector: true,
         lossless_vec: false,
@@ -106,6 +113,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const VECTOR_EXACT: Self = Self {
+        lazy_docs_ok: false,
         fulltext: false,
         vector: true,
         lossless_vec: true,
@@ -116,6 +124,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const HYBRID_QUANTIZED: Self = Self {
+        lazy_docs_ok: false,
         fulltext: true,
         vector: true,
         lossless_vec: false,
@@ -126,6 +135,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const DOCS_AND_LOSSLESS_VEC: Self = Self {
+        lazy_docs_ok: false,
         fulltext: false,
         vector: false,
         lossless_vec: true,
@@ -136,6 +146,7 @@ impl SegmentNeeds {
         graph: false,
     };
     pub const DOCS_AND_GRAPH: Self = Self {
+        lazy_docs_ok: false,
         fulltext: false,
         vector: false,
         lossless_vec: false,
@@ -146,6 +157,7 @@ impl SegmentNeeds {
         graph: true,
     };
     pub const ALL: Self = Self {
+        lazy_docs_ok: false,
         fulltext: true,
         vector: true,
         lossless_vec: true,
@@ -171,6 +183,7 @@ impl SegmentNeeds {
         let mut named_vectors = self.named_vectors.clone();
         named_vectors.extend(other.named_vectors.iter().cloned());
         Self {
+            lazy_docs_ok: self.lazy_docs_ok && other.lazy_docs_ok,
             fulltext: self.fulltext || other.fulltext,
             vector: self.vector || other.vector,
             lossless_vec: self.lossless_vec || other.lossless_vec,
@@ -227,6 +240,9 @@ pub struct OpenedSegment {
 impl OpenedSegment {
     /// Returns true if all components requested by `needs` that exist in this segment are loaded.
     pub fn satisfies(&self, needs: &SegmentNeeds) -> bool {
+        if self.docs.is_lazy() && !needs.lazy_docs_ok {
+            return false;
+        }
         if needs.fulltext && self.has_remote_ft {
             let ok = self.ft_reader.is_some() && (!self.ft_is_lazy || needs.lazy_ft_ok);
             if !ok {
@@ -309,6 +325,7 @@ impl OpenedSegment {
                 .keys()
                 .any(|s| !self.named_vec_readers.contains_key(s));
         SegmentNeeds {
+            lazy_docs_ok: self.docs.is_lazy(),
             fulltext: self.ft_reader.is_some(),
             vector: self.vec_reader.is_some() || self.lazy_rabitq.is_some(),
             lossless_vec: self.docs.has_lossless_vectors()
@@ -755,7 +772,9 @@ pub struct SegmentCacheSnapshot {
 
 fn detect_segment_kcol_edition(seg_dir: &Path) -> u64 {
     let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
-    let Ok(mut f) = fs::File::open(kcol_path) else {
+    let Ok(mut f) =
+        fs::File::open(kcol_path).or_else(|_| fs::File::open(seg_dir.join(lazy_docs::META_FILE)))
+    else {
         return 0;
     };
     let mut magic = [0u8; 4];
@@ -861,7 +880,6 @@ struct CacheResidency {
     disk: Mutex<DiskUsage>,
     max_disk_bytes: u64,
     metadata_disk_reserve_ratio: f64,
-    #[cfg(feature = "ft-tantivy")]
     clock: Arc<dyn Clock>,
 }
 
@@ -951,13 +969,34 @@ impl CacheResidency {
     }
 }
 
-#[cfg(feature = "ft-tantivy")]
+fn write_file_atomic(storage: &StorageClient, path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", Ulid::new()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = storage.check_cache_rename(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        if path.exists() {
+            return Ok(());
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 struct LazyDiskTracker {
     owner: Weak<CacheResidency>,
     ns: String,
 }
 
-#[cfg(feature = "ft-tantivy")]
 impl LazyDiskTracker {
     fn new(owner: &Arc<CacheResidency>, ns: &str) -> Self {
         Self {
@@ -1055,7 +1094,6 @@ impl NamespaceCacheManager {
                 disk: Mutex::new(DiskUsage::default()),
                 max_disk_bytes: cfg.max_disk_bytes,
                 metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
-                #[cfg(feature = "ft-tantivy")]
                 clock: clock.clone(),
             }),
             cfg,
@@ -1272,7 +1310,13 @@ impl NamespaceCacheManager {
             // A component upgrade returns Warm/Cold and callers won't perform a Hot refresh.
             self.refresh_if_needed_with(&handle, true, needs.clone())
                 .await?;
-            let all_warm = self.upgrade_handle_segments(&handle, &needs).await?;
+            // Serialize publication with WAL replay and manifest refresh. A
+            // concurrent upgrade must never replace a full reader with a
+            // metadata-only reader computed from an earlier snapshot.
+            let all_warm = {
+                let _writer = handle.write_lock.lock().await;
+                self.upgrade_handle_segments(&handle, &needs).await?
+            };
             handle.touch(now);
             self.touch_disk_lru(ns, now);
             let tier = if all_warm {
@@ -1460,9 +1504,27 @@ impl NamespaceCacheManager {
         Ok(Some((handle, tier)))
     }
 
+    /// Another read can refresh HEAD between hydration and cloning a view.
+    /// Check and capture the same segment set under one state read lock.
+    pub(crate) async fn read_state_with_needs<'a>(
+        &self,
+        handle: &'a HotNamespace,
+        needs: &SegmentNeeds,
+    ) -> Result<std::sync::RwLockReadGuard<'a, NamespaceState>> {
+        {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            if st.segments.iter().all(|s| s.reader.satisfies(needs)) {
+                return Ok(st);
+            }
+        }
+        let _writer = handle.write_lock.lock().await;
+        self.upgrade_handle_segments(handle, needs).await?;
+        Ok(handle.state.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Upgrades any partially-hydrated segments on an already-Hot handle to satisfy `needs`,
     /// preserving already-loaded readers and fetching ONLY missing `.kseg v2` components via HTTP `Range`.
-    async fn upgrade_handle_segments(
+    pub(crate) async fn upgrade_handle_segments(
         &self,
         handle: &HotNamespace,
         needs: &SegmentNeeds,
@@ -2113,6 +2175,7 @@ impl NamespaceCacheManager {
                     &key,
                     &missing,
                     &seg_dir,
+                    needs.lazy_docs_ok.then_some(&footer),
                     footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
                 )
                 .await?;
@@ -2152,7 +2215,7 @@ impl NamespaceCacheManager {
         }
 
         // Case B: Legacy `.kseg v1` completely unpacked on disk (no `kseg_v2_footer.json`).
-        if seg_dir.join(SEG_META_FILE).exists() {
+        if seg_dir.join(SEG_META_FILE).exists() && !seg_dir.join(lazy_docs::META_FILE).exists() {
             return Ok(true);
         }
 
@@ -2166,7 +2229,10 @@ impl NamespaceCacheManager {
                     .any(|s| !named_vec_artifact_path(&seg_dir, s).exists()));
 
         // Case C: Pure Cold segment — full GET ONLY when caller needs ALL entries and is NOT using lazy Range handles!
-        if needs.is_all() && !wants_any_lazy {
+        // An interrupted partial hydration can leave a directory without a
+        // footer. Merge missing entries below instead of discarding a full
+        // unpack when its destination already exists.
+        if needs.is_all() && !wants_any_lazy && !seg_dir.exists() {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
                     "missing segment object {} for namespace {ns}",
@@ -2280,6 +2346,7 @@ impl NamespaceCacheManager {
             &key,
             &remote_needed,
             &seg_dir,
+            needs.lazy_docs_ok.then_some(&footer),
             footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
         )
         .await?;
@@ -2307,38 +2374,52 @@ impl NamespaceCacheManager {
         Ok(false)
     }
 
-    /// Once the footer is known, the column file and KSP2 probe are independent.
-    /// Overlap only a single entry with the probe so their combined fan-out
-    /// cannot exceed the per-batch range limit. Both use the global scheduler.
+    /// All three independent readers share the query's range slots. A document
+    /// frame index is optional, so old segments still take the whole-entry path.
     async fn hydrate_query_entries(
         &self,
         key: &object_store::path::Path,
         entries: &[KsegEntrySpec],
         seg_dir: &Path,
+        lazy_docs: Option<&KsegV2Footer>,
         lazy_ft: Option<&KsegEntrySpec>,
     ) -> Result<bool> {
         let entries_read = self.fetch_kseg_v2_entries_coalesced(key, entries, seg_dir);
+        let docs = async {
+            if let Some(footer) = lazy_docs.filter(|f| f.docs_ranges.is_some()) {
+                return lazy_docs::ensure_metadata(&self.storage, key, seg_dir, footer).await;
+            }
+            Ok(true)
+        };
+        let hotcache = async {
+            #[cfg(feature = "ft-tantivy")]
+            if let Some(ft) = lazy_ft {
+                return ensure_ksp2_hotcache(&self.storage, key, ft, seg_dir).await;
+            }
+            #[cfg(not(feature = "ft-tantivy"))]
+            let _ = lazy_ft;
+            Ok(true)
+        };
         #[cfg(feature = "ft-tantivy")]
-        if let Some(ft) = lazy_ft {
-            let hotcache = ensure_ksp2_hotcache(&self.storage, key, ft, seg_dir);
-            let parallel = entries.len() == 1
-                && self.storage.io_config().max_parallel_ranges >= 2
-                && self.memory.available_bytes()
-                    >= entries[0].compressed_len.saturating_add(
-                        crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES,
-                    );
-            let warm = if parallel {
-                tokio::try_join!(entries_read, hotcache)?.1
-            } else {
-                entries_read.await?;
-                hotcache.await?
-            };
-            return Ok(warm && entries.is_empty());
-        }
+        let probe_bytes = lazy_ft.map_or(0, |ft| {
+            ft.raw_len
+                .min(crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES)
+        });
         #[cfg(not(feature = "ft-tantivy"))]
-        let _ = lazy_ft;
-        entries_read.await?;
-        Ok(entries.is_empty())
+        let probe_bytes = 0;
+        let parallel = entries.len() <= 1
+            && self.storage.io_config().max_parallel_ranges >= 2
+            && self.memory.available_bytes()
+                >= entries
+                    .first()
+                    .map_or(0, |e| e.compressed_len)
+                    .saturating_add(probe_bytes);
+        let ((), docs_warm, ft_warm) = if parallel {
+            tokio::try_join!(entries_read, docs, hotcache)?
+        } else {
+            (entries_read.await?, docs.await?, hotcache.await?)
+        };
+        Ok(entries.is_empty() && docs_warm && ft_warm)
     }
 
     /// Fetches `.kseg v2` entries via `StorageClient::get_ranges_coalesced`: adjacent entries (gap
@@ -2448,8 +2529,18 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: &SegmentNeeds,
     ) -> Result<OpenedSegment> {
-        let docs = MmapDocStore::open(seg_dir)?;
         let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
+        let docs = match (ns_opt, cached_footer.as_ref()) {
+            (Some(ns), Some(footer))
+                if needs.lazy_docs_ok
+                    && footer.docs_ranges.is_some()
+                    && !seg_dir.join(DOCS_KCOL_FILE).exists() =>
+            {
+                let source = lazy_docs::LazyDocs::new(self, ns, seg_id, seg_dir, footer)?;
+                MmapDocStore::open_lazy(seg_dir, source)?
+            }
+            _ => MmapDocStore::open(seg_dir)?,
+        };
 
         let ft_path = ft_artifact_path(seg_dir);
         let (ft_reader, ft_is_lazy) = if needs.fulltext && ft_path.exists() {
@@ -3219,9 +3310,10 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
         } else if let Ok(meta) = entry.metadata() {
             // Atomic writes stage b_*.tmp.<ulid> beside the final b_*.bin.
             // A concurrent namespace refresh must never charge a staging file.
-            let staged_ft_block = dir.ends_with(FT_BLOCKS_CACHE_DIR)
+            let staged_lazy_block = (dir.ends_with(FT_BLOCKS_CACHE_DIR)
+                || dir.ends_with(lazy_docs::BLOCKS_DIR))
                 && path.extension().is_none_or(|ext| ext != "bin");
-            if meta.is_file() && !staged_ft_block {
+            if meta.is_file() && !staged_lazy_block {
                 out.push((path, meta.len()));
             }
         }
@@ -3255,6 +3347,7 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
             dir_name == crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR
                 || dir_name.starts_with("partitions_")
                 || dir_name == FT_BLOCKS_CACHE_DIR
+                || dir_name == lazy_docs::BLOCKS_DIR
         });
     if in_evictable_blocks_dir {
         return (DiskBlockTier::Data, true);
@@ -3266,6 +3359,7 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
             | SEG_META_FILE
             | VEC_HEADER_CACHE_FILE
             | FT_HOTCACHE_FILE
+            | lazy_docs::META_FILE
             | DOCS_KCOL_FILE
             | crate::cache::lazy_rabitq::DOCS_VEC_SLOTS_CACHE_FILE
     ) || fname.starts_with("del_")
@@ -3347,8 +3441,9 @@ fn missing_entries_for_needs(
         return missing;
     }
 
-    // Always materialize `docs.kcol` (plus `seg_meta.json` is written from footer directly).
-    check(DOCS_KCOL_FILE);
+    if !needs.lazy_docs_ok || footer.docs_ranges.is_none() {
+        check(DOCS_KCOL_FILE);
+    }
     if needs.fulltext && !use_lazy_ft {
         check(FT_ARTIFACT_FILE);
     }

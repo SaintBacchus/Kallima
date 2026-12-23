@@ -1193,7 +1193,6 @@ impl StorageClient {
 
     /// Sparse query batches are charged by aligned block. Never bridge an
     /// unrequested gap, even when ordinary entry reads allow overfetch.
-    #[cfg(feature = "ft-tantivy")]
     pub(crate) async fn get_ranges_exact(
         &self,
         path: &ObjPath,

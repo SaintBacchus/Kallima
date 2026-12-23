@@ -7,12 +7,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use futures::stream::BoxStream;
+use futures::StreamExt;
 use kallima_core::cache::block_cache::SegmentedBlockCache;
 use kallima_core::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
 use kallima_core::cache::lazy_rabitq::{ensure_krbq_coarse_header, LazyRabitqHandle};
 use kallima_core::clock::ManualClock;
 use kallima_core::config::{EngineConfig, IoConfig, StorageConfig};
-use kallima_core::engine::{ConsistencyLevel, KallimaEngine, QueryRequest, UpsertDoc, WarmMode};
+use kallima_core::engine::{
+    ConsistencyLevel, KallimaEngine, QueryRequest, ScoredDoc, UpsertDoc, WarmMode,
+};
 use kallima_core::index::default_registry;
 use kallima_core::index::spi::{
     BuildBudget, VectorBackend, VectorFilterSummaryRecord, VectorReader,
@@ -23,10 +26,11 @@ use kallima_core::index::vector::ivf_rabitq::{
 };
 use kallima_core::runtime::MemoryManager;
 use kallima_core::simd::{dot_f32, norm_sq_f32};
-use kallima_core::storage::kcol::write_kcol_with_catalog;
+use kallima_core::storage::kcol::{write_kcol_with_catalog, KCOL_BLOCK_SIZE};
 use kallima_core::storage::kseg::{
     pack_kseg_from_staged_files, parse_kseg_v2_footer, parse_kseg_v2_trailer,
-    write_docs_vec_bin_streaming, SegmentMeta, DOCS_VEC_FILE, FT_ARTIFACT_FILE, VEC_ARTIFACT_FILE,
+    write_docs_vec_bin_streaming, SegmentMeta, DOCS_KCOL_FILE, DOCS_VEC_FILE, FT_ARTIFACT_FILE,
+    KSEG_V2_FOOTER_CACHE_FILE, VEC_ARTIFACT_FILE,
 };
 use kallima_core::storage::manifest::load_latest_manifest;
 use kallima_core::storage::{InMemoryKeyProvider, StorageClient, KENC_MAGIC};
@@ -40,6 +44,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use tempfile::tempdir;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 struct RecordedRead {
@@ -52,6 +57,7 @@ struct RecordedRead {
 struct RecordingObjectStore {
     inner: InMemory,
     reads: Arc<Mutex<Vec<RecordedRead>>>,
+    pause_list: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl RecordingObjectStore {
@@ -59,6 +65,7 @@ impl RecordingObjectStore {
         Self {
             inner: InMemory::new(),
             reads: Arc::new(Mutex::new(Vec::new())),
+            pause_list: Mutex::new(None),
         }
     }
 
@@ -167,7 +174,18 @@ impl ObjectStore for RecordingObjectStore {
         &self,
         prefix: Option<&ObjPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let listing = self.inner.list(prefix);
+        let Some((ready, resume)) = self.pause_list.lock().unwrap().take() else {
+            return listing;
+        };
+        futures::stream::once(async move {
+            let snapshot = listing.collect::<Vec<_>>().await;
+            ready.send(()).unwrap();
+            resume.await.unwrap();
+            futures::stream::iter(snapshot)
+        })
+        .flatten()
+        .boxed()
     }
 
     fn list_with_delimiter<'life0, 'life1, 'async_trait>(
@@ -246,6 +264,7 @@ fn range_overlap(a: &Range<u64>, b: &Range<u64>) -> u64 {
 
 /// Pillar 1: Quickwit-style `tantivy-split-v2` (`KSPL v2` `Hotcache`) end-to-end test:
 /// - Verifies `< 5%` of `ft.idx` downloaded on a cold single-term BM25 query over a multi-MiB index
+/// - Verifies only winning text pages are fetched, including no text on a miss and reuse on disk
 /// - Verifies bit-exact BM25 score parity against local mmap `tantivy-split-v1` across
 ///   Standard (EN + ZH), Phrase, Prefix, Fuzzy, field_boosts, Filter, and TTL expiry
 /// - Verifies 2nd query hits `SegmentedBlockCache` (0 additional Range GETs) and `WarmMode::Full` upgrades cleanly.
@@ -289,8 +308,7 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     // Build a realistic 10,000-doc corpus with a Zipfian vocabulary (~4,000 terms, ~85 tokens/doc)
     // so the clean single-segment `ft.idx` exceeds 2.5 MiB and demonstrates `< 5%` cold egress.
     let n_docs = 10_000usize;
-    let mut docs = Vec::with_capacity(n_docs);
-    for i in 0..n_docs {
+    let make_doc = |i: usize| {
         let mut text = String::with_capacity(900);
         use std::fmt::Write as _;
         let _ = write!(&mut text, "docgrp_{} ", i / 32);
@@ -327,7 +345,7 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
             text.push_str(" zephyrkallimz fuzzy neighbor quickwit split");
             attrs.insert("title".into(), AttrValue::String("fuzzy test".into()));
         }
-        docs.push(UpsertDoc {
+        UpsertDoc {
             id: format!("doc_{i:05}"),
             text: Some(text),
             vector: None,
@@ -338,16 +356,61 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
             valid_from_ms: None,
             valid_until_ms: None,
             importance: None,
-        });
-    }
+        }
+    };
 
     // Write in 1,000-doc batches and compact to 1 immutable `.kseg v2` per namespace.
-    for chunk in docs.chunks(1000) {
-        eng_v1.upsert("ns_v1", chunk.to_vec()).await.unwrap();
-        eng_v2.upsert("ns_v2", chunk.to_vec()).await.unwrap();
+    for start in (0..n_docs).step_by(1000) {
+        let chunk: Vec<_> = (start..(start + 1000).min(n_docs)).map(make_doc).collect();
+        eng_v1.upsert("ns_v1", chunk.clone()).await.unwrap();
+        eng_v2.upsert("ns_v2", chunk).await.unwrap();
     }
     eng_v1.compact_full("ns_v1").await.unwrap();
-    eng_v2.compact_full("ns_v2").await.unwrap();
+    {
+        // Pause a strong GET after listing the WAL-only namespace. A concurrent
+        // BM25 refresh installs a new partial reader before GET clones its view.
+        let dir = tempdir().unwrap();
+        let mut cfg = cfg_v2.clone();
+        cfg.cache.dir = dir.path().to_owned();
+        let reader =
+            KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
+                .unwrap();
+        let ids = [make_doc(42).id];
+        let get = || reader.get("ns_v2", &ids, false, ConsistencyLevel::Strong);
+        let original = get().await.unwrap();
+        assert_eq!(original.len(), 1);
+        let (ready, listed) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *store.pause_list.lock().unwrap() = Some((ready, paused));
+        let (result, ()) = tokio::join!(get(), async {
+            listed.await.unwrap();
+            eng_v2.compact_full("ns_v2").await.unwrap();
+            let hits = reader
+                .query(
+                    "ns_v2",
+                    QueryRequest {
+                        text: Some("zephyrkallima".into()),
+                        consistency: ConsistencyLevel::Strong,
+                        ..QueryRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.results.len(), 3);
+            let m = load_latest_manifest(&storage, "ns_v2")
+                .await
+                .unwrap()
+                .unwrap();
+            let local = dir
+                .path()
+                .join("ns/ns_v2")
+                .join(format!("seg_{}", m.segments[0].seg_id));
+            assert!(local.join("docs.kcol.meta").exists());
+            assert!(!local.join(DOCS_KCOL_FILE).exists());
+            resume.send(()).unwrap();
+        });
+        assert_eq!(result.unwrap(), original);
+    }
 
     // Locate `ft.idx` entry byte bounds inside `ns_v2`'s `.kseg v2`.
     let m2 = load_latest_manifest(&storage, "ns_v2")
@@ -372,6 +435,50 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
         ft_entry.raw_len
     );
     let ft_byte_range = ft_entry.offset..ft_entry.end();
+    let docs_entry = footer2.entry(DOCS_KCOL_FILE).unwrap();
+    let frames = footer2
+        .docs_ranges
+        .as_ref()
+        .unwrap()
+        .frames(docs_entry)
+        .unwrap();
+    let pages = &frames[1..frames.len() - 1];
+    assert_eq!(pages.len(), n_docs.div_ceil(KCOL_BLOCK_SIZE));
+
+    // Compaction sorts these fixed-width IDs lexicographically, so the numeric suffix
+    // gives the KCOL row. Rebuild the source document independently of either reader.
+    let row = |hit: &ScoredDoc| {
+        hit.id
+            .strip_prefix("doc_")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let check_content = |hits: &[ScoredDoc]| {
+        for hit in hits {
+            let expected = make_doc(row(hit));
+            assert_eq!(hit.id, expected.id);
+            assert_eq!(hit.text, expected.text);
+            assert_eq!(hit.attributes, expected.attributes);
+        }
+    };
+    let check_pages = |reads: &[RecordedRead], hits: &[ScoredDoc]| {
+        let wanted: HashSet<_> = hits.iter().map(|hit| row(hit) / KCOL_BLOCK_SIZE).collect();
+        for (index, page) in pages.iter().enumerate() {
+            // Count actual bytes, including coalesced ranges and any duplicate downloads.
+            let received: u64 = reads
+                .iter()
+                .filter(|r| r.path == seg2_key.as_ref())
+                .map(|r| range_overlap(&r.range, &page.range))
+                .sum();
+            let expected = if wanted.contains(&index) {
+                page.range.end - page.range.start
+            } else {
+                0
+            };
+            assert_eq!(received, expected, "unexpected bytes for text page {index}");
+        }
+    };
 
     // Open a completely fresh Cold reader for `ns_v2` (empty cache dir!).
     let cold_cache_v2 = tempdir().unwrap();
@@ -398,6 +505,8 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     let r_v2_rare = cold_v2.query("ns_v2", q_rare.clone()).await.unwrap();
 
     let reads_cold = store.snapshot_reads();
+    check_pages(&reads_cold, &r_v2_rare.results);
+    check_content(&r_v2_rare.results);
     let ft_bytes_downloaded: u64 = reads_cold
         .iter()
         .filter(|r| r.path == seg2_key.as_ref())
@@ -431,6 +540,10 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     assert!(seg2_cache_dir.join(FT_HOTCACHE_FILE).exists());
     assert!(seg2_cache_dir.join(FT_BLOCKS_CACHE_DIR).exists());
     assert!(!seg2_cache_dir.join(FT_ARTIFACT_FILE).exists());
+    assert!(seg2_cache_dir.join("docs.kcol.meta").is_file());
+    assert!(!seg2_cache_dir.join(DOCS_KCOL_FILE).exists());
+    let docs_blocks = seg2_cache_dir.join("docs_blocks");
+    assert_eq!(fs::read_dir(&docs_blocks).unwrap().count(), 3);
 
     // The first query creates lazy blocks after hydration. The metrics must reflect
     // them immediately, without a vector query, a rescan, or a restart.
@@ -444,8 +557,97 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     };
     let base = file_bytes(&seg2_cache_dir);
     let block_bytes = file_bytes(&seg2_cache_dir.join(FT_BLOCKS_CACHE_DIR));
+    let text_bytes = file_bytes(&docs_blocks);
     assert!(block_bytes > 0);
-    assert_eq!(cold_v2.metrics().cache.disk_cache_bytes, base + block_bytes);
+    assert!(text_bytes > 0);
+    assert_eq!(
+        cold_v2.metrics().cache.disk_cache_bytes,
+        base + block_bytes + text_bytes
+    );
+
+    // A fresh miss may hydrate metadata only. Three matches with top_k=1 must
+    // then read just the winner's page, even if more candidates were scored.
+    {
+        let dir = tempdir().unwrap();
+        let mut cfg = cfg_v2.clone();
+        cfg.cache.dir = dir.path().to_owned();
+        let open = || {
+            KallimaEngine::open_with(
+                cfg.clone(),
+                default_registry(),
+                clock.clone(),
+                storage.clone(),
+            )
+            .unwrap()
+        };
+        let probe = open();
+        let mut query = q_rare.clone();
+        query.text = Some("absentkallimaterm".into());
+        store.clear_reads();
+        let miss = probe.query("ns_v2", query).await.unwrap();
+        assert!(miss.results.is_empty());
+        check_pages(&store.snapshot_reads(), &[]);
+        let mut one = q_rare.clone();
+        one.top_k = 1;
+        store.clear_reads();
+        let first = probe.query("ns_v2", one.clone()).await.unwrap();
+        assert_eq!(first.results.len(), 1);
+        assert_eq!(first.results[0].id, r_v2_rare.results[0].id);
+        check_pages(&store.snapshot_reads(), &first.results);
+        check_content(&first.results);
+        drop(probe);
+
+        let reopened = open();
+        store.clear_reads();
+        let warm = reopened.query("ns_v2", one.clone()).await.unwrap();
+        assert_eq!(warm.results.len(), 1);
+        assert_eq!(warm.results[0].id, first.results[0].id);
+        check_content(&warm.results);
+        assert!(!store
+            .snapshot_reads()
+            .iter()
+            .any(|r| r.path == seg2_key.as_ref()));
+
+        // An interrupted eviction can remove the footer or leave a damaged local
+        // block. Reopen, recover the index and fetch only the lost winner page.
+        drop(reopened);
+        let local = dir
+            .path()
+            .join("ns/ns_v2")
+            .join(format!("seg_{}", seg2.seg_id));
+        let page = row(&first.results[0]) / KCOL_BLOCK_SIZE;
+        let block = local.join("docs_blocks").join(format!("p_{page:08}.bin"));
+        let saved = fs::read(&block).unwrap();
+        fs::write(&block, b"truncated").unwrap();
+        fs::remove_file(local.join(KSEG_V2_FOOTER_CACHE_FILE)).unwrap();
+        let reopened = open();
+        store.clear_reads();
+        let recovered = reopened.query("ns_v2", one).await.unwrap();
+        assert_eq!(recovered.results.len(), 1);
+        assert_eq!(recovered.results[0].id, first.results[0].id);
+        check_content(&recovered.results);
+        check_pages(&store.snapshot_reads(), &recovered.results);
+        assert_eq!(fs::read(&block).unwrap(), saved);
+
+        // A point lookup upgrades the partial cache, including the short last page.
+        let full = local.join(DOCS_KCOL_FILE);
+        assert!(!full.exists());
+        let last = make_doc(n_docs - 1);
+        let docs = reopened
+            .get(
+                "ns_v2",
+                std::slice::from_ref(&last.id),
+                false,
+                ConsistencyLevel::Strong,
+            )
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, last.id);
+        assert_eq!(docs[0].text, last.text);
+        assert_eq!(docs[0].attributes, last.attributes);
+        assert_eq!(fs::metadata(full).unwrap().len(), docs_entry.raw_len);
+    }
 
     // Give a separate cold reader room for metadata only. Evict every lazy
     // block immediately while still returning all matching document IDs.
@@ -459,6 +661,7 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
             KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
                 .unwrap();
         let hits = tight.query("ns_v2", q_rare.clone()).await.unwrap();
+        check_content(&hits.results);
         assert_eq!(
             hits.results.iter().map(|h| &h.id).collect::<Vec<_>>(),
             r_v2_rare.results.iter().map(|h| &h.id).collect::<Vec<_>>()
@@ -472,6 +675,9 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
             .join(format!("seg_{}", seg2.seg_id));
         assert!(dir.join(FT_HOTCACHE_FILE).exists());
         assert_eq!(file_bytes(&dir.join(FT_BLOCKS_CACHE_DIR)), 0);
+        if dir.join("docs_blocks").exists() {
+            assert_eq!(file_bytes(&dir.join("docs_blocks")), 0);
+        }
     }
 
     // Exact score & ranking parity between `tantivy-split-v2` (lazy) and `tantivy-split-v1` (mmap)!
@@ -479,6 +685,8 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     assert_eq!(r_v2_rare.results.len(), r_v1_rare.results.len());
     for (a, b) in r_v1_rare.results.iter().zip(r_v2_rare.results.iter()) {
         assert_eq!(a.id, b.id);
+        assert_eq!(a.text, b.text);
+        assert_eq!(a.attributes, b.attributes);
         assert!(
             (a.score - b.score).abs() < 1e-6,
             "BM25 score mismatch for {}: v1={} vs v2={}",
@@ -492,6 +700,7 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     store.clear_reads();
     let r_v2_hot = cold_v2.query("ns_v2", q_rare.clone()).await.unwrap();
     assert_eq!(r_v2_hot.results.len(), 3);
+    check_content(&r_v2_hot.results);
     let seg_reads_second: usize = store
         .snapshot_reads()
         .iter()
@@ -565,6 +774,8 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
         assert_eq!(rv1.results.len(), rv2.results.len());
         for (a, b) in rv1.results.iter().zip(rv2.results.iter()) {
             assert_eq!(a.id, b.id);
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.attributes, b.attributes);
             assert!((a.score - b.score).abs() < 1e-5);
         }
     }
@@ -577,14 +788,18 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
     assert_eq!(rv2_ttl.results.len(), 2);
     assert!(rv2_ttl.results.iter().all(|d| d.id != "doc_03141"));
 
-    // 5. `WarmMode::Full` cleanly upgrades the lazy FT segment to full local `ft.idx`!
+    // Reproduce an interrupted cold hydration with metadata but no footer.
+    // Full prewarming must merge into the incomplete directory.
+    fs::remove_file(seg2_cache_dir.join(KSEG_V2_FOOTER_CACHE_FILE)).unwrap();
     cold_v2
         .warm_namespace("ns_v2", WarmMode::Full)
         .await
         .unwrap();
     assert!(seg2_cache_dir.join(FT_ARTIFACT_FILE).exists());
+    assert!(seg2_cache_dir.join(DOCS_KCOL_FILE).is_file());
     let rv2_full = cold_v2.query("ns_v2", q_rare).await.unwrap();
     assert_eq!(rv2_full.results.len(), 2);
+    check_content(&rv2_full.results);
 }
 
 /// Pillar 2: 2-Level Hierarchical `KRBQ v2` + Multi-Thread Pass 2 byte-exact parity +

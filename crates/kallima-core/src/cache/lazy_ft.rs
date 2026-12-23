@@ -20,9 +20,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "ft-tantivy")]
-use object_store::path::Path as ObjPath;
+use super::write_file_atomic;
 #[cfg(feature = "ft-tantivy")]
-use ulid::Ulid;
+use object_store::path::Path as ObjPath;
 
 #[cfg(feature = "ft-tantivy")]
 use super::LazyDiskTracker;
@@ -46,30 +46,6 @@ use crate::storage::{current_io_priority, StorageClient};
 
 pub const FT_HOTCACHE_FILE: &str = "ft_hotcache.bin";
 pub const FT_BLOCKS_CACHE_DIR: &str = "ft_blocks";
-
-#[cfg(feature = "ft-tantivy")]
-fn write_file_atomic(storage: &StorageClient, path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", Ulid::new()));
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    if let Err(e) = storage.check_cache_rename(path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        if path.exists() {
-            return Ok(());
-        }
-        return Err(e.into());
-    }
-    Ok(())
-}
 
 #[cfg(feature = "ft-tantivy")]
 fn block_cache_key(seg_key: &str, block_idx: u64) -> BlockCacheKey {

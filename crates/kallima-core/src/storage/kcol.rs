@@ -1181,10 +1181,92 @@ fn write_postings(out: &mut Vec<u8>, postings: &[Vec<u32>], num_docs: usize) {
     }
 }
 
+/// Locate the independently encoded text chunks in a staged KCOL v1 file.
+/// Older or different layouts remain eligible for ordinary whole-entry packing.
+pub(crate) fn text_ranges(path: &Path) -> Result<Vec<std::ops::Range<u64>>> {
+    use std::io::Read;
+    let mut magic = [0; 8];
+    File::open(path)?.read_exact(&mut magic)?;
+    if &magic[..4] != KCOL_MAGIC || read_u32_le(&magic, 4) != KCOL_VERSION {
+        return Ok(Vec::new());
+    }
+    let reader = KcolReader::open_sequential(path)?;
+    let footer = &reader.footer;
+    if footer.block_size as usize != KCOL_BLOCK_SIZE
+        || footer.text_chunks.len() != reader.len().div_ceil(KCOL_BLOCK_SIZE)
+    {
+        return Ok(Vec::new());
+    }
+    let mut end = footer.timestamps.offset + footer.timestamps.len;
+    let mut ranges = Vec::with_capacity(footer.text_chunks.len());
+    for chunk in &footer.text_chunks {
+        if end != chunk.offset || chunk.len == 0 {
+            return Ok(Vec::new());
+        }
+        end = chunk
+            .offset
+            .checked_add(u64::from(chunk.len))
+            .filter(|&end| end <= reader.mmap.len() as u64)
+            .ok_or_else(|| KallimaError::CorruptArtifact("KCOL text span out of bounds".into()))?;
+        ranges.push(chunk.offset..end);
+    }
+    Ok(ranges)
+}
+
+impl KcolFooter {
+    // The metadata cache contains the original prefix and suffix back to back.
+    // Only offsets in this private reader change. Never patch a shared mmap.
+    fn omit_text(&mut self, frame_lengths: &[u64], footer_start: u64) -> Result<()> {
+        let invalid = || {
+            KallimaError::CorruptArtifact(
+                "KCOL frame directory disagrees with column layout".into(),
+            )
+        };
+        let prefix = frame_lengths[0];
+        if self.block_size as usize != KCOL_BLOCK_SIZE
+            || self.text_chunks.len() != (self.num_docs as usize).div_ceil(KCOL_BLOCK_SIZE)
+            || self.text_chunks.len() + 2 != frame_lengths.len()
+            || self.ids.offset != KCOL_HEADER_LEN as u64
+            || self.ids.offset.checked_add(self.ids.len) != Some(self.timestamps.offset)
+            || self.timestamps.offset.checked_add(self.timestamps.len) != Some(prefix)
+        {
+            return Err(invalid());
+        }
+        let mut end = prefix;
+        for (chunk, len) in self.text_chunks.iter().zip(&frame_lengths[1..]) {
+            if chunk.offset != end || u64::from(chunk.len) != *len {
+                return Err(invalid());
+            }
+            end = end.checked_add(*len).ok_or_else(invalid)?;
+        }
+        let shift = |off: &mut u64, len: u64| -> Result<()> {
+            if *off < end || off.checked_add(len).is_none_or(|v| v > footer_start) {
+                return Err(invalid());
+            }
+            *off -= end - prefix;
+            Ok(())
+        };
+        for col in &mut self.columns {
+            shift(&mut col.span.offset, col.span.len)?;
+            for chunk in &mut col.mixed_chunks {
+                shift(&mut chunk.offset, chunk.len.into())?;
+            }
+        }
+        if let Some(meta) = &mut self.bitemporal {
+            shift(&mut meta.span.offset, meta.span.len)?;
+        }
+        if let Some(meta) = &mut self.actr {
+            shift(&mut meta.span.offset, meta.span.len)?;
+        }
+        Ok(())
+    }
+}
+
 /// Zero-copy `mmap`-backed reader over `docs.kcol` with O(1) open, built-in Bitmap & ZoneMap
 /// scalar filtering, column-pruned row hydration, and dictionary-accelerated aggregations.
 pub struct KcolReader {
     mmap: Mmap,
+    metadata_only: bool,
     footer: KcolFooter,
     num_docs: usize,
     col_by_name: HashMap<String, usize>,
@@ -1195,16 +1277,20 @@ pub struct KcolReader {
 
 impl KcolReader {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_internal(path, true)
+        Self::open_internal(path, true, None)
     }
 
     /// Opens `docs.kcol` without building the in-memory `id_to_idx: HashMap<String, u32>` lookup table.
     /// Ideal for streaming compaction passes that access rows strictly by `doc_idx` with ~0 heap overhead.
     pub fn open_sequential(path: &Path) -> Result<Self> {
-        Self::open_internal(path, false)
+        Self::open_internal(path, false, None)
     }
 
-    fn open_internal(path: &Path, build_id_index: bool) -> Result<Self> {
+    pub(crate) fn open_metadata(path: &Path, frame_lengths: &[u64]) -> Result<Self> {
+        Self::open_internal(path, true, Some(frame_lengths))
+    }
+
+    fn open_internal(path: &Path, build_id_index: bool, frames: Option<&[u64]>) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         if len < KCOL_HEADER_LEN {
@@ -1225,12 +1311,31 @@ impl KcolReader {
                 "unsupported docs.kcol version {version}"
             )));
         }
-        let footer_offset = u64::from_le_bytes([
-            mmap[16], mmap[17], mmap[18], mmap[19], mmap[20], mmap[21], mmap[22], mmap[23],
-        ]) as usize;
+        let raw_footer_offset = read_u64_le(&mmap, 16);
         let footer_len = read_u32_le(&mmap, 24) as usize;
         let footer_crc = read_u32_le(&mmap, 28);
-
+        let footer_offset = if let Some(lengths) = frames {
+            let invalid = || KallimaError::CorruptArtifact("invalid KCOL metadata cache".into());
+            // The local trailing CRC also covers IDs, validity and attribute bytes.
+            let data_len = len - 4;
+            if lengths.len() < 3
+                || lengths[0].checked_add(lengths[lengths.len() - 1]) != Some(data_len as u64)
+                || raw_footer_offset.checked_add(footer_len as u64)
+                    != Some(
+                        lengths
+                            .iter()
+                            .try_fold(0u64, |sum, n| sum.checked_add(*n))
+                            .ok_or_else(invalid)?,
+                    )
+                || crc32fast::hash(&mmap[..data_len]) != read_u32_le(&mmap, data_len)
+            {
+                return Err(invalid());
+            }
+            data_len.checked_sub(footer_len).ok_or_else(invalid)?
+        } else {
+            usize::try_from(raw_footer_offset)
+                .map_err(|_| KallimaError::CorruptArtifact("KCOL offset overflow".into()))?
+        };
         let footer_end = footer_offset.saturating_add(footer_len);
         if footer_end > mmap.len() {
             return Err(KallimaError::CorruptArtifact(
@@ -1243,9 +1348,19 @@ impl KcolReader {
                 "docs.kcol footer CRC32 mismatch".into(),
             ));
         }
-        let footer: KcolFooter = serde_json::from_slice(footer_slice).map_err(|e| {
+        let mut footer: KcolFooter = serde_json::from_slice(footer_slice).map_err(|e| {
             KallimaError::CorruptArtifact(format!("corrupt docs.kcol footer JSON: {e}"))
         })?;
+        if let Some(lengths) = frames {
+            footer.omit_text(lengths, raw_footer_offset)?;
+            if read_u32_le(&mmap, 8) != footer.num_docs
+                || read_u32_le(&mmap, 12) != footer.block_size
+            {
+                return Err(KallimaError::CorruptArtifact(
+                    "inconsistent KCOL row or block count".into(),
+                ));
+            }
+        }
         let num_docs = footer.num_docs as usize;
 
         // Validate ids & timestamps spans eagerly so hot reads never panic on bounds.
@@ -1340,6 +1455,7 @@ impl KcolReader {
 
         Ok(Self {
             mmap,
+            metadata_only: frames.is_some(),
             footer,
             num_docs,
             col_by_name,
@@ -2830,8 +2946,11 @@ impl KcolReader {
                 "docs.kcol chunk out of bounds".into(),
             ));
         }
-        let raw = &self.mmap[s..e];
-        if span.compressed {
+        Self::decode_payload(&self.mmap[s..e], span.compressed)
+    }
+
+    fn decode_payload(raw: &[u8], compressed: bool) -> Result<Vec<u8>> {
+        if compressed {
             zstd::stream::decode_all(raw).map_err(|err| {
                 KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}"))
             })
@@ -2858,7 +2977,43 @@ impl KcolReader {
             return Ok(None);
         };
         let rows_in_chunk = (self.num_docs - b * block_sz).min(block_sz);
+        self.require_text()?;
         let buf = self.decode_chunk_bytes(span)?;
+        Self::text_at(&buf, rows_in_chunk, local)
+    }
+
+    fn require_text(&self) -> Result<()> {
+        if self.metadata_only {
+            return Err(KallimaError::CorruptArtifact(
+                "remote KCOL text requires batch hydration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decode one fetched page once, even when several winners share it.
+    pub(crate) fn text_rows(
+        &self,
+        page: usize,
+        raw: &[u8],
+        rows: &[(usize, u32)],
+        out: &mut [Option<String>],
+    ) -> Result<()> {
+        let span = self
+            .footer
+            .text_chunks
+            .get(page)
+            .filter(|s| s.len as usize == raw.len())
+            .ok_or_else(|| KallimaError::CorruptArtifact("unexpected KCOL text frame".into()))?;
+        let buf = Self::decode_payload(raw, span.compressed)?;
+        let count = (self.num_docs - page * KCOL_BLOCK_SIZE).min(KCOL_BLOCK_SIZE);
+        for &(slot, idx) in rows {
+            out[slot] = Self::text_at(&buf, count, idx as usize % KCOL_BLOCK_SIZE)?;
+        }
+        Ok(())
+    }
+
+    fn text_at(buf: &[u8], rows_in_chunk: usize, local: usize) -> Result<Option<String>> {
         let p_len = bit_bytes(rows_in_chunk);
         if buf.len() < p_len + (rows_in_chunk + 1) * 4 {
             return Err(KallimaError::CorruptArtifact(
@@ -2870,8 +3025,8 @@ impl KcolReader {
         }
         let off_base = p_len;
         let str_base = p_len + (rows_in_chunk + 1) * 4;
-        let s = read_u32_le(&buf, off_base + local * 4) as usize;
-        let e = read_u32_le(&buf, off_base + (local + 1) * 4) as usize;
+        let s = read_u32_le(buf, off_base + local * 4) as usize;
+        let e = read_u32_le(buf, off_base + (local + 1) * 4) as usize;
         if str_base + e > buf.len() || s > e {
             return Err(KallimaError::CorruptArtifact(
                 "corrupt text chunk offsets".into(),
@@ -3273,6 +3428,7 @@ impl KcolReader {
 
     /// Reconstructs all canonical `Document`s efficiently (decompresses each text/mixed chunk once).
     pub fn read_all_docs(&self) -> Result<Vec<Document>> {
+        self.require_text()?;
         let n = self.num_docs;
         let block_sz = self.footer.block_size as usize;
         let mut docs = Vec::with_capacity(n);
@@ -3847,6 +4003,66 @@ mod tests {
             });
         }
         docs
+    }
+
+    #[test]
+    fn metadata_reader_preserves_columns_and_short_final_page() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("docs.kcol");
+        let meta = dir.path().join("docs.kcol.meta");
+        let mut docs = sample_docs(700);
+        docs[699].access_count = 12;
+        docs[699].importance = Some(0.75);
+        docs[699].last_accessed_at_ms = Some(99);
+        docs[699].valid_from_ms = Some(1);
+        docs[699].valid_until_ms = Some(9);
+        docs[699].superseded_by = Some("replacement".into());
+        let mut catalog = ColumnCatalog::default();
+        catalog.adopt_legacy_column("mixed", DType::Utf8, 1)?;
+        catalog.adopt_legacy_column("category", DType::Utf8, 1)?;
+        write_kcol_with_catalog(&docs, &path, Some(&catalog))?;
+        let raw = fs::read(&path)?;
+        let chunks = text_ranges(&path)?;
+        let last = &chunks[2];
+        let mut lengths = vec![chunks[0].start];
+        lengths.extend(chunks.iter().map(|r| r.end - r.start));
+        lengths.push(raw.len() as u64 - last.end);
+        let mut compact = raw[..chunks[0].start as usize].to_vec();
+        compact.extend_from_slice(&raw[last.end as usize..]);
+        compact.extend_from_slice(&crc32fast::hash(&compact).to_le_bytes());
+        fs::write(&meta, &compact)?;
+        let reader = KcolReader::open_metadata(&meta, &lengths)?;
+        assert!(reader.has_overflow_column() && reader.has_bitemporal() && reader.has_actr());
+        for row in [0, 1, 255, 256, 512, 699] {
+            let actual =
+                reader.load_doc_projected_with_catalog(row, false, true, None, Some(&catalog))?;
+            let mut expected = docs[row as usize].clone();
+            expected.text = None;
+            assert_eq!(actual, Some(expected));
+        }
+        assert!(reader.load_text(699).is_err());
+        assert!(reader.read_all_docs().is_err());
+        let mut texts = vec![None; 3];
+        reader.text_rows(
+            2,
+            &raw[last.start as usize..last.end as usize],
+            &[(2, 699), (0, 512), (1, 513)],
+            &mut texts,
+        )?;
+        assert_eq!(
+            texts,
+            [docs[512].text.clone(), None, docs[699].text.clone()]
+        );
+        drop(reader);
+        lengths[1] += 1;
+        lengths[2] -= 1;
+        assert!(KcolReader::open_metadata(&meta, &lengths).is_err());
+        lengths[1] -= 1;
+        lengths[2] += 1;
+        compact[KCOL_HEADER_LEN] ^= 1;
+        fs::write(&meta, compact)?;
+        assert!(KcolReader::open_metadata(&meta, &lengths).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1530,6 +1530,7 @@ impl KallimaEngine {
                 fulltext: false,
                 vector: true,
                 lossless_vec: true,
+                lazy_docs_ok: false,
                 lazy_ft_ok: false,
                 lazy_vec_ok: true,
                 named_vectors: BTreeSet::new(),
@@ -3445,7 +3446,11 @@ impl KallimaEngine {
             let now_ms = self.inner.clock.now_ms();
             let _ = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
             let (segs, delta) = {
-                let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                let st = self
+                    .inner
+                    .cache
+                    .read_state_with_needs(&handle, &SegmentNeeds::DOCS_AND_GRAPH)
+                    .await?;
                 (st.segments.clone(), st.delta.clone())
             };
             (cs, segs, delta, now_ms)
@@ -3679,7 +3684,11 @@ impl KallimaEngine {
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (schema, catalog, segments, delta) = {
-            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let st = self
+                .inner
+                .cache
+                .read_state_with_needs(&handle, &SegmentNeeds::DOCS_ONLY)
+                .await?;
             (
                 st.manifest.schema.clone(),
                 st.manifest.column_catalog.clone(),
@@ -4365,6 +4374,7 @@ impl KallimaEngine {
             fulltext: req.text.is_some(),
             vector: req.vector.is_some(),
             lossless_vec: req.include_vectors || (has_any_vec && req.rerank_exact),
+            lazy_docs_ok: req.graph.is_none(),
             lazy_ft_ok: req.text.is_some(),
             lazy_vec_ok: has_any_vec && !req.include_vectors,
             named_vectors,
@@ -4430,7 +4440,9 @@ impl KallimaEngine {
             });
         }
 
-        let Some((handle, cache_status)) = self.hydrate_read(ns, needs, req.consistency).await?
+        let Some((handle, cache_status)) = self
+            .hydrate_read(ns, needs.clone(), req.consistency)
+            .await?
         else {
             if require_exists {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
@@ -4450,7 +4462,11 @@ impl KallimaEngine {
         let now_ms = self.inner.clock.now_ms();
         let storage_bytes = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
         let (manifest_dim, manifest_named_dims, metric, schema, catalog, segments, delta) = {
-            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            let st = self
+                .inner
+                .cache
+                .read_state_with_needs(&handle, &needs)
+                .await?;
             let mut named_dims = st.manifest.named_vector_dims.clone();
             for (sp, &d) in &st.delta.named_vector_dims {
                 named_dims.entry(sp.clone()).or_insert(d);
@@ -5016,14 +5032,17 @@ impl KallimaEngine {
                         }
                         for did in seed_doc_ids {
                             if let Some(ref field) = g_opts.seed_entity_field {
-                                if let Ok(Some(doc)) = load_effective_live_doc(
+                                if let Some(doc) = load_effective_live_doc_projected(
                                     &did,
                                     &segments,
                                     &delta,
                                     false,
+                                    false,
+                                    true,
+                                    None,
                                     now_ms,
                                     Some(&catalog),
-                                ) {
+                                )? {
                                     match doc.attributes.get(field) {
                                         Some(AttrValue::String(s)) if !s.is_empty() => {
                                             extra_seeds.push(s.clone());
@@ -5199,20 +5218,13 @@ impl KallimaEngine {
                 // 5. Fetch Phase: Hydrate full Document & optional snippets ONLY for final Top-K winners!
                 let t_fetch = Instant::now();
                 let mut out = Vec::with_capacity(candidates.len());
-                for (i, c) in candidates.into_iter().enumerate() {
-                    check_current_interrupt(i)?;
-                    record_current_rows_read(1)?;
+                for window in candidates.chunks(64) {
+                    check_current_interrupt_now()?;
                     let t_hyd = Instant::now();
-                    let doc_opt = load_effective_live_doc(
-                        &c.doc_id,
-                        &segments,
-                        &delta,
-                        req.include_vectors,
-                        now_ms,
-                        Some(&catalog),
-                    )?;
+                    let winners =
+                        load_query_winners(window, &segments, &delta, &req, now_ms, &catalog)?;
                     collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
-                    if let Some(mut doc) = doc_opt {
+                    for (c, mut doc) in winners {
                         overlay_access_on_doc(&mut doc, &delta, hot_handle.as_deref());
                         if req.include_attributes {
                             if let Some(ref s) = schema {
@@ -5344,14 +5356,19 @@ impl KallimaEngine {
                     None,
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate_read(ns, needs, consistency).await? else {
+                let Some((handle, cs)) = self.hydrate_read(ns, needs.clone(), consistency).await?
+                else {
                     return Ok(Vec::new());
                 };
 
                 let now_ms = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
                 let (sc, cat, segs, d) = {
-                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    let st = self
+                        .inner
+                        .cache
+                        .read_state_with_needs(&handle, &needs)
+                        .await?;
                     (
                         st.manifest.schema.clone(),
                         st.manifest.column_catalog.clone(),
@@ -5447,7 +5464,11 @@ impl KallimaEngine {
                 let now_ms = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, now_ms)?;
                 let (cat, segs, d) = {
-                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    let st = self
+                        .inner
+                        .cache
+                        .read_state_with_needs(&handle, &SegmentNeeds::DOCS_ONLY)
+                        .await?;
                     (
                         st.manifest.column_catalog.clone(),
                         st.segments.clone(),
@@ -5879,7 +5900,11 @@ impl KallimaEngine {
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
                 let (sc, cat, segs, d) = {
-                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    let st = self
+                        .inner
+                        .cache
+                        .read_state_with_needs(&handle, &SegmentNeeds::DOCS_ONLY)
+                        .await?;
                     (
                         st.manifest.schema.clone(),
                         st.manifest.column_catalog.clone(),
@@ -6441,7 +6466,9 @@ impl KallimaEngine {
                     Some(snap_meta),
                 )
             } else {
-                let Some((handle, cs)) = self.hydrate_read(ns, needs, req.consistency).await?
+                let Some((handle, cs)) = self
+                    .hydrate_read(ns, needs.clone(), req.consistency)
+                    .await?
                 else {
                     return Ok(ScanResponse {
                         namespace: ns.to_string(),
@@ -6456,7 +6483,11 @@ impl KallimaEngine {
                 let live_now = self.inner.clock.now_ms();
                 let sb = self.enforce_post_hydrate_read_quota(ns, &handle, live_now)?;
                 let (sc, cat, segs, d, snap_meta) = {
-                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    let st = self
+                        .inner
+                        .cache
+                        .read_state_with_needs(&handle, &needs)
+                        .await?;
                     let snap = ReadSnapshot {
                         generation: handle.generation.clone(),
                         namespace: ns.to_string(),
@@ -8479,7 +8510,31 @@ async fn commit_coalesced_writes(
         }
     }
 
+    let reads_base = requests.iter().any(|item| {
+        matches!(
+            &item.req,
+            WriteReqKind::Patch(_) | WriteReqKind::Supersede(_)
+        )
+    });
+    let base_needs = SegmentNeeds::DOCS_AND_LOSSLESS_VEC;
     for attempt in 0..MAX_OCC_RETRIES {
+        // A query can refresh the manifest while a patch is queued. OCC retries
+        // can also replace the base segments. Recheck after every refresh under
+        // the writer lock, before projecting delta memory or publishing the WAL.
+        let needs_upgrade = reads_base && {
+            let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+            st.segments.iter().any(|s| !s.reader.satisfies(&base_needs))
+        };
+        if needs_upgrade {
+            if let Err(e) = inner
+                .cache
+                .upgrade_handle_segments(&handle, &base_needs)
+                .await
+            {
+                fail_writes(requests, e);
+                return;
+            }
+        }
         let now_ms = inner.clock.now_ms();
         let (
             next_seq,
@@ -9436,6 +9491,84 @@ fn load_effective_live_doc(
     )
 }
 
+#[derive(Clone, Copy)]
+enum LiveDocSource<'a> {
+    Overlay(&'a Document),
+    Segment(&'a OpenedSegment, u32),
+}
+
+/// Resolve against the same view used for ranking. An expired replacement
+/// still shadows older versions, whereas a bitmap-deleted row is skipped.
+fn live_doc_source<'a>(
+    doc_id: &str,
+    segments: &'a [ActiveSegment],
+    delta: &'a DeltaOverlay,
+    now_ms: i64,
+    validity: ValidityScope,
+) -> Option<LiveDocSource<'a>> {
+    if delta.deleted_ids.contains(doc_id) {
+        return None;
+    }
+    if let Some(d) = delta.upserts.get(doc_id) {
+        return d
+            .is_alive_and_valid(validity, now_ms)
+            .then_some(LiveDocSource::Overlay(d));
+    }
+    for seg in segments.iter().rev() {
+        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
+            if seg.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            return (meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && meta_matches_validity(meta, validity, now_ms))
+            .then_some(LiveDocSource::Segment(&seg.reader, meta.doc_idx));
+        }
+    }
+    None
+}
+
+impl LiveDocSource<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn load_projected(
+        self,
+        doc_id: &str,
+        include_text: bool,
+        include_vectors: bool,
+        include_attributes: bool,
+        attr_projection: Option<&HashSet<&str>>,
+        now_ms: i64,
+        catalog: Option<&ColumnCatalog>,
+    ) -> Result<Option<Document>> {
+        let doc = match self {
+            Self::Overlay(d) => {
+                let mut cloned = d.clone();
+                if !include_text {
+                    cloned.text = None;
+                }
+                if !include_vectors {
+                    cloned.vector = None;
+                    cloned.named_vectors.clear();
+                }
+                if !include_attributes {
+                    cloned.attributes.clear();
+                } else if let Some(proj) = attr_projection {
+                    cloned.attributes.retain(|k, _| proj.contains(k.as_str()));
+                }
+                return Ok(Some(cloned));
+            }
+            Self::Segment(reader, _) => reader.docs.load_doc_projected_with_catalog(
+                doc_id,
+                include_text,
+                include_vectors,
+                include_attributes,
+                attr_projection,
+                catalog,
+            )?,
+        };
+        Ok(doc.filter(|d| d.is_alive(now_ms)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_effective_live_doc_projected(
     doc_id: &str,
@@ -9448,52 +9581,80 @@ fn load_effective_live_doc_projected(
     now_ms: i64,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<Option<Document>> {
-    if delta.deleted_ids.contains(doc_id) {
+    let Some(source) = live_doc_source(doc_id, segments, delta, now_ms, ValidityScope::All) else {
         return Ok(None);
-    }
-    if let Some(d) = delta.upserts.get(doc_id) {
-        if !d.is_alive(now_ms) {
-            return Ok(None);
-        }
-        let mut cloned = d.clone();
-        if !include_text {
-            cloned.text = None;
-        }
-        if !include_vectors {
-            cloned.vector = None;
-            cloned.named_vectors.clear();
-        }
-        if !include_attributes {
-            cloned.attributes.clear();
-        } else if let Some(proj) = attr_projection {
-            cloned.attributes.retain(|k, _| proj.contains(k.as_str()));
-        }
-        return Ok(Some(cloned));
-    }
-    for seg in segments.iter().rev() {
-        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
-            if seg.is_idx_deleted(meta.doc_idx) {
-                continue;
+    };
+    source.load_projected(
+        doc_id,
+        include_text,
+        include_vectors,
+        include_attributes,
+        attr_projection,
+        now_ms,
+        catalog,
+    )
+}
+
+/// Hydrate one bounded window in rank order. Only segment-backed winners
+/// using a partial docs reader need a separate batch of text ranges.
+fn load_query_winners<'a>(
+    hits: &'a [FusedHit],
+    segments: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    req: &QueryRequest,
+    now_ms: i64,
+    catalog: &ColumnCatalog,
+) -> Result<Vec<(&'a FusedHit, Document)>> {
+    let mut winners = Vec::with_capacity(hits.len());
+    let mut batches = BTreeMap::new();
+    // A boosted attribute can supply a snippet even when omitted from the result.
+    let need_attrs = req.include_attributes || req.fulltext_options.include_snippets;
+    for hit in hits {
+        record_current_rows_read(1)?;
+        let Some(source) = live_doc_source(&hit.doc_id, segments, delta, now_ms, req.validity)
+        else {
+            continue;
+        };
+        let deferred = match source {
+            LiveDocSource::Segment(reader, row) if reader.docs.is_lazy() => Some((reader, row)),
+            _ => None,
+        };
+        if let Some(doc) = source.load_projected(
+            &hit.doc_id,
+            deferred.is_none(),
+            req.include_vectors,
+            need_attrs,
+            None,
+            now_ms,
+            Some(catalog),
+        )? {
+            if let Some((reader, row)) = deferred {
+                let (_, positions, rows) = batches
+                    .entry(reader.seg_id.as_str())
+                    .or_insert_with(|| (reader, Vec::new(), Vec::new()));
+                positions.push(winners.len());
+                rows.push(row);
             }
-            if meta.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
-                return Ok(None);
-            }
-            if let Some(doc) = seg.reader.docs.load_doc_projected_with_catalog(
-                doc_id,
-                include_text,
-                include_vectors,
-                include_attributes,
-                attr_projection,
-                catalog,
-            )? {
-                if doc.is_alive(now_ms) {
-                    return Ok(Some(doc));
-                }
-            }
-            return Ok(None);
+            winners.push((hit, doc));
         }
     }
-    Ok(None)
+    for (reader, positions, rows) in batches.into_values() {
+        check_current_interrupt_now()?;
+        let texts = reader.docs.load_text_batch(&rows)?;
+        if texts.len() != rows.len() {
+            return Err(KallimaError::CorruptArtifact(format!(
+                "wrong text batch length for segment {} (expected {}, got {})",
+                reader.seg_id,
+                rows.len(),
+                texts.len()
+            )));
+        }
+        for (pos, text) in positions.into_iter().zip(texts) {
+            winners[pos].1.text = text;
+        }
+    }
+    check_current_interrupt_now()?;
+    Ok(winners)
 }
 
 /// Returns `true` when `seg`'s full-text index (`ft.idx`) can safely evaluate `filter` directly
@@ -9802,7 +9963,7 @@ fn evaluate_filter_fallback(
                 if let Some(doc) = seg
                     .reader
                     .docs
-                    .load_doc_with_vector_and_catalog(id, false, catalog)?
+                    .load_doc_projected_with_catalog(id, false, false, true, None, catalog)?
                 {
                     if f.matches_doc(&doc, now_ms) {
                         allow.insert(doc.id);
@@ -9900,22 +10061,7 @@ fn is_candidate_alive_and_valid(
     now_ms: i64,
     validity: ValidityScope,
 ) -> bool {
-    if delta.deleted_ids.contains(doc_id) {
-        return false;
-    }
-    if let Some(d) = delta.upserts.get(doc_id) {
-        return d.is_alive_and_valid(validity, now_ms);
-    }
-    for seg in segments.iter().rev() {
-        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
-            if seg.is_idx_deleted(meta.doc_idx) {
-                continue;
-            }
-            return meta.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                && meta_matches_validity(meta, validity, now_ms);
-        }
-    }
-    false
+    live_doc_source(doc_id, segments, delta, now_ms, validity).is_some()
 }
 
 /// Looks up `(updated_at_ms, access_count, last_accessed_at_ms, importance)` for time-decay
@@ -10094,30 +10240,21 @@ fn doc_matches_filter_and_validity(
     validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> bool {
-    if !is_candidate_alive_and_valid(doc_id, segments, delta, now_ms, validity) {
+    let Some(source) = live_doc_source(doc_id, segments, delta, now_ms, validity) else {
         return false;
-    }
+    };
     let Some(f) = filter else {
         return true;
     };
-    if let Some(d) = delta.upserts.get(doc_id) {
-        return f.matches_doc(d, now_ms);
+    match source {
+        LiveDocSource::Overlay(d) => f.matches_doc(d, now_ms),
+        LiveDocSource::Segment(reader, _) => reader
+            .docs
+            .load_doc_projected_with_catalog(doc_id, false, false, true, None, catalog)
+            .ok()
+            .flatten()
+            .is_some_and(|doc| f.matches_doc(&doc, now_ms)),
     }
-    for seg in segments.iter().rev() {
-        if let Some(meta) = seg.reader.docs.get_meta(doc_id) {
-            if seg.is_idx_deleted(meta.doc_idx) {
-                continue;
-            }
-            return seg
-                .reader
-                .docs
-                .load_doc_with_vector_and_catalog(doc_id, false, catalog)
-                .ok()
-                .flatten()
-                .is_some_and(|doc| f.matches_doc(&doc, now_ms));
-        }
-    }
-    false
 }
 
 /// 1–2 hop bi-temporal CSR graph expansion over `[DeltaOverlay, newest_seg..oldest_seg]`.
