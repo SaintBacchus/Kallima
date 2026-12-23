@@ -268,17 +268,21 @@ impl MmapDocStore {
             .map_or(0, |docs| docs.max_text_frame_bytes)
     }
 
-    pub(crate) fn load_text_batch(
-        &self,
-        indices: &[u32],
+    pub(crate) fn load_text_batches<'a>(
+        batches: impl IntoIterator<Item = (&'a Self, Vec<(usize, u32)>)>,
+        out: &mut [Option<String>],
         gap_budget: &mut u64,
-    ) -> Result<Vec<Option<String>>> {
-        match (&self.remote, self.kcol()) {
-            (Some(source), Some(reader)) => source.load_text_batch(reader, indices, gap_budget),
-            _ => Err(KallimaError::InvalidArgument(
-                "missing lazy KCOL reader".into(),
-            )),
+    ) -> Result<()> {
+        let mut reads = Vec::new();
+        for (docs, rows) in batches {
+            let (Some(source), Some(reader)) = (&docs.remote, docs.kcol()) else {
+                return Err(KallimaError::InvalidArgument(
+                    "missing lazy KCOL reader".into(),
+                ));
+            };
+            source.plan_text_reads(reader, rows, out, gap_budget, &mut reads)?;
         }
+        super::lazy_docs::fetch_text_reads(&mut reads, out)
     }
 
     #[inline]

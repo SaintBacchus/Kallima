@@ -10,6 +10,7 @@ use tokio::sync::{oneshot, watch, Notify};
 use crate::cache::delta::{
     estimate_attr_heap_bytes, estimate_edge_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate,
 };
+use crate::cache::doc_store::MmapDocStore;
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
     NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache,
@@ -9643,6 +9644,7 @@ fn load_query_winners<'a>(
 ) -> Result<Vec<(&'a FusedHit, Document)>> {
     let mut winners = Vec::with_capacity(hits.len());
     let mut batches = BTreeMap::new();
+    let mut positions = Vec::new();
     // A boosted attribute can supply a snippet even when omitted from the result.
     let need_attrs = req.include_attributes || req.fulltext_options.include_snippets;
     for hit in hits {
@@ -9665,26 +9667,20 @@ fn load_query_winners<'a>(
             Some(catalog),
         )? {
             if let Some((reader, row)) = deferred {
-                let (_, positions, rows) = batches
+                let (_, rows) = batches
                     .entry(reader.seg_id.as_str())
-                    .or_insert_with(|| (reader, Vec::new(), Vec::new()));
+                    .or_insert_with(|| (&reader.docs, Vec::new()));
+                rows.push((positions.len(), row));
                 positions.push(winners.len());
-                rows.push(row);
             }
             winners.push((hit, doc));
         }
     }
-    for (reader, positions, rows) in batches.into_values() {
-        check_current_interrupt_now()?;
-        let texts = reader.docs.load_text_batch(&rows, gap_budget)?;
-        if texts.len() != rows.len() {
-            return Err(KallimaError::CorruptArtifact(format!(
-                "wrong text batch length for segment {} (expected {}, got {})",
-                reader.seg_id,
-                rows.len(),
-                texts.len()
-            )));
-        }
+    if !positions.is_empty() {
+        // Only lazy rows have a slot. Delta and fully materialized hits keep
+        // their original text even if remote reads finish out of rank order.
+        let mut texts = vec![None; positions.len()];
+        MmapDocStore::load_text_batches(batches.into_values(), &mut texts, gap_budget)?;
         for (pos, text) in positions.into_iter().zip(texts) {
             winners[pos].1.text = text;
         }

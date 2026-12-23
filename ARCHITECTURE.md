@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–25）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–26）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -849,6 +849,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [正文读取器](crates/kallima-core/src/cache/lazy_docs.rs)在每段每批内先归并连续缺页，再按空隙字节数从小到大选择合并边界。跳过跨越本批已命中缓存页的空隙。每轮可用请求数取查询与前台并发上限的较小值。只评估能减少整轮等待的方案，以节省的轮数乘以每轮启动时间（扣除 5 ms 余量），再减去两倍的额外传输时间。取预计收益最大的正值方案，收益相同时少传字节。
     - 同一次排名的所有段和 64 条结果窗口共享 `io.docs_range_overfetch_bytes`（默认 384 KiB，Python 同名参数）。先按最大正文帧乘以结果数保留必要的读取额度，额外下载不超过本批必需压缩字节的两倍，计入查询内存、1 MiB 批次和存储流量。只校验、解码和缓存实际命中页。配置为 0、样本不足、启动时间不超过 5 ms、绕过缓存、启用 KENC 或使用其他存储后端时不跨空隙。全文索引、元数据及磁盘格式沿用已有规则。
     - [MinIO 对比](BENCHMARKS.md#24-slice-25-s3-正文页自适应-range-合并)记录了 20 ms 延迟下的下载成本和耗时，以及低延迟、低带宽和紧预算下的行为。
+
+  - **Slice 26（跨段并行正文回填）**
+    - [排名后的回填阶段](crates/kallima-core/src/engine.rs)对每个最多 64 条结果的窗口记录待补正文的原始位置。已加载完整正文的段和增量写入保留原文。各段先查内存和磁盘缓存，对缺页按段内成本估算合并 Range，沿用整次排名共享的额外下载预算。不同对象的字节区间始终分开。
+    - [正文读取器](crates/kallima-core/src/cache/lazy_docs.rs)按轮次调度各段的第一个、第二个及后续 Range。所有段共享同一批次的压缩字节和查询内存预留，并发度取 `io.max_parallel_ranges` 和 `io.max_foreground_concurrency` 的较小值。每次响应完成后只校验、解码和缓存所需的页，按排名位置写回。失败或取消时丢弃未完成的读取并释放预留，查询不会返回部分结果。
+    - [多段 MinIO 对比](BENCHMARKS.md#25-slice-26-跨段并行正文回填)覆盖跨段命中、命中集中在一页、未命中、缓存复用及单路并发。此次并行化仅涉及排名后的正文读取，全文检索和元数据读取沿用原流程。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

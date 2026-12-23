@@ -1,12 +1,13 @@
 //! Late materialization of the text column in seekable KSG2 document entries.
 //! The full docs.kcol path is reserved for complete, normally unpacked files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjPath;
 
 use super::{
@@ -74,8 +75,8 @@ fn bridge_gaps(
         }
     }
     if joined > 0 {
-        // Make selected neighbours contiguous. get_ranges_exact performs the
-        // final union; CRC, decode and cache admission still use original frames.
+        // Make selected neighbours contiguous for the caller's final union.
+        // CRC, decode and cache admission still use the original frames.
         for &(_, i) in &gaps[..joined] {
             spans[i + 1].start = spans[i].end;
         }
@@ -222,19 +223,36 @@ impl LazyDocs {
         Some(chunk)
     }
 
-    /// Called on a query CPU worker, after filtering and global ranking. The
-    /// output slots retain rank order even if reads finish out of order.
-    pub(super) fn load_text_batch(
-        &self,
-        reader: &KcolReader,
-        indices: &[u32],
+    fn batch_limit(&self) -> u64 {
+        // A zero scheduler byte limit means unbounded. Retain our local 1 MiB cap.
+        let mut limit = match self.storage.io_config().max_inflight_bytes {
+            0 => 1024 * 1024,
+            n => n.min(1024 * 1024),
+        };
+        if let Some(tracker) = current_guardrails() {
+            let max = tracker.limits().max_memory_per_query;
+            if max != 0 {
+                limit = limit.min(max.saturating_sub(tracker.usage().memory_bytes));
+            }
+        }
+        limit
+    }
+
+    /// Resolve cache hits on the CPU worker. Plan misses in stable segment
+    /// order so the ranking's shared overfetch allowance is deterministic.
+    pub(super) fn plan_text_reads<'a>(
+        &'a self,
+        reader: &'a KcolReader,
+        rows: Vec<(usize, u32)>,
+        out: &mut [Option<String>],
         gap_budget: &mut u64,
-    ) -> Result<Vec<Option<String>>> {
+        reads: &mut Vec<TextRead<'a>>,
+    ) -> Result<()> {
         let mut groups: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
-        for (slot, &row) in indices.iter().enumerate() {
-            if row as usize >= reader.len() {
+        for (slot, row) in rows {
+            if row as usize >= reader.len() || slot >= out.len() {
                 return Err(KallimaError::CorruptArtifact(
-                    "KCOL row out of bounds".into(),
+                    "KCOL row or output slot out of bounds".into(),
                 ));
             }
             groups
@@ -242,38 +260,26 @@ impl LazyDocs {
                 .or_default()
                 .push((slot, row));
         }
-        let mut out = vec![None; indices.len()];
-        let mut missing = Vec::new();
+        let mut pages = VecDeque::new();
         let mut cached = Vec::new();
-        for (&page, rows) in &groups {
+        for (page, rows) in groups {
             check_current_interrupt_now()?;
             if let Some(chunk) = self.cached(page) {
                 cached.push(self.frames[page + 1].range.start);
-                reader.text_rows(page, &chunk, rows, &mut out)?;
+                reader.text_rows(page, &chunk, &rows, out)?;
             } else {
-                missing.push(page);
+                pages.push_back((page, rows));
             }
         }
 
-        // A page is indivisible. Limit the sum of wire buffers held for a batch
-        // and decode one page at a time. Never depend on cache admission.
-        let mut limit = self
-            .storage
-            .io_config()
-            .max_inflight_bytes
-            .clamp(1, 1024 * 1024);
-        if let Some(tracker) = current_guardrails() {
-            let max = tracker.limits().max_memory_per_query;
-            if max != 0 {
-                limit = limit.min(max.saturating_sub(tracker.usage().memory_bytes));
-            }
-        }
-        let mut pages = missing.as_slice();
+        let limit = self.batch_limit();
+        let io = self.storage.io_config();
+        let base = reads.len();
         while !pages.is_empty() {
             check_current_interrupt_now()?;
             let mut ranges = Vec::new();
             let mut bytes = 0u64;
-            for &page in pages {
+            for &(page, _) in &pages {
                 let range = &self.frames[page + 1].range;
                 let next = bytes.saturating_add(range.end - range.start);
                 if next > limit && !ranges.is_empty() {
@@ -282,8 +288,6 @@ impl LazyDocs {
                 bytes = next;
                 ranges.push(range.clone());
             }
-            let batch_len = ranges.len();
-            let io = self.storage.io_config();
             if *gap_budget > 0 && self.storage.key_provider().is_none() {
                 // Encrypted ranges are rounded to KENC blocks on the wire.
                 // Only cost plaintext spans when those are the actual GETs.
@@ -299,33 +303,116 @@ impl LazyDocs {
                         .min(bytes.saturating_mul(2)),
                 );
                 *gap_budget -= extra;
-                bytes += extra;
             }
-            let _reservation = reserve_current_query_memory(bytes)?;
-            let spans = self.runtime.block_on(self.storage.get_ranges_exact(
-                &self.key,
-                &ranges,
-                current_io_priority(),
-            ))?;
-            let (batch, rest) = pages.split_at(batch_len);
-            for &page in batch {
-                check_current_interrupt_now()?;
-                let frame = &self.frames[page + 1];
-                let wire = frame_bytes(&spans, frame)?;
-                let chunk = frame.decode(wire)?;
-                reader.text_rows(page, &chunk, &groups[&page], &mut out)?;
-                if !current_bypass_cache() {
-                    let path = self.page_path(page);
-                    if write_file_atomic(&self.storage, &path, wire).is_ok() {
-                        self.disk.published(path);
-                    }
-                    self.cache.insert(self.cache_key(page), chunk.into(), false);
+            // Coalesce only within this object, then schedule each resulting
+            // span independently. Gap bytes have no corresponding output rows.
+            for span in crate::storage::coalesce_ranges(&ranges, 0) {
+                let count =
+                    pages.partition_point(|(idx, _)| self.frames[*idx + 1].range.end <= span.end);
+                if count == 0 {
+                    return Err(KallimaError::CorruptArtifact(
+                        "KCOL range covers no requested page".into(),
+                    ));
                 }
+                reads.push(TextRead {
+                    source: self,
+                    reader,
+                    span,
+                    ordinal: reads.len() - base,
+                    pages: pages.drain(..count).collect(),
+                });
             }
-            pages = rest;
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+type TextPage = (usize, Vec<(usize, u32)>);
+
+pub(super) struct TextRead<'a> {
+    source: &'a LazyDocs,
+    reader: &'a KcolReader,
+    span: Range<u64>,
+    ordinal: usize,
+    pages: Vec<TextPage>,
+}
+
+impl TextRead<'_> {
+    fn decode(&self, response: RangeFetch, out: &mut [Option<String>]) -> Result<()> {
+        for (page, rows) in &self.pages {
+            check_current_interrupt_now()?;
+            let frame = &self.source.frames[*page + 1];
+            let wire = frame_bytes(std::slice::from_ref(&response), frame)?;
+            let chunk = frame.decode(wire)?;
+            self.reader.text_rows(*page, &chunk, rows, out)?;
+            if !current_bypass_cache() {
+                let path = self.source.page_path(*page);
+                if write_file_atomic(&self.source.storage, &path, wire).is_ok() {
+                    self.source.disk.published(path);
+                }
+                self.source
+                    .cache
+                    .insert(self.source.cache_key(*page), chunk.into(), false);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Poll on the calling query worker, with its execution context, permits,
+/// cancellation and byte accounting. No detached work survives an error.
+pub(super) fn fetch_text_reads(
+    reads: &mut [TextRead<'_>],
+    out: &mut [Option<String>],
+) -> Result<()> {
+    // Offer each segment one turn before a second span of any segment.
+    // Stable sorting preserves segment order within each round.
+    reads.sort_by_key(|read| read.ordinal);
+    let mut reads: &[TextRead<'_>] = reads;
+    let Some(first) = reads.first() else {
+        return Ok(());
+    };
+    let io = first.source.storage.io_config();
+    let parallel = io
+        .max_parallel_ranges
+        .min(io.max_foreground_concurrency)
+        .max(1);
+    let priority = current_io_priority();
+    while !reads.is_empty() {
+        check_current_interrupt_now()?;
+        let limit = first.source.batch_limit();
+        let mut bytes = 0u64;
+        let mut count = 0;
+        for read in reads {
+            let next = bytes.saturating_add(read.span.end - read.span.start);
+            if next > limit && count != 0 {
+                break;
+            }
+            bytes = next;
+            count += 1;
+        }
+        let _reservation = reserve_current_query_memory(bytes)?;
+        let (batch, rest) = reads.split_at(count);
+        first.source.runtime.block_on(async {
+            let mut pending = futures::stream::iter(batch.iter().map(|read| async move {
+                check_current_interrupt_now()?;
+                let span = read.span.clone();
+                let data = read
+                    .source
+                    .storage
+                    .get_range_with_priority(&read.source.key, span.clone(), priority)
+                    .await?;
+                Ok::<_, KallimaError>((read, RangeFetch { span, data }))
+            }))
+            .buffer_unordered(parallel);
+            while let Some((read, response)) = pending.try_next().await? {
+                read.decode(response, out)?;
+            }
+            Ok::<_, KallimaError>(())
+        })?;
+        reads = rest;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

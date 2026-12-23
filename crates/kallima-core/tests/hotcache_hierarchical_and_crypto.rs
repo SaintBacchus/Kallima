@@ -5,6 +5,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -24,7 +25,7 @@ use kallima_core::index::vector::ivf_rabitq::{
     rebalance_krbq_partitions, IvfRabitqVectorBackend, IvfRabitqVectorReader, KrbqHeader,
     KrbqPartitionSummary, KRBQ_VERSION_2, MAX_L1_SUPER_CENTROIDS,
 };
-use kallima_core::runtime::MemoryManager;
+use kallima_core::runtime::{ExecutionContext, MemoryManager, QueryGuardrailTracker};
 use kallima_core::simd::{dot_f32, norm_sq_f32};
 use kallima_core::storage::kcol::{write_kcol_with_catalog, KCOL_BLOCK_SIZE};
 use kallima_core::storage::kseg::{
@@ -52,11 +53,19 @@ struct RecordedRead {
     range: Range<u64>,
 }
 
+#[derive(Debug, Default)]
+struct TextProbe {
+    pages: BTreeMap<String, Range<u64>>,
+    active: HashSet<String>,
+    peak: usize,
+}
+
 /// Wraps `InMemory` ObjectStore to record every byte range read AND allow raw byte inspection/tampering.
 #[derive(Debug)]
 struct RecordingObjectStore {
     inner: InMemory,
     reads: Arc<Mutex<Vec<RecordedRead>>>,
+    text_probe: Mutex<TextProbe>,
     pause_list: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
@@ -65,6 +74,7 @@ impl RecordingObjectStore {
         Self {
             inner: InMemory::new(),
             reads: Arc::new(Mutex::new(Vec::new())),
+            text_probe: Mutex::default(),
             pause_list: Mutex::new(None),
         }
     }
@@ -150,9 +160,29 @@ impl ObjectStore for RecordingObjectStore {
         let path_str = location.to_string();
         Box::pin(async move {
             let res = self.inner.get_opts(location, options).await?;
+            let range = res.range.clone();
+            // Only pause the exact winning KCOL pages, never FT or metadata.
+            // One pending poll exposes overlap without waiting for a peer.
+            let mut first = true;
+            futures::future::poll_fn(|cx| {
+                let mut probe = self.text_probe.lock().unwrap();
+                if probe.pages.get(&path_str) != Some(&range) {
+                    return Poll::Ready(());
+                }
+                if std::mem::take(&mut first) {
+                    assert!(probe.active.insert(path_str.clone()));
+                    probe.peak = probe.peak.max(probe.active.len());
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    assert!(probe.active.remove(&path_str));
+                    Poll::Ready(())
+                }
+            })
+            .await;
             reads.lock().unwrap().push(RecordedRead {
                 path: path_str,
-                range: res.range.clone(),
+                range,
             });
             Ok(res)
         })
@@ -260,6 +290,166 @@ fn range_overlap(a: &Range<u64>, b: &Range<u64>) -> u64 {
     let s = a.start.max(b.start);
     let e = a.end.min(b.end);
     e.saturating_sub(s)
+}
+
+#[tokio::test]
+async fn ranked_text_pages_share_range_slots_across_segments() {
+    let store = Arc::new(RecordingObjectStore::new());
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let dir = tempdir().unwrap();
+    let mut cfg = EngineConfig {
+        storage: StorageConfig::Memory,
+        default_fulltext_engine: "tantivy-split-v2".into(),
+        ..EngineConfig::default()
+    };
+    cfg.cache.dir = dir.path().join("writer");
+    cfg.compaction.tier_size_ratio = 2;
+    cfg.compaction.wal_count_threshold = 0;
+    cfg.compaction.wal_bytes_threshold = 0;
+    let writer = KallimaEngine::open_with(
+        cfg.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+
+    // Three retained tiers, one match apiece. Punctuation keeps each compressed
+    // text section above 256 KiB while every document has exactly two tokens.
+    let mut seed = 13u32;
+    for tier in [4usize, 2, 1] {
+        for page in 0..4 * tier {
+            let docs = (0..KCOL_BLOCK_SIZE)
+                .map(|i| {
+                    let row = page * KCOL_BLOCK_SIZE + i;
+                    let text = if row == 0 {
+                        format!("needle tier{tier}")
+                    } else {
+                        let mut text = String::from("other token ");
+                        for _ in 0..640 / tier {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            text.push(char::from(b"!#$%&()*+,-./:;<"[(seed >> 28) as usize]));
+                        }
+                        text
+                    };
+                    UpsertDoc {
+                        id: format!("{tier}-{row:04}"),
+                        text: Some(text),
+                        ..UpsertDoc::default()
+                    }
+                })
+                .collect();
+            writer.upsert("tiers", docs).await.unwrap();
+        }
+        writer.compact("tiers").await.unwrap();
+    }
+    drop(writer);
+    let manifest = load_latest_manifest(&storage, "tiers")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.segments.len(), 3);
+    let mut pages = BTreeMap::new();
+    for segment in &manifest.segments {
+        let key = storage.segment_key("tiers", &segment.seg_id);
+        let bytes = store.raw_get(&key).await;
+        let (offset, len, crc) = parse_kseg_v2_trailer(&bytes).unwrap();
+        let footer =
+            parse_kseg_v2_footer(&bytes[offset as usize..offset as usize + len as usize], crc)
+                .unwrap();
+        let entry = footer.entry(DOCS_KCOL_FILE).unwrap();
+        let frames = footer.docs_ranges.as_ref().unwrap().frames(entry).unwrap();
+        pages.insert(key.to_string(), frames[1].range.clone());
+    }
+
+    let request = QueryRequest {
+        text: Some("needle".into()),
+        top_k: 3,
+        ..QueryRequest::default()
+    };
+    let byte_limit = cfg.io.max_inflight_bytes;
+    // Each indivisible compressed page exceeds the last byte budget.
+    assert!(pages.values().all(|p| p.end - p.start > 4096));
+    for (parallel, bytes, peak) in [(2, byte_limit, 2), (1, byte_limit, 1), (3, 4096, 1)] {
+        cfg.cache.dir = dir.path().join(format!("reader-{parallel}"));
+        cfg.io.max_parallel_ranges = parallel;
+        cfg.io.max_inflight_bytes = bytes;
+        let client = StorageClient::new_with_io(store.clone(), None, cfg.io.clone());
+        let reader = KallimaEngine::open_with(
+            cfg.clone(),
+            default_registry(),
+            clock.clone(),
+            Arc::new(client),
+        )
+        .unwrap();
+        *store.text_probe.lock().unwrap() = TextProbe {
+            pages: pages.clone(),
+            ..TextProbe::default()
+        };
+        for cold in [true, false] {
+            store.clear_reads();
+            let hits = reader
+                .query("tiers", request.clone())
+                .await
+                .unwrap()
+                .results;
+            // Equal term frequencies and lengths give the largest tier the highest IDF.
+            assert_eq!(hits.len(), 3);
+            for (hit, tier) in hits.iter().zip([4, 2, 1]) {
+                assert_eq!(hit.id, format!("{tier}-0000"));
+                assert_eq!(hit.text, Some(format!("needle tier{tier}")));
+            }
+            let reads = store.snapshot_reads();
+            for (key, page) in &pages {
+                let fetched: u64 = reads
+                    .iter()
+                    .filter(|r| &r.path == key)
+                    .map(|r| range_overlap(&r.range, page))
+                    .sum();
+                assert_eq!(
+                    fetched,
+                    if cold { page.end - page.start } else { 0 },
+                    "{key}"
+                );
+            }
+            assert_eq!(store.text_probe.lock().unwrap().peak, peak);
+        }
+    }
+
+    // A bad page must abort the entire ranking, release the shared reservation
+    // and leave the same reader able to fetch a clean copy on retry.
+    *store.text_probe.lock().unwrap() = TextProbe::default();
+    cfg.cache.dir = dir.path().join("corrupt");
+    cfg.io.max_parallel_ranges = 2;
+    cfg.io.max_inflight_bytes = byte_limit;
+    let client = StorageClient::new_with_io(store.clone(), None, cfg.io.clone());
+    let tracker = QueryGuardrailTracker::new(cfg.guardrails.clone(), None);
+    let ctx = ExecutionContext::builder(clock.clone())
+        .guardrails(Some(tracker.clone()))
+        .build();
+    let reader =
+        KallimaEngine::open_with(cfg, default_registry(), clock, Arc::new(client)).unwrap();
+    let (key, page) = pages.first_key_value().unwrap();
+    let key = ObjPath::from(key.as_str());
+    let original = store.raw_get(&key).await;
+    let mut bad = original.clone();
+    bad[page.start as usize] ^= 1;
+    store.raw_put_overwrite(&key, bad).await;
+    let failed = reader
+        .query_with_context("tiers", request.clone(), ctx)
+        .await;
+    assert!(matches!(
+        failed,
+        Err(kallima_core::error::KallimaError::CorruptArtifact(_))
+    ));
+    assert_eq!(tracker.usage().memory_bytes, 0);
+    store.raw_put_overwrite(&key, original).await;
+    let retry = reader.query("tiers", request).await.unwrap();
+    assert_eq!(retry.results.len(), 3);
+    for (hit, tier) in retry.results.iter().zip([4, 2, 1]) {
+        assert_eq!(hit.text, Some(format!("needle tier{tier}")));
+    }
 }
 
 /// Pillar 1: Quickwit-style `tantivy-split-v2` (`KSPL v2` `Hotcache`) end-to-end test:
