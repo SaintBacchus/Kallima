@@ -12,14 +12,18 @@ use kallima_core::index::fulltext::tantivy_hotcache::{
     open_lazy_tantivy_split_v2, parse_ksp2_trailer, Ksp2BlockFetcher, Ksp2HotcacheBundle,
     FT_RANGE_BLOCK_SIZE as BLOCK,
 };
+use kallima_core::index::spi::FullTextReader;
 use kallima_core::runtime::context::SyncExecContextGuard;
 use kallima_core::runtime::{ExecutionContext, QueryGuardrailTracker};
-use kallima_core::types::{Document, FullTextOptions, TextMatchMode, DEFAULT_TOKENIZER_ID};
+use kallima_core::types::{
+    AttrValue, Document, Filter, FullTextOptions, TextMatchMode, DEFAULT_TOKENIZER_ID,
+};
 
 #[derive(Debug, Default)]
 struct Trace {
     blocks: BTreeSet<u64>,
     batches: Vec<Vec<u64>>,
+    truncate_next: bool,
 }
 
 // Exercise the trait's default zero budget without a RAM or disk cache.
@@ -72,6 +76,9 @@ impl Ksp2BlockFetcher for Batched {
         let mut out = Vec::new();
         for &block in blocks {
             out.extend(self.fetch_blocks(block, block)?);
+        }
+        if std::mem::take(&mut self.0.trace.lock().unwrap().truncate_next) {
+            out[0] = Arc::from(&out[0][..out[0].len() - 1]);
         }
         Ok(out)
     }
@@ -185,5 +192,180 @@ fn query_batches_sparse_postings_and_adjacent_store_blocks() -> Result<()> {
     assert!(trace.batches.iter().all(|b| b.len() <= 2));
     assert_eq!(tracker.usage().memory_bytes, 0);
     assert!(tracker.usage().peak_memory_bytes <= 4 * BLOCK);
+    Ok(())
+}
+
+#[test]
+fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
+    use TextMatchMode::{Phrase, Prefix, Standard};
+
+    // Each 320-byte hex string is a single whitespace-delimited body token.
+    // Stream the corpus into the ordinary KSP2 writer, with no extra index.
+    let word = |row: u64| {
+        let mut state = row + 17;
+        let mut token = String::with_capacity(320);
+        for _ in 0..20 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            write!(token, "{state:016x}").unwrap();
+        }
+        token
+    };
+    let mut docs = (0..4096).map(|i| {
+        let suffix = match i {
+            0..=2 => "alpha beta",
+            3 => "beta alpha",
+            _ => "filler",
+        };
+        let mut attributes = std::collections::BTreeMap::new();
+        attributes.insert("even".into(), AttrValue::Bool(i % 2 == 0));
+        if i == 20 {
+            attributes.insert("title".into(), AttrValue::String("onlytitle".into()));
+        }
+        Ok(Document {
+            id: format!("doc{i}"),
+            text: Some(format!("{} {suffix}", word(i))),
+            expires_at_ms: (i == 0).then_some(100),
+            attributes,
+            ..Default::default()
+        })
+    });
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ft.idx");
+    let backend = default_registry().get_fulltext("tantivy-split-v2")?;
+    backend.build_streaming_with_tokenizer(
+        4096,
+        &mut docs,
+        &path,
+        &Default::default(),
+        DEFAULT_TOKENIZER_ID,
+    )?;
+    let local = backend.open(&path)?;
+    let split: Arc<[u8]> = std::fs::read(&path)?.into();
+    let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&split)?;
+    let (_, &(offset, len)) = bundle
+        .footer
+        .entries
+        .iter()
+        .find(|(name, _)| name.ends_with(".term"))
+        .unwrap();
+    assert!(len > 1024 * 1024);
+    let terms = offset / BLOCK..(offset + len).div_ceil(BLOCK);
+    let rec = Arc::new(Recording {
+        split,
+        trace: Mutex::default(),
+    });
+    let open = || {
+        open_lazy_tantivy_split_v2(
+            bundle.clone(),
+            Arc::new(Batched(rec.clone(), None)),
+            DEFAULT_TOKENIZER_ID,
+        )
+    };
+    let term_reads = || {
+        let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        trace.blocks.range(terms.clone()).count()
+    };
+    let check = |reader: &dyn FullTextReader, q: &str, mode, filter, count: usize| -> Result<()> {
+        let opts = FullTextOptions {
+            mode,
+            ..Default::default()
+        };
+        let expected = local.search_bm25_with_options(q, &opts, filter, 100, 10)?;
+        assert_eq!(expected.len(), count, "{q}");
+        let actual = reader.search_bm25_with_options(q, &opts, filter, 100, 10)?;
+        assert_eq!(actual, expected, "{q}");
+        Ok(())
+    };
+    let a = word(987);
+    let b = word(2049);
+    let near_miss = format!("{}z", &a[..319]);
+    // Reopen for each measurement so no warmed dictionary can hide a full read.
+    for (q, count) in [("alpha", 3), (a.as_str(), 1), (near_miss.as_str(), 0)] {
+        check(open()?.as_ref(), q, Standard, None, count)?;
+        let read = term_reads();
+        assert!(
+            read * 2 < terms.clone().count(),
+            "{read} .term blocks for {q}"
+        );
+    }
+
+    // Alternate keys and modes on one reader. The first query must not leave
+    // a partial dictionary in the shared segment's inverted-index cache.
+    let lazy = open()?;
+    let shared = lazy.as_ref();
+    let even = Filter::Eq {
+        field: "even".into(),
+        value: AttrValue::Bool(true),
+    };
+    check(shared, &a, Standard, None, 1)?;
+    check(shared, &near_miss, Standard, None, 0)?;
+    check(shared, &b, Standard, None, 1)?;
+    check(shared, &format!("{a} {b}"), Standard, None, 2)?;
+    check(shared, "alpha beta", Phrase { slop: 0 }, None, 2)?;
+    check(shared, &format!("{b} filler"), Phrase { slop: 0 }, None, 1)?;
+    check(shared, "alpha", Standard, Some(&even), 1)?;
+    check(shared, &a, Standard, None, 1)?;
+    check(shared, &format!("alpha {near_miss}"), Standard, None, 3)?;
+    check(shared, "alpha missing", Phrase { slop: 0 }, None, 0)?;
+    check(shared, "onlytitle", Standard, None, 0)?;
+    let weighted = FullTextOptions {
+        field_boosts: [("title".into(), 2.)].into(),
+        ..Default::default()
+    };
+    let by_title =
+        |r: &dyn FullTextReader| r.search_bm25_with_options("onlytitle", &weighted, None, 100, 10);
+    let expected = by_title(local.as_ref())?;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(by_title(shared)?, expected);
+
+    // A failed block lookup must not become a cached miss. The same reader
+    // can retry immediately and all query-local reservations must be freed.
+    {
+        let tracker = QueryGuardrailTracker::new(Default::default(), None);
+        let ctx = ExecutionContext::builder(Arc::new(ManualClock::new(100)))
+            .guardrails(Some(tracker.clone()))
+            .build();
+        let _guard = SyncExecContextGuard::enter(Some(ctx));
+        rec.trace.lock().unwrap().truncate_next = true;
+        let err = shared.search_bm25(&a, None, 100, 10).unwrap_err();
+        assert!(err.to_string().contains("invalid KSP2 field FST"), "{err}");
+        assert_eq!(tracker.usage().memory_bytes, 0);
+        check(shared, &a, Standard, None, 1)?;
+        assert!(tracker.usage().peak_memory_bytes > 1024 * 1024);
+        assert_eq!(tracker.usage().memory_bytes, 0);
+    }
+
+    let gate = std::sync::Barrier::new(2);
+    let search = |q: &str| {
+        gate.wait();
+        for _ in 0..4 {
+            check(shared, q, Standard, None, 1).unwrap();
+        }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| search(&a));
+        s.spawn(|| search(&b));
+    });
+    check(shared, "alph", Prefix, None, 3)?;
+    check(shared, &b, Standard, None, 1)?;
+
+    // Too little room for a private dictionary. The ordinary Tantivy path
+    // reads the full dictionary but must produce the same ranking.
+    term_reads();
+    let tracker = QueryGuardrailTracker::new(
+        QueryGuardrailsConfig {
+            max_memory_per_query: BLOCK,
+            ..Default::default()
+        },
+        None,
+    );
+    let ctx = ExecutionContext::builder(Arc::new(ManualClock::new(100)))
+        .guardrails(Some(tracker.clone()))
+        .build();
+    let _guard = SyncExecContextGuard::enter(Some(ctx));
+    check(open()?.as_ref(), &a, Standard, None, 1)?;
+    assert!(term_reads() * 2 >= terms.count());
+    assert_eq!(tracker.usage().memory_bytes, 0);
+    assert!(tracker.usage().peak_memory_bytes <= BLOCK);
     Ok(())
 }

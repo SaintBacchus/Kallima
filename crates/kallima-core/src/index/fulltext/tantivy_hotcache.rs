@@ -770,6 +770,31 @@ impl FileHandle for RangeCachedFileHandle {
         if range.is_empty() {
             return Ok(OwnedBytes::empty());
         }
+        if self.name.ends_with(".term") {
+            if range.len() >= super::sparse_terms::MIN_FST {
+                if let Some(hit) = self.lookup_hotcache(&range) {
+                    return Ok(hit);
+                }
+            }
+            let start = self
+                .file_offset
+                .checked_add(range.start as u64)
+                .ok_or_else(|| std::io::Error::other("KSP2 term offset overflow"))?;
+            let end = self
+                .file_offset
+                .checked_add(range.end as u64)
+                .filter(|&n| n <= self.fetcher.total_len())
+                .ok_or_else(|| std::io::Error::other("KSP2 term range out of bounds"))?;
+            return super::sparse_terms::read(&self.fetcher, start..end, || {
+                self.read_direct(range)
+            });
+        }
+        self.read_direct(range)
+    }
+}
+
+impl RangeCachedFileHandle {
+    fn read_direct(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
         // Fast path: 0-copy, 0-IO hit in preloaded Hotcache!
         if let Some(hit) = self.lookup_hotcache(&range) {
             return Ok(hit);
@@ -959,6 +984,9 @@ pub fn open_lazy_tantivy_split_v2(
     } else {
         fallback_tokenizer_id.to_string()
     };
+    let large_terms = bundle.footer.entries.iter().any(|(name, &(_, len))| {
+        name.ends_with(".term") && len >= super::sparse_terms::MIN_FST as u64
+    });
     let dir = RangeCachedDirectory {
         entries: Arc::new(bundle.footer.entries),
         hot_slices: bundle.hot_slices,
@@ -973,6 +1001,6 @@ pub fn open_lazy_tantivy_split_v2(
         index,
         resolved_tokenizer,
         None,
-        Some(fetcher),
+        Some((fetcher, large_terms)),
     )
 }

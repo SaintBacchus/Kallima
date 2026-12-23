@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–27）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–28）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -859,6 +859,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [BM25 查询调度](crates/kallima-core/src/engine/bm25.rs)在异步协调阶段选出按需读取全文索引、且能在索引内完成过滤的段。至少两段符合条件时，按从新到旧的顺序分批提交到现有查询 CPU 池。批宽取 `runtime.query_cpu_threads`、`runtime.max_query_cpu_queue`、`io.max_parallel_ranges`、`io.max_foreground_concurrency` 的最小值，默认 2。查询线程无需等待同一线程池里的子任务。
     - 每个任务共享原查询上下文和 Range 额度，段内继续执行 KSP2 按需读取、预取和块缓存逻辑。索引候选数计入增量覆盖和段内删除，并以段行数为上限。用现有每条候选的内存估算预留查询额度，估算超过查询或全局剩余内存一半时回退串行。需要取回整段候选再做过滤的段、完整加载的索引和单路配置也沿用串行路径。
     - 每批全部结束后检查取消、超时和错误。队列满时保留已完成的结果，未提交的段交给后续串行搜索。[查询合并](crates/kallima-core/src/engine.rs)按原段序应用删除位图、新段遮蔽和增量覆盖，再参与排序和正文回填。`bm25_us` 与 `query_phase_us` 均计入跨段搜索的实际经过时间。详见[多段 MinIO 对比](BENCHMARKS.md#26-slice-27-跨段并行读取全文索引)。
+
+  - **Slice 28（按查询词读取大词典）**
+    - [KSP2 正文词典读取](crates/kallima-core/src/index/fulltext/sparse_terms.rs)对普通分词和短语查询按词项遍历 Tantivy 0.22 的 FST v2。先读取头部和根节点，按需向前读取子节点所在的 16 KiB 块。沿路径缺页时向前覆盖最多 64 KiB，按块对齐。相邻的词频及倒排位置表在不超过 256 KiB 且预算允许时与根节点合读。所有远程请求使用已有缓存、I/O 调度和查询限额。
+    - 仅有一个 Tantivy 内部段、未设置过滤条件和字段加权且所有正文词都缺失时可提前返回空集。其他命中由查询私有的读取器使用原词编号和原始倒排数据执行 BM25、短语匹配、过滤和 TTL 检查。共享缓存只接收原始块。现有段无需重建。
+    - 正文 FST 限 256 KiB 至 8 MiB，分词结果限 64 个词、合计 4,096 字节。为满足 Tantivy 的文件切片长度，查询仍需预留等长缓冲区、合读的词频表和构建时的 2 MiB 临时额度。超出范围、预算不足、多内部段、前缀及模糊查询沿用完整词典。v1 和本地完整索引读取逻辑不变。见 [MinIO 下载量与耗时对比](BENCHMARKS.md#27-slice-28-按查询词读取大词典)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

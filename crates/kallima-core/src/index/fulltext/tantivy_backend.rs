@@ -454,6 +454,7 @@ pub struct TantivyReader {
     tokenizer_id: String,
     _unpacked_dir: Option<PathBuf>,
     range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
+    large_terms: bool,
 }
 
 impl TantivyReader {
@@ -462,7 +463,7 @@ impl TantivyReader {
         index: Index,
         tokenizer_id: String,
         unpacked_dir: Option<PathBuf>,
-        range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
+        lazy: Option<(Arc<dyn Ksp2BlockFetcher>, bool)>,
     ) -> Result<Box<dyn FullTextReader>> {
         index
             .tokenizers()
@@ -484,7 +485,8 @@ impl TantivyReader {
             fields,
             tokenizer_id,
             _unpacked_dir: unpacked_dir,
-            range_fetcher,
+            large_terms: lazy.as_ref().is_some_and(|(_, large)| *large),
+            range_fetcher: lazy.map(|(fetcher, _)| fetcher),
         }))
     }
     fn build_ttl_and_filter_query(
@@ -715,8 +717,33 @@ impl FullTextReader for TantivyReader {
             return Ok(Vec::new());
         }
 
-        let searcher = self.reader.searcher();
         let text_weight = options.field_boosts.get("text").copied().unwrap_or(1.0);
+        use super::sparse_terms::Lookup;
+        let shared = self.reader.searcher();
+        let projected = match &self.range_fetcher {
+            Some(fetcher)
+                if self.large_terms
+                    && text_weight > 0.0
+                    && matches!(
+                        options.mode,
+                        TextMatchMode::Standard | TextMatchMode::Phrase { .. }
+                    ) =>
+            {
+                super::sparse_terms::open(
+                    &shared,
+                    self.fields.body,
+                    fetcher,
+                    &tokens,
+                    filter.is_none() && options.field_boosts.is_empty(),
+                )?
+            }
+            _ => Lookup::Full,
+        };
+        let searcher = match &projected {
+            Lookup::Full => shared,
+            Lookup::Empty => return Ok(Vec::new()),
+            Lookup::Projected { searcher, .. } => searcher.clone(),
+        };
         let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         if text_weight > 0.0 {
