@@ -10,7 +10,7 @@ use kallima_core::error::{KallimaError, Result};
 use kallima_core::index::default_registry;
 use kallima_core::index::fulltext::tantivy_hotcache::{
     open_lazy_tantivy_split_v2, parse_ksp2_trailer, Ksp2BlockFetcher, Ksp2HotcacheBundle,
-    FT_RANGE_BLOCK_SIZE as BLOCK,
+    Ksp2Trailer, FT_RANGE_BLOCK_SIZE as BLOCK,
 };
 use kallima_core::index::spi::FullTextReader;
 use kallima_core::runtime::context::SyncExecContextGuard;
@@ -195,6 +195,25 @@ fn query_batches_sparse_postings_and_adjacent_store_blocks() -> Result<()> {
     Ok(())
 }
 
+// Keep the exact file offsets, but supply a valid KHOT v1 with zero slices.
+// This exercises missing optional slices without a second corpus or writer.
+fn without_hot_slices(bundle: &Ksp2HotcacheBundle) -> Result<Ksp2HotcacheBundle> {
+    let mut footer = bundle.footer.clone();
+    footer.raw_hotcache_bytes = 0;
+    let mut payload = serde_json::to_vec(&footer).unwrap();
+    let footer_len = payload.len() as u64;
+    let empty = zstd::bulk::compress(b"KHOT\x01\0\0\0\0\0\0\0", 3)?;
+    payload.extend_from_slice(&empty);
+    let trailer = Ksp2Trailer {
+        footer_len,
+        hotcache_len: empty.len() as u64,
+        payload_crc32: crc32fast::hash(&payload),
+        version: 2,
+    };
+    payload.extend_from_slice(&trailer.to_bytes());
+    Ksp2HotcacheBundle::from_bundle_bytes(&payload)
+}
+
 #[test]
 fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     use TextMatchMode::{Phrase, Prefix, Standard};
@@ -223,7 +242,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         }
         Ok(Document {
             id: format!("doc{i}"),
-            text: Some(format!("{} {suffix}", word(i))),
+            text: Some(format!("{} 87rapidfrequency {suffix}", word(i))),
             expires_at_ms: (i == 0).then_some(100),
             attributes,
             ..Default::default()
@@ -254,16 +273,18 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         split,
         trace: Mutex::default(),
     });
-    let open = || {
+    let open_bundle = |metadata| {
         open_lazy_tantivy_split_v2(
-            bundle.clone(),
+            metadata,
             Arc::new(Batched(rec.clone(), None)),
             DEFAULT_TOKENIZER_ID,
         )
     };
+    let open = || open_bundle(bundle.clone());
     let term_reads = || {
-        let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
-        trace.blocks.range(terms.clone()).count()
+        let mut trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        trace.blocks.retain(|b| terms.contains(b));
+        trace.blocks
     };
     let check = |reader: &dyn FullTextReader, q: &str, mode, filter, count: usize| -> Result<()> {
         let opts = FullTextOptions {
@@ -279,13 +300,50 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     let a = word(987);
     let b = word(2049);
     let near_miss = format!("{}z", &a[..319]);
+    // With no cached slices, even a root miss needs the header and root.
+    // Infer the body header's block from that probe, independent of the
+    // physical offsets of the other fields in the composite .term file.
+    let legacy = open_bundle(without_hot_slices(&bundle)?)?;
+    check(legacy.as_ref(), "zz", Standard, None, 0)?;
+    let header = {
+        let trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        let mut probe = trace
+            .batches
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|b| terms.contains(b));
+        let first = probe.next().expect("missing cold FST header read");
+        assert!(probe.any(|b| b > first), "missing cold FST root read");
+        first
+    };
+    check(legacy.as_ref(), &a, Standard, None, 1)?;
+    let old_reads = term_reads();
+    assert!(old_reads.contains(&header));
+    assert!(old_reads.len() * 2 < terms.clone().count());
+
+    // Reject at the root, a high-fanout hex branch, and a deep node on a
+    // high-document-frequency path in the middle of the dictionary.
+    for q in ["zz", "8z", "87rapidfrequencz"] {
+        check(open()?.as_ref(), q, Standard, None, 0)?;
+        let read = term_reads();
+        assert!(read.is_empty(), "cold .term reads for {q}: {read:?}");
+    }
+
     // Reopen for each measurement so no warmed dictionary can hide a full read.
     for (q, count) in [("alpha", 3), (a.as_str(), 1), (near_miss.as_str(), 0)] {
         check(open()?.as_ref(), q, Standard, None, count)?;
         let read = term_reads();
+        // The first aligned block can overlap a .store read on a hit.
+        if count == 0 || header > terms.start {
+            assert!(!read.contains(&header), "refetched the FST header for {q}");
+        }
+        if q != "alpha" {
+            assert!(!read.is_empty(), "missing cold path for {q}");
+        }
         assert!(
-            read * 2 < terms.clone().count(),
-            "{read} .term blocks for {q}"
+            read.len() * 2 < terms.clone().count(),
+            "too many .term blocks for {q}: {read:?}"
         );
     }
 
@@ -302,7 +360,20 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
     check(shared, &b, Standard, None, 1)?;
     check(shared, &format!("{a} {b}"), Standard, None, 2)?;
     check(shared, "alpha beta", Phrase { slop: 0 }, None, 2)?;
-    check(shared, &format!("{b} filler"), Phrase { slop: 0 }, None, 1)?;
+    check(
+        shared,
+        "87rapidfrequency alpha",
+        Phrase { slop: 0 },
+        None,
+        2,
+    )?;
+    check(
+        shared,
+        &format!("{b} 87rapidfrequency filler"),
+        Phrase { slop: 0 },
+        None,
+        1,
+    )?;
     check(shared, "alpha", Standard, Some(&even), 1)?;
     check(shared, &a, Standard, None, 1)?;
     check(shared, &format!("alpha {near_miss}"), Standard, None, 3)?;
@@ -327,6 +398,9 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
             .build();
         let _guard = SyncExecContextGuard::enter(Some(ctx));
         rec.trace.lock().unwrap().truncate_next = true;
+        // A hot rejection must leave the failure armed for the cold path.
+        check(shared, "87rapidfrequencz", Standard, None, 0)?;
+        assert!(rec.trace.lock().unwrap().truncate_next);
         let err = shared.search_bm25(&a, None, 100, 10).unwrap_err();
         assert!(err.to_string().contains("invalid KSP2 field FST"), "{err}");
         assert_eq!(tracker.usage().memory_bytes, 0);
@@ -364,7 +438,7 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         .build();
     let _guard = SyncExecContextGuard::enter(Some(ctx));
     check(open()?.as_ref(), &a, Standard, None, 1)?;
-    assert!(term_reads() * 2 >= terms.count());
+    assert!(term_reads().len() * 2 >= terms.count());
     assert_eq!(tracker.usage().memory_bytes, 0);
     assert!(tracker.usage().peak_memory_bytes <= BLOCK);
     Ok(())

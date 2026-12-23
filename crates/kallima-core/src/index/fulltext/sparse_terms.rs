@@ -17,16 +17,17 @@ use tantivy::{ReloadPolicy, Searcher};
 use tantivy_fst::raw::Fst;
 
 use super::tantivy_hotcache::{Ksp2BlockFetcher, FT_RANGE_BLOCK_SIZE as BLOCK};
+use super::term_hotcache::Window;
 use crate::error::{KallimaError, Result};
 use crate::runtime::{
     check_current_interrupt_now, current_guardrails, reserve_current_query_memory, QueryMemoryGuard,
 };
 
 pub(super) const MIN_FST: usize = 256 * 1024;
-const MAX_FST: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FST: usize = 8 * 1024 * 1024;
 // FST v2 nodes are encoded backwards from their address. At most 256
 // transitions with a byte, two u64s each, a 256-byte index and a trailer.
-const NODE_BYTES: usize = 5 * 1024;
+pub(super) const NODE_BYTES: usize = 5 * 1024;
 // Temporary FST builder registry, key buffers and in-flight Range copies.
 const SCRATCH: u64 = 2 * 1024 * 1024;
 
@@ -147,6 +148,7 @@ pub(super) fn open(
 pub(super) fn read(
     fetcher: &Arc<dyn Ksp2BlockFetcher>,
     range: Range<u64>,
+    hot: Window<'_>,
     ordinary: impl FnOnce() -> io::Result<OwnedBytes>,
 ) -> io::Result<OwnedBytes> {
     // Storage callbacks may reenter the reader. Never borrow TLS across I/O.
@@ -185,7 +187,7 @@ pub(super) fn read(
             };
             let _scratch = reserve(SCRATCH)?;
             p.guard = Some(reserve(len as u64 + tail)?);
-            return project(fetcher.as_ref(), range, &mut p, tail as usize);
+            return project(fetcher.as_ref(), range, &mut p, tail as usize, hot);
         }
         let data = ordinary()?;
         if p.type_at.take() == Some(range.end)
@@ -213,6 +215,7 @@ fn invalid() -> io::Error {
 
 struct Pages<'a> {
     source: &'a dyn Ksp2BlockFetcher,
+    hot: Option<Window<'a>>,
     range: Range<u64>,
     loaded: BTreeSet<u64>,
     bytes: Vec<u8>,
@@ -225,6 +228,23 @@ impl Pages<'_> {
         let last = (self.range.start + addr as u64) / BLOCK;
         if (first..=last).all(|b| self.loaded.contains(&b)) {
             return Ok(());
+        }
+        // The state, optional count and pack sizes are in the final three
+        // bytes. Only use the node if the entire backwards encoding is hot.
+        // A hit never marks the surrounding 16 KiB block as resident.
+        if let Some(hot) = self.hot {
+            let available = hot.covered(addr + 1);
+            if available >= 3 {
+                let len = (self.range.end - self.range.start) as usize;
+                let size = std::panic::catch_unwind(|| {
+                    Fst::new(&self.bytes[..len]).map(|fst| fst.node(addr).as_slice().len())
+                })
+                .map_err(|_| invalid())?
+                .map_err(|_| invalid())?;
+                if size <= NODE_BYTES && size <= available {
+                    return Ok(());
+                }
+            }
         }
         // FST children precede their parent. Cover nearby children in the
         // same GET on a path miss, never expand a resident node.
@@ -298,24 +318,28 @@ fn project(
     range: Range<u64>,
     probe: &mut Probe,
     tail: usize,
+    hot: Window<'_>,
 ) -> io::Result<OwnedBytes> {
     let len = (range.end - range.start) as usize;
     let mut pages = Pages {
         source,
+        hot: None,
         range,
         loaded: BTreeSet::new(),
         bytes: vec![0; len + tail],
     };
-    pages.load(&[0..16, len - 16 - NODE_BYTES..len + tail])?;
+    if hot.fill(&mut pages.bytes[..len]) {
+        pages.hot = Some(hot);
+    } else {
+        // Keep the original combined Range plan for older splits.
+        pages.load(&[0..16, len - 16 - NODE_BYTES..len + tail])?;
+    }
     let mut root = [0; 8];
     root.copy_from_slice(&pages.bytes[len - 8..len]);
     if pages.bytes[..8] != 2u64.to_le_bytes() || pages.bytes[8..16] != [0; 8] {
         return Err(io::Error::other(Stop::Full));
     }
     if u64::from_le_bytes(root) != (len - 17) as u64 {
-        return Err(invalid());
-    }
-    if tail > 0 && (tail < 16 || pages.bytes[len + 8..len + 16] != pages.bytes[len - 16..len - 8]) {
         return Err(invalid());
     }
 
@@ -364,7 +388,16 @@ fn project(
             hits.push((key, ord));
         }
     }
-    if hits.is_empty() && probe.can_skip {
+    // A hot path can rule out the query without fetching any term info.
+    // Older splits already loaded it with the root: always check those bytes.
+    let skip = hits.is_empty() && probe.can_skip;
+    if tail > 0 && (!skip || pages.hot.is_none()) {
+        pages.load(std::slice::from_ref(&(len..len + tail)))?;
+        if tail < 16 || pages.bytes[len + 8..len + 16] != pages.bytes[len - 16..len - 8] {
+            return Err(invalid());
+        }
+    }
+    if skip {
         return Err(io::Error::other(Stop::Empty));
     }
     // Never expose a map with missing pages. Emit a complete query-only FST
@@ -393,4 +426,58 @@ fn project(
         probe.info = Some((pages.range.end, bytes.slice(len..len + tail)));
     }
     Ok(bytes.slice(0..len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Cold;
+    impl Ksp2BlockFetcher for Cold {
+        fn total_len(&self) -> u64 {
+            BLOCK
+        }
+        fn fetch_blocks(&self, _: u64, _: u64) -> Result<Vec<Arc<[u8]>>> {
+            Err(KallimaError::Storage("uncached node".into()))
+        }
+    }
+
+    #[test]
+    fn a_partial_node_cannot_answer_a_query() {
+        let mut builder = tantivy_fst::MapBuilder::memory();
+        for b in b'a'..=b'z' {
+            builder.insert([b], u64::from(b - b'a')).unwrap();
+        }
+        let data = builder.into_inner().unwrap();
+        let root = data.len() - 17;
+        let size = Fst::new(&data[..]).unwrap().root().as_slice().len();
+        assert!(size > 3);
+        for cached in [0, 2, 3, size - 1, size] {
+            let start = root + 1 - cached;
+            let slices = vec![
+                (0, Arc::from(&data[..16])),
+                (start, Arc::from(&data[start..])),
+            ];
+            let window = Window {
+                start: 0,
+                slices: &slices,
+            };
+            let mut pages = Pages {
+                source: &Cold,
+                range: 0..data.len() as u64,
+                hot: Some(window),
+                loaded: BTreeSet::new(),
+                bytes: vec![0; data.len()],
+            };
+            assert!(window.fill(&mut pages.bytes));
+            if cached == size {
+                pages.node(root).unwrap();
+                assert!(pages.loaded.is_empty());
+            } else {
+                let err = pages.node(root).unwrap_err();
+                assert!(err.to_string().contains("uncached node"));
+            }
+        }
+    }
 }

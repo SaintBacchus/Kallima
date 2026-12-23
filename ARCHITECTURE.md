@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–28）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–29）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -864,6 +864,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [KSP2 正文词典读取](crates/kallima-core/src/index/fulltext/sparse_terms.rs)对普通分词和短语查询按词项遍历 Tantivy 0.22 的 FST v2。先读取头部和根节点，按需向前读取子节点所在的 16 KiB 块。沿路径缺页时向前覆盖最多 64 KiB，按块对齐。相邻的词频及倒排位置表在不超过 256 KiB 且预算允许时与根节点合读。所有远程请求使用已有缓存、I/O 调度和查询限额。
     - 仅有一个 Tantivy 内部段、未设置过滤条件和字段加权且所有正文词都缺失时可提前返回空集。其他命中由查询私有的读取器使用原词编号和原始倒排数据执行 BM25、短语匹配、过滤和 TTL 检查。共享缓存只接收原始块。现有段无需重建。
     - 正文 FST 限 256 KiB 至 8 MiB，分词结果限 64 个词、合计 4,096 字节。为满足 Tantivy 的文件切片长度，查询仍需预留等长缓冲区、合读的词频表和构建时的 2 MiB 临时额度。超出范围、预算不足、多内部段、前缀及模糊查询沿用完整词典。v1 和本地完整索引读取逻辑不变。见 [MinIO 下载量与耗时对比](BENCHMARKS.md#27-slice-28-按查询词读取大词典)。
+
+  - **Slice 29（FST 导航节点热缓存）**
+    - [建段探测](crates/kallima-core/src/index/fulltext/term_hotcache.rs)复用 Slice 28 的正文 FST 适用范围。先保留头尾、根和一级分支，再按文档频率选出最多 32 个出现在多篇文档中的词，每条路径最多取前 64 字节，最后补充第二个字节之后不超过 24 个节点的单分支短链。文档频率来自建段时的一次词典遍历，无需查询日志。节点预算为 8 KiB，合并相邻区间后保留最多 192 段 FST 切片，另存字段的 16 字节尾部。
+    - [KSP2 打包](crates/kallima-core/src/index/fulltext/tantivy_hotcache.rs)按文件名和偏移写入原始 KHOT v1 切片。若 JSON 目录、压缩后的热缓存和尾标合计超过 32 KiB，舍弃新增切片并保留原有缓存。无需修改存储格式或客户端配置。新建及重新合并的段可以获得这些切片，既有段继续按原计划读取。
+    - [查词](crates/kallima-core/src/index/fulltext/sparse_terms.rs)按节点检查完整覆盖，部分片段不会使整块被视为已缓存。缺少节点时仍通过原有 Range 调度读取。缓存中的导航路径能确认所有正文词缺失且允许提前返回时，跳过词频及倒排位置表的下载。命中时仍使用原始词编号和 Tantivy 评分。详见 [MinIO 对比](BENCHMARKS.md#28-slice-29-fst-导航节点热缓存)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

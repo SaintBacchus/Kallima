@@ -37,6 +37,7 @@ use crate::error::{KallimaError, Result};
 use crate::index::spi::FullTextReader;
 
 use super::tantivy_backend::{resolve_fields, TantivyReader, TOKENIZER_META_FILE, TOKENIZER_NAME};
+use super::term_hotcache::{self, Slice};
 
 pub const KSP2_MAGIC: &[u8; 4] = b"KSP2";
 pub const KSP2_VERSION: u32 = 2;
@@ -416,6 +417,7 @@ fn record_hotcache_ranges(
 ) -> Result<(
     HashMap<String, Vec<Range<usize>>>,
     HashMap<String, Vec<Range<usize>>>,
+    Vec<Slice>,
 )> {
     let rec_dir = RecordingDirectory::open(src_dir)?;
     let index = Index::open(rec_dir.clone()).map_err(|e| KallimaError::Backend {
@@ -446,9 +448,19 @@ fn record_hotcache_ranges(
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 
+    let mut navigation = Vec::new();
     for seg_reader in searcher.segment_readers() {
         // 1. Term dictionary FST / sstable index blocks (body, attr_body, attrs).
         if let Ok(inv) = seg_reader.inverted_index(fields.body) {
+            if searcher.segment_readers().len() == 1 {
+                for (name, reads) in rec_dir.snapshot_recorded() {
+                    if name.ends_with(".term") {
+                        navigation =
+                            term_hotcache::collect(&rec_dir.inner, &name, &reads, inv.terms())
+                                .unwrap_or_default();
+                    }
+                }
+            }
             let _ = inv.terms().get(b"__kallima_hotcache_probe__");
         }
         if let Some(af) = fields.attr_body {
@@ -474,10 +486,10 @@ fn record_hotcache_ranges(
     }
 
     let probe_ranges = rec_dir.snapshot_recorded();
-    Ok((open_ranges, probe_ranges))
+    Ok((open_ranges, probe_ranges, navigation))
 }
 
-fn encode_hotcache_blob(slices: &[(String, u64, Vec<u8>)]) -> Vec<u8> {
+fn encode_hotcache_blob(slices: &[Slice]) -> Vec<u8> {
     let total_est: usize = 12
         + slices
             .iter()
@@ -487,7 +499,11 @@ fn encode_hotcache_blob(slices: &[(String, u64, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(HOTCACHE_MAGIC);
     out.extend_from_slice(&HOTCACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&(slices.len() as u32).to_le_bytes());
-    for (name, off, data) in slices {
+    // Keep the canonical file/offset order on disk even when hints are
+    // appended separately so that a size fallback can drop them as a group.
+    let mut ordered: Vec<_> = slices.iter().collect();
+    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (name, off, data) in ordered {
         let nb = name.as_bytes();
         out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         out.extend_from_slice(nb);
@@ -570,7 +586,7 @@ pub(super) fn pack_dir_split_v2_file(
     dst_file: &Path,
     tokenizer_id: &str,
 ) -> Result<()> {
-    let (open_ranges_map, probe_ranges_map) = record_hotcache_ranges(src_dir)?;
+    let (open_ranges_map, probe_ranges_map, navigation) = record_hotcache_ranges(src_dir)?;
 
     let mut files: Vec<PathBuf> = fs::read_dir(src_dir)?
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -655,17 +671,12 @@ pub(super) fn pack_dir_split_v2_file(
         offset = offset.saturating_add(written);
     }
 
-    hot_slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let hot_raw = encode_hotcache_blob(&hot_slices);
-    let hot_zstd = zstd::bulk::compress(&hot_raw, 3)?;
-
     let footer = SplitV2Footer {
         entries,
         tokenizer_id: tokenizer_id.to_string(),
         raw_hotcache_bytes,
     };
-    let footer_bytes =
-        serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+    let (footer_bytes, hot_zstd) = encode_bundle(footer, hot_slices, navigation)?;
 
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&footer_bytes);
@@ -684,6 +695,43 @@ pub(super) fn pack_dir_split_v2_file(
     w.write_all(&trailer.to_bytes())?;
     w.flush()?;
     Ok(())
+}
+
+fn encode_bundle(
+    mut footer: SplitV2Footer,
+    mut slices: Vec<Slice>,
+    navigation: Vec<Slice>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    // Never split or shadow an existing open-time slice. Navigation hints
+    // are optional; a partially covered hint can fall back to a Range read.
+    let base = slices.len();
+    let base_bytes = footer.raw_hotcache_bytes;
+    for (name, start, bytes) in navigation {
+        if slices[..base].iter().any(|(file, offset, data)| {
+            *file == name
+                && *offset < start + bytes.len() as u64
+                && start < *offset + data.len() as u64
+        }) {
+            continue;
+        }
+        footer.raw_hotcache_bytes += bytes.len() as u64;
+        slices.push((name, start, bytes));
+    }
+    // Check the actual compressed wire size, including the JSON footer and
+    // trailer. Never turn a one-probe open into two requests.
+    loop {
+        let json =
+            serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
+        let compressed = zstd::bulk::compress(&encode_hotcache_blob(&slices), 3)?;
+        if slices.len() == base
+            || json.len() + compressed.len() + KSP2_TRAILER_LEN
+                <= KSP2_INITIAL_TAIL_PROBE_BYTES as usize
+        {
+            return Ok((json, compressed));
+        }
+        slices.truncate(base);
+        footer.raw_hotcache_bytes = base_bytes;
+    }
 }
 
 // ============================================================================
@@ -785,7 +833,11 @@ impl FileHandle for RangeCachedFileHandle {
                 .checked_add(range.end as u64)
                 .filter(|&n| n <= self.fetcher.total_len())
                 .ok_or_else(|| std::io::Error::other("KSP2 term range out of bounds"))?;
-            return super::sparse_terms::read(&self.fetcher, start..end, || {
+            let hot = term_hotcache::Window {
+                start: range.start,
+                slices: self.hot_slices.as_ref().map_or(&[], |s| s.as_slice()),
+            };
+            return super::sparse_terms::read(&self.fetcher, start..end, hot, || {
                 self.read_direct(range)
             });
         }
@@ -1003,4 +1055,52 @@ pub fn open_lazy_tantivy_split_v2(
         None,
         Some((fetcher, large_terms)),
     )
+}
+
+#[cfg(test)]
+mod hotcache_tests {
+    use super::*;
+
+    #[test]
+    fn optional_navigation_preserves_sorted_open_slices_and_single_probe() -> Result<()> {
+        // Incompressible bytes place the mandatory slice just inside the
+        // initial probe. Adding navigation must not force a second GET.
+        let mut state = 23u64;
+        let mut bytes = |n| {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 48) as u8
+                })
+                .collect::<Vec<_>>()
+        };
+        let mandatory = bytes(31 * 1024);
+        let footer = SplitV2Footer {
+            tokenizer_id: "default".into(),
+            entries: HashMap::from([("a.term".into(), (0, 64 * 1024))]),
+            raw_hotcache_bytes: mandatory.len() as u64,
+        };
+        let base = vec![("a.term".into(), 12 * 1024, mandatory)];
+        let original = encode_bundle(footer.clone(), base.clone(), Vec::new())?;
+        assert!(original.0.len() + original.1.len() + KSP2_TRAILER_LEN <= 32 * 1024);
+        let large = vec![("a.term".into(), 0, bytes(4096))];
+        assert_eq!(
+            encode_bundle(footer.clone(), base.clone(), large)?,
+            original
+        );
+
+        let small = vec![
+            ("a.term".into(), 64, bytes(16)),
+            ("a.term".into(), 12 * 1024, bytes(8)),
+        ];
+        let (json, zstd) = encode_bundle(footer, base, small)?;
+        let saved: SplitV2Footer = serde_json::from_slice(&json).unwrap();
+        assert_eq!(saved.raw_hotcache_bytes, 31 * 1024 + 16);
+        let raw = zstd::stream::decode_all(zstd.as_slice())?;
+        // The first entry is the optional one at offset 64, even though it
+        // was added after the mandatory (higher-offset) entry.
+        assert_eq!(&raw[20..28], &64u64.to_le_bytes());
+        assert_eq!(decode_hotcache_blob(&raw)?["a.term"].len(), 2);
+        Ok(())
+    }
 }
