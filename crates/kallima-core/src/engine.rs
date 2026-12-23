@@ -1,3 +1,5 @@
+mod bm25;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -4691,6 +4693,13 @@ impl KallimaEngine {
         }
         let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
         let docs_gap_limit = self.inner.storage.io_config().docs_range_overfetch_bytes;
+        let req = Arc::new(req);
+        let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
+        let fetch_k = candidate_k.saturating_add(delta_shadow_allowance);
+        let prepared = self
+            .search_lazy_segments(&segments, &req, &catalog, now_ms, fetch_k)
+            .await?;
+        let index_elapsed_us = prepared.elapsed_us;
 
         // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, named vector spaces,
         // exact rerank, 1-2 hop CSR graph expansion, Tri-Branch RRF, ACT-R Time-Decay, and Top-K hydration!
@@ -4701,7 +4710,7 @@ impl KallimaEngine {
             .executor
             .spawn_query_cpu(move || -> Result<(Vec<ScoredDoc>, u64, u64)> {
                 let t_qphase = Instant::now();
-                let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
+                let mut prepared = prepared;
                 let mut local_rerank_cpu_us = 0u64;
 
                 // 1. Optional BM25 branch across LSM segments (newest -> oldest) + DeltaOverlay
@@ -4712,46 +4721,38 @@ impl KallimaEngine {
                         check_current_interrupt_now()?;
                         if let Some(ref ft) = seg.reader.ft_reader {
                             let newer_segs = &segments[idx + 1..];
-                            let seg_has_bitemp = req.validity != ValidityScope::All
-                                && seg.reader.docs.has_bitemporal();
-                            let ft_safe = !seg_has_bitemp
-                                && req
-                                    .filter
-                                    .as_ref()
-                                    .is_none_or(|f| segment_ft_filter_safe(seg, f, &catalog));
-                            let (ft_filter, post_allow, seg_fetch_k) = if ft_safe {
-                                (
-                                    req.filter.as_ref(),
-                                    None,
-                                    candidate_k + delta_shadow_allowance + seg.del_bitmap.len(),
-                                )
+                            let (hits, post_allow) = if let Some(hits) = prepared.hits.remove(&idx)
+                            {
+                                (hits, None)
                             } else {
-                                let allow = evaluate_segment_filter(
-                                    seg,
-                                    req.filter.as_ref(),
-                                    now_ms,
-                                    req.validity,
-                                    Some(&catalog),
-                                )?;
-                                if matches!(&allow, DocFilterSet::Allow(ids) if ids.is_empty()) {
-                                    continue;
-                                }
-                                let k_all =
-                                    (candidate_k + delta_shadow_allowance + seg.del_bitmap.len())
-                                        .max(seg.reader.docs.len());
-                                (None, Some(allow), k_all)
-                            };
-                            for (i, h) in ft
-                                .search_bm25_with_options(
+                                let k = fetch_k.saturating_add(seg.del_bitmap.len());
+                                let (filter, allow, k) = if bm25::can_push_down(seg, &req, &catalog)
+                                {
+                                    (req.filter.as_ref(), None, k)
+                                } else {
+                                    let allow = evaluate_segment_filter(
+                                        seg,
+                                        req.filter.as_ref(),
+                                        now_ms,
+                                        req.validity,
+                                        Some(&catalog),
+                                    )?;
+                                    if matches!(&allow, DocFilterSet::Allow(ids) if ids.is_empty())
+                                    {
+                                        continue;
+                                    }
+                                    (None, Some(allow), k.max(seg.reader.docs.len()))
+                                };
+                                let hits = ft.search_bm25_with_options(
                                     q_text,
                                     &req.fulltext_options,
-                                    ft_filter,
+                                    filter,
                                     now_ms,
-                                    seg_fetch_k,
-                                )?
-                                .into_iter()
-                                .enumerate()
-                            {
+                                    k,
+                                )?;
+                                (hits, allow)
+                            };
+                            for (i, h) in hits.into_iter().enumerate() {
                                 check_current_interrupt(i)?;
                                 if let Some(ref allow) = post_allow {
                                     if !allow.allows(&h.doc_id) {
@@ -4770,6 +4771,7 @@ impl KallimaEngine {
                             }
                         }
                     }
+                    drop(prepared);
                     for h in delta.search_bm25_with_options_and_validity(
                         q_text,
                         &req.fulltext_options,
@@ -4791,7 +4793,9 @@ impl KallimaEngine {
                             .then_with(|| a.doc_id.cmp(&b.doc_id))
                     });
                     list.truncate(candidate_k);
-                    collector_cpu.add_bm25_us(t_bm25.elapsed().as_micros() as u64);
+                    collector_cpu.add_bm25_us(
+                        index_elapsed_us.saturating_add(t_bm25.elapsed().as_micros() as u64),
+                    );
                     list
                 } else {
                     Vec::new()
@@ -5299,7 +5303,9 @@ impl KallimaEngine {
             .await?;
 
         // Account any lazy RaBitQ rerank IO/CPU under Fetch Phase and partition IO/FastScan under Query Phase.
-        let total_query_phase_us = cpu_query_phase_us.saturating_add(lazy_elapsed_us);
+        let total_query_phase_us = cpu_query_phase_us
+            .saturating_add(lazy_elapsed_us)
+            .saturating_add(index_elapsed_us);
         let total_fetch_phase_us = cpu_fetch_phase_us;
         Ok((out, total_query_phase_us, total_fetch_phase_us))
     }

@@ -18,6 +18,10 @@ use kallima_core::engine::{
     ConsistencyLevel, KallimaEngine, QueryRequest, ScoredDoc, UpsertDoc, WarmMode,
 };
 use kallima_core::index::default_registry;
+#[cfg(feature = "ft-tantivy")]
+use kallima_core::index::fulltext::tantivy_hotcache::{
+    parse_ksp2_trailer, FT_RANGE_BLOCK_SIZE, KSP2_INITIAL_TAIL_PROBE_BYTES,
+};
 use kallima_core::index::spi::{
     BuildBudget, VectorBackend, VectorFilterSummaryRecord, VectorReader,
 };
@@ -60,12 +64,26 @@ struct TextProbe {
     peak: usize,
 }
 
+#[cfg(feature = "ft-tantivy")]
+#[derive(Debug, Default)]
+struct FtProbe {
+    data: BTreeMap<String, Range<u64>>,
+    seen: HashSet<String>,
+    workers: HashSet<std::thread::ThreadId>,
+    active: usize,
+    peak: usize,
+    gate: Option<Arc<tokio::sync::Barrier>>,
+    cancel_on_pair: bool,
+}
+
 /// Wraps `InMemory` ObjectStore to record every byte range read AND allow raw byte inspection/tampering.
 #[derive(Debug)]
 struct RecordingObjectStore {
     inner: InMemory,
     reads: Arc<Mutex<Vec<RecordedRead>>>,
     text_probe: Mutex<TextProbe>,
+    #[cfg(feature = "ft-tantivy")]
+    ft_probe: Mutex<FtProbe>,
     pause_list: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
@@ -75,6 +93,8 @@ impl RecordingObjectStore {
             inner: InMemory::new(),
             reads: Arc::new(Mutex::new(Vec::new())),
             text_probe: Mutex::default(),
+            #[cfg(feature = "ft-tantivy")]
+            ft_probe: Mutex::default(),
             pause_list: Mutex::new(None),
         }
     }
@@ -85,6 +105,52 @@ impl RecordingObjectStore {
 
     fn snapshot_reads(&self) -> Vec<RecordedRead> {
         self.reads.lock().unwrap().clone()
+    }
+
+    // Probe only the first cold data block of each split. Two requests for
+    // different blocks within the same split cannot satisfy the rendezvous.
+    #[cfg(feature = "ft-tantivy")]
+    async fn observe_ft_block(&self, key: &str, range: &Range<u64>) -> object_store::Result<()> {
+        let gate = {
+            let mut p = self.ft_probe.lock().unwrap();
+            let Some(data) = p.data.get(key) else {
+                return Ok(());
+            };
+            if range.start < data.start
+                || range.end > data.end
+                || !(range.start - data.start).is_multiple_of(FT_RANGE_BLOCK_SIZE)
+                || !(range.end - range.start).is_multiple_of(FT_RANGE_BLOCK_SIZE)
+                || !p.seen.insert(key.to_string())
+            {
+                return Ok(());
+            }
+            p.workers.insert(std::thread::current().id());
+            p.active += 1;
+            p.peak = p.peak.max(p.active);
+            p.gate.as_ref().filter(|_| p.seen.len() <= 2).cloned()
+        };
+        let result = if let Some(gate) = gate {
+            // The watchdog only prevents a serial regression from hanging the suite.
+            tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
+                .await
+                .map(|_| ())
+                .map_err(|e| object_store::Error::Generic {
+                    store: "KSP2 cross-segment rendezvous",
+                    source: Box::new(e),
+                })
+        } else {
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let mut probe = self.ft_probe.lock().unwrap();
+        probe.active -= 1;
+        if probe.cancel_on_pair && probe.seen.len() == 2 {
+            kallima_core::runtime::current_exec_context()
+                .unwrap()
+                .cancel_token
+                .cancel();
+        }
+        result
     }
 
     async fn raw_get(&self, path: &ObjPath) -> Vec<u8> {
@@ -161,6 +227,8 @@ impl ObjectStore for RecordingObjectStore {
         Box::pin(async move {
             let res = self.inner.get_opts(location, options).await?;
             let range = res.range.clone();
+            #[cfg(feature = "ft-tantivy")]
+            self.observe_ft_block(&path_str, &range).await?;
             // Only pause the exact winning KCOL pages, never FT or metadata.
             // One pending poll exposes overlap without waiting for a peer.
             let mut first = true;
@@ -292,8 +360,17 @@ fn range_overlap(a: &Range<u64>, b: &Range<u64>) -> u64 {
     e.saturating_sub(s)
 }
 
-#[tokio::test]
-async fn ranked_text_pages_share_range_slots_across_segments() {
+struct RankedTiers {
+    dir: tempfile::TempDir,
+    store: Arc<RecordingObjectStore>,
+    clock: Arc<ManualClock>,
+    cfg: EngineConfig,
+    pages: BTreeMap<String, Range<u64>>,
+    #[cfg(feature = "ft-tantivy")]
+    ft_data: BTreeMap<String, Range<u64>>,
+}
+
+async fn build_ranked_tiers() -> RankedTiers {
     let store = Arc::new(RecordingObjectStore::new());
     let storage = Arc::new(StorageClient::new(store.clone(), None));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
@@ -323,9 +400,16 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
             let docs = (0..KCOL_BLOCK_SIZE)
                 .map(|i| {
                     let row = page * KCOL_BLOCK_SIZE + i;
+                    let mut id = format!("{tier}-{row:04}");
                     let text = if row == 0 {
                         format!("needle tier{tier}")
                     } else {
+                        // Keep the first .store block outside the hotcache
+                        // tail probe even in the smallest (1024-row) tier.
+                        for _ in 0..128 {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            id.push(char::from(b'a' + (seed >> 28) as u8));
+                        }
                         let mut text = String::from("other token ");
                         for _ in 0..640 / tier {
                             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -334,7 +418,7 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
                         text
                     };
                     UpsertDoc {
-                        id: format!("{tier}-{row:04}"),
+                        id,
                         text: Some(text),
                         ..UpsertDoc::default()
                     }
@@ -351,6 +435,8 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
         .unwrap();
     assert_eq!(manifest.segments.len(), 3);
     let mut pages = BTreeMap::new();
+    #[cfg(feature = "ft-tantivy")]
+    let mut ft_data = BTreeMap::new();
     for segment in &manifest.segments {
         let key = storage.segment_key("tiers", &segment.seg_id);
         let bytes = store.raw_get(&key).await;
@@ -361,8 +447,137 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
         let entry = footer.entry(DOCS_KCOL_FILE).unwrap();
         let frames = footer.docs_ranges.as_ref().unwrap().frames(entry).unwrap();
         pages.insert(key.to_string(), frames[1].range.clone());
+        #[cfg(feature = "ft-tantivy")]
+        {
+            let ft = footer.entry(FT_ARTIFACT_FILE).unwrap();
+            let split = &bytes[ft.offset as usize..ft.end() as usize];
+            let bundle = parse_ksp2_trailer(split).unwrap().bundle_len().unwrap();
+            // Exclude both the speculative tail GET and any second GET for
+            // the rest of a larger hotcache bundle.
+            let tail = bundle.max(KSP2_INITIAL_TAIL_PROBE_BYTES);
+            assert!(ft.raw_len >= tail + FT_RANGE_BLOCK_SIZE);
+            ft_data.insert(key.to_string(), ft.offset..ft.end() - tail);
+        }
     }
 
+    RankedTiers {
+        dir,
+        store,
+        clock,
+        cfg,
+        pages,
+        #[cfg(feature = "ft-tantivy")]
+        ft_data,
+    }
+}
+
+// Equal term frequencies and lengths give the largest tier the highest IDF.
+fn assert_ranked_tiers(hits: &[ScoredDoc]) {
+    assert_eq!(hits.len(), 3);
+    for (hit, tier) in hits.iter().zip([4, 2, 1]) {
+        assert_eq!(hit.id, format!("{tier}-0000"));
+        assert_eq!(hit.text, Some(format!("needle tier{tier}")));
+    }
+}
+
+#[cfg(feature = "ft-tantivy")]
+#[tokio::test]
+async fn cold_bm25_blocks_overlap_only_with_range_slots_and_query_workers() {
+    let RankedTiers {
+        dir,
+        store,
+        clock,
+        mut cfg,
+        ft_data,
+        ..
+    } = build_ranked_tiers().await;
+    let request = QueryRequest {
+        text: Some("needle".into()),
+        top_k: 3,
+        profile: true,
+        ..QueryRequest::default()
+    };
+    let budget = cfg.guardrails.max_memory_per_query;
+    for (slots, workers, bytes, peak) in [
+        (2, 2, budget, 2),
+        (1, 2, budget, 1),
+        (2, 1, budget, 1),
+        // Three 64-hit buffers would use more than half of this query's budget.
+        (2, 2, 160 * 1024, 1),
+    ] {
+        cfg.cache.dir = dir.path().join(format!("ft-{slots}-{workers}-{bytes}"));
+        cfg.guardrails.max_memory_per_query = bytes;
+        cfg.io.max_parallel_ranges = slots;
+        cfg.runtime.query_cpu_threads = workers;
+        let client = StorageClient::new_with_io(store.clone(), None, cfg.io.clone());
+        let reader = KallimaEngine::open_with(
+            cfg.clone(),
+            default_registry(),
+            clock.clone(),
+            Arc::new(client),
+        )
+        .unwrap();
+        *store.ft_probe.lock().unwrap() = FtProbe {
+            data: ft_data.clone(),
+            gate: (peak == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
+            ..FtProbe::default()
+        };
+        let result = reader.query("tiers", request.clone()).await.unwrap();
+        assert_ranked_tiers(&result.results);
+        let profile = result.profile.unwrap();
+        assert!(profile.query_phase_us >= profile.bm25_us);
+        let probe = store.ft_probe.lock().unwrap();
+        assert_eq!(probe.seen.len(), 3);
+        assert_eq!(probe.peak, peak, "slots={slots}, workers={workers}");
+        assert_eq!(probe.active, 0);
+        assert!((peak..=workers).contains(&probe.workers.len()));
+    }
+
+    // Cancel from a worker after the two different splits rendezvous.
+    // Neither the third split nor a partial ranking should escape the error.
+    cfg.guardrails.max_memory_per_query = budget;
+    cfg.cache.dir = dir.path().join("ft-cancel");
+    let tracker = QueryGuardrailTracker::new(cfg.guardrails.clone(), None);
+    let ctx = ExecutionContext::builder(clock.clone())
+        .guardrails(Some(tracker.clone()))
+        .build();
+    let client = StorageClient::new_with_io(store.clone(), None, cfg.io.clone());
+    let reader =
+        KallimaEngine::open_with(cfg, default_registry(), clock, Arc::new(client)).unwrap();
+    *store.ft_probe.lock().unwrap() = FtProbe {
+        data: ft_data,
+        gate: Some(Arc::new(tokio::sync::Barrier::new(2))),
+        cancel_on_pair: true,
+        ..FtProbe::default()
+    };
+    let cancelled = reader
+        .query_with_context("tiers", request.clone(), ctx.clone())
+        .await;
+    assert!(matches!(
+        cancelled,
+        Err(kallima_core::error::KallimaError::Cancelled(_))
+    ));
+    assert!(ctx.cancel_token.is_cancelled());
+    assert_eq!(tracker.usage().memory_bytes, 0);
+    {
+        let mut probe = store.ft_probe.lock().unwrap();
+        assert_eq!(probe.seen.len(), 2);
+        assert_eq!(probe.active, 0);
+        *probe = FtProbe::default();
+    }
+    assert_ranked_tiers(&reader.query("tiers", request).await.unwrap().results);
+}
+
+#[tokio::test]
+async fn ranked_text_pages_share_range_slots_across_segments() {
+    let RankedTiers {
+        dir,
+        store,
+        clock,
+        mut cfg,
+        pages,
+        ..
+    } = build_ranked_tiers().await;
     let request = QueryRequest {
         text: Some("needle".into()),
         top_k: 3,
@@ -394,12 +609,7 @@ async fn ranked_text_pages_share_range_slots_across_segments() {
                 .await
                 .unwrap()
                 .results;
-            // Equal term frequencies and lengths give the largest tier the highest IDF.
-            assert_eq!(hits.len(), 3);
-            for (hit, tier) in hits.iter().zip([4, 2, 1]) {
-                assert_eq!(hit.id, format!("{tier}-0000"));
-                assert_eq!(hit.text, Some(format!("needle tier{tier}")));
-            }
+            assert_ranked_tiers(&hits);
             let reads = store.snapshot_reads();
             for (key, page) in &pages {
                 let fetched: u64 = reads

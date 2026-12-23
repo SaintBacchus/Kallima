@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–26）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–27）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -854,6 +854,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [排名后的回填阶段](crates/kallima-core/src/engine.rs)对每个最多 64 条结果的窗口记录待补正文的原始位置。已加载完整正文的段和增量写入保留原文。各段先查内存和磁盘缓存，对缺页按段内成本估算合并 Range，沿用整次排名共享的额外下载预算。不同对象的字节区间始终分开。
     - [正文读取器](crates/kallima-core/src/cache/lazy_docs.rs)按轮次调度各段的第一个、第二个及后续 Range。所有段共享同一批次的压缩字节和查询内存预留，并发度取 `io.max_parallel_ranges` 和 `io.max_foreground_concurrency` 的较小值。每次响应完成后只校验、解码和缓存所需的页，按排名位置写回。失败或取消时丢弃未完成的读取并释放预留，查询不会返回部分结果。
     - [多段 MinIO 对比](BENCHMARKS.md#25-slice-26-跨段并行正文回填)覆盖跨段命中、命中集中在一页、未命中、缓存复用及单路并发。此次并行化仅涉及排名后的正文读取，全文检索和元数据读取沿用原流程。
+
+  - **Slice 27（跨段并行读取全文索引）**
+    - [BM25 查询调度](crates/kallima-core/src/engine/bm25.rs)在异步协调阶段选出按需读取全文索引、且能在索引内完成过滤的段。至少两段符合条件时，按从新到旧的顺序分批提交到现有查询 CPU 池。批宽取 `runtime.query_cpu_threads`、`runtime.max_query_cpu_queue`、`io.max_parallel_ranges`、`io.max_foreground_concurrency` 的最小值，默认 2。查询线程无需等待同一线程池里的子任务。
+    - 每个任务共享原查询上下文和 Range 额度，段内继续执行 KSP2 按需读取、预取和块缓存逻辑。索引候选数计入增量覆盖和段内删除，并以段行数为上限。用现有每条候选的内存估算预留查询额度，估算超过查询或全局剩余内存一半时回退串行。需要取回整段候选再做过滤的段、完整加载的索引和单路配置也沿用串行路径。
+    - 每批全部结束后检查取消、超时和错误。队列满时保留已完成的结果，未提交的段交给后续串行搜索。[查询合并](crates/kallima-core/src/engine.rs)按原段序应用删除位图、新段遮蔽和增量覆盖，再参与排序和正文回填。`bm25_us` 与 `query_phase_us` 均计入跨段搜索的实际经过时间。详见[多段 MinIO 对比](BENCHMARKS.md#26-slice-27-跨段并行读取全文索引)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
