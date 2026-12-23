@@ -16,8 +16,8 @@ use crate::cache::{
 };
 use crate::clock::{Clock, SystemClock};
 use crate::compact::{
-    manifest_segment_rel_keys, CompactionReport, Compactor, DirtySnapshot, MaintenanceScheduler,
-    OrphanSweepPlan, OrphanSweepReport, SchedulerStats,
+    ensure_restore_reachable, manifest_segment_rel_keys, CompactionReport, Compactor,
+    DirtySnapshot, MaintenanceScheduler, OrphanSweepPlan, OrphanSweepReport, SchedulerStats,
 };
 use crate::config::{EngineConfig, QueryGuardrailsConfig, QueryGuardrailsOverride};
 use crate::dtype::{ScalarValue, TableId};
@@ -59,13 +59,14 @@ use crate::storage::kcol::KcolReader;
 use crate::storage::kseg::{DOCS_KCOL_FILE, DOCS_VEC_FILE};
 use crate::storage::layout::stats::TableStats;
 use crate::storage::manifest::{
-    commit_next_manifest, create_initial_manifest, has_tombstone, list_manifest_epochs,
-    load_latest_manifest, load_manifest_epoch, write_tombstone, Manifest, PendingGcObject,
-    SegmentRef, MANIFEST_SCHEMA_VERSION,
+    commit_next_manifest, has_tombstone, load_latest_manifest, load_listed_manifest,
+    load_manifest_epoch_in, publish_first_metadata, Manifest, PendingGcObject, SegmentRef,
+    MANIFEST_SCHEMA_VERSION,
 };
 use crate::storage::wal::{append_for_generation, read_for_generation, WalBatch, WalOp};
 use crate::storage::{
-    validate_namespace_id, with_io_priority, IoPriority, StorageClient, StorageMetrics,
+    generation_ns, validate_namespace_id, with_io_priority, IoPriority, StorageClient,
+    StorageMetrics,
 };
 use crate::types::{
     is_valid_at, validate_tokenizer_id, validate_validity_window, validate_vector_space_name,
@@ -1853,8 +1854,24 @@ impl KallimaEngine {
         self.inner.usage.drain_usage_events()
     }
 
+    /// Bind an entire metadata operation, including all optimistic retries,
+    /// to its first observed lifetime. A conflicting CAS must never rebase the
+    /// caller's quota, DDL, pin or restore onto a replacement namespace.
+    async fn mutation_listing(
+        &self,
+        ns: &str,
+        expected: &mut Option<Option<String>>,
+    ) -> Result<crate::storage::NamespaceRemoteListing> {
+        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        let first = expected.get_or_insert_with(|| listing.generation.clone());
+        if listing.has_tombstone || *first != listing.generation {
+            return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
+        }
+        Ok(listing)
+    }
+
     /// Persists (or clears when `None`) a per-namespace quota inside `Manifest` via atomic CAS.
-    /// Creates epoch 0 if the namespace does not yet exist; consumes 0 B RAM when dormant.
+    /// Creates epoch 0 for an empty namespace and competes for epoch 1 with the first WAL compaction; consumes 0 B RAM when dormant.
     pub async fn set_namespace_quota(
         &self,
         ns: &str,
@@ -1867,13 +1884,15 @@ impl KallimaEngine {
         }
         let normalized_quota = quota.filter(|q| !q.is_empty());
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
             let now_ms = self.inner.clock.now_ms();
-            let committed = match load_latest_manifest(&self.inner.storage, ns).await? {
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let committed = match load_listed_manifest(&self.inner.storage, ns, &listing).await? {
                 None => {
                     let mut m = Manifest::new_empty(ns, now_ms);
                     m.quota = normalized_quota.clone();
-                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                    match publish_first_metadata(&self.inner.storage, ns, m, &listing).await {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -1910,7 +1929,12 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            if let Some(handle) = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == committed.generation)
+            {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                 st.install_metadata(&committed);
             }
@@ -1953,16 +1977,15 @@ impl KallimaEngine {
             ));
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
             let now_ms = self.inner.clock.now_ms();
-            if has_tombstone(&self.inner.storage, ns).await? {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let committed = match load_latest_manifest(&self.inner.storage, ns).await? {
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let committed = match load_listed_manifest(&self.inner.storage, ns, &listing).await? {
                 None => {
                     let mut m = Manifest::new_empty(ns, now_ms);
                     m.retention_ms = retention_ms;
-                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                    match publish_first_metadata(&self.inner.storage, ns, m, &listing).await {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -1999,7 +2022,12 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            if let Some(handle) = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == committed.generation)
+            {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                 st.install_metadata(&committed);
             }
@@ -2037,16 +2065,11 @@ impl KallimaEngine {
             s.validate_and_normalize()?;
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
             let now_ms = self.inner.clock.now_ms();
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let base_opt = match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            };
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let base_opt = load_listed_manifest(&self.inner.storage, ns, &listing).await?;
 
             let committed = match base_opt {
                 None => {
@@ -2059,7 +2082,7 @@ impl KallimaEngine {
                     if let Some(ref s) = normalized {
                         m.column_catalog.sync_schema(s, m.epoch)?;
                     }
-                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                    match publish_first_metadata(&self.inner.storage, ns, m, &listing).await {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2116,7 +2139,12 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            if let Some(handle) = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == committed.generation)
+            {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                 st.install_metadata(&committed);
             }
@@ -2163,16 +2191,11 @@ impl KallimaEngine {
             .remove(name)
             .ok_or_else(|| KallimaError::InvalidArgument("normalized FieldSpec vanished".into()))?;
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
             let now_ms = self.inner.clock.now_ms();
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let base_opt = match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            };
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let base_opt = load_listed_manifest(&self.inner.storage, ns, &listing).await?;
 
             let committed = match base_opt {
                 None => {
@@ -2188,7 +2211,7 @@ impl KallimaEngine {
                         m.epoch,
                     )?;
                     m.schema = Some(next_schema);
-                    match create_initial_manifest(&self.inner.storage, ns, &m).await {
+                    match publish_first_metadata(&self.inner.storage, ns, m, &listing).await {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2261,7 +2284,12 @@ impl KallimaEngine {
                 }
             };
 
-            if let Some(handle) = self.inner.cache.peek_hot(ns) {
+            if let Some(handle) = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == committed.generation)
+            {
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                 st.install_metadata(&committed);
             }
@@ -2290,15 +2318,10 @@ impl KallimaEngine {
             return Err(KallimaError::EngineClosed);
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let base_opt = match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            };
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let base_opt = load_listed_manifest(&self.inner.storage, ns, &listing).await?;
             let has_uncompacted_wals = match &base_opt {
                 None => !listing.wal_seqs.is_empty(),
                 Some(b) => listing.wal_seqs.iter().any(|&s| s > b.compacted_wal_seq),
@@ -2308,21 +2331,19 @@ impl KallimaEngine {
                 continue;
             }
 
-            let hot_handle = self.inner.cache.peek_hot(ns);
+            let hot_handle = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == listing.generation);
             let _wguard = match &hot_handle {
                 Some(h) => Some(h.write_lock.lock().await),
                 None => None,
             };
 
             // Re-verify under local write lock that no new WAL landed after sealing.
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let Some(base) = (match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            }) else {
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let Some(base) = load_listed_manifest(&self.inner.storage, ns, &listing).await? else {
                 return Err(KallimaError::InvalidArgument(format!(
                     "cannot rename unknown column '{old_name}' in empty namespace '{ns}'"
                 )));
@@ -2399,15 +2420,10 @@ impl KallimaEngine {
             return Err(KallimaError::EngineClosed);
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let base_opt = match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            };
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let base_opt = load_listed_manifest(&self.inner.storage, ns, &listing).await?;
             let has_uncompacted_wals = match &base_opt {
                 None => !listing.wal_seqs.is_empty(),
                 Some(b) => listing.wal_seqs.iter().any(|&s| s > b.compacted_wal_seq),
@@ -2417,20 +2433,18 @@ impl KallimaEngine {
                 continue;
             }
 
-            let hot_handle = self.inner.cache.peek_hot(ns);
+            let hot_handle = self
+                .inner
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == listing.generation);
             let _wguard = match &hot_handle {
                 Some(h) => Some(h.write_lock.lock().await),
                 None => None,
             };
 
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let Some(base) = (match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            }) else {
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let Some(base) = load_listed_manifest(&self.inner.storage, ns, &listing).await? else {
                 return Err(KallimaError::InvalidArgument(format!(
                     "cannot drop unknown column '{name}' in empty namespace '{ns}'"
                 )));
@@ -2511,13 +2525,14 @@ impl KallimaEngine {
         catalog: &mut ColumnCatalog,
         epoch: u64,
     ) -> Result<()> {
+        let physical = generation_ns(ns, base.generation.as_deref());
         for seg_ref in &base.segments {
-            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let seg_dir = self.inner.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
             let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
             if !kcol_path.exists() {
                 self.inner
                     .cache
-                    .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                    .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
                     .await?;
             }
             if kcol_path.exists() {
@@ -2547,13 +2562,14 @@ impl KallimaEngine {
         let exists_filter = Filter::Exists {
             field: name.to_string(),
         };
+        let physical = generation_ns(ns, base.generation.as_deref());
         for seg_ref in &base.segments {
-            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let seg_dir = self.inner.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
             let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
             if !kcol_path.exists() {
                 self.inner
                     .cache
-                    .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                    .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
                     .await?;
             }
             if kcol_path.exists() {
@@ -2589,19 +2605,14 @@ impl KallimaEngine {
             return Err(KallimaError::EngineClosed);
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
+            let listing = self.mutation_listing(ns, &mut generation).await?;
             if listing.latest_manifest_epoch.is_none() && listing.wal_seqs.is_empty() {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             }
 
-            let base_opt = match listing.latest_manifest_epoch {
-                Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
-                None => None,
-            };
+            let base_opt = load_listed_manifest(&self.inner.storage, ns, &listing).await?;
             let max_wal = listing.wal_seqs.last().copied().unwrap_or(0);
             let needs_flush = match base_opt {
                 None => true,
@@ -2650,7 +2661,12 @@ impl KallimaEngine {
 
             match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
-                    if let Some(handle) = self.inner.cache.peek_hot(ns) {
+                    if let Some(handle) = self
+                        .inner
+                        .cache
+                        .peek_hot(ns)
+                        .filter(|h| h.generation == committed.generation)
+                    {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                         st.install_metadata(&committed);
                     }
@@ -2679,11 +2695,10 @@ impl KallimaEngine {
             return Err(KallimaError::EngineClosed);
         }
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
-            if has_tombstone(&self.inner.storage, ns).await? {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
-            }
-            let Some(base) = load_latest_manifest(&self.inner.storage, ns).await? else {
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            let Some(base) = load_listed_manifest(&self.inner.storage, ns, &listing).await? else {
                 return Ok(false);
             };
             if !base.pinned_snapshots.contains_key(name) {
@@ -2704,7 +2719,12 @@ impl KallimaEngine {
 
             match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
-                    if let Some(handle) = self.inner.cache.peek_hot(ns) {
+                    if let Some(handle) = self
+                        .inner
+                        .cache
+                        .peek_hot(ns)
+                        .filter(|h| h.generation == committed.generation)
+                    {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                         st.install_metadata(&committed);
                     }
@@ -2727,17 +2747,18 @@ impl KallimaEngine {
     /// annotated with any active named snapshot tags pointing to each epoch.
     pub async fn list_snapshots(&self, ns: &str) -> Result<Vec<SnapshotInfo>> {
         validate_namespace_id(ns)?;
-        if has_tombstone(&self.inner.storage, ns).await? {
+        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
-        let epochs = list_manifest_epochs(&self.inner.storage, ns).await?;
+        let epochs = &listing.manifest_epochs;
         if epochs.is_empty() {
             return Ok(Vec::new());
         }
 
         let now_ms = self.inner.clock.now_ms();
         let mut epoch_tags: HashMap<u64, Vec<String>> = HashMap::new();
-        if let Some(latest) = load_latest_manifest(&self.inner.storage, ns).await? {
+        if let Some(latest) = load_listed_manifest(&self.inner.storage, ns, &listing).await? {
             for (tag, snap) in &latest.pinned_snapshots {
                 if snap.is_active(now_ms) {
                     epoch_tags.entry(snap.epoch).or_default().push(tag.clone());
@@ -2749,8 +2770,11 @@ impl KallimaEngine {
         }
 
         let mut out = Vec::with_capacity(epochs.len());
-        for ep in epochs {
-            if let Some(m) = load_manifest_epoch(&self.inner.storage, ns, ep).await? {
+        for &ep in epochs {
+            if let Some(m) =
+                load_manifest_epoch_in(&self.inner.storage, ns, ep, listing.generation.as_deref())
+                    .await?
+            {
                 out.push(SnapshotInfo {
                     epoch: m.epoch,
                     updated_at_ms: m.updated_at_ms,
@@ -2781,25 +2805,41 @@ impl KallimaEngine {
             None => None,
         };
 
+        let mut generation = None;
         for attempt in 0..MAX_OCC_RETRIES {
-            let listing = self.inner.storage.inspect_namespace(ns).await?;
-            if listing.has_tombstone {
-                return Err(KallimaError::NamespaceDeleted(ns.to_string()));
+            let listing = self.mutation_listing(ns, &mut generation).await?;
+            if let Some(handle) = &hot_handle {
+                self.inner.cache.check_generation(handle, &listing)?;
             }
             let Some(latest_ep) = listing.latest_manifest_epoch else {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             };
-            let Some(latest) = load_manifest_epoch(&self.inner.storage, ns, latest_ep).await?
+            let Some(latest) = load_manifest_epoch_in(
+                &self.inner.storage,
+                ns,
+                latest_ep,
+                listing.generation.as_deref(),
+            )
+            .await?
             else {
                 occ_conflict_backoff(attempt, Arc::as_ptr(&self.inner) as usize).await;
                 continue;
             };
 
             let (target_manifest, _) = self.resolve_snapshot_manifest(ns, &target).await?;
+            ensure_restore_reachable(
+                &self.inner.storage,
+                ns,
+                &latest,
+                &target_manifest,
+                self.inner.clock.now_ms(),
+            )
+            .await?;
+            let physical = generation_ns(ns, latest.generation.as_deref());
 
             // Verify every artifact referenced by `target_manifest` still exists before committing!
             for seg in &target_manifest.segments {
-                let seg_key = self.inner.storage.segment_key(ns, &seg.seg_id);
+                let seg_key = self.inner.storage.segment_key(&physical, &seg.seg_id);
                 if !self.inner.storage.exists(&seg_key).await? {
                     return Err(KallimaError::CorruptArtifact(format!(
                         "cannot restore namespace '{ns}' to epoch {}: segment '{}' has been garbage-collected",
@@ -2807,10 +2847,10 @@ impl KallimaEngine {
                     )));
                 }
                 if seg.del_gen > 0 {
-                    let del_key = self
-                        .inner
-                        .storage
-                        .del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
+                    let del_key =
+                        self.inner
+                            .storage
+                            .del_bitmap_key(&physical, &seg.seg_id, seg.del_gen);
                     if !self.inner.storage.exists(&del_key).await? {
                         return Err(KallimaError::CorruptArtifact(format!(
                             "cannot restore namespace '{ns}' to epoch {}: del bitmap '{}.{:06}.del' is missing",
@@ -2867,6 +2907,7 @@ impl KallimaEngine {
 
             let new_epoch = latest.epoch.saturating_add(1);
             let next_manifest = Manifest {
+                generation: listing.generation.clone(),
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 namespace_id: ns.to_string(),
                 epoch: new_epoch,
@@ -2916,23 +2957,29 @@ impl KallimaEngine {
         ns: &str,
         target: &SnapshotRef,
     ) -> Result<(Manifest, i64)> {
-        if has_tombstone(&self.inner.storage, ns).await? {
+        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
         match target {
             SnapshotRef::Epoch(ep) => {
-                let m = load_manifest_epoch(&self.inner.storage, ns, *ep)
-                    .await?
-                    .ok_or_else(|| {
-                        KallimaError::InvalidArgument(format!(
-                            "snapshot epoch {ep} not found for namespace '{ns}'"
-                        ))
-                    })?;
+                let m = load_manifest_epoch_in(
+                    &self.inner.storage,
+                    ns,
+                    *ep,
+                    listing.generation.as_deref(),
+                )
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::InvalidArgument(format!(
+                        "snapshot epoch {ep} not found for namespace '{ns}'"
+                    ))
+                })?;
                 let eval_ts = m.updated_at_ms;
                 Ok((m, eval_ts))
             }
             SnapshotRef::Tag(name) => {
-                let latest = load_latest_manifest(&self.inner.storage, ns)
+                let latest = load_listed_manifest(&self.inner.storage, ns, &listing)
                     .await?
                     .ok_or_else(|| KallimaError::NamespaceNotFound(ns.to_string()))?;
                 let now_ms = self.inner.clock.now_ms();
@@ -2953,25 +3000,37 @@ impl KallimaEngine {
                 let m = if pin.epoch == latest.epoch {
                     latest
                 } else {
-                    load_manifest_epoch(&self.inner.storage, ns, pin.epoch)
-                        .await?
-                        .ok_or_else(|| {
-                            KallimaError::CorruptArtifact(format!(
-                                "pinned snapshot '{name}' references missing manifest epoch {}",
-                                pin.epoch
-                            ))
-                        })?
+                    load_manifest_epoch_in(
+                        &self.inner.storage,
+                        ns,
+                        pin.epoch,
+                        listing.generation.as_deref(),
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "pinned snapshot '{name}' references missing manifest epoch {}",
+                            pin.epoch
+                        ))
+                    })?
                 };
                 let eval_ts = m.updated_at_ms;
                 Ok((m, eval_ts))
             }
             SnapshotRef::TimestampMs(ts) => {
-                let epochs = list_manifest_epochs(&self.inner.storage, ns).await?;
+                let epochs = &listing.manifest_epochs;
                 if epochs.is_empty() {
                     return Err(KallimaError::NamespaceNotFound(ns.to_string()));
                 }
                 for &ep in epochs.iter().rev() {
-                    if let Some(m) = load_manifest_epoch(&self.inner.storage, ns, ep).await? {
+                    if let Some(m) = load_manifest_epoch_in(
+                        &self.inner.storage,
+                        ns,
+                        ep,
+                        listing.generation.as_deref(),
+                    )
+                    .await?
+                    {
                         if m.updated_at_ms <= *ts {
                             return Ok((m, *ts));
                         }
@@ -3115,8 +3174,11 @@ impl KallimaEngine {
         consistency: ConsistencyLevel,
     ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
         for _ in 0..2 {
-            let Some((handle, status)) = self.hydrate(ns, false, needs.clone()).await? else {
-                return Ok(None);
+            let (handle, status) = match self.hydrate(ns, false, needs.clone()).await {
+                Err(KallimaError::NamespaceDeleted(_)) => continue,
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(err),
             };
             if status == CacheStatus::Hot {
                 let t = Instant::now();
@@ -5555,14 +5617,19 @@ impl KallimaEngine {
         let snap_manifest = if snapshot.epoch == 0 {
             Manifest::new_empty(ns, snapshot.eval_ts_ms)
         } else {
-            load_manifest_epoch(&self.inner.storage, ns, snapshot.epoch)
-                .await?
-                .ok_or_else(|| {
-                    KallimaError::SnapshotExpired(format!(
-                        "manifest epoch {} no longer available for namespace '{ns}'",
-                        snapshot.epoch
-                    ))
-                })?
+            load_manifest_epoch_in(
+                &self.inner.storage,
+                ns,
+                snapshot.epoch,
+                snapshot.generation.as_deref(),
+            )
+            .await?
+            .ok_or_else(|| {
+                KallimaError::SnapshotExpired(format!(
+                    "manifest epoch {} no longer available for namespace '{ns}'",
+                    snapshot.epoch
+                ))
+            })?
         };
 
         let mut pending_wals = Vec::new();
@@ -6372,7 +6439,7 @@ impl KallimaEngine {
             } else if let Some(ref target) = req.as_of {
                 let (snap_manifest, eval_ts) = self.resolve_snapshot_manifest(ns, target).await?;
                 let snap_meta = ReadSnapshot {
-                    generation: self.inner.storage.inspect_namespace(ns).await?.generation,
+                    generation: snap_manifest.generation.clone(),
                     namespace: ns.to_string(),
                     epoch: snap_manifest.epoch,
                     wal_seq: snap_manifest.compacted_wal_seq,
@@ -6778,7 +6845,10 @@ impl KallimaEngine {
         let mut warm_kcols = Vec::new();
         let mut all_clean = !manifest.segments.is_empty();
         for seg_ref in &manifest.segments {
-            let seg_dir = self.inner.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let seg_dir = self.inner.cache.seg_cache_dir(
+                &generation_ns(ns, manifest.generation.as_deref()),
+                &seg_ref.seg_id,
+            );
             if seg_dir.join(DOCS_VEC_FILE).exists() {
                 stats.has_lossless_vectors = true;
             }
@@ -7377,26 +7447,30 @@ impl KallimaEngine {
         let now_ms = self.inner.clock.now_ms();
         let store = &self.inner.storage;
         let src_manifest = match src_listing.latest_manifest_epoch {
-            Some(ep) => load_manifest_epoch(store, source_ns, ep)
-                .await?
-                .ok_or_else(|| {
-                    KallimaError::SnapshotExpired(format!(
-                        "branch source '{source_ns}' lost manifest epoch {ep}"
-                    ))
-                })?,
+            Some(ep) => {
+                load_manifest_epoch_in(store, source_ns, ep, src_listing.generation.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::SnapshotExpired(format!(
+                            "branch source '{source_ns}' lost manifest epoch {ep}"
+                        ))
+                    })?
+            }
             None => Manifest::new_empty(source_ns, now_ms),
         };
+        let src_prefix = generation_ns(source_ns, src_listing.generation.as_deref());
+        let dst_prefix = generation_ns(target_ns, target_listing.generation.as_deref());
         let mut plan = Vec::new();
         for seg in &src_manifest.segments {
             plan.push((
-                store.segment_key(source_ns, &seg.seg_id),
-                store.segment_key(target_ns, &seg.seg_id),
+                store.segment_key(&src_prefix, &seg.seg_id),
+                store.segment_key(&dst_prefix, &seg.seg_id),
                 None,
             ));
             if seg.del_gen > 0 {
                 plan.push((
-                    store.del_bitmap_key(source_ns, &seg.seg_id, seg.del_gen),
-                    store.del_bitmap_key(target_ns, &seg.seg_id, seg.del_gen),
+                    store.del_bitmap_key(&src_prefix, &seg.seg_id, seg.del_gen),
+                    store.del_bitmap_key(&dst_prefix, &seg.seg_id, seg.del_gen),
                     None,
                 ));
             }
@@ -7413,8 +7487,8 @@ impl KallimaEngine {
                 )));
             }
             plan.push((
-                store.wal_key(source_ns, seq),
-                store.wal_key(target_ns, seq),
+                store.wal_key(&src_prefix, seq),
+                store.wal_key(&dst_prefix, seq),
                 Some(seq),
             ));
             copied_wal_count += 1;
@@ -7423,7 +7497,7 @@ impl KallimaEngine {
 
         // Uncompacted WALs alone make a namespace readable. Reserve the destination
         // exclusively and keep it hidden until the entire view has been committed.
-        let guard_key = store.tombstone_key(target_ns);
+        let guard_key = store.tombstone_key(&dst_prefix);
         let guard = bytes::Bytes::from(
             serde_json::json!({
                 "namespace_id": target_ns,
@@ -7443,7 +7517,13 @@ impl KallimaEngine {
             {
                 return Err(KallimaError::AlreadyExists(target_ns.to_string()));
             }
-            let generation = store.ensure_generation(target_ns).await?;
+            let generation = match reserved.generation {
+                Some(generation) => generation,
+                None => store.ensure_generation(target_ns).await?,
+            };
+            if generation_ns(target_ns, Some(&generation)) != dst_prefix {
+                return Err(KallimaError::NamespaceDeleted(target_ns.to_owned()));
+            }
             let mut copied_bytes = 0;
             for (src, dst, wal_seq) in plan {
                 let mut data = store.get_bytes(&src).await?.ok_or_else(|| {
@@ -7487,6 +7567,7 @@ impl KallimaEngine {
                 )));
             }
             let target_manifest = Manifest {
+                generation: Some(generation),
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 namespace_id: target_ns.to_string(),
                 epoch: 1,
@@ -7624,8 +7705,11 @@ impl KallimaEngine {
     /// Strictly read-only namespace metadata & storage X-Ray inspection (never creates or mutates objects).
     pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceInspection> {
         validate_namespace_id(ns)?;
-        let metas = self.inner.storage.list_ns_object_metas(ns).await?;
-        let listing = self.inner.storage.inspect_namespace(ns).await?;
+        let crate::storage::NamespaceInventory {
+            objects: metas,
+            head: listing,
+            ..
+        } = self.inner.storage.list_generation_objects(ns).await?;
         if !listing.has_tombstone
             && listing.latest_manifest_epoch.is_none()
             && listing.wal_seqs.is_empty()
@@ -7635,7 +7719,10 @@ impl KallimaEngine {
         }
 
         let manifest = match listing.latest_manifest_epoch {
-            Some(ep) => load_manifest_epoch(&self.inner.storage, ns, ep).await?,
+            Some(ep) => {
+                load_manifest_epoch_in(&self.inner.storage, ns, ep, listing.generation.as_deref())
+                    .await?
+            }
             None => None,
         };
         let compacted_wal_seq = manifest.as_ref().map_or(0, |m| m.compacted_wal_seq);
@@ -7833,22 +7920,38 @@ impl KallimaEngine {
         let Some(latest_ep) = listing.latest_manifest_epoch else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
-        let Some(latest) = load_manifest_epoch(&self.inner.storage, ns, latest_ep).await? else {
+        let Some(latest) = load_manifest_epoch_in(
+            &self.inner.storage,
+            ns,
+            latest_ep,
+            listing.generation.as_deref(),
+        )
+        .await?
+        else {
             return Err(KallimaError::NamespaceNotFound(ns.to_string()));
         };
         let (target_manifest, _) = self.resolve_snapshot_manifest(ns, &target).await?;
+        ensure_restore_reachable(
+            &self.inner.storage,
+            ns,
+            &latest,
+            &target_manifest,
+            self.inner.clock.now_ms(),
+        )
+        .await?;
+        let physical = generation_ns(ns, latest.generation.as_deref());
 
         let mut missing_artifacts = Vec::new();
         for seg in &target_manifest.segments {
-            let seg_key = self.inner.storage.segment_key(ns, &seg.seg_id);
+            let seg_key = self.inner.storage.segment_key(&physical, &seg.seg_id);
             if !self.inner.storage.exists(&seg_key).await? {
                 missing_artifacts.push(StorageClient::segment_rel_key(ns, &seg.seg_id));
             }
             if seg.del_gen > 0 {
-                let del_key = self
-                    .inner
-                    .storage
-                    .del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
+                let del_key =
+                    self.inner
+                        .storage
+                        .del_bitmap_key(&physical, &seg.seg_id, seg.del_gen);
                 if !self.inner.storage.exists(&del_key).await? {
                     missing_artifacts.push(StorageClient::del_bitmap_rel_key(
                         ns,
@@ -7895,15 +7998,21 @@ impl KallimaEngine {
         self.inner.cache.unload_all_hot()
     }
 
-    /// Permanently deletes an entire namespace:
-    /// 1. Locks any active local HotNamespace `write_lock` & marks `deleted = true` to block in-flight local writers;
-    /// 2. Writes `tombstone.json` to block concurrent access immediately;
-    /// 3. Evicts local Hot handle & Warm disk cache directory;
-    /// 4. Purges all objects under `ns/{ns}/` (including tombstone) leaving 0 leaked objects.
+    /// Retire the current generation with a single conditional create. No old
+    /// writer or DELETE can address a replacement generation. Only the latest
+    /// fence remains after reclamation in a quiescent store.
     pub async fn delete_namespace(&self, ns: &str) -> Result<usize> {
         reject_sys_table_mutation(ns, "delete_namespace")?;
         validate_namespace_id(ns)?;
         let hot_handle = self.inner.cache.peek_hot(ns);
+        // Resolve the victim before waiting for a writer. A slow delete must
+        // not advance the fence twice if another client already replaced it.
+        let victim = self.inner.storage.inspect_namespace(ns).await?;
+        if let Some(handle) = &hot_handle {
+            if handle.generation != victim.generation {
+                self.inner.cache.check_generation(handle, &victim)?;
+            }
+        }
         let _wguard = match hot_handle.as_ref() {
             Some(h) => {
                 let g = h.write_lock.lock().await;
@@ -7923,14 +8032,16 @@ impl KallimaEngine {
         {
             q.notify.notify_one();
         }
-        let now_ms = self.inner.clock.now_ms();
-        write_tombstone(&self.inner.storage, ns, now_ms).await?;
+        let purged = self
+            .inner
+            .storage
+            .retire_namespace(ns, victim.generation.as_deref())
+            .await?;
         self.inner.cache.purge_local(ns);
         self.inner.storage.invalidate_kenc_cache_for_ns(ns);
         self.inner.scheduler.remove(ns);
         self.inner.scheduler.forget_touched(ns);
         self.inner.usage.remove_namespace(ns);
-        let purged = self.inner.storage.purge_namespace_objects(ns).await?;
         Ok(purged)
     }
 
@@ -8296,7 +8407,7 @@ async fn verify_wal_position(
         .latest_manifest_epoch
         .filter(|&e| Some(e) != previous)
     {
-        let head = load_manifest_epoch(&inner.storage, ns, epoch)
+        let head = load_manifest_epoch_in(&inner.storage, ns, epoch, listing.generation.as_deref())
             .await?
             .ok_or_else(|| {
                 KallimaError::PreconditionFailed(format!(

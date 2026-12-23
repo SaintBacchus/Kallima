@@ -243,12 +243,22 @@ async fn delayed_previous_generation_wal_cannot_be_replayed_or_compacted() {
     db.upsert("a", vec![doc(100)]).await.unwrap();
     std::fs::write(&path, old).unwrap();
     let reopened = open(&root, 0, 0);
-    assert!(matches!(
-        reopened.scan("a", ScanRequest::default()).await,
-        Err(KallimaError::PreconditionFailed(_))
-    ));
-    assert!(matches!(
-        db.compact("a").await,
-        Err(KallimaError::PreconditionFailed(_))
-    ));
+    let rows = reopened
+        .scan("a", ScanRequest::default())
+        .await
+        .unwrap()
+        .documents;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, doc(100).text);
+    assert_eq!(db.compact("a").await.unwrap().compacted_wal_seq, 1);
+    assert_eq!(
+        reopened.upsert("a", vec![doc(300)]).await.unwrap().wal_seq,
+        2
+    );
+    let rows = open(&root, 0, 0)
+        .scan("a", ScanRequest::default())
+        .await
+        .unwrap()
+        .documents;
+    assert_eq!(rows[0].text, doc(300).text);
 }

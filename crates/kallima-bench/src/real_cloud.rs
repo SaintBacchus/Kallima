@@ -1088,7 +1088,11 @@ async fn run_live_oss_scale_bench(
     let mut zero_leftovers = true;
     for ns in [&ns_1k, &ns_10k, &ns_occ] {
         let keys = raw_store.list_prefix(&raw_store.ns_prefix(ns)).await?;
-        if !keys.is_empty() {
+        if keys.len() != 1
+            || !keys[0]
+                .as_ref()
+                .starts_with(&format!("{}/incarnations/", raw_store.ns_prefix(ns)))
+        {
             zero_leftovers = false;
         }
     }
@@ -1284,7 +1288,7 @@ fn print_live_oss_table(s: &LiveOssBenchSection) {
         s.occ4_total_writes, s.occ4_elapsed_ms, s.occ4_http409_conflicts
     );
     println!(
-        "| Post-Test Namespace Cleanup | **{}** | Ephemeral `ns/bench_cloud_*` purged, fixture kept |",
+        "| Post-Test Namespace Cleanup | **{}** | Ephemeral data purged, generation fences and fixture kept |",
         if s.cleanup_verified_zero_leftovers { "0 Leftovers" } else { "CHECK!" }
     );
 }

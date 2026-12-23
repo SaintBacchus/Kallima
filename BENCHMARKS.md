@@ -707,3 +707,17 @@ CARGO_BUILD_JOBS=2 cargo run --release -p kallima-bench -- --suite oss-smoke
 | **本机 Antigravity 真实工作区实机联调** | 通过 `kallima mcp install --target antigravity --scope global` 安装至 `~/.gemini/config/plugins/kallima-memory/` 并以当前真实工作区与会话 `transcript.jsonl` 实跑：MCP 冷启握手 **`7.10 ms`**；`SessionStart` 注入项目+全局高优记忆 **`16.62 ms`**；`PreInvocation (invocationNum=0)` 中文语义检索精准召回 `slice21_gitignore_bug` 且屏蔽已取代旧状态 **`23.94 ms`**；`PreInvocation (invocationNum=1)` 快速去抖返回 `{}` **`10.94 ms`**；`Stop` 截取 `<= 64 KiB` 尾部记录 30 天 TTL episode 且严格返回 `{}` **`16.76 ms`**；故障断连 URI Hook Fail-Open **`6.99 ms`** | 全自动双向记忆闭环端到端延迟均 `< 25 ms`，可无感运行在每轮 Coding Agent 对话关键路径上 |
 
 
+
+## Review-2 命名空间重建与并发回收
+
+用下列命令单独复核本地并发场景。两个测试文件使用独立的客户端和缓存，分别共享内存对象存储与本地文件系统。测试在指定的存储调用处暂停一个操作，让另一个实例完成后再恢复执行。时间推进使用 `ManualClock`。
+
+```bash
+CARGO_BUILD_JOBS=2 cargo test --locked -p kallima-core --test namespace_generations --test gc_concurrency
+```
+
+- [namespace_generations.rs](crates/kallima-core/tests/namespace_generations.rs) 覆盖迟到的上传、清单提交、WAL、配额和物理删除。反复同名重建后，旧路径上的残留可单独回收。新数据在热读、冷开和后续写入时保持一致。
+- [gc_concurrency.rs](crates/kallima-core/tests/gc_concurrency.rs) 覆盖压缩与孤儿清扫、配额与首次压缩、恢复与物理删除、固定快照清单临时缺失，以及分支删除位图缓存复用。含默认 300 秒宽限期和零宽限期。
+- 空清扫只需一次 LIST。有当代候选对象时，回收前增加一次清单条件提交和一次 LIST 确认。调度器按最坏情况预留两次 LIST 的预算。删除后的存储检查允许保留一个最新代际控制对象。
+
+这些用例验证指定执行顺序下的数据一致性。未使用在线 OSS 服务，不能由此推算真实网络上的延迟或冲突率。

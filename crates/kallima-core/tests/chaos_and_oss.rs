@@ -575,7 +575,7 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
     assert_eq!(hot_resp.cache_status, CacheStatus::Hot);
     assert_eq!(hot_resp.results.len(), 4);
 
-    // 4. `delete_namespace` must leave 0 leaked objects under `env_dev/ns/oss_tenant_alpha/`!
+    // 4. `delete_namespace` must leave only the generation fence under `env_dev/ns/oss_tenant_alpha/`!
     let purged = cold_reader
         .delete_namespace("oss_tenant_alpha")
         .await
@@ -590,10 +590,8 @@ async fn test_oss_wire_protocol_forbid_overwrite_emulator() {
         .filter(|k| k.contains("oss_tenant_alpha"))
         .cloned()
         .collect();
-    assert!(
-        remaining_keys.is_empty(),
-        "expected 0 leaked OSS objects after delete_namespace, found: {remaining_keys:?}"
-    );
+    assert_eq!(remaining_keys.len(), 1, "{remaining_keys:?}");
+    assert!(remaining_keys[0].ends_with("/incarnations/00000000000000000001"));
     assert_eq!(oss.state.saw_if_none_match.load(Ordering::Relaxed), 0);
 }
 

@@ -805,7 +805,16 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
         .await
         .unwrap();
 
+    let future_key = store.key("ns/orphan_ns/future/layout.json");
+    store
+        .put_create(&future_key, Bytes::from_static(b"unknown"))
+        .await
+        .unwrap();
     let count_before = store.list_ns_object_metas("orphan_ns").await.unwrap().len();
+    let head_before = load_latest_manifest(&store, "orphan_ns")
+        .await
+        .unwrap()
+        .unwrap();
 
     // 1. With `min_age_secs = 3600` BEFORE advancing clock, young orphans (< 1h) MUST be protected
     //    (just like an in-flight remote compactor's newly uploaded `.kseg`)!
@@ -819,6 +828,35 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
     //    (since no compaction ran after advancing clock), so `pending_gc` items + active `.kseg` + active `.del`
     //    + uncompacted `000000000003.wal` MUST all remain 100% protected, while ONLY the 2 crash orphans are deleted!
     clock.advance_ms(3_700_000);
+    let plan = eng.plan_sweep_orphans("orphan_ns", 3600).await.unwrap();
+    assert_eq!(plan.orphan_objects.len(), 2);
+    assert_eq!(
+        store
+            .inspect_namespace("orphan_ns")
+            .await
+            .unwrap()
+            .latest_manifest_epoch,
+        Some(head_before.epoch)
+    );
+
+    // Even a transiently missing grace-period manifest invalidates the plan.
+    use kallima_core::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    eng.fault_injector().add_rule(
+        FaultRule::once(FailpointKind::ReadGet, FaultAction::NotFound)
+            .with_key_contains(format!("manifests/{:012}.json", head_before.epoch - 1)),
+    );
+    assert!(eng.sweep_orphans("orphan_ns", 3600).await.is_err());
+    assert_eq!(eng.fault_injector().fired_count(FailpointKind::ReadGet), 1);
+
+    // No deletion is allowed unless the sweep wins its manifest slot.
+    eng.fault_injector().add_rule(FaultRule::once(
+        FailpointKind::ManifestCas,
+        FaultAction::StorageError("sweep barrier unavailable".into()),
+    ));
+    assert!(eng.sweep_orphans("orphan_ns", 3600).await.is_err());
+    assert!(store.exists(&orphan_kseg).await.unwrap());
+    assert!(store.exists(&orphan_del).await.unwrap());
+
     let sweep_ns = eng.sweep_orphans("orphan_ns", 3600).await.unwrap();
     assert_eq!(sweep_ns.namespaces_scanned, 1);
     assert_eq!(sweep_ns.orphan_objects_deleted, 2);
@@ -826,8 +864,23 @@ async fn test_legacy_v1_manifest_migration_and_crash_orphan_sweeper_safety() {
 
     assert!(!store.exists(&orphan_kseg).await.unwrap());
     assert!(!store.exists(&orphan_del).await.unwrap());
+    assert!(store.exists(&future_key).await.unwrap());
+    let barrier = load_latest_manifest(&store, "orphan_ns")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(barrier.epoch, head_before.epoch + 1);
+    assert_eq!(barrier.segments, head_before.segments);
+    assert_eq!(barrier.compacted_wal_seq, head_before.compacted_wal_seq);
+    assert_eq!(barrier.compacted_setsum, head_before.compacted_setsum);
+    let prior_key = StorageClient::manifest_epoch_rel_key("orphan_ns", head_before.epoch);
+    assert!(barrier.pending_gc.iter().any(|g| g.rel_key == prior_key));
     let count_after = store.list_ns_object_metas("orphan_ns").await.unwrap().len();
-    assert_eq!(count_after + 2, count_before);
+    assert_eq!(
+        count_after + 2,
+        count_before + 1,
+        "two deletions and one new sweep manifest"
+    );
 
     // `sweep_all_orphans(3600)` scans both `legacy_ns` and `orphan_ns`: `orphan_ns` is now clean (0),
     // while `legacy_ns` had 1 unreferenced compacted WAL left behind when Part A overwrote `pending_gc: []`!

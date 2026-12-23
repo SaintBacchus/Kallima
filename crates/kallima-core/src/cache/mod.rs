@@ -41,9 +41,9 @@ use crate::storage::kseg::{
     DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN, SEG_META_FILE,
     VEC_ARTIFACT_FILE,
 };
-use crate::storage::manifest::{load_manifest_epoch, Manifest, SegmentRef};
+use crate::storage::manifest::{load_manifest_epoch_in, Manifest, SegmentRef};
 use crate::storage::wal::read_for_generation;
-use crate::storage::{current_io_priority, StorageClient};
+use crate::storage::{current_io_priority, generation_ns, StorageClient};
 use crate::types::Document;
 
 /// Component-level hydration requirements for `.kseg v2` partial HTTP `Range` cold queries.
@@ -402,7 +402,8 @@ impl NamespaceState {
     /// A metadata-only commit may follow a remote compaction. Do not attach
     /// its epoch to a stale set of readers or skip WAL replay on refresh.
     pub(crate) fn install_metadata(&mut self, next: &Manifest) {
-        if next.epoch < self.manifest.epoch
+        if next.generation != self.manifest.generation
+            || next.epoch < self.manifest.epoch
             || next.segments != self.manifest.segments
             || next.compacted_wal_seq != self.manifest.compacted_wal_seq
         {
@@ -1114,11 +1115,12 @@ impl NamespaceCacheManager {
             if !create_if_missing {
                 return Ok(None);
             }
-            let manifest = Manifest::new_empty(ns, now);
             let generation = match listing.generation {
                 Some(id) => id,
                 None => self.storage.ensure_generation(ns).await?,
             };
+            let mut manifest = Manifest::new_empty(ns, now);
+            manifest.generation = Some(generation.clone());
             let mem_res = self
                 .memory
                 .try_reserve(MemoryPoolKind::HotReaders, HOT_HANDLE_ESTIMATED_BYTES)?;
@@ -1146,14 +1148,20 @@ impl NamespaceCacheManager {
 
         // 5. Load latest manifest (or synthesize epoch 0 if only WALs exist prior to manifest creation).
         let mut manifest = match listing.latest_manifest_epoch {
-            Some(ep) => load_manifest_epoch(&self.storage, ns, ep)
-                .await?
-                .ok_or_else(|| {
-                    KallimaError::PreconditionFailed(format!(
-                        "manifest {ep} changed during hydration of {ns}"
-                    ))
-                })?,
-            None => Manifest::new_empty(ns, now),
+            Some(ep) => {
+                load_manifest_epoch_in(&self.storage, ns, ep, listing.generation.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::PreconditionFailed(format!(
+                            "manifest {ep} changed during hydration of {ns}"
+                        ))
+                    })?
+            }
+            None => {
+                let mut empty = Manifest::new_empty(ns, now);
+                empty.generation = listing.generation.clone();
+                empty
+            }
         };
         if let Some(prof) = current_profile() {
             prof.add_manifest_us(t_manifest.elapsed().as_micros() as u64);
@@ -1195,8 +1203,9 @@ impl NamespaceCacheManager {
         };
 
         // 7. Open all LSM segments in order (oldest -> newest) fetching ONLY requested components!
+        let physical = generation_ns(ns, listing.generation.as_deref());
         let (segments, all_warm) = self
-            .open_manifest_segments_with(ns, &manifest.segments, &[], open_needs)
+            .open_manifest_segments_with(&physical, &manifest.segments, &[], open_needs)
             .await?;
         let tier = if !segments.is_empty() && all_warm {
             CacheStatus::Warm
@@ -1277,7 +1286,7 @@ impl NamespaceCacheManager {
         handle: &HotNamespace,
         needs: &SegmentNeeds,
     ) -> Result<bool> {
-        let ns = &handle.namespace_id;
+        let physical = generation_ns(&handle.namespace_id, handle.generation.as_deref());
         let (seg_refs, cur_segs) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             (st.manifest.segments.clone(), st.segments.clone())
@@ -1294,7 +1303,7 @@ impl NamespaceCacheManager {
                 None => needs.clone(),
             };
             let (opened, w) = self
-                .load_or_open_segment_with(ns, seg_ref, combined_needs)
+                .load_or_open_segment_with(&physical, seg_ref, combined_needs)
                 .await?;
             if !w {
                 all_warm = false;
@@ -1333,14 +1342,40 @@ impl NamespaceCacheManager {
             .collect()
     }
 
+    /// A delayed refresh can discover deletion after the replacement handle has
+    /// already been installed. Evict only the handle and files it actually used.
+    fn retire_generation(&self, handle: &HotNamespace) {
+        handle.deleted.store(true, Ordering::Release);
+        let ns = &handle.namespace_id;
+        {
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            if hot
+                .get(ns)
+                .is_some_and(|h| std::ptr::eq(h.as_ref(), handle))
+            {
+                hot.remove(ns);
+                self.unpin_namespace(ns);
+            }
+        }
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, h| h.namespace_id != *ns || h.manifest.generation != handle.generation);
+        let physical = generation_ns(ns, handle.generation.as_deref());
+        self.block_cache
+            .invalidate_prefix(&format!("{}/segments/", self.storage.ns_prefix(&physical)));
+        // Legacy segments live directly under the logical namespace alongside
+        // the directory containing later generations. Never remove that tree.
+        self.prune_local_old_segments(&physical, &[]);
+    }
+
     pub(crate) fn check_generation(
         &self,
         handle: &HotNamespace,
         listing: &crate::storage::NamespaceRemoteListing,
     ) -> Result<()> {
         if listing.has_tombstone || listing.generation != handle.generation {
-            handle.deleted.store(true, Ordering::Release);
-            self.purge_local(&handle.namespace_id);
+            self.retire_generation(handle);
             return Err(KallimaError::NamespaceDeleted(handle.namespace_id.clone()));
         }
         Ok(())
@@ -1464,13 +1499,15 @@ impl NamespaceCacheManager {
         }
 
         if remote_epoch < cur_epoch || (remote_epoch.is_none() && remote_max_wal < cur_wal_seq) {
-            handle.deleted.store(true, Ordering::Release);
-            self.purge_local(ns);
+            self.retire_generation(handle);
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
         if let Some(ep) = remote_epoch {
             if Some(ep) > cur_epoch {
-                if let Some(new_manifest) = load_manifest_epoch(&self.storage, ns, ep).await? {
+                if let Some(new_manifest) =
+                    load_manifest_epoch_in(&self.storage, ns, ep, listing.generation.as_deref())
+                        .await?
+                {
                     let mut pending_wals = Vec::new();
                     let mut has_patch = false;
                     for &seq in &listing.wal_seqs {
@@ -1506,15 +1543,16 @@ impl NamespaceCacheManager {
                     } else {
                         needs
                     };
+                    let physical = generation_ns(ns, listing.generation.as_deref());
                     let (new_segments, _) = self
                         .open_manifest_segments_with(
-                            ns,
+                            &physical,
                             &new_manifest.segments,
                             &prev_segments,
                             open_needs,
                         )
                         .await?;
-                    self.prune_local_old_segments(ns, &new_manifest.segments);
+                    self.prune_local_old_segments(&physical, &new_manifest.segments);
 
                     let mut new_delta = DeltaOverlay::new(new_manifest.compacted_wal_seq);
                     for (batch, len, crc) in pending_wals {
@@ -1638,6 +1676,8 @@ impl NamespaceCacheManager {
             .await
     }
 
+    /// `ns` is the physical namespace of the manifest. The segment, deletion bitmap,
+    /// and any future lazy range reads must use that same generation.
     /// Opens an ordered list of `SegmentRef`s, reusing any already-open `Arc<OpenedSegment>` from `reuse_pool`
     /// that already satisfies `needs` so untouched base tiers incur **zero reader reopen or mmap churn**!
     ///
@@ -1651,12 +1691,14 @@ impl NamespaceCacheManager {
         reuse_pool: &[ActiveSegment],
         needs: SegmentNeeds,
     ) -> Result<(Vec<ActiveSegment>, bool)> {
+        let ns_dir = self.ns_cache_dir(ns);
         let plans: Vec<SegmentPlan<'_>> = seg_refs
             .iter()
             .map(|seg_ref| {
-                let prev = reuse_pool
-                    .iter()
-                    .find(|a| a.reader.seg_id == seg_ref.seg_id);
+                let prev = reuse_pool.iter().find(|a| {
+                    a.reader.seg_id == seg_ref.seg_id
+                        && a.reader.seg_dir.parent() == Some(ns_dir.as_path())
+                });
                 let source = match prev {
                     Some(a) if a.reader.satisfies(&needs) => {
                         SegmentSource::Reused(a.reader.clone())
@@ -2411,14 +2453,20 @@ impl NamespaceCacheManager {
     }
 
     /// Opens (or retrieves from the bounded read-only snapshot LRU) an immutable historical snapshot
-    /// for `(ns, manifest.epoch)` without polluting or evicting live Hot `DeltaOverlay` handles.
+    /// for `(physical namespace, manifest.epoch)` without evicting live Hot `DeltaOverlay` handles.
     pub async fn get_or_open_snapshot(
         &self,
         ns: &str,
         manifest: Manifest,
         needs: SegmentNeeds,
     ) -> Result<(Arc<SnapshotHandle>, CacheStatus)> {
-        let key = (ns.to_string(), manifest.epoch);
+        let key = (
+            generation_ns(ns, manifest.generation.as_deref()).into_owned(),
+            manifest.epoch,
+        );
+        let same_snapshot = |h: &Arc<SnapshotHandle>| {
+            h.manifest.generation == manifest.generation && h.manifest.segments == manifest.segments
+        };
         let now = self.clock.now_ms();
 
         // 1. Fast path: already open in bounded snapshot LRU with all requested components.
@@ -2429,7 +2477,7 @@ impl NamespaceCacheManager {
                 .get(&key)
                 .cloned()
         };
-        if let Some(handle) = fast_hit.filter(|h| h.manifest.segments == manifest.segments) {
+        if let Some(handle) = fast_hit.filter(same_snapshot) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -2467,7 +2515,7 @@ impl NamespaceCacheManager {
                 .get(&key)
                 .cloned()
         };
-        if let Some(handle) = locked_hit.filter(|h| h.manifest.segments == manifest.segments) {
+        if let Some(handle) = locked_hit.filter(same_snapshot) {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -2494,6 +2542,7 @@ impl NamespaceCacheManager {
         // 3. Reuse immutable `Arc<OpenedSegment>` handles already open in live Hot state (if any).
         let reuse_pool: Vec<ActiveSegment> = self
             .peek_hot(ns)
+            .filter(|h| h.generation == manifest.generation && !h.deleted.load(Ordering::Acquire))
             .map(|h| {
                 h.state
                     .read()
@@ -2504,7 +2553,7 @@ impl NamespaceCacheManager {
             .unwrap_or_default();
 
         let (segments, all_warm) = self
-            .open_manifest_segments_with(ns, &manifest.segments, &reuse_pool, needs)
+            .open_manifest_segments_with(&key.0, &manifest.segments, &reuse_pool, needs)
             .await?;
         let tier = if !segments.is_empty() && all_warm {
             self.hits_warm.fetch_add(1, Ordering::Relaxed);
@@ -2534,7 +2583,7 @@ impl NamespaceCacheManager {
         handle: &SnapshotHandle,
         needs: &SegmentNeeds,
     ) -> Result<bool> {
-        let ns = &handle.namespace_id;
+        let physical = generation_ns(&handle.namespace_id, handle.manifest.generation.as_deref());
         let cur_segs = handle
             .segments
             .read()
@@ -2552,7 +2601,7 @@ impl NamespaceCacheManager {
                 None => needs.clone(),
             };
             let (opened, w) = self
-                .load_or_open_segment_with(ns, seg_ref, combined_needs)
+                .load_or_open_segment_with(&physical, seg_ref, combined_needs)
                 .await?;
             if !w {
                 all_warm = false;
@@ -2672,6 +2721,9 @@ impl NamespaceCacheManager {
     }
 
     pub fn record_disk_usage(&self, ns: &str) {
+        // A logical name cannot contain '/'. Aggregate all generation directories
+        // under the same LRU entry, just as the startup scan does.
+        let ns = ns.split_once('/').map_or(ns, |(logical, _)| logical);
         let ns_dir = self.ns_cache_dir(ns);
         let now = self.clock.now_ms();
         let mut files = Vec::new();
@@ -2786,7 +2838,7 @@ impl NamespaceCacheManager {
                     let is_cold_ns = |ns: &str| {
                         !hot.contains_key(ns)
                             && !pinned.contains(ns)
-                            && !snaps.keys().any(|(s_ns, _)| s_ns == ns)
+                            && !snaps.values().any(|h| h.namespace_id == ns)
                             && protected_ns != Some(ns)
                     };
 
@@ -2949,7 +3001,8 @@ impl NamespaceCacheManager {
                         };
                         (kcol_ed, cstate.to_string())
                     } else {
-                        let seg_dir = self.seg_cache_dir(&ns, &seg_ref.seg_id);
+                        let physical = generation_ns(&ns, handle.generation.as_deref());
+                        let seg_dir = self.seg_cache_dir(&physical, &seg_ref.seg_id);
                         if seg_dir.exists() {
                             (
                                 detect_segment_kcol_edition(&seg_dir),
@@ -3021,7 +3074,7 @@ impl NamespaceCacheManager {
         self.snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(s_ns, _), _| s_ns != ns);
+            .retain(|_, h| h.namespace_id != ns);
         self.disk_lru
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3030,7 +3083,8 @@ impl NamespaceCacheManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, e| e.ns != ns);
-        self.block_cache.invalidate_prefix(&format!("ns/{ns}/"));
+        self.block_cache
+            .invalidate_prefix(&format!("{}/", self.storage.ns_prefix(ns)));
         let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
     }
 
@@ -3268,4 +3322,68 @@ fn missing_entries_for_needs(
         }
     }
     missing
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::index::default_registry;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn snapshot_and_bitmap_reuse_stops_at_the_generation_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StorageClient::new(Arc::new(InMemory::new()), None));
+        let cache = NamespaceCacheManager::new(
+            CacheConfig {
+                dir: dir.path().to_owned(),
+                ..Default::default()
+            },
+            store.clone(),
+            Arc::new(default_registry()),
+            Arc::new(ManualClock::new(1000)),
+        )?;
+        let ns = "tenant";
+        let (old, _) = cache.get_or_hydrate(ns, true).await?.unwrap();
+        let original = old.state.read().unwrap().manifest.clone();
+        assert_eq!(original.generation, old.generation);
+        let mut replacement = original.clone();
+        replacement.generation = Some("r-1".into());
+        let physical = generation_ns(ns, replacement.generation.as_deref());
+        let (first, _) = cache
+            .get_or_open_snapshot(ns, original, SegmentNeeds::DOCS_ONLY)
+            .await?;
+        let (second, _) = cache
+            .get_or_open_snapshot(ns, replacement.clone(), SegmentNeeds::DOCS_ONLY)
+            .await?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.namespace_id, ns);
+
+        // The same segment and bitmap IDs can appear in different lifetimes.
+        for (path, row) in [(ns, 1), (physical.as_ref(), 2)] {
+            let mut bitmap = DeletionBitmap::new();
+            bitmap.insert(row);
+            store
+                .put_create(&store.del_bitmap_key(path, "s", 1), bitmap.encode())
+                .await?;
+            let (read, warm) = cache.load_or_fetch_del_bitmap(path, "s", 1).await?;
+            assert!(!warm);
+            assert_eq!(read, bitmap);
+            cache.record_disk_usage(path);
+        }
+        let (rows, _) = cache.introspect_namespaces_and_segments();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].namespace, ns);
+
+        cache.retire_generation(&old);
+        assert!(!cache.del_cache_path(ns, "s", 1).exists());
+        let (bitmap, warm) = cache.load_or_fetch_del_bitmap(&physical, "s", 1).await?;
+        assert!(warm && bitmap.contains(2));
+        let (again, _) = cache
+            .get_or_open_snapshot(ns, replacement, SegmentNeeds::DOCS_ONLY)
+            .await?;
+        assert!(Arc::ptr_eq(&again, &second));
+        Ok(())
+    }
 }

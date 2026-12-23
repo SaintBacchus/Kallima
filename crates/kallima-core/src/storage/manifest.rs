@@ -7,7 +7,7 @@ use crate::config::NamespaceQuota;
 use crate::error::{KallimaError, Result};
 pub use crate::schema::{ColumnCatalog, NamespaceSchema, PinnedSnapshot};
 use crate::storage::wal::Setsum;
-use crate::storage::StorageClient;
+use crate::storage::{generation_ns, NamespaceRemoteListing, StorageClient};
 use crate::types::DistanceMetric;
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
@@ -58,6 +58,10 @@ pub struct PendingGcObject {
 /// Retains `active_segment` deserialization compatibility for v1 single-segment manifests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
+    /// Runtime binding from the same LIST as this epoch. Never trust a path
+    /// embedded in serialized metadata to choose a different incarnation.
+    #[serde(skip)]
+    pub generation: Option<String>,
     pub schema_version: u32,
     pub namespace_id: String,
     pub epoch: u64,
@@ -109,6 +113,7 @@ pub const MAX_MANIFEST_IDEMPOTENCY_KEYS: usize = 1024;
 impl Manifest {
     pub fn new_empty(namespace_id: &str, now_ms: i64) -> Self {
         Self {
+            generation: None,
             schema_version: MANIFEST_SCHEMA_VERSION,
             namespace_id: namespace_id.to_string(),
             epoch: 0,
@@ -186,20 +191,7 @@ pub struct Tombstone {
 
 /// Lists all manifest epochs present for `ns`, sorted ascending.
 pub async fn list_manifest_epochs(store: &StorageClient, ns: &str) -> Result<Vec<u64>> {
-    let prefix = store.manifests_prefix(ns);
-    let keys = store.list_prefix(&prefix).await?;
-    let mut epochs = Vec::new();
-    for k in keys {
-        if let Some(fname) = k.filename() {
-            if let Some(stem) = fname.strip_suffix(".json") {
-                if let Ok(ep) = stem.parse::<u64>() {
-                    epochs.push(ep);
-                }
-            }
-        }
-    }
-    epochs.sort_unstable();
-    Ok(epochs)
+    Ok(store.inspect_namespace(ns).await?.manifest_epochs)
 }
 
 /// Loads a specific manifest epoch (normalizing v1 single-segment manifests transparently).
@@ -208,26 +200,80 @@ pub async fn load_manifest_epoch(
     ns: &str,
     epoch: u64,
 ) -> Result<Option<Manifest>> {
-    let key = store.manifest_epoch_key(ns, epoch);
+    let listing = store.inspect_namespace(ns).await?;
+    if listing.has_tombstone {
+        return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
+    }
+    load_manifest_epoch_in(store, ns, epoch, listing.generation.as_deref()).await
+}
+
+pub(crate) async fn load_manifest_epoch_in(
+    store: &StorageClient,
+    ns: &str,
+    epoch: u64,
+    generation: Option<&str>,
+) -> Result<Option<Manifest>> {
+    let key = store.manifest_epoch_key(&generation_ns(ns, generation), epoch);
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };
     let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
         KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
     })?;
+    if manifest.namespace_id != ns || manifest.epoch != epoch {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "manifest identity mismatch at {key}"
+        )));
+    }
+    manifest.generation = generation.map(str::to_owned);
     manifest.normalize();
     Ok(Some(manifest))
 }
 
-/// Loads the highest-epoch manifest for `ns`, retrying once if a concurrent GC removed an old epoch.
+/// Never fall back to an older epoch on a transient GET miss.
 pub async fn load_latest_manifest(store: &StorageClient, ns: &str) -> Result<Option<Manifest>> {
-    let epochs = list_manifest_epochs(store, ns).await?;
-    for &ep in epochs.iter().rev() {
-        if let Some(m) = load_manifest_epoch(store, ns, ep).await? {
-            return Ok(Some(m));
-        }
+    let listing = store.inspect_namespace(ns).await?;
+    load_listed_manifest(store, ns, &listing).await
+}
+
+pub(crate) async fn load_listed_manifest(
+    store: &StorageClient,
+    ns: &str,
+    listing: &NamespaceRemoteListing,
+) -> Result<Option<Manifest>> {
+    if listing.has_tombstone {
+        return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
     }
-    Ok(None)
+    let Some(ep) = listing.latest_manifest_epoch else {
+        return Ok(None);
+    };
+    load_manifest_epoch_in(store, ns, ep, listing.generation.as_deref())
+        .await?
+        .ok_or_else(|| {
+            KallimaError::PreconditionFailed(format!("manifest {ep} disappeared for {ns}"))
+        })
+        .map(Some)
+}
+
+/// A create can succeed for a retired prefix or a previously collected epoch.
+/// Neither outcome authorizes GC or cache installation. Do not report a CAS
+/// loss here, since a newer manifest might already reference our artifacts.
+async fn confirm_publication(
+    store: &StorageClient,
+    ns: &str,
+    manifest: &Manifest,
+) -> Result<Manifest> {
+    let head = store.inspect_namespace(ns).await?;
+    if head.generation != manifest.generation {
+        return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
+    }
+    if head.latest_manifest_epoch != Some(manifest.epoch) {
+        return Err(KallimaError::SnapshotExpired(format!(
+            "manifest {} superseded for {ns}",
+            manifest.epoch
+        )));
+    }
+    Ok(manifest.clone())
 }
 
 /// Creates the initial epoch-0 manifest via `PutMode::Create` (`If-None-Match: *`).
@@ -236,23 +282,54 @@ pub async fn create_initial_manifest(
     ns: &str,
     manifest: &Manifest,
 ) -> Result<Manifest> {
+    let listing = store.inspect_namespace(ns).await?;
+    create_initial_manifest_in(store, ns, manifest, &listing).await
+}
+
+/// Engine metadata writers on a WAL-only namespace must compete for
+/// epoch 1 with compaction and sweep. The public bootstrap primitive above
+/// retains its explicit epoch-0 contract for importers and legacy stores.
+pub(crate) async fn publish_first_metadata(
+    store: &StorageClient,
+    ns: &str,
+    mut manifest: Manifest,
+    listing: &NamespaceRemoteListing,
+) -> Result<Manifest> {
+    if listing.wal_seqs.is_empty() {
+        return create_initial_manifest_in(store, ns, &manifest, listing).await;
+    }
+    manifest.generation = listing.generation.clone();
+    manifest.epoch = 1;
+    commit_next_manifest(store, ns, &manifest, 0).await
+}
+
+async fn create_initial_manifest_in(
+    store: &StorageClient,
+    ns: &str,
+    manifest: &Manifest,
+    listing: &NamespaceRemoteListing,
+) -> Result<Manifest> {
     if manifest.epoch != 0 {
         return Err(KallimaError::InvalidArgument(
             "initial manifest must have epoch 0".into(),
         ));
     }
-    let listing = store.inspect_namespace(ns).await?;
     if listing.has_tombstone {
         return Err(KallimaError::NamespaceDeleted(ns.to_string()));
     }
-    if listing.generation.is_none() && listing.wal_seqs.is_empty() {
-        store.ensure_generation(ns).await?;
+    if listing.latest_manifest_epoch.is_some() {
+        return Err(KallimaError::AlreadyExists(ns.to_string()));
     }
-    let key = store.manifest_epoch_key(ns, 0);
-    let bytes = serde_json::to_vec_pretty(manifest)
+    let mut manifest = manifest.clone();
+    manifest.generation = listing.generation.clone();
+    if manifest.generation.is_none() && listing.wal_seqs.is_empty() {
+        manifest.generation = Some(store.ensure_generation(ns).await?);
+    }
+    let key = store.manifest_epoch_key(&generation_ns(ns, manifest.generation.as_deref()), 0);
+    let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| KallimaError::Serialization(e.to_string()))?;
     let _ = store.put_create(&key, Bytes::from(bytes)).await?;
-    Ok(manifest.clone())
+    confirm_publication(store, ns, &manifest).await
 }
 
 /// Atomically commits the next manifest epoch (`expected_prev_epoch + 1`) using `PutMode::Create`.
@@ -271,7 +348,10 @@ pub async fn commit_next_manifest(
             next_manifest.epoch
         )));
     }
-    let key = store.manifest_epoch_key(ns, target_epoch);
+    let key = store.manifest_epoch_key(
+        &generation_ns(ns, next_manifest.generation.as_deref()),
+        target_epoch,
+    );
     // The id belongs to this PUT, never to the in-memory Manifest cloned for the next epoch.
     // Legacy readers ignore the extra field. Retries share the same serialized payload.
     #[derive(Serialize, Deserialize)]
@@ -289,7 +369,7 @@ pub async fn commit_next_manifest(
             .map_err(|e| KallimaError::Serialization(e.to_string()))?,
     );
     match store.put_create(&key, bytes.clone()).await {
-        Ok(_) => Ok(next_manifest.clone()),
+        Ok(_) => confirm_publication(store, ns, next_manifest).await,
         // InflightIo admission happens before the first transport attempt.
         Err(
             e @ KallimaError::ResourceExhausted {
@@ -298,7 +378,9 @@ pub async fn commit_next_manifest(
             },
         ) => Err(e),
         Err(err) => match store.get_bytes(&key).await {
-            Ok(Some(stored)) if stored == bytes => Ok(next_manifest.clone()),
+            Ok(Some(stored)) if stored == bytes => {
+                confirm_publication(store, ns, next_manifest).await
+            }
             Ok(Some(stored)) => {
                 let winner: Commit<Manifest> = serde_json::from_slice(&stored).map_err(|e| {
                     KallimaError::CorruptArtifact(format!("unreadable CAS winner {key}: {e}"))
@@ -322,7 +404,8 @@ pub async fn commit_next_manifest(
 }
 
 pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Result<()> {
-    let key = store.tombstone_key(ns);
+    let listing = store.inspect_namespace(ns).await?;
+    let key = store.tombstone_key(&generation_ns(ns, listing.generation.as_deref()));
     let tomb = Tombstone {
         namespace_id: ns.to_string(),
         deleted_at_ms: now_ms,
@@ -334,5 +417,5 @@ pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Re
 }
 
 pub async fn has_tombstone(store: &StorageClient, ns: &str) -> Result<bool> {
-    store.exists(&store.tombstone_key(ns)).await
+    Ok(store.inspect_namespace(ns).await?.has_tombstone)
 }

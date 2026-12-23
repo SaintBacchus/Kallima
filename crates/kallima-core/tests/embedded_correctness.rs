@@ -622,14 +622,20 @@ async fn test_zero_downtime_engine_swap_and_delete_namespace_zero_leak() {
 
     let purged = eng_v2.delete_namespace("swap_ns").await.unwrap();
     assert!(purged > 0);
-    assert!(
-        storage_v2
-            .list_prefix(&storage_v2.ns_prefix("swap_ns"))
-            .await
-            .unwrap()
-            .is_empty(),
-        "delete_namespace must leave strictly 0 objects in object storage"
+    let keys = storage_v2
+        .list_prefix(&storage_v2.ns_prefix("swap_ns"))
+        .await
+        .unwrap();
+    assert_eq!(
+        keys,
+        [storage_v2.key("ns/swap_ns/incarnations/00000000000000000001")]
     );
+    assert!(!eng_v2
+        .list_namespaces(None)
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n == "swap_ns"));
     assert!(!tmp.path().join("cache_2/ns/swap_ns").exists());
 }
 

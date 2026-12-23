@@ -32,13 +32,13 @@ use crate::storage::kseg::{
     DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
 };
 use crate::storage::manifest::{
-    commit_next_manifest, load_manifest_epoch, Manifest, PendingGcObject, PinnedSnapshot,
+    commit_next_manifest, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
     SegmentRef, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_IDEMPOTENCY_KEYS,
 };
 use crate::storage::wal::{read_for_generation, Setsum, WalOp};
 pub mod scheduler;
 
-use crate::storage::{with_io_priority, IoPriority, StorageClient};
+use crate::storage::{generation_ns, with_io_priority, IoPriority, StorageClient};
 use crate::types::{Document, EdgeRecord, NamedVectorSpaceMeta, VectorRecord};
 
 pub use scheduler::{
@@ -447,17 +447,21 @@ impl Compactor {
             return Ok(CompactionReport::default());
         }
 
-        let base_manifest = match listing.latest_manifest_epoch {
-            Some(ep) => load_manifest_epoch(&self.storage, ns, ep)
-                .await?
-                .ok_or_else(|| {
-                    KallimaError::PreconditionFailed(format!(
-                        "manifest {ep} disappeared during compaction of {ns}"
-                    ))
-                })?,
+        let physical = generation_ns(ns, listing.generation.as_deref());
+        let mut base_manifest = match listing.latest_manifest_epoch {
+            Some(ep) => {
+                load_manifest_epoch_in(&self.storage, ns, ep, listing.generation.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        KallimaError::PreconditionFailed(format!(
+                            "manifest {ep} disappeared during compaction of {ns}"
+                        ))
+                    })?
+            }
             None => Manifest::new_empty(ns, now_ms),
         };
 
+        base_manifest.generation = listing.generation.clone();
         let segments_before = base_manifest.segments.len();
         let uncompacted_seqs: Vec<u64> = listing
             .wal_seqs
@@ -471,13 +475,13 @@ impl Compactor {
         let mut working_segs = Vec::with_capacity(segments_before);
         for seg_ref in &base_manifest.segments {
             self.cache
-                .materialize_segment_components(ns, seg_ref, SegmentNeeds::DOCS_ONLY)
+                .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
                 .await?;
-            let seg_dir = self.cache.seg_cache_dir(ns, &seg_ref.seg_id);
+            let seg_dir = self.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
             let docs = MmapDocStore::open(&seg_dir)?;
             let (orig_del, _) = self
                 .cache
-                .load_or_fetch_del_bitmap(ns, &seg_ref.seg_id, seg_ref.del_gen)
+                .load_or_fetch_del_bitmap(&physical, &seg_ref.seg_id, seg_ref.del_gen)
                 .await?;
             let has_edges = read_cached_kseg_v2_footer(&seg_dir)?
                 .is_some_and(|f| f.has_entry(EDGES_KCOL_FILE))
@@ -833,7 +837,11 @@ impl Compactor {
         // AND atomically claim pending ACT-R `AccessBuffer` deltas via RAII `AccessFlushGuard` so they
         // are persisted durably in this compaction without ever double-counting with concurrent writers.
         let mut hot_access_guard: Option<AccessFlushGuard> = None;
-        if let Some(hot_handle) = self.cache.peek_hot(ns) {
+        if let Some(hot_handle) = self
+            .cache
+            .peek_hot(ns)
+            .filter(|h| h.generation == listing.generation)
+        {
             let matches_head = {
                 let st = hot_handle.state.read().unwrap_or_else(|e| e.into_inner());
                 if !uncompacted_seqs.is_empty()
@@ -1069,17 +1077,21 @@ impl Compactor {
                 }
                 return Err(e);
             }
-            let mut gc_deleted = 0usize;
-            for rel_key in &due_gc_keys {
-                if pinned_protected.contains(rel_key) || live_keys.contains(rel_key) {
-                    continue;
-                }
-                let obj_path = self.storage.key(rel_key);
-                if self.storage.delete_key(&obj_path).await.is_ok() {
-                    gc_deleted += 1;
-                }
-            }
-            if let Some(handle) = self.cache.peek_hot(ns) {
+            let gc_deleted = self
+                .delete_retired(
+                    ns,
+                    &next_manifest,
+                    &due_gc_keys,
+                    &pinned_protected,
+                    &live_keys,
+                )
+                .await;
+
+            if let Some(handle) = self
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == listing.generation)
+            {
                 let _wguard = handle.write_lock.lock().await;
                 let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
                 if st.manifest.epoch == base_manifest.epoch
@@ -1191,11 +1203,15 @@ impl Compactor {
                 seg_needs.graph = true;
             }
             self.cache
-                .materialize_segment_components(ns, &working_segs[seg_idx].seg_ref, seg_needs)
+                .materialize_segment_components(
+                    &physical,
+                    &working_segs[seg_idx].seg_ref,
+                    seg_needs,
+                )
                 .await?;
             let seg_dir = self
                 .cache
-                .seg_cache_dir(ns, &working_segs[seg_idx].seg_ref.seg_id);
+                .seg_cache_dir(&physical, &working_segs[seg_idx].seg_ref.seg_id);
             if let Some(reader) = SegmentDocsVecFileReader::open_if_exists(&seg_dir)? {
                 if inferred_dim.is_none() && reader.dim() > 0 {
                     inferred_dim = Some(reader.dim());
@@ -1375,7 +1391,7 @@ impl Compactor {
             }
             let seg_dir = self
                 .cache
-                .seg_cache_dir(ns, &working_segs[m].seg_ref.seg_id);
+                .seg_cache_dir(&physical, &working_segs[m].seg_ref.seg_id);
             let ep = edges_kcol_path(&seg_dir);
             if !ep.exists() {
                 continue;
@@ -1877,7 +1893,7 @@ impl Compactor {
 
         // 8. Upload updated prefix `.del` bitmaps and stream-upload new suffix `.kseg` BEFORE Manifest CAS!
         //    Track every uploaded relative key so failed uploads or CAS conflicts clean up 100%.
-        let mut uploaded_rel_keys: Vec<String> = Vec::new();
+        let mut uploaded_keys = Vec::new();
         let mut staged_del_caches: Vec<(String, u64, Bytes)> = Vec::new();
         let mut next_segments: Vec<SegmentRef> = Vec::with_capacity(split_idx + 1);
         let mut written_bytes: u64 = 0;
@@ -1900,26 +1916,33 @@ impl Compactor {
                 }
 
                 if w.working_del.len() > w.orig_del.len() {
-                    // A restore may move del_gen backwards. Keep generations monotonic across
-                    // epochs, including when older sidecars are still cached but no longer stored.
-                    let mut new_del_gen =
-                        w.seg_ref.del_gen.max(base_manifest.epoch.saturating_sub(1));
+                    // The usual identifier is tied to this publishing epoch. On
+                    // collision, never consume a future epoch's slot: a delayed
+                    // sweep or losing compactor can still be deleting that path.
+                    // A branch can inherit a bitmap number above its reset epoch.
+                    // Keep such a lineage out of the low, epoch-derived slots.
+                    let fresh_id =
+                        || (1 << 62) | (u128::from(Ulid::new()) as u64 & ((1 << 62) - 1));
+                    let mut new_del_gen = if base_manifest.epoch > w.seg_ref.del_gen {
+                        base_manifest.epoch
+                    } else {
+                        fresh_id()
+                    };
                     let del_bytes = w.working_del.encode();
-                    let rel = loop {
-                        new_del_gen = new_del_gen.checked_add(1).ok_or_else(|| {
-                            KallimaError::CorruptArtifact("bitmap generation overflow".into())
-                        })?;
-                        let rel =
-                            StorageClient::del_bitmap_rel_key(ns, &w.seg_ref.seg_id, new_del_gen);
-                        let key = self.storage.key(&rel);
+                    let key = loop {
+                        let key =
+                            self.storage
+                                .del_bitmap_key(&physical, &w.seg_ref.seg_id, new_del_gen);
                         match self.storage.put_create(&key, del_bytes.clone()).await {
-                            Ok(_) => break rel,
+                            Ok(_) => break key,
                             // Other compactors and interrupted uploads can also own a generation.
-                            Err(KallimaError::AlreadyExists(_)) => continue,
+                            Err(KallimaError::AlreadyExists(_)) => {
+                                new_del_gen = fresh_id();
+                            }
                             Err(e) => return Err(e),
                         }
                     };
-                    uploaded_rel_keys.push(rel);
+                    uploaded_keys.push(key);
                     written_bytes += del_bytes.len() as u64;
                     updated_del_bitmaps += 1;
                     staged_del_caches.push((w.seg_ref.seg_id.clone(), new_del_gen, del_bytes));
@@ -1955,10 +1978,9 @@ impl Compactor {
             }
 
             if let Some((kseg_path, sz, count)) = build_result {
-                let rel = StorageClient::segment_rel_key(ns, &new_seg_id);
-                let seg_key = self.storage.key(&rel);
+                let seg_key = self.storage.segment_key(&physical, &new_seg_id);
                 self.storage.put_create_file(&seg_key, &kseg_path).await?;
-                uploaded_rel_keys.push(rel);
+                uploaded_keys.push(seg_key);
                 written_bytes += sz;
 
                 let sref = SegmentRef {
@@ -1983,8 +2005,8 @@ impl Compactor {
         let new_kseg_pair = match upload_res {
             Ok(pair) => pair,
             Err(e) => {
-                for rel in &uploaded_rel_keys {
-                    let _ = self.storage.delete_key(&self.storage.key(rel)).await;
+                for key in &uploaded_keys {
+                    let _ = self.storage.delete_key(key).await;
                 }
                 return Err(e);
             }
@@ -2009,6 +2031,7 @@ impl Compactor {
         let next_manifest = Manifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             namespace_id: ns.to_string(),
+            generation: listing.generation.clone(),
             epoch: new_epoch,
             compacted_wal_seq: target_wal_seq,
             segments: next_segments,
@@ -2033,8 +2056,8 @@ impl Compactor {
             Ok(_) => {}
             Err(KallimaError::PreconditionFailed(msg)) => {
                 self.compaction_conflicts.fetch_add(1, Ordering::Relaxed);
-                for rel in &uploaded_rel_keys {
-                    let _ = self.storage.delete_key(&self.storage.key(rel)).await;
+                for key in &uploaded_keys {
+                    let _ = self.storage.delete_key(key).await;
                 }
                 return Err(KallimaError::PreconditionFailed(msg));
             }
@@ -2045,8 +2068,8 @@ impl Compactor {
                 },
             ) => {
                 // No manifest PUT was dispatched. These new artifacts are safe to discard.
-                for rel in &uploaded_rel_keys {
-                    let _ = self.storage.delete_key(&self.storage.key(rel)).await;
+                for key in &uploaded_keys {
+                    let _ = self.storage.delete_key(key).await;
                 }
                 return Err(e);
             }
@@ -2059,26 +2082,25 @@ impl Compactor {
 
         // 10. Execute due GC deletions ONLY after new Manifest epoch is durably committed,
         //     and NEVER delete anything reachable from active pinned snapshots or `next_manifest`!
-        let mut gc_deleted = 0usize;
-        for rel_key in &due_gc_keys {
-            if pinned_protected.contains(rel_key) || live_keys.contains(rel_key) {
-                continue;
-            }
-            let obj_path = self.storage.key(rel_key);
-            if self.storage.delete_key(&obj_path).await.is_ok() {
-                gc_deleted += 1;
-            }
-        }
+        let gc_deleted = self
+            .delete_retired(
+                ns,
+                &next_manifest,
+                &due_gc_keys,
+                &pinned_protected,
+                &live_keys,
+            )
+            .await;
 
         // 11. Warm-cache new `.del` bitmaps and stream-unpack `.kseg` locally (constant 64 KiB buf)
         //     via `RuntimeExecutor::spawn_bg_cpu`, refresh Hot handle, and prune obsolete local dirs.
         let local_refresh_res: Result<()> = async {
             for (seg_id, del_gen, del_bytes) in &staged_del_caches {
                 self.cache
-                    .cache_del_bitmap_bytes(ns, seg_id, *del_gen, del_bytes)?;
+                    .cache_del_bitmap_bytes(&physical, seg_id, *del_gen, del_bytes)?;
             }
             if let Some((ref sref, ref kseg_path)) = new_kseg_pair {
-                let seg_dir = self.cache.seg_cache_dir(ns, &sref.seg_id);
+                let seg_dir = self.cache.seg_cache_dir(&physical, &sref.seg_id);
                 let kp = kseg_path.clone();
                 self.executor
                     .spawn_bg_cpu(move || unpack_kseg_file_atomic(&kp, &seg_dir))
@@ -2086,7 +2108,11 @@ impl Compactor {
             }
             drop(scratch_dir);
 
-            if let Some(handle) = self.cache.peek_hot(ns) {
+            if let Some(handle) = self
+                .cache
+                .peek_hot(ns)
+                .filter(|h| h.generation == listing.generation)
+            {
                 let _wguard = handle.write_lock.lock().await;
                 self.cache.refresh_while_write_locked(&handle).await?;
             }
@@ -2100,7 +2126,7 @@ impl Compactor {
         }
         local_refresh_res?;
         self.cache
-            .prune_local_old_segments(ns, &next_manifest.segments);
+            .prune_local_old_segments(&physical, &next_manifest.segments);
         maybe_trim_heap();
 
         self.compactions_completed.fetch_add(1, Ordering::Relaxed);
@@ -2123,18 +2149,43 @@ impl Compactor {
         })
     }
 
+    /// Bind every deletion to the committed incarnation, even if the physical
+    /// DELETE is delayed until after another client recreates this namespace.
+    async fn delete_retired(
+        &self,
+        ns: &str,
+        committed: &Manifest,
+        due: &[String],
+        pinned: &HashSet<String>,
+        live: &HashSet<String>,
+    ) -> usize {
+        let prefix = format!("ns/{ns}/");
+        let physical = generation_ns(ns, committed.generation.as_deref());
+        let mut deleted = 0;
+        for key in due {
+            let Some(name) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if live.contains(key)
+                || pinned.contains(key)
+                || !sweepable_artifact(name, committed.epoch, committed.compacted_wal_seq)
+            {
+                continue;
+            }
+            let path = self.storage.key(&format!("ns/{physical}/{name}"));
+            if self.storage.delete_key(&path).await.is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
     /// Reclaims unreachable crash-orphaned `.kseg` / `.del` / `.wal` / `.json` objects in `ns`
     /// older than `min_age_ms`.
     ///
-    /// Ordering safety proof:
-    /// 1. Acquires local Compactor semaphore so no local compaction is mid-upload.
-    /// 2. Lists candidate objects (`objects`) at $T_1$, then inspects manifests (`listing`) at $T_2 \ge T_1$,
-    ///    ensuring any manifest committed before or during the object listing protects all its artifacts.
-    /// 3. Unions reachability across the latest Manifest, every grace-period Manifest referenced in
-    ///    `latest_manifest.pending_gc`, all their `segments` (`.kseg` + `.del`), all their `pending_gc`
-    ///    entries, and all WALs with `seq > min_compacted_wal_seq`.
-    ///
-    /// Sweeps unreachable crash-orphaned objects in `ns` older than `min_age_ms`.
+    /// A nonempty sweep competes for the next immutable manifest slot with any writer
+    /// staging an upload. Only the winner may act on its reachability calculation.
+    /// A losing compactor must rebuild from the surviving WAL and live segments.
     pub async fn sweep_namespace_orphans(
         &self,
         ns: &str,
@@ -2179,117 +2230,63 @@ impl Compactor {
             .await
             .map_err(|_| KallimaError::Storage("compactor semaphore closed".into()))?;
 
-        let objects = self.storage.list_ns_object_metas(ns).await?;
-        if objects.is_empty() {
+        let crate::storage::NamespaceInventory {
+            objects,
+            retired,
+            head: listing,
+        } = self.storage.list_generation_objects(ns).await?;
+        // Never create a visible namespace solely to collect stray files.
+        let empty = listing.latest_manifest_epoch.is_none() && listing.wal_seqs.is_empty();
+        if listing.has_tombstone || (empty && retired.is_empty()) {
             return Ok(OrphanSweepPlan {
                 namespaces_scanned: 1,
                 dry_run,
-                orphan_objects: Vec::new(),
-                orphan_bytes_reclaimable: 0,
+                ..Default::default()
             });
         }
 
-        let listing = self.storage.inspect_namespace(ns).await?;
-        if listing.has_tombstone {
-            return Ok(OrphanSweepPlan {
-                namespaces_scanned: 1,
-                dry_run,
-                orphan_objects: Vec::new(),
-                orphan_bytes_reclaimable: 0,
-            });
-        }
-
-        let ref_now_ms = SystemClock.now_ms().max(self.clock.now_ms());
-        let mut reachable: HashSet<String> = HashSet::new();
-        reachable.insert(format!("ns/{ns}/tombstone.json"));
-        reachable.insert(format!("ns/{ns}/generation"));
-
-        let wal_prefix = format!("ns/{ns}/wal/");
-
-        if let Some(latest_ep) = listing.latest_manifest_epoch {
-            let Some(latest_m) = load_manifest_epoch(&self.storage, ns, latest_ep).await? else {
-                // Concurrent modification removed latest_ep; skip safely without deleting anything.
-                return Ok(OrphanSweepPlan {
-                    namespaces_scanned: 1,
-                    dry_run,
-                    orphan_objects: Vec::new(),
-                    orphan_bytes_reclaimable: 0,
-                });
-            };
-
-            let mut active_manifests = vec![latest_m];
-            let manifest_prefix = format!("ns/{ns}/manifests/");
-            let grace_epochs: Vec<u64> = active_manifests[0]
-                .pending_gc
-                .iter()
-                .filter_map(|g| {
-                    g.rel_key
-                        .strip_prefix(&manifest_prefix)
-                        .and_then(|s| s.strip_suffix(".json"))
-                        .and_then(|stem| stem.parse::<u64>().ok())
-                })
-                .collect();
-
-            for ep in grace_epochs {
-                if let Some(m) = load_manifest_epoch(&self.storage, ns, ep).await? {
-                    active_manifests.push(m);
-                }
-            }
-
-            let min_compacted_wal = active_manifests
-                .iter()
-                .map(|m| m.compacted_wal_seq)
-                .min()
-                .unwrap_or(0);
-
-            let (pinned_keys, _) = collect_pinned_protected_keys(
-                &self.storage,
-                ns,
-                &active_manifests[0],
-                self.clock.now_ms(),
-            )
-            .await?;
-            reachable.extend(pinned_keys);
-
-            for m in &active_manifests {
-                reachable.insert(StorageClient::manifest_epoch_rel_key(ns, m.epoch));
-                for s in &m.segments {
-                    reachable.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
-                    if s.del_gen > 0 {
-                        reachable
-                            .insert(StorageClient::del_bitmap_rel_key(ns, &s.seg_id, s.del_gen));
-                    }
-                }
-                for g in &m.pending_gc {
-                    reachable.insert(g.rel_key.clone());
-                }
-            }
-
-            for obj in &objects {
-                if let Some(w_name) = obj.rel_key.strip_prefix(&wal_prefix) {
-                    if let Some(stem) = w_name.strip_suffix(".wal") {
-                        if let Ok(seq) = stem.parse::<u64>() {
-                            if seq > min_compacted_wal {
-                                reachable.insert(obj.rel_key.clone());
-                            }
-                        }
-                    }
-                }
-            }
+        let now_ms = self.clock.now_ms();
+        let ref_now_ms = SystemClock.now_ms().max(now_ms);
+        let latest = if let Some(epoch) = listing.latest_manifest_epoch {
+            load_protected_manifest(&self.storage, ns, epoch, listing.generation.as_deref()).await?
         } else {
-            // No manifest committed yet: protect ALL WAL files; only unreferenced `segments/*` can be crash orphans.
-            for obj in &objects {
-                if obj.rel_key.starts_with(&wal_prefix) {
-                    reachable.insert(obj.rel_key.clone());
-                }
+            // WAL-only namespaces use the same initial epoch as the first compaction.
+            let mut initial = Manifest::new_empty(ns, now_ms);
+            initial.generation = listing.generation;
+            initial
+        };
+        let mut reachable = protected_keys(&self.storage, ns, &latest, now_ms).await?;
+        let mut min_compacted_wal = latest.compacted_wal_seq;
+        let prefix = format!("ns/{ns}/");
+        for item in &latest.pending_gc {
+            if let Some(epoch) = item.rel_key.strip_prefix(&prefix).and_then(manifest_number) {
+                let grace =
+                    load_protected_manifest(&self.storage, ns, epoch, latest.generation.as_deref())
+                        .await?;
+                min_compacted_wal = min_compacted_wal.min(grace.compacted_wal_seq);
+                reachable.extend(manifest_segment_rel_keys(ns, &grace.segments));
+                reachable.extend(grace.pending_gc.into_iter().map(|g| g.rel_key));
             }
         }
 
         let mut candidates = Vec::new();
+        let mut paths = Vec::new();
         let mut reclaimable = 0u64;
 
-        for obj in &objects {
-            if reachable.contains(&obj.rel_key) {
+        let mut needs_barrier = false;
+        for (obj, old) in objects
+            .iter()
+            .map(|o| (o, false))
+            .chain(retired.iter().map(|o| (o, true)))
+        {
+            let Some(name) = obj.rel_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !old
+                && (empty
+                    || reachable.contains(&obj.rel_key)
+                    || !sweepable_artifact(name, latest.epoch, min_compacted_wal))
+            {
                 continue;
             }
             let age_ms = ref_now_ms.saturating_sub(obj.last_modified_ms);
@@ -2297,9 +2294,8 @@ impl Compactor {
             if !age_ok {
                 continue;
             }
-            if !dry_run {
-                self.storage.delete_key(&obj.location).await?;
-            }
+            needs_barrier |= !old;
+            paths.push(&obj.location);
             reclaimable = reclaimable.saturating_add(obj.size_bytes);
             candidates.push(OrphanCandidate {
                 rel_key: obj.rel_key.clone(),
@@ -2307,6 +2303,32 @@ impl Compactor {
                 last_modified_ms: obj.last_modified_ms,
                 age_ms,
             });
+        }
+        if !dry_run && needs_barrier {
+            let mut barrier = latest;
+            let prev = barrier.epoch;
+            barrier.epoch = prev.checked_add(1).ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!("manifest epoch overflow for {ns}"))
+            })?;
+            barrier.schema_version = MANIFEST_SCHEMA_VERSION;
+            barrier.updated_at_ms = now_ms;
+            if listing.latest_manifest_epoch.is_some() {
+                let grace_ms = i64::try_from(self.cfg.gc_grace_period_secs.saturating_mul(1000))
+                    .unwrap_or(i64::MAX)
+                    .max(barrier.retention_ms.unwrap_or(0));
+                barrier.pending_gc.push(PendingGcObject {
+                    rel_key: StorageClient::manifest_epoch_rel_key(ns, prev),
+                    delete_after_ms: now_ms.saturating_add(grace_ms),
+                });
+            }
+            // A conflicting or ambiguous CAS must leave all candidate objects untouched.
+            // Use the physical locations from the original generation even after a recreate.
+            commit_next_manifest(&self.storage, ns, &barrier, prev).await?;
+        }
+        if !dry_run {
+            for path in paths {
+                self.storage.delete_key(path).await?;
+            }
         }
         candidates.sort_by(|a, b| a.rel_key.cmp(&b.rel_key));
 
@@ -2319,6 +2341,40 @@ impl Compactor {
     }
 }
 
+fn manifest_number(name: &str) -> Option<u64> {
+    name.strip_prefix("manifests/")?
+        .strip_suffix(".json")?
+        .parse()
+        .ok()
+}
+
+/// A future object type or control file is never an orphan by default.
+fn sweepable_artifact(name: &str, head_epoch: u64, compacted_wal: u64) -> bool {
+    if let Some(epoch) = manifest_number(name) {
+        return epoch < head_epoch && name == format!("manifests/{epoch:012}.json");
+    }
+    if let Some(seq) = name
+        .strip_prefix("wal/")
+        .and_then(|file| file.strip_suffix(".wal"))
+        .and_then(|stem| stem.parse::<u64>().ok())
+    {
+        return seq > 0 && seq <= compacted_wal && name == format!("wal/{seq:012}.wal");
+    }
+    let Some(file) = name.strip_prefix("segments/").filter(|s| !s.contains('/')) else {
+        return false;
+    };
+    if let Some(id) = file.strip_suffix(".kseg") {
+        return !id.is_empty();
+    }
+    let Some((id, generation)) = file.strip_suffix(".del").and_then(|s| s.rsplit_once('.')) else {
+        return false;
+    };
+    !id.is_empty()
+        && generation
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && generation == format!("{n:06}"))
+}
+
 /// Collects relative storage keys for every `.kseg` and active `.del` bitmap in `segments`.
 pub(crate) fn manifest_segment_rel_keys(ns: &str, segments: &[SegmentRef]) -> HashSet<String> {
     let mut keys = HashSet::with_capacity(segments.len() * 2);
@@ -2329,6 +2385,58 @@ pub(crate) fn manifest_segment_rel_keys(ns: &str, segments: &[SegmentRef]) -> Ha
         }
     }
     keys
+}
+
+/// Even a single transient 404 invalidates the proof needed to reclaim objects.
+async fn load_protected_manifest(
+    storage: &StorageClient,
+    ns: &str,
+    epoch: u64,
+    generation: Option<&str>,
+) -> Result<Manifest> {
+    load_manifest_epoch_in(storage, ns, epoch, generation)
+        .await?
+        .ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!("missing protected manifest {epoch} for {ns}"))
+        })
+}
+
+/// Authoritative roots shared by restore and sweep. Pending objects remain eligible
+/// to be made live until a successful GC commit removes them from this set.
+async fn protected_keys(
+    storage: &StorageClient,
+    ns: &str,
+    latest: &Manifest,
+    now_ms: i64,
+) -> Result<HashSet<String>> {
+    let (mut keys, _) = collect_pinned_protected_keys(storage, ns, latest, now_ms).await?;
+    keys.insert(StorageClient::manifest_epoch_rel_key(ns, latest.epoch));
+    keys.extend(manifest_segment_rel_keys(ns, &latest.segments));
+    keys.extend(latest.pending_gc.iter().map(|g| g.rel_key.clone()));
+    Ok(keys)
+}
+
+/// Physical existence alone cannot authorize restore: a GC winner may be about
+/// to unlink an object. The caller must commit against this exact latest epoch.
+pub(crate) async fn ensure_restore_reachable(
+    storage: &StorageClient,
+    ns: &str,
+    latest: &Manifest,
+    target: &Manifest,
+    now_ms: i64,
+) -> Result<()> {
+    let protected = protected_keys(storage, ns, latest, now_ms).await?;
+    if latest.generation != target.generation
+        || target.namespace_id != ns
+        || !protected.contains(&StorageClient::manifest_epoch_rel_key(ns, target.epoch))
+        || !manifest_segment_rel_keys(ns, &target.segments).is_subset(&protected)
+    {
+        return Err(KallimaError::SnapshotExpired(format!(
+            "snapshot {} is no longer retained in namespace '{ns}' at epoch {}",
+            target.epoch, latest.epoch
+        )));
+    }
+    Ok(())
 }
 
 /// Computes the exact reachability proof union across all unexpired `pinned_snapshots` in `manifest`,
@@ -2354,7 +2462,10 @@ pub(crate) async fn collect_pinned_protected_keys(
         }
         if snap.epoch == manifest.epoch {
             protected.extend(manifest_segment_rel_keys(ns, &manifest.segments));
-        } else if let Some(pinned_m) = load_manifest_epoch(storage, ns, snap.epoch).await? {
+        } else {
+            let pinned_m =
+                load_protected_manifest(storage, ns, snap.epoch, manifest.generation.as_deref())
+                    .await?;
             protected.extend(manifest_segment_rel_keys(ns, &pinned_m.segments));
         }
     }

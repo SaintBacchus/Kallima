@@ -200,6 +200,41 @@ pub const MULTIPART_UPLOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 /// Streaming multipart part size (`5 MiB`, exact S3/OSS/COS/R2 minimum part size for 2C2G RSS discipline).
 pub const MULTIPART_PART_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
+/// The original flat layout is generation zero, with or without a legacy ULID.
+/// A deletion publishes an immutable, monotonically numbered fence. All operations
+/// keep the prefix from their original listing, including deletes after a CAS.
+fn incarnation(generation: Option<&str>) -> u64 {
+    generation
+        .and_then(|g| g.strip_prefix("r-"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn generation_ns<'a>(
+    ns: &'a str,
+    generation: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match incarnation(generation) {
+        0 => std::borrow::Cow::Borrowed(ns),
+        n => std::borrow::Cow::Owned(format!("{ns}/g/{n:020}")),
+    }
+}
+
+fn fence_number(rel: &str) -> Option<u64> {
+    rel.strip_prefix("incarnations/")?.parse().ok()
+}
+
+fn data_generation(rel: &str) -> Option<(u64, &str)> {
+    if let Some(path) = rel.strip_prefix("g/") {
+        let (id, name) = path.split_once('/')?;
+        Some((id.parse().ok()?, name))
+    } else if rel.starts_with("incarnations/") {
+        None
+    } else {
+        Some((0, rel))
+    }
+}
+
 /// Summary of all remote objects under `ns/{ns}/` discovered in a single `LIST` call.
 #[derive(Debug, Clone, Default)]
 pub struct NamespaceRemoteListing {
@@ -217,6 +252,15 @@ pub struct RemoteObjectMeta {
     pub location: ObjPath,
     pub size_bytes: u64,
     pub last_modified_ms: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct NamespaceInventory {
+    pub head: NamespaceRemoteListing,
+    pub objects: Vec<RemoteObjectMeta>,
+    /// Late PUTs that completed after the namespace was purged. These can
+    /// never be referenced by any active or future incarnation.
+    pub retired: Vec<RemoteObjectMeta>,
 }
 
 /// Layer 1 wrapper over `object_store::ObjectStore`:
@@ -870,44 +914,86 @@ impl StorageClient {
         }
     }
 
-    /// Inspects tombstone, latest manifest epoch, and WAL sequence numbers in a SINGLE `LIST` RTT!
-    pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceRemoteListing> {
+    /// Resolve the data prefix and inventory from the same LIST. Never mix
+    /// the old WALs / manifests with the new generation, even after a late PUT.
+    async fn inventory(&self, ns: &str, include_objects: bool) -> Result<NamespaceInventory> {
         let prefix = self.ns_prefix(ns);
+        let strip = format!("{prefix}/");
         let keys = self.list_metas(&prefix).await?;
-        let ns_strip = match &self.prefix {
-            Some(p) => format!("{p}/ns/{ns}/"),
-            None => format!("ns/{ns}/"),
-        };
-
-        let mut out = NamespaceRemoteListing::default();
+        let current = keys
+            .iter()
+            .filter_map(|m| fence_number(m.location.as_ref().strip_prefix(&strip)?))
+            .max()
+            .unwrap_or(0);
+        let mut inventory = NamespaceInventory::default();
+        let out = &mut inventory.head;
+        if current > 0 {
+            out.generation = Some(format!("r-{current}"));
+        }
         for meta in keys {
-            let s = meta.location.as_ref();
-            let Some(rel) = s.strip_prefix(&ns_strip) else {
+            let Some((id, rel)) = meta
+                .location
+                .as_ref()
+                .strip_prefix(&strip)
+                .and_then(data_generation)
+            else {
                 continue;
             };
-            if rel == "generation" {
+            if id != current {
+                if include_objects && id < current {
+                    let scope = if id == 0 {
+                        ns.to_owned()
+                    } else {
+                        format!("{ns}/g/{id:020}")
+                    };
+                    inventory.retired.push(RemoteObjectMeta {
+                        rel_key: format!("ns/{scope}/{rel}"),
+                        location: meta.location,
+                        size_bytes: meta.size,
+                        last_modified_ms: meta.last_modified.timestamp_millis(),
+                    });
+                }
+                continue;
+            }
+            if rel == "generation" && current == 0 {
                 let tag = meta.e_tag.as_deref().filter(|s| !s.is_empty());
                 out.generation = Some(self.read_generation(ns, &meta.location, tag).await?);
             } else if rel == "tombstone.json" {
                 out.has_tombstone = true;
-            } else if let Some(m_name) = rel.strip_prefix("manifests/") {
-                if let Some(stem) = m_name.strip_suffix(".json") {
-                    if let Ok(ep) = stem.parse::<u64>() {
-                        out.manifest_epochs.push(ep);
-                    }
-                }
-            } else if let Some(w_name) = rel.strip_prefix("wal/") {
-                if let Some(stem) = w_name.strip_suffix(".wal") {
-                    if let Ok(seq) = stem.parse::<u64>() {
-                        out.wal_seqs.push(seq);
-                    }
-                }
+            } else if let Some(ep) = rel
+                .strip_prefix("manifests/")
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                out.manifest_epochs.push(ep);
+            } else if let Some(seq) = rel
+                .strip_prefix("wal/")
+                .and_then(|s| s.strip_suffix(".wal"))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                out.wal_seqs.push(seq);
+            }
+            if include_objects {
+                inventory.objects.push(RemoteObjectMeta {
+                    rel_key: format!("ns/{ns}/{rel}"),
+                    location: meta.location,
+                    size_bytes: meta.size,
+                    last_modified_ms: meta.last_modified.timestamp_millis(),
+                });
             }
         }
         out.manifest_epochs.sort_unstable();
         out.wal_seqs.sort_unstable();
         out.latest_manifest_epoch = out.manifest_epochs.last().copied();
-        Ok(out)
+        Ok(inventory)
+    }
+
+    pub async fn inspect_namespace(&self, ns: &str) -> Result<NamespaceRemoteListing> {
+        Ok(self.inventory(ns, false).await?.head)
+    }
+
+    pub(crate) async fn list_generation_objects(&self, ns: &str) -> Result<NamespaceInventory> {
+        self.inventory(ns, true).await
     }
 
     pub async fn get_bytes(&self, path: &ObjPath) -> Result<Option<Bytes>> {
@@ -1535,37 +1621,9 @@ impl StorageClient {
             .await
     }
 
-    /// Lists all objects under `ns/{ns}/` with their root-relative key, byte size, and `last_modified_ms`.
+    /// Current generation only. Relative keys are logical, locations are physical.
     pub async fn list_ns_object_metas(&self, ns: &str) -> Result<Vec<RemoteObjectMeta>> {
-        let prefix = self.ns_prefix(ns);
-        self.lists.fetch_add(1, Ordering::Relaxed);
-        self.io
-            .execute(current_io_priority(), || async {
-                let metas = self
-                    .store
-                    .list(Some(&prefix))
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .map_err(|e| KallimaError::Storage(e.to_string()))?;
-
-                let root_strip = self.prefix.as_ref().map(|p| format!("{p}/"));
-                let mut out = Vec::with_capacity(metas.len());
-                for m in metas {
-                    let full = m.location.as_ref();
-                    let rel_key = match &root_strip {
-                        Some(sp) => full.strip_prefix(sp).unwrap_or(full).to_string(),
-                        None => full.to_string(),
-                    };
-                    out.push(RemoteObjectMeta {
-                        rel_key,
-                        location: m.location,
-                        size_bytes: m.size,
-                        last_modified_ms: m.last_modified.timestamp_millis(),
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        Ok(self.list_generation_objects(ns).await?.objects)
     }
 
     pub async fn delete_key(&self, path: &ObjPath) -> Result<()> {
@@ -1590,56 +1648,78 @@ impl StorageClient {
     pub async fn list_namespaces(&self, filter_prefix: Option<&str>) -> Result<Vec<String>> {
         let root = self.key("ns");
         let keys = self.list_prefix(&root).await?;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut tombstones = std::collections::HashSet::new();
-
-        let strip_prefix = match &self.prefix {
-            Some(p) => format!("{p}/ns/"),
-            None => "ns/".to_string(),
-        };
-
-        for k in keys {
-            let s = k.as_ref();
-            let Some(rest) = s.strip_prefix(&strip_prefix) else {
+        let strip = format!("{root}/");
+        // Keep only the greatest fence per namespace, independent of LIST order.
+        let mut states = std::collections::BTreeMap::<&str, (u64, bool, bool)>::new();
+        for key in &keys {
+            let Some((ns, rel)) = key
+                .as_ref()
+                .strip_prefix(&strip)
+                .and_then(|s| s.split_once('/'))
+            else {
                 continue;
             };
-            let mut parts = rest.splitn(2, '/');
-            let Some(ns) = parts.next() else {
+            if filter_prefix.is_some_and(|p| !ns.starts_with(p)) {
                 continue;
-            };
-            let Some(file) = parts.next() else {
-                continue;
-            };
-            if let Some(fp) = filter_prefix {
-                if !ns.starts_with(fp) {
-                    continue;
-                }
             }
-            if file == "tombstone.json" {
-                tombstones.insert(ns.to_string());
-            } else if file.starts_with("wal/") || file.starts_with("manifests/") {
-                seen.insert(ns.to_string());
+            let state = states.entry(ns).or_default();
+            let (id, file) = match fence_number(rel) {
+                Some(n) => (n, ""),
+                None => match data_generation(rel) {
+                    Some(pair) => pair,
+                    None => continue,
+                },
+            };
+            if id > state.0 {
+                *state = (id, false, false);
+            }
+            if id == state.0 {
+                state.1 |= file.starts_with("wal/") || file.starts_with("manifests/");
+                state.2 |= file == "tombstone.json";
             }
         }
-
-        Ok(seen
+        Ok(states
             .into_iter()
-            .filter(|ns| !tombstones.contains(ns))
+            .filter(|(_, (_, data, tombstone))| *data && !*tombstone)
+            .map(|(ns, _)| ns.to_owned())
             .collect())
     }
 
-    /// Deletes every object under `ns/{ns}/`.
+    /// Atomically retire the current prefix before reclaiming its objects.
+    /// The greatest fence is never removed. Delayed or duplicate purges can
+    /// only affect prefixes strictly older than the fence they published.
     pub async fn purge_namespace_objects(&self, ns: &str) -> Result<usize> {
+        validate_namespace_id(ns)?;
+        let victim = self.inspect_namespace(ns).await?;
+        self.retire_namespace(ns, victim.generation.as_deref())
+            .await
+    }
+
+    pub(crate) async fn retire_namespace(
+        &self,
+        ns: &str,
+        generation: Option<&str>,
+    ) -> Result<usize> {
         let prefix = self.ns_prefix(ns);
-        let keys = self.list_prefix(&prefix).await?;
-        let count = keys.len();
-        // Keep readers fenced until *all* data and the old generation have gone.
-        let tombstone = self.tombstone_key(ns);
-        for k in keys.iter().filter(|k| **k != tombstone) {
-            self.delete_key(k).await?;
+        let strip = format!("{prefix}/");
+        let next = incarnation(generation)
+            .checked_add(1)
+            .ok_or_else(|| KallimaError::Storage("namespace incarnation overflow".into()))?;
+        let fence = self.key(&format!("ns/{ns}/incarnations/{next:020}"));
+        match self.put_create(&fence, Bytes::new()).await {
+            Ok(_) | Err(KallimaError::AlreadyExists(_)) => {}
+            Err(err) => return Err(err),
         }
-        if keys.contains(&tombstone) {
-            self.delete_key(&tombstone).await?;
+        let mut count = 0;
+        for key in self.list_prefix(&prefix).await? {
+            let Some(rel) = key.as_ref().strip_prefix(&strip) else {
+                continue;
+            };
+            let id = fence_number(rel).or_else(|| data_generation(rel).map(|pair| pair.0));
+            if id.is_some_and(|n| n < next) {
+                self.delete_key(&key).await?;
+                count += 1;
+            }
         }
         Ok(count)
     }

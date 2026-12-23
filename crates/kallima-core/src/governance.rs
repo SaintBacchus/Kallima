@@ -597,7 +597,13 @@ pub async fn verify_namespace_storage_at(
     opts: VerifyOptions,
     now_ms: i64,
 ) -> Result<VerifyReport> {
-    let metas = storage.list_ns_object_metas(ns).await?;
+    let crate::storage::NamespaceInventory {
+        objects: metas,
+        head: listing,
+        ..
+    } = storage.list_generation_objects(ns).await?;
+    let generation = listing.generation;
+    let physical = crate::storage::generation_ns(ns, generation.as_deref());
     let mut manifest_epochs: Vec<u64> = Vec::new();
     let mut wal_seqs: Vec<(u64, String)> = Vec::new();
     let mut all_segment_and_wal_keys: Vec<String> = Vec::new();
@@ -646,7 +652,7 @@ pub async fn verify_namespace_storage_at(
     // A first write does not create a manifest. Verify this state exactly as cold
     // hydration replays it, including gaps from sequence 1 and orphan detection.
     let latest_epoch = manifest_epochs.last().copied().unwrap_or(0);
-    let latest_key = storage.manifest_epoch_key(ns, latest_epoch);
+    let latest_key = storage.manifest_epoch_key(&physical, latest_epoch);
     let latest_manifest = if manifest_epochs.is_empty() {
         Some(Manifest::new_empty(ns, now_ms))
     } else {
@@ -726,11 +732,6 @@ pub async fn verify_namespace_storage_at(
     }
 
     // 2. Check uncompacted WAL continuity & CRC32
-    let generation = if opts.verify_checksums && !wal_seqs.is_empty() {
-        storage.inspect_namespace(ns).await?.generation
-    } else {
-        None
-    };
     let mut checked_wals = 0usize;
     let mut expected_next_wal = manifest.compacted_wal_seq.saturating_add(1);
     for (seq, rel_key) in &wal_seqs {
@@ -748,7 +749,7 @@ pub async fn verify_namespace_storage_at(
 
         checked_wals += 1;
         if opts.verify_checksums {
-            let key = storage.wal_key(ns, *seq);
+            let key = storage.wal_key(&physical, *seq);
             match storage.get_bytes(&key).await? {
                 None => issues.push(VerifyIssue::CorruptWal {
                     seq: *seq,
@@ -790,7 +791,7 @@ pub async fn verify_namespace_storage_at(
         if snap.epoch == manifest.epoch || !checked_pin_epochs.insert(snap.epoch) {
             continue;
         }
-        let pin_key = storage.manifest_epoch_key(ns, snap.epoch);
+        let pin_key = storage.manifest_epoch_key(&physical, snap.epoch);
         match storage.get_bytes(&pin_key).await? {
             None => issues.push(VerifyIssue::CorruptManifest {
                 epoch: snap.epoch,
@@ -817,7 +818,7 @@ pub async fn verify_namespace_storage_at(
         if ep == manifest.epoch || checked_pin_epochs.contains(&ep) {
             continue;
         }
-        let key = storage.manifest_epoch_key(ns, ep);
+        let key = storage.manifest_epoch_key(&physical, ep);
         if let Some(bytes) = storage.get_bytes(&key).await? {
             if let Ok(mut gm) = serde_json::from_slice::<Manifest>(&bytes) {
                 gm.normalize();
@@ -837,7 +838,7 @@ pub async fn verify_namespace_storage_at(
         reachable.insert(seg_rel);
         if verified_segs.insert(seg.seg_id.clone()) {
             checked_segments += 1;
-            let seg_key = storage.segment_key(ns, &seg.seg_id);
+            let seg_key = storage.segment_key(&physical, &seg.seg_id);
             match storage.get_bytes(&seg_key).await? {
                 None => {
                     issues.push(VerifyIssue::MissingSegment {
@@ -857,7 +858,7 @@ pub async fn verify_namespace_storage_at(
             reachable.insert(del_rel);
             if verified_dels.insert((seg.seg_id.clone(), seg.del_gen)) {
                 checked_del_bitmaps += 1;
-                let del_key = storage.del_bitmap_key(ns, &seg.seg_id, seg.del_gen);
+                let del_key = storage.del_bitmap_key(&physical, &seg.seg_id, seg.del_gen);
                 match storage.get_bytes(&del_key).await? {
                     None => {
                         issues.push(VerifyIssue::MissingDelBitmap {

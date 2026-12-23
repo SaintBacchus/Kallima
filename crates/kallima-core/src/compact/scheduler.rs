@@ -30,7 +30,7 @@ const MAX_BACKOFF_MS: i64 = 60_000;
 /// Floor on the age an object must reach before the autonomous sweeper may delete it.
 const ORPHAN_SWEEP_MIN_AGE_MS_FLOOR: i64 = 60_000;
 const LIST_BUDGET_WINDOW_MS: i64 = 60_000;
-/// `Compactor::sweep_namespace_orphans` issues exactly two `LIST`s (object metas + namespace inspect).
+/// `Compactor::sweep_namespace_orphans` issues at most two LISTs (inventory + CAS confirmation).
 pub const LIST_CALLS_PER_ORPHAN_SWEEP: u32 = 2;
 const URGENCY_THRESHOLD: f64 = 1.0;
 
@@ -511,7 +511,7 @@ impl MaintenanceScheduler {
 
         if self.cfg.auto_orphan_sweep && self.list_budget_available(now) {
             if let Some(ns) = self.pick_sweep_candidate() {
-                // Charge the two LIST calls the sweeper will issue before running it.
+                // Reserve the worst case: inventory and post-CAS confirmation.
                 self.record_list_calls(now, LIST_CALLS_PER_ORPHAN_SWEEP);
                 let min_age_ms = self.sweep_min_age_ms();
                 let sweep = with_io_priority(

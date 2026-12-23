@@ -212,7 +212,7 @@ pub(crate) async fn append_for_generation(
 ) -> Result<(usize, u32)> {
     let (data, crc) = encode_for_generation(batch, generation)?;
     let len = data.len();
-    let key = store.wal_key(ns, batch.seq);
+    let key = store.wal_key(&super::generation_ns(ns, generation), batch.seq);
     let _ = store.put_create(&key, data).await?;
     Ok((len, crc))
 }
@@ -223,22 +223,13 @@ pub async fn list_wal_seqs_after(
     ns: &str,
     after_seq: u64,
 ) -> Result<Vec<u64>> {
-    let prefix = store.wal_prefix(ns);
-    let keys = store.list_prefix(&prefix).await?;
-    let mut seqs = Vec::new();
-    for k in keys {
-        if let Some(fname) = k.filename() {
-            if let Some(stem) = fname.strip_suffix(".wal") {
-                if let Ok(seq) = stem.parse::<u64>() {
-                    if seq > after_seq {
-                        seqs.push(seq);
-                    }
-                }
-            }
-        }
-    }
-    seqs.sort_unstable();
-    Ok(seqs)
+    Ok(store
+        .inspect_namespace(ns)
+        .await?
+        .wal_seqs
+        .into_iter()
+        .filter(|seq| *seq > after_seq)
+        .collect())
 }
 
 /// Reads and verifies a single WAL batch by sequence number.
@@ -257,7 +248,7 @@ pub(crate) async fn read_for_generation(
     seq: u64,
     generation: Option<&str>,
 ) -> Result<Option<(WalBatch, usize, u32)>> {
-    let key = store.wal_key(ns, seq);
+    let key = store.wal_key(&super::generation_ns(ns, generation), seq);
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };

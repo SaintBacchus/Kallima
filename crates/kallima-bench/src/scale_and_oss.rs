@@ -764,7 +764,9 @@ pub async fn run_oss_smoke_suite(
     steps.push(OssSmokeStep {
         step: "7. Zero-Leak delete_namespace".into(),
         latency_ms: del_ms,
-        detail: format!("PASS — purged {purged} objects, 0 leftovers in bucket"),
+        detail: format!(
+            "PASS — purged {purged} objects, no active manifest or WAL, generation fence retained"
+        ),
     });
 
     let peak_rss_hwm_mib = read_hwm_mib();

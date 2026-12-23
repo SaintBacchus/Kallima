@@ -1101,7 +1101,10 @@ async fn test_live_aliyun_oss_slices_1_to_5_full_matrix_if_env_present() {
             .await
             .unwrap();
         assert!(
-            leftover.is_empty(),
+            leftover.len() == 1
+                && leftover[0]
+                    .as_ref()
+                    .starts_with(&format!("{}/incarnations/", raw_store.ns_prefix(target))),
             "leftover objects on live OSS under {target}: {leftover:?}"
         );
     }
