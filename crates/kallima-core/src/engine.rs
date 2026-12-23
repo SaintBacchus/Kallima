@@ -4689,6 +4689,7 @@ impl KallimaEngine {
             }
         }
         let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
+        let docs_gap_limit = self.inner.storage.io_config().docs_range_overfetch_bytes;
 
         // CPU Stage: Offload all BM25, kcol filter, local VectorReader SIMD, named vector spaces,
         // exact rerank, 1-2 hop CSR graph expansion, Tri-Branch RRF, ACT-R Time-Decay, and Top-K hydration!
@@ -5218,11 +5219,20 @@ impl KallimaEngine {
                 // 5. Fetch Phase: Hydrate full Document & optional snippets ONLY for final Top-K winners!
                 let t_fetch = Instant::now();
                 let mut out = Vec::with_capacity(candidates.len());
+                // A single allowance covers all windows and segments of this ranking.
+                let mut gap_budget = docs_gap_budget(&segments, candidates.len(), docs_gap_limit);
                 for window in candidates.chunks(64) {
                     check_current_interrupt_now()?;
                     let t_hyd = Instant::now();
-                    let winners =
-                        load_query_winners(window, &segments, &delta, &req, now_ms, &catalog)?;
+                    let winners = load_query_winners(
+                        window,
+                        &segments,
+                        &delta,
+                        &req,
+                        now_ms,
+                        &catalog,
+                        &mut gap_budget,
+                    )?;
                     collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
                     for (c, mut doc) in winners {
                         overlay_access_on_doc(&mut doc, &delta, hot_handle.as_deref());
@@ -9595,6 +9605,31 @@ fn load_effective_live_doc_projected(
     )
 }
 
+/// Leave enough of the byte guardrail for all remaining winners, even if
+/// every one requires a different, uncached page of the largest size.
+fn docs_gap_budget(segments: &[ActiveSegment], winners: usize, limit: u64) -> u64 {
+    if limit == 0 || winners < 2 || crate::runtime::current_bypass_cache() {
+        return 0;
+    }
+    let Some(tracker) = crate::runtime::current_guardrails() else {
+        return limit;
+    };
+    let max = tracker.limits().max_bytes_to_read;
+    if max == 0 {
+        return limit;
+    }
+    let largest = segments
+        .iter()
+        .map(|s| s.reader.docs.max_text_frame_bytes())
+        .max()
+        .unwrap_or(0);
+    let required = largest.saturating_mul(winners as u64);
+    limit.min(
+        max.saturating_sub(tracker.usage().bytes_read)
+            .saturating_sub(required),
+    )
+}
+
 /// Hydrate one bounded window in rank order. Only segment-backed winners
 /// using a partial docs reader need a separate batch of text ranges.
 fn load_query_winners<'a>(
@@ -9604,6 +9639,7 @@ fn load_query_winners<'a>(
     req: &QueryRequest,
     now_ms: i64,
     catalog: &ColumnCatalog,
+    gap_budget: &mut u64,
 ) -> Result<Vec<(&'a FusedHit, Document)>> {
     let mut winners = Vec::with_capacity(hits.len());
     let mut batches = BTreeMap::new();
@@ -9640,7 +9676,7 @@ fn load_query_winners<'a>(
     }
     for (reader, positions, rows) in batches.into_values() {
         check_current_interrupt_now()?;
-        let texts = reader.docs.load_text_batch(&rows)?;
+        let texts = reader.docs.load_text_batch(&rows, gap_budget)?;
         if texts.len() != rows.len() {
             return Err(KallimaError::CorruptArtifact(format!(
                 "wrong text batch length for segment {} (expected {}, got {})",

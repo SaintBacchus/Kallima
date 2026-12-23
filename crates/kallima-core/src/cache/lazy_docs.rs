@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +23,66 @@ use crate::storage::{current_io_priority, RangeFetch, StorageClient};
 
 pub(super) const META_FILE: &str = "docs.kcol.meta";
 pub(super) const BLOCKS_DIR: &str = "docs_blocks";
+
+/// Only pay for gaps when removing a complete round of parallel GETs.
+/// For a fixed number of requests the cheapest cover joins the smallest gaps:
+/// each removed boundary saves one request and adds exactly its gap length.
+/// The input is a sorted batch of at most 64 missing compressed frames.
+fn bridge_gaps(
+    ranges: &mut Vec<Range<u64>>,
+    cached: &[u64],
+    parallel: usize,
+    cost: Option<(u64, u64)>,
+    budget: u64,
+) -> u64 {
+    let Some((startup_us, bytes_per_sec)) = cost else {
+        return 0;
+    };
+    // Ignore sub-5 ms startup (local endpoints / scheduler jitter). Require
+    // twice the predicted transfer cost to fit the remaining startup time.
+    let saved_per_round = u128::from(startup_us.saturating_sub(5_000)) * u128::from(bytes_per_sec);
+    if saved_per_round == 0 || budget == 0 || ranges.len() <= parallel {
+        return 0;
+    }
+    let mut spans = crate::storage::coalesce_ranges(ranges, 0);
+    let rounds = spans.len().div_ceil(parallel);
+    if rounds <= 1 {
+        return 0;
+    }
+    let mut gaps = Vec::new();
+    for (i, pair) in spans.windows(2).enumerate() {
+        let gap = pair[0].end..pair[1].start;
+        if !cached.iter().any(|offset| gap.contains(offset)) {
+            gaps.push((gap.end - gap.start, i));
+        }
+    }
+    gaps.sort_unstable();
+    let (mut extra, mut best, mut joined, mut charge) = (0u64, 0u128, 0, 0);
+    for (i, &(gap, _)) in gaps.iter().enumerate() {
+        extra = extra.saturating_add(gap);
+        if extra > budget {
+            break;
+        }
+        let remaining = spans.len() - (i + 1);
+        if !remaining.is_multiple_of(parallel) {
+            continue;
+        }
+        let saved = (rounds - remaining / parallel) as u128 * saved_per_round;
+        let gain = saved.saturating_sub(u128::from(extra) * 2_000_000);
+        if gain > best {
+            (best, joined, charge) = (gain, i + 1, extra);
+        }
+    }
+    if joined > 0 {
+        // Make selected neighbours contiguous. get_ranges_exact performs the
+        // final union; CRC, decode and cache admission still use original frames.
+        for &(_, i) in &gaps[..joined] {
+            spans[i + 1].start = spans[i].end;
+        }
+        *ranges = spans;
+    }
+    charge
+}
 
 fn directory(footer: &KsegV2Footer) -> Result<Vec<DocsFrame>> {
     let invalid = || KallimaError::CorruptArtifact("invalid docs.kcol frame directory".into());
@@ -93,6 +154,7 @@ pub(super) struct LazyDocs {
     runtime: tokio::runtime::Handle,
     frames: Vec<DocsFrame>,
     doc_count: usize,
+    pub(super) max_text_frame_bytes: u64,
 }
 
 impl LazyDocs {
@@ -103,6 +165,12 @@ impl LazyDocs {
         dir: &Path,
         footer: &KsegV2Footer,
     ) -> Result<Self> {
+        let frames = directory(footer)?;
+        let max_text_frame_bytes = frames[1..frames.len() - 1]
+            .iter()
+            .map(|f| f.range.end - f.range.start)
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             key: manager.storage.segment_key(ns, seg_id),
             dir: dir.join(BLOCKS_DIR),
@@ -111,7 +179,8 @@ impl LazyDocs {
             disk: LazyDiskTracker::new(&manager.residency, ns),
             runtime: tokio::runtime::Handle::try_current()
                 .map_err(|err| KallimaError::Storage(err.to_string()))?,
-            frames: directory(footer)?,
+            frames,
+            max_text_frame_bytes,
             doc_count: footer.meta.doc_count,
         })
     }
@@ -159,6 +228,7 @@ impl LazyDocs {
         &self,
         reader: &KcolReader,
         indices: &[u32],
+        gap_budget: &mut u64,
     ) -> Result<Vec<Option<String>>> {
         let mut groups: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
         for (slot, &row) in indices.iter().enumerate() {
@@ -174,9 +244,11 @@ impl LazyDocs {
         }
         let mut out = vec![None; indices.len()];
         let mut missing = Vec::new();
+        let mut cached = Vec::new();
         for (&page, rows) in &groups {
             check_current_interrupt_now()?;
             if let Some(chunk) = self.cached(page) {
+                cached.push(self.frames[page + 1].range.start);
                 reader.text_rows(page, &chunk, rows, &mut out)?;
             } else {
                 missing.push(page);
@@ -210,13 +282,32 @@ impl LazyDocs {
                 bytes = next;
                 ranges.push(range.clone());
             }
+            let batch_len = ranges.len();
+            let io = self.storage.io_config();
+            if *gap_budget > 0 && self.storage.key_provider().is_none() {
+                // Encrypted ranges are rounded to KENC blocks on the wire.
+                // Only cost plaintext spans when those are the actual GETs.
+                let extra = bridge_gaps(
+                    &mut ranges,
+                    &cached,
+                    io.max_parallel_ranges
+                        .min(io.max_foreground_concurrency)
+                        .max(1),
+                    self.storage.range_cost(),
+                    (*gap_budget)
+                        .min(limit.saturating_sub(bytes))
+                        .min(bytes.saturating_mul(2)),
+                );
+                *gap_budget -= extra;
+                bytes += extra;
+            }
             let _reservation = reserve_current_query_memory(bytes)?;
             let spans = self.runtime.block_on(self.storage.get_ranges_exact(
                 &self.key,
                 &ranges,
                 current_io_priority(),
             ))?;
-            let (batch, rest) = pages.split_at(ranges.len());
+            let (batch, rest) = pages.split_at(batch_len);
             for &page in batch {
                 check_current_interrupt_now()?;
                 let frame = &self.frames[page + 1];
@@ -234,5 +325,110 @@ impl LazyDocs {
             pages = rest;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::coalesce_ranges;
+
+    const FAST: Option<(u64, u64)> = Some((20_000, 100_000_000));
+
+    #[test]
+    fn pay_for_only_the_cheapest_complete_rounds() {
+        // The first two pages are already contiguous. Six physical requests
+        // with two slots can become four at a cost of 20 B, or two for 85 B.
+        let input = vec![0..5, 5..10, 20..30, 90..100, 110..120, 155..165, 195..205];
+        for (budget, charge, expected) in [
+            (
+                19,
+                0,
+                vec![0..10, 20..30, 90..100, 110..120, 155..165, 195..205],
+            ),
+            (20, 20, vec![0..30, 90..120, 155..165, 195..205]),
+            (84, 20, vec![0..30, 90..120, 155..165, 195..205]),
+            (85, 85, vec![0..30, 90..205]),
+        ] {
+            let mut plan = input.clone();
+            assert_eq!(bridge_gaps(&mut plan, &[], 2, FAST, budget), charge);
+            assert_eq!(coalesce_ranges(&plan, 0), expected);
+        }
+        let mut plan = input;
+        // A cache hit inside the cheapest gap makes that boundary ineligible.
+        assert_eq!(bridge_gaps(&mut plan, &[12], 2, FAST, 85), 40);
+        assert_eq!(
+            coalesce_ranges(&plan, 0),
+            [0..10, 20..30, 90..120, 155..205]
+        );
+    }
+
+    #[test]
+    fn changing_bandwidth_or_latency_changes_the_selected_cover() {
+        let input = vec![
+            0..1_000,
+            2_000..3_000,
+            4_000..5_000,
+            105_000..106_000,
+            206_000..207_000,
+        ];
+        for (parallel, cost, budget, extra) in [
+            (2, None, u64::MAX, 0),
+            (2, FAST, 0, 0),
+            (5, FAST, u64::MAX, 0),
+            (2, Some((4_000, 100_000_000)), u64::MAX, 0),
+            (2, Some((20_000, 100_000)), u64::MAX, 0),
+            (2, Some((20_000, 1_000_000)), u64::MAX, 1_000),
+            (2, FAST, u64::MAX, 102_000),
+            (1, FAST, u64::MAX, 202_000),
+        ] {
+            let mut plan = input.clone();
+            assert_eq!(bridge_gaps(&mut plan, &[], parallel, cost, budget), extra);
+            let actual = coalesce_ranges(&plan, 0);
+            assert_eq!(
+                actual.iter().map(|r| r.end - r.start).sum::<u64>(),
+                5_000 + extra
+            );
+            assert!(input
+                .iter()
+                .all(|r| actual.iter().any(|s| s.start <= r.start && r.end <= s.end)));
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_wire_bytes_are_metered_and_frames_checked_independently() -> Result<()> {
+        let storage = StorageClient::new(Arc::new(object_store::memory::InMemory::new()), None);
+        let key = ObjPath::from("segment.kseg");
+        let mut object = Vec::new();
+        let mut frames = Vec::new();
+        for text in ["first page", "other page"] {
+            let encoded = zstd::bulk::compress(text.as_bytes(), 3)?;
+            let start = object.len() as u64;
+            object.extend_from_slice(&encoded);
+            frames.push(DocsFrame {
+                range: start..object.len() as u64,
+                raw_len: text.len() as u64,
+                crc32: crc32fast::hash(&encoded),
+            });
+            object.extend_from_slice(b"unrequested");
+        }
+        storage.put_create(&key, object.into()).await?;
+        let mut ranges = frames.iter().map(|f| f.range.clone()).collect();
+        let extra = bridge_gaps(&mut ranges, &[], 1, FAST, 11);
+        assert_eq!(extra, 11);
+        let spans = storage
+            .get_ranges_exact(&key, &ranges, current_io_priority())
+            .await?;
+        assert_eq!(spans.len(), 1);
+        assert_eq!(storage.metrics().range_gets, 1);
+        assert_eq!(storage.metrics().bytes_downloaded, frames[1].range.end);
+        for (frame, text) in frames.iter().zip(["first page", "other page"]) {
+            let bytes = frame_bytes(&spans, frame)?;
+            assert_eq!(frame.decode(bytes)?, text.as_bytes());
+            let mut bad = frame.clone();
+            bad.crc32 ^= 1;
+            assert!(bad.decode(bytes).is_err());
+        }
+        Ok(())
     }
 }

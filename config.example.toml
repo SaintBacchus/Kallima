@@ -65,6 +65,7 @@ max_prewarm_concurrency = 4       # Max concurrent prewarm/prefetch IO calls
 max_background_concurrency = 2    # Max concurrent background IO calls (2C2G-safe)
 max_parallel_ranges = 4           # Max concurrent Range GETs per query across segments and prefetch batches
 range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB
+docs_range_overfetch_bytes = 393216 # Extra compressed bytes per ranked query for native S3 text gaps (0 disables)
 max_retries = 3                   # Retries for transient 429/5xx/network errors (0 disables; never retries OCC conflicts)
 retry_base_ms = 25                # Exponential backoff base (with jitter)
 max_inflight_bytes = 67108864     # Hard cap on total in-flight object-store payload bytes (64 MiB)

@@ -776,6 +776,7 @@ def open(
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
+    docs_range_overfetch_bytes: int = 393216,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 33554432,
     hedged_read_delay_ms: int = 0,

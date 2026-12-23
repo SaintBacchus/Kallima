@@ -640,6 +640,7 @@ def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):
         auto_orphan_sweep=True,
         tick_interval_ms=100,
         max_parallel_ranges=2,
+        docs_range_overfetch_bytes=0,
         io_max_retries=1,
     ) as db:
         db.upsert("ns", [{"id": "a", "text": "hello scheduler", "vector": [0.1, 0.2, 0.3, 0.4]}])
@@ -652,6 +653,8 @@ def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):
     db.close()  # idempotent
     with pytest.raises(Exception):
         db.upsert("ns", [{"id": "b", "text": "late", "vector": [0.1, 0.2, 0.3, 0.4]}])
+    with pytest.raises(ValueError):
+        kallima.open(":memory:", docs_range_overfetch_bytes=-1)
 
 
 def test_slice7_advanced_fulltext_snippets_and_filters_python_sdk(tmp_path):

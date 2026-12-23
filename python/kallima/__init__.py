@@ -1927,6 +1927,7 @@ def open(
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
+    docs_range_overfetch_bytes: int = 384 * 1024,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 32 * 1024 * 1024,
     hedged_read_delay_ms: int = 0,
@@ -1940,6 +1941,11 @@ def open(
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
     """Opens an in-process embedded `KallimaClient`.
+
+    `docs_range_overfetch_bytes` caps the total extra compressed bytes read
+    across gaps between `docs.kcol` text ranges in one ranked query (384 KiB
+    by default). Only the native S3 backend uses measured latency to bridge
+    gaps. Set it to zero to read only the requested ranges.
 
     Supported `uri` formats:
     - Ephemeral in-memory store (3-second zero-config onboarding): `":memory:"` or `"memory://"`
@@ -2054,6 +2060,7 @@ def open(
         },
         "io": {
             "max_parallel_ranges": int(max_parallel_ranges),
+            "docs_range_overfetch_bytes": int(docs_range_overfetch_bytes),
             "max_retries": int(io_max_retries),
             "max_bg_bytes_per_sec": int(max_bg_bytes_per_sec),
             "hedged_read_delay_ms": int(hedged_read_delay_ms),

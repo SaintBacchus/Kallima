@@ -593,6 +593,11 @@ pub struct IoConfig {
     /// Gap threshold in bytes for coalescing adjacent `.kseg v2` Range entries (default: 8 KiB).
     #[serde(default = "default_range_coalesce_gap_bytes")]
     pub range_coalesce_gap_bytes: u64,
+    /// Upper bound on extra compressed bytes read across gaps between `docs.kcol`
+    /// text ranges in one ranked query (default 384 KiB). Only the native S3
+    /// backend uses measured latency to bridge gaps. Zero keeps reads exact.
+    #[serde(default = "default_docs_range_overfetch_bytes")]
+    pub docs_range_overfetch_bytes: u64,
     /// Max retries for transient 429/500/503/network errors (default: 3; 0 disables).
     #[serde(default = "default_io_max_retries")]
     pub max_retries: usize,
@@ -630,6 +635,10 @@ fn default_range_coalesce_gap_bytes() -> u64 {
     8 * 1024
 }
 
+fn default_docs_range_overfetch_bytes() -> u64 {
+    384 * 1024
+}
+
 fn default_io_max_retries() -> usize {
     3
 }
@@ -654,6 +663,7 @@ impl Default for IoConfig {
             max_background_concurrency: default_bg_io_concurrency(),
             max_parallel_ranges: default_max_parallel_ranges(),
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
+            docs_range_overfetch_bytes: default_docs_range_overfetch_bytes(),
             max_retries: default_io_max_retries(),
             retry_base_ms: default_io_retry_base_ms(),
             max_inflight_bytes: default_max_inflight_bytes(),
@@ -1011,6 +1021,7 @@ mod tests {
         let cfg = EngineConfig::from_toml_str(legacy).unwrap();
         assert_eq!(cfg.io.max_foreground_concurrency, 16);
         assert_eq!(cfg.io.range_coalesce_gap_bytes, 8 * 1024);
+        assert_eq!(cfg.io.docs_range_overfetch_bytes, 384 * 1024);
         assert_eq!(cfg.io.retry_base_ms, 25);
         assert_eq!(cfg.scheduler.tombstone_trigger_ratio, 0.25);
         assert_eq!(cfg.scheduler.orphan_sweep_interval_secs, 3600);
@@ -1021,6 +1032,18 @@ mod tests {
             prod.io.max_parallel_ranges,
             EngineConfig::default().io.max_parallel_ranges
         );
+    }
+
+    #[test]
+    fn test_docs_range_overfetch_defaults_and_zero_roundtrip() {
+        let legacy: EngineConfig = serde_json::from_str(r#"{"io":{}}"#).unwrap();
+        assert_eq!(legacy.io.docs_range_overfetch_bytes, 384 * 1024);
+
+        let cfg: EngineConfig =
+            serde_json::from_str(r#"{"io":{"docs_range_overfetch_bytes":0}}"#).unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored: EngineConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.io.docs_range_overfetch_bytes, 0);
     }
 
     #[test]

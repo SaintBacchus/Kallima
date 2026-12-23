@@ -757,7 +757,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ## 11. 演进路线图与 Phase 2–3 内核深化成果
 
-### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–24）
+### 11.1 已完成里程碑（Phase 1 v0.1 + Phase 2 Slices 1–10 + Phase 3A/3B/3C Slices 11–25）
 
 - **Phase 1（v0.1）**：纯嵌入式 5 层 `kallima-core` 引擎、OpenDAL 原生 OSS/COS/S3 条件写 WAL + 编号 Manifest CAS、Single-Flight + Hot/Disk LRU + 后台空闲收割、Score-Calibrated RRF + Time-Decay + TTL、进程内 Python SDK（`kallima-py` + 零拷贝 Arrow C Stream / Polars / DuckDB）与 Suite 1–4 评测体系。
 - **Slices 1–5（已完成并通过阿里云 `oss://kallima-sg` 真云验收）**：
@@ -843,6 +843,12 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [按需读取器](crates/kallima-core/src/cache/lazy_docs.rs)校验帧长度、覆盖范围及合并 CRC32。无图遍历的查询可先读首尾帧，缓存为独立的 `docs.kcol.meta`，仅在私有读视图内调整列偏移。所有属性仍随元数据读取。全局排名后每 64 条结果按段和正文页分组，过滤被覆盖、删除、过期或不在有效期的行。只合并连续缺页，按原顺序返回结果和摘要。
     - 正文批读沿用查询级并行上限，单批压缩字节目标取 1 MiB、在途字节上限和查询剩余内存的最小值。单页不可拆分，仍需通过内存预留。内存块缓存与磁盘 `docs_blocks/` 共用现有淘汰机制，磁盘页校验失败可重新下载。点查、图查询、需要原文的写入和压缩会补齐完整文件。没有帧目录的段继续整项读取。
     - 散布在不同页的 Top-K 会增加 Range 数和排名后的等待时间。下载量、请求数与耗时的取舍见 [MinIO 实测](BENCHMARKS.md#23-slice-24-docskcol-按需-range-读取)。
+
+  - **Slice 25（S3 正文页自适应 Range 合并）**
+    - [原生 S3 客户端](crates/kallima-core/src/storage/range_cost.rs)复用正常 Range GET，在 Kallima 的调度队列和重试退避之外分别测量响应头等待时间、响应体传输速度。只采纳成功、范围和长度匹配的响应，至少 32 KiB 才更新速度。每个客户端保存两项指数移动平均值，新样本权重为 1/4，启动时间和速度的单次样本分别封顶 500 ms、256 MiB/s。无需额外请求。SDK 内部重试与缓冲仍会影响估计。
+    - [正文读取器](crates/kallima-core/src/cache/lazy_docs.rs)在每段每批内先归并连续缺页，再按空隙字节数从小到大选择合并边界。跳过跨越本批已命中缓存页的空隙。每轮可用请求数取查询与前台并发上限的较小值。只评估能减少整轮等待的方案，以节省的轮数乘以每轮启动时间（扣除 5 ms 余量），再减去两倍的额外传输时间。取预计收益最大的正值方案，收益相同时少传字节。
+    - 同一次排名的所有段和 64 条结果窗口共享 `io.docs_range_overfetch_bytes`（默认 384 KiB，Python 同名参数）。先按最大正文帧乘以结果数保留必要的读取额度，额外下载不超过本批必需压缩字节的两倍，计入查询内存、1 MiB 批次和存储流量。只校验、解码和缓存实际命中页。配置为 0、样本不足、启动时间不超过 5 ms、绕过缓存、启用 KENC 或使用其他存储后端时不跨空隙。全文索引、元数据及磁盘格式沿用已有规则。
+    - [MinIO 对比](BENCHMARKS.md#24-slice-25-s3-正文页自适应-range-合并)记录了 20 ms 延迟下的下载成本和耗时，以及低延迟、低带宽和紧预算下的行为。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

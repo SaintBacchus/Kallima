@@ -262,9 +262,19 @@ impl MmapDocStore {
         self.remote.is_some()
     }
 
-    pub(crate) fn load_text_batch(&self, indices: &[u32]) -> Result<Vec<Option<String>>> {
+    pub(crate) fn max_text_frame_bytes(&self) -> u64 {
+        self.remote
+            .as_ref()
+            .map_or(0, |docs| docs.max_text_frame_bytes)
+    }
+
+    pub(crate) fn load_text_batch(
+        &self,
+        indices: &[u32],
+        gap_budget: &mut u64,
+    ) -> Result<Vec<Option<String>>> {
         match (&self.remote, self.kcol()) {
-            (Some(source), Some(reader)) => source.load_text_batch(reader, indices),
+            (Some(source), Some(reader)) => source.load_text_batch(reader, indices, gap_budget),
             _ => Err(KallimaError::InvalidArgument(
                 "missing lazy KCOL reader".into(),
             )),

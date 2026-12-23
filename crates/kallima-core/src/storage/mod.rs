@@ -9,6 +9,7 @@ pub mod kcol;
 pub mod kseg;
 pub mod layout;
 pub mod manifest;
+mod range_cost;
 pub mod wal;
 
 use std::collections::HashMap;
@@ -285,6 +286,7 @@ enum CachedKencEntry {
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
     s3_heads: Option<head::S3Heads>,
+    range_cost: range_cost::RangeCost,
     prefix: Option<String>,
     simulated_get_delay: Option<Duration>,
     io: IoScheduler,
@@ -477,6 +479,7 @@ impl StorageClient {
             store,
             prefix: clean_prefix,
             s3_heads: None,
+            range_cost: range_cost::RangeCost::default(),
             simulated_get_delay: None,
             io: IoScheduler::new(io_cfg),
             gets: AtomicU64::new(0),
@@ -1143,7 +1146,7 @@ impl StorageClient {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
-                match self.store.get_range(path, range.clone()).await {
+                match self.fetch_range_bytes(path, range.clone()).await {
                     Ok(bytes) => {
                         #[cfg(any(test, feature = "failpoints"))]
                         let bytes = self.maybe_corrupt_read_bytes(
