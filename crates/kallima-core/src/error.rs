@@ -33,6 +33,7 @@ impl ErrorCode {
     pub const IO: Self = Self("KLM-4002");
     pub const SERIALIZATION: Self = Self("KLM-4003");
     pub const BACKEND: Self = Self("KLM-4004");
+    pub const COMMIT_UNKNOWN: Self = Self("KLM-4005");
     pub const CORRUPT_ARTIFACT: Self = Self("KLM-5001");
 
     #[inline]
@@ -136,6 +137,10 @@ pub enum KallimaError {
     #[error("[KLM-5001] corrupt index or storage artifact: {0}")]
     CorruptArtifact(String),
 
+    /// Check the original proposal. Never replay a non-idempotent mutation.
+    #[error("[KLM-4005] commit outcome unknown: {0}")]
+    CommitUnknown(String),
+
     #[error("[KLM-4001] storage error: {0}")]
     Storage(String),
 
@@ -173,6 +178,7 @@ impl KallimaError {
             KallimaError::DeadlineExceeded { .. } => ErrorCode::DEADLINE_EXCEEDED,
             KallimaError::EngineClosed => ErrorCode::ENGINE_CLOSED,
             KallimaError::CircuitBreakerTripped { .. } => ErrorCode::CIRCUIT_BREAKER_TRIPPED,
+            KallimaError::CommitUnknown(_) => ErrorCode::COMMIT_UNKNOWN,
             KallimaError::Storage(_) => ErrorCode::STORAGE,
             KallimaError::Io(_) => ErrorCode::IO,
             KallimaError::Serialization(_) => ErrorCode::SERIALIZATION,

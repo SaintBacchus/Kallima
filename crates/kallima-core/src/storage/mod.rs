@@ -11,6 +11,8 @@ pub mod layout;
 pub mod manifest;
 mod range_cost;
 #[cfg(any(test, feature = "experimental-routing"))]
+pub mod root_chain;
+#[cfg(any(test, feature = "experimental-routing"))]
 pub mod routing;
 pub mod wal;
 

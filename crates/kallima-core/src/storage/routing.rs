@@ -63,10 +63,22 @@ pub struct RoutingRoot {
     epoch: u64,
     next_partition: u64,
     pages: Vec<PageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_crc32: Option<u32>,
     directory_crc32: u32,
 }
 
 impl RoutingRoot {
+    pub(super) fn belongs_to(&self, ns: &str, generation: Option<&str>) -> bool {
+        self.namespace == ns && self.generation.as_deref() == generation
+    }
+
+    pub(super) fn follows(&self, base: &Self) -> bool {
+        self == base
+            || (base.epoch.checked_add(1) == Some(self.epoch)
+                && self.parent_crc32 == Some(base.directory_crc32))
+    }
+
     // Bind the ordered page set to the allocator and the edit that produced
     // it. A valid old leaf can have exactly the same bounds as its successor.
     fn checksum(&self) -> u32 {
@@ -144,6 +156,7 @@ impl Directory {
             epoch: 0,
             next_partition: 2,
             pages: Vec::new(),
+            parent_crc32: None,
             directory_crc32: 0,
         };
         let rows = [Route {
@@ -352,6 +365,7 @@ impl Directory {
             refs.push(root.stage(&self.store, part).await?);
             leaves.push(Arc::from(part));
         }
+        root.parent_crc32 = Some(self.root.directory_crc32);
         root.pages.splice(touched.clone(), refs);
         root.directory_crc32 = root.checksum();
         pages.splice(touched, leaves);

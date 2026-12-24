@@ -1,0 +1,390 @@
+//! Experimental numbered roots for isolated prefixes. A complete root selects
+//! an immutable directory. A successful page upload alone grants no visibility.
+//! No operation in this module deletes a staged or retired object.
+use std::sync::Arc;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use super::routing::{Directory, RoutingRoot};
+use super::{generation_ns, validate_namespace_id, NamespaceRemoteListing, StorageClient};
+use crate::error::{KallimaError, Result};
+
+const VERSION: u32 = 4;
+const FEATURES: [&str; 2] = ["root_chain_v1", "routing_v1"];
+
+fn corrupt(reason: impl std::fmt::Display) -> KallimaError {
+    KallimaError::CorruptArtifact(format!("invalid root: {reason}"))
+}
+
+fn encode<T: Serialize>(v: &T) -> Result<Bytes> {
+    serde_json::to_vec(v)
+        .map(Bytes::from)
+        .map_err(|e| KallimaError::Serialization(e.to_string()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    epoch: u64,
+    commit_id: String,
+    crc32: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct View {
+    namespace_id: String,
+    generation: String,
+    epoch: u64,
+    commit_id: String,
+    parent: Option<Identity>,
+    checkpoint: Option<Identity>,
+    directory: RoutingRoot,
+}
+
+/// Complete snapshot. Only a verified chain can return one to callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    view: View,
+    crc32: u32,
+}
+
+impl Root {
+    pub fn epoch(&self) -> u64 {
+        self.view.epoch
+    }
+    pub fn commit_id(&self) -> &str {
+        &self.view.commit_id
+    }
+    pub fn checkpoint_epoch(&self) -> u64 {
+        self.view.checkpoint.as_ref().map_or(0, |c| c.epoch)
+    }
+    pub fn directory(&self) -> &RoutingRoot {
+        &self.view.directory
+    }
+    fn identity(&self) -> Identity {
+        Identity {
+            epoch: self.epoch(),
+            commit_id: self.view.commit_id.clone(),
+            crc32: self.crc32,
+        }
+    }
+
+    fn follows(&self, parent: &Self) -> bool {
+        self.view.parent == Some(parent.identity())
+            && (self.view.checkpoint == parent.view.checkpoint
+                || self.view.checkpoint == self.view.parent)
+            && self.directory().follows(parent.directory())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    schema_version: u32,
+    required_features: Vec<String>,
+    view: View,
+    crc32: u32,
+}
+
+/// Save these exact bytes before submitting. The same proposal can be resolved
+/// after a lost response without ever generating a second operation ID.
+#[derive(Clone, Debug)]
+pub struct Proposal {
+    root: Root,
+    bytes: Bytes,
+}
+
+impl Proposal {
+    pub fn bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+}
+
+pub struct RootLog {
+    store: Arc<StorageClient>,
+    ns: String,
+    generation: String,
+}
+
+impl RootLog {
+    /// For isolated experimental namespaces only. No upgrade of a live v3 namespace.
+    pub async fn bind(store: Arc<StorageClient>, ns: &str) -> Result<Self> {
+        validate_namespace_id(ns)?;
+        let listing = store.inspect_namespace(ns).await?;
+        Self::check_layout(ns, &listing)?;
+        let generation = match listing.generation {
+            Some(tag) => tag,
+            None if listing.latest_manifest_epoch.is_none() => store.ensure_generation(ns).await?,
+            None => return Err(corrupt("missing generation")),
+        };
+        let log = Self {
+            store,
+            ns: ns.into(),
+            generation,
+        };
+        if listing.latest_manifest_epoch.is_some() {
+            log.latest()
+                .await?
+                .ok_or_else(|| corrupt("head disappeared while binding"))?;
+        }
+        Ok(log)
+    }
+
+    fn check_layout(ns: &str, listing: &NamespaceRemoteListing) -> Result<()> {
+        if listing.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(ns.into()));
+        }
+        if !listing.wal_seqs.is_empty() || listing.manifest_epochs.contains(&0) {
+            return Err(KallimaError::UnsupportedManifest(
+                "single-stream data requires migration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn generation(&self) -> Option<&str> {
+        Some(&self.generation)
+    }
+
+    async fn head(&self) -> Result<Option<u64>> {
+        let listing = self.store.inspect_namespace(&self.ns).await?;
+        Self::check_layout(&self.ns, &listing)?;
+        if listing.generation.as_deref() != self.generation() {
+            return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
+        }
+        Ok(listing.latest_manifest_epoch)
+    }
+
+    fn check_scope(&self, root: &Root) -> Result<()> {
+        if root.view.namespace_id != self.ns
+            || root.view.generation != self.generation
+            || !root.directory().belongs_to(&self.ns, self.generation())
+        {
+            return Err(corrupt("namespace or generation mismatch"));
+        }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &self,
+        base: Option<&Root>,
+        directory: &Directory,
+        advance_checkpoint: bool,
+    ) -> Result<Proposal> {
+        if let Some(previous) = base {
+            self.check_scope(previous)?;
+            if !directory.root().follows(previous.directory()) {
+                return Err(KallimaError::PreconditionFailed(
+                    "unrelated routing directory".into(),
+                ));
+            }
+        } else if advance_checkpoint {
+            return Err(KallimaError::InvalidArgument(
+                "first root has no checkpoint".into(),
+            ));
+        }
+        let epoch = base
+            .map_or(0, Root::epoch)
+            .checked_add(1)
+            .filter(|&n| n <= 999_999_999_999)
+            .ok_or_else(|| corrupt("epoch exhausted"))?;
+        let parent = base.map(Root::identity);
+        let checkpoint = if advance_checkpoint {
+            parent.clone()
+        } else {
+            base.and_then(|r| r.view.checkpoint.clone())
+        };
+        let view = View {
+            namespace_id: self.ns.clone(),
+            generation: self.generation.clone(),
+            epoch,
+            commit_id: Ulid::new().to_string(),
+            parent,
+            checkpoint,
+            directory: directory.root().clone(),
+        };
+        let crc32 = crc32fast::hash(&encode(&view)?);
+        let root = Root { view, crc32 };
+        self.check_scope(&root)?;
+        let bytes = encode(&Envelope {
+            schema_version: VERSION,
+            required_features: FEATURES.map(String::from).into(),
+            view: root.view.clone(),
+            crc32,
+        })?;
+        Ok(Proposal { root, bytes })
+    }
+
+    fn decode(&self, data: &[u8]) -> Result<Root> {
+        let frame: Envelope = serde_json::from_slice(data).map_err(corrupt)?;
+        if frame.schema_version != VERSION || frame.required_features != FEATURES {
+            return Err(KallimaError::UnsupportedManifest(
+                "incompatible root layout".into(),
+            ));
+        }
+        let root = Root {
+            view: frame.view,
+            crc32: frame.crc32,
+        };
+        self.check_scope(&root)?;
+        let parent = root.view.parent.as_ref().map_or(0, |id| id.epoch);
+        if root.epoch() == 0
+            || root.epoch() > 999_999_999_999
+            || root.view.parent.is_some() != (root.epoch() > 1)
+            || parent != root.epoch() - 1
+            || root.checkpoint_epoch() > parent
+            || root.view.checkpoint.as_ref().is_some_and(|c| c.epoch == 0)
+            || root.commit_id().parse::<Ulid>().is_err()
+            || crc32fast::hash(&encode(&root.view)?) != root.crc32
+        {
+            return Err(corrupt("header or checksum mismatch"));
+        }
+        Ok(root)
+    }
+
+    async fn validate_directory(&self, root: &Root) -> Result<()> {
+        Directory::open(
+            self.store.clone(),
+            &self.ns,
+            self.generation(),
+            root.directory().clone(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Verify exactly the chain above the head's checkpoint. A delayed PUT can
+    /// recreate a retired slot, so its current contents are never evidence.
+    async fn verified(&self, wanted: Option<u64>) -> Result<Option<(Root, Option<Bytes>)>> {
+        let Some(epoch) = self.head().await? else {
+            return Ok(None);
+        };
+        self.verify_from(epoch, wanted).await.map(Some)
+    }
+
+    async fn verify_from(
+        &self,
+        mut epoch: u64,
+        wanted: Option<u64>,
+    ) -> Result<(Root, Option<Bytes>)> {
+        for _ in 0..4 {
+            let proof = self.read_chain(epoch, wanted).await;
+            // A new checkpoint can retire and reopen the slot we just read.
+            // Discard the entire proof (including any candidate) on head advance.
+            match self.head().await? {
+                Some(n) if n == epoch => return proof,
+                Some(n) if n > epoch => epoch = n,
+                _ => return Err(corrupt("head regressed")),
+            }
+        }
+        Err(KallimaError::ConflictExhausted(
+            "root advanced during verification".into(),
+        ))
+    }
+
+    async fn read_chain(
+        &self,
+        mut epoch: u64,
+        wanted: Option<u64>,
+    ) -> Result<(Root, Option<Bytes>)> {
+        let physical = generation_ns(&self.ns, self.generation());
+        let mut head: Option<Root> = None;
+        let mut child: Option<Root> = None;
+        let mut candidate = None;
+        loop {
+            let key = self.store.manifest_epoch_key(&physical, epoch);
+            let bytes = self
+                .store
+                .get_bytes(&key)
+                .await?
+                .ok_or_else(|| corrupt(format!("missing epoch {epoch}")))?;
+            let root = self.decode(&bytes)?;
+            if root.epoch() != epoch || child.as_ref().is_some_and(|c| !c.follows(&root)) {
+                return Err(corrupt(format!("broken link at epoch {epoch}")));
+            }
+            if wanted == Some(epoch) {
+                candidate = Some(bytes);
+            }
+            let latest = head.get_or_insert_with(|| root.clone());
+            if epoch == latest.checkpoint_epoch() + 1 {
+                if root.view.parent != latest.view.checkpoint {
+                    return Err(corrupt("checkpoint identity mismatch"));
+                }
+                self.validate_directory(latest).await?;
+                return Ok((latest.clone(), candidate));
+            }
+            child = Some(root);
+            epoch -= 1;
+        }
+    }
+
+    pub async fn latest(&self) -> Result<Option<Root>> {
+        Ok(self.verified(None).await?.map(|(root, _)| root))
+    }
+
+    /// Acknowledgement requires the exact proposal on the active chain.
+    pub async fn resolve(&self, proposal: &Proposal) -> Result<Root> {
+        self.check_scope(&proposal.root)?;
+        let unknown = |reason: &str| {
+            KallimaError::CommitUnknown(format!(
+                "{} epoch {} commit {}: {reason}",
+                self.ns,
+                proposal.root.epoch(),
+                proposal.root.commit_id()
+            ))
+        };
+        match self.verified(Some(proposal.root.epoch())).await {
+            Ok(Some((_, Some(bytes)))) if bytes == proposal.bytes => Ok(proposal.root.clone()),
+            Ok(Some((_, Some(bytes)))) => {
+                let other = self.decode(&bytes)?;
+                if other.commit_id() == proposal.root.commit_id() {
+                    Err(unknown("same ID with different contents"))
+                } else {
+                    Err(KallimaError::PreconditionFailed(
+                        "another root won this slot".into(),
+                    ))
+                }
+            }
+            Ok(_) => Err(unknown("no active proof")),
+            Err(e) => Err(unknown(&e.to_string())),
+        }
+    }
+
+    /// Read-only resolution from saved bytes after process restart.
+    pub async fn recover(&self, bytes: Bytes) -> Result<Root> {
+        self.resolve(&Proposal {
+            root: self.decode(&bytes)?,
+            bytes,
+        })
+        .await
+    }
+
+    pub async fn commit(&self, proposal: &Proposal) -> Result<Root> {
+        let root = &proposal.root;
+        self.check_scope(root)?;
+        let latest = self.latest().await?;
+        if latest
+            .as_ref()
+            .is_some_and(|current| current.epoch() >= root.epoch())
+        {
+            return self.resolve(proposal).await;
+        }
+        if latest.as_ref().map(Root::identity) != root.view.parent {
+            return Err(KallimaError::PreconditionFailed("base changed".into()));
+        }
+        self.validate_directory(root).await?;
+        let key = self
+            .store
+            .manifest_epoch_key(&generation_ns(&self.ns, self.generation()), root.epoch());
+        // Even an AlreadyExists or a transport failure can follow a successful
+        // first PUT. Neither permits deleting staged data or rebuilding a batch.
+        let _outcome = self.store.put_create(&key, proposal.bytes()).await;
+        self.resolve(proposal).await
+    }
+}
+
+#[cfg(test)]
+mod tests;
