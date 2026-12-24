@@ -129,12 +129,20 @@
 - [x] **Slice-60　中英文分词版本升级**。[保留构词字和否定词，验证 Python 的 Jieba 选项与旧段迁移](COW_MANIFEST_DESIGN.md#tokenizer-upgrade)。[公开语料实测](../BENCHMARKS.md#slice-60)后保留原默认值，双语 v2 和英文词干 v2 均按需启用。
 - [x] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。[1024、1536 维实测](../BENCHMARKS.md#slice-61)覆盖冷查、同题、换题和驱逐。
 - [x] **Slice-62　向量扫描与候选选择**。[按行号检查可见性，减少热查全排序](COW_MANIFEST_DESIGN.md#vector-cpu)。[零 HTTP 对照](../BENCHMARKS.md#slice-62)包含首组未达标记录和两次独立复测。
-- [ ] **Slice-63　高维向量与过滤探测**。[以精确召回约束分区数和早停](COW_MANIFEST_DESIGN.md#probe-recall)。
+- [ ] **Slice-63　高维向量与过滤探测**。[以精确召回约束分区数和早停](COW_MANIFEST_DESIGN.md#probe-recall)。[63A 至 63G](../BENCHMARKS.md#slice-63a) 已完成单段对照和分项优化。自适应探测仍需显式启用，缩减过滤探测时观察到召回损失。
 - [x] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。[直连与延迟对照](../BENCHMARKS.md#slice-64)保留固定 4 默认值。
 - [x] **Slice-65　大词典和内部多段**。[按页读取词项信息，减少普通全文查询回退](COW_MANIFEST_DESIGN.md#large-term-info)。[逐词典实测](../BENCHMARKS.md#slice-65)记录下载下降和额外请求的代价。
 - [x] **Slice-66　受预算约束的并行建索引**。[分别验证全文和向量的扩展效率](COW_MANIFEST_DESIGN.md#parallel-index-build)。[单线程、四线程和同档版本实测](../BENCHMARKS.md#slice-66)含资源与加载状态差异。[Review-6](../BENCHMARKS.md#review-6)修复混合检索的冷热差异。
 - [x] **Slice-67　离线批量导入**。[并行生成不可变段，整批原子发布](COW_MANIFEST_DESIGN.md#bulk-import)。[两组导入实测](../BENCHMARKS.md#slice-67)限定实验路由的空 v4 根。
 - [x] **Slice-68　RaBitQ 位宽与分区统计**。[对照 1-bit 和 4-bit，补齐不同加载状态的统计](COW_MANIFEST_DESIGN.md#rabitq-observability)。[同参位宽实测](../BENCHMARKS.md#slice-68)后保留默认 4 位。
+
+### 检索与规模验证计划
+
+[Review-8 至 11、Slice-69 至 78 的依据与准入](SCALE_AND_SEARCH_PLAN.md)包括 TrajectDB 源码对照和 Slice-63G 请求回放。下列任务尚未验收。
+
+- [ ] **Review-8 至 11**　查询参数校验、远程精排计时、路由候选与回退计数、空导入错误分类。
+- [ ] **Slice-69 至 73**　真实多段基线、受控并行、精排行缓存、段级标量裁剪和多词 BM25 上界。
+- [ ] **Slice-74 至 78**　真实百万向量、流式导入、索引原子发布、分档完成 Slice-54 和真实跨机验收。
 
 ---
 
