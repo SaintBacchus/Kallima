@@ -1,0 +1,3 @@
+environment,process_peak_kib,sampled_temp_bytes,process_cold_start_ms,mixed_read_p99_ms,steady_read_p99_ms,mixed_write_p99_ms,split_ms,merge_ms,kill_to_takeover_ms,kill_to_publish_ms,kill_to_idle_ms,all_http,all_download,all_upload,recovery_http,manifest_gets,repeat_gets,proxy_p99,compiler_samples,monitor_samples
+loaded,16716.0,8192.0,1440.383374,1700.92459,2033.7276860000002,5545.75891,3785.965576,3858.1025090000003,20044.931515,41295.75703,42689.133864,6767,57083101,53555,814,621,591,382.108,253,253
+quiet,17252.0,8192.0,915.599979,768.282095,910.8044480000001,2613.272787,1960.7832790000002,2392.2205339999996,8442.898327,17483.126443,18219.811166,6767,57085974,53608,814,621,591,23.927,0,154

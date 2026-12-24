@@ -34,7 +34,7 @@
 | P1 · Review-10 | [RoutedHits 契约](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed/search.rs#L46-L63)中的 `posting_candidates`、`exact_fallbacks` 在[物化搜索](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed/search.rs#L218-L244)和[精确回退](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed/search.rs#L311-L327)中沿用初值 0。懒读路径已有部分计数。 | 按可见、去重、过滤后进入全局 BM25 的候选数统计，覆盖候选数大于 K、零命中和共享源。无向量索引或 ANN 不足的物理段只计一次，增量尾部不算物理段。计数修正后排序不变。 |
 | P2 · Review-11 | [未命中的 Patch](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed/validate.rs#L198-L207)可让整批操作为空。[begin_import](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed.rs#L262-L276)报空输入，[批量路径](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/routed/bulk.rs#L37-L48)却在[建段时](https://github.com/SaintBacchus/Kallima/blob/6b2cb96e5c1149eb3ea94d2bcc88daca7b133ada/crates/kallima-core/src/storage/root_chain/streams/fold/workers/bulk.rs#L73-L75)报构建已过期，调用者可能误重试。 | 空根下整批 Patch 未命中时，两种离线入口统一报 `InvalidArgument`，不得写入对象。在线空操作保持原义。混合有效批次仍能发布，真实根冲突仍报前置条件失败。 |
 
-以上两项尚未运行单独的失败用例。Review-10 应在比较路由路径的精确回退比例前完成，Review-11 可随导入工作推进。
+这两项已补独立回归并修复。后续比较使用修正后的计数器，参见[实测记录](REMOTE_RESULTS.md)。
 
 ## 二、从 TrajectDB 借鉴什么
 
@@ -118,4 +118,4 @@
 - **建议性能门槛**　性能改动至少三轮交替先后，逐轮公布同条件配对结果。提前指定主场景。以每轮 P95 相对变化的中位数计，目标降低至少 10%，常规对照 P95 和峰值 RSS 退化均不超过 5%。同时满足每项正确性与资源要求。收益只在窄场景成立时保留显式开关。未达标则保留基线与反例，不扩大默认范围。这些阈值只用于本轮优化验收。
 - **回归与故障**　基准原始记录、重算脚本与报告绑定提交。补 CI 显式编译 `experimental-routing` 的外部接口。用可控时钟与固定种子验证取消、限流、回执丢失、代际切换、压实与 GC 交错，失败可重放。实现里程碑执行 `python3 scripts/dev.py cargo test --workspace`、`python3 scripts/dev.py bench` 和相关专项测试。
 
-**建议先交付**　Review-8 和 Review-9 各自独立修复，随后做 Slice-69。若多段耗时主要来自串行等待，优先 Slice-70。若主因是过滤后大量无效读取，优先 Slice-72。Slice-71 根据换题重用和磁盘成本决定是否启用。全文和导入路径可独立推进，无需等十亿档完成。
+**执行进展**　Review-8 到 Review-11 已修复。Slice-69 的多段基线显示 DBpedia 的 77 个遗漏近邻均位于没有读到的分区。优先评估跨段自适应探测，在相同召回门槛下比较下载量。其他优化的对照、准入失败和后续规模限制见[实测报告](REMOTE_RESULTS.md)。
