@@ -146,6 +146,10 @@ impl IvfRabitqVectorBackend {
         self.hierarchical_threshold = threshold;
         self
     }
+
+    fn use_hierarchical(&self, rows: usize) -> bool {
+        rows >= 64 && rows > self.hierarchical_threshold
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2141,7 +2145,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         } else {
             1
         };
-        let use_hierarchical = n > self.hierarchical_threshold && n >= 64;
+        let use_hierarchical = self.use_hierarchical(n);
         let (nlist, centroids, hier_plan): (usize, Vec<f32>, Option<HierarchicalPlan>) =
             if use_hierarchical {
                 let target_nlist = choose_hierarchical_nlist(n);
@@ -4202,6 +4206,23 @@ pub fn rebalance_krbq_partitions(
 #[cfg(test)]
 mod krbq_ids {
     use super::*;
+
+    #[test]
+    fn hierarchical_switch_counts_rows_per_physical_segment() {
+        for backend in [
+            IvfRabitqVectorBackend::new_4bit(),
+            IvfRabitqVectorBackend::new_1bit(),
+        ] {
+            assert!(!backend.use_hierarchical(500_000));
+            assert!(backend.use_hierarchical(500_001));
+            let forced = backend.with_hierarchical_threshold(0);
+            assert!(!forced.use_hierarchical(63));
+            assert!(forced.use_hierarchical(64));
+            assert!(!forced
+                .with_hierarchical_threshold(usize::MAX)
+                .use_hierarchical(1_000_000));
+        }
+    }
 
     #[test]
     fn bounded_assignments_match_sequential_reduction_bit_for_bit() -> Result<()> {
