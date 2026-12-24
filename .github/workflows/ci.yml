@@ -51,6 +51,9 @@ jobs:
       - name: Run Rust workspace unit & integration tests
         run: python3 scripts/dev.py cargo test --workspace
 
+      - name: Compile experimental routed APIs and their integration tests
+        run: python3 scripts/dev.py cargo check -p kallima-core --features experimental-routing --all-targets
+
   python-sdk:
     name: Python SDK Gate (Maturin Build & Pytest)
     runs-on: ubuntu-latest
