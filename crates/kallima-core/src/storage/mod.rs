@@ -10,6 +10,8 @@ pub mod kseg;
 pub mod layout;
 pub mod manifest;
 mod range_cost;
+#[cfg(any(test, feature = "experimental-routing"))]
+pub mod routing;
 pub mod wal;
 
 use std::collections::HashMap;

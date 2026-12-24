@@ -1,6 +1,6 @@
 # Kallima Roadmap & Backlog (`docs/ROADMAP.md`)
 
-> 已交付特性至 Slice-34。[写时复制与在线分片计划](#cow-roadmap)已完成单流兼容性验证。
+> 已交付特性至 Slice-35。[写时复制与在线分片计划](#cow-roadmap)已完成单流兼容性和隔离目录验证。
 > 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md)、[SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md)、[SLICE_11_TO_21_DESIGN.md](SLICE_11_TO_21_DESIGN.md) 与 [COW_MANIFEST_DESIGN.md](COW_MANIFEST_DESIGN.md)。
 
 ---
@@ -74,7 +74,7 @@
 目标是在隔离的测试前缀完成可恢复的跨片原子写入。现有 Namespace 继续走 v3 路径。
 
 - [x] **Slice-34　格式兼容与单流对照**。[兼容性与故障注入测试](../crates/kallima-core/tests/manifest_compatibility.rs)验证 v1 至 v3 清单仍可读，未知版本或必需能力阻止写入、恢复和清扫。[MinIO 对照](../BENCHMARKS.md#slice-34)验证单流路径不增加路由请求。
-- [ ] **Slice-35　稳定哈希与不可变目录**。冻结哈希测试向量和半开区间编码。验证范围无重叠、无空洞，拆合后未涉及范围的键归属不变，修改目录只复制变更路径。
+- [x] **Slice-35　稳定哈希与不可变目录**。[路由测试](../crates/kallima-core/src/storage/routing/tests.rs)冻结哈希向量和半开区间编码，验证范围无重叠、无空洞，拆合后未涉及范围的键归属不变。[MinIO 验证](../BENCHMARKS.md#slice-35)核对写入页数及旧根读回。
 - [ ] **Slice-36　编号根提交与检查点**。用条件创建发布一个完整视图，验证并发提交、响应丢失、检查点恢复和旧编号迟到写入。任何结果不明的提交都不得触发误删。
 - [ ] **Slice-37　固定路由的多 WAL 合批**。并行准备载荷，统一根提交。验证跨片批写、条件写与 `supersede` 在部分上传失败、重试和冷启动后仍整批可见或整批不可见。
 

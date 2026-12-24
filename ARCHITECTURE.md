@@ -905,9 +905,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 存储读入、冲突胜者确认、恢复、清扫与完整性检查统一验证清单格式。压实回收前检查到期历史清单。发现不支持的受保护清单时停止相关操作，不回退到更早的版本。
     - 常规单流引擎读写复用已验证的清单，不增加路由对象或请求。直接调用底层 WAL 追加、清单提交和空间删除接口时需校验现有头。具体测量见 [MinIO 对照](BENCHMARKS.md#slice-34)。
 
+  - **Slice 35（稳定哈希与不可变目录）**
+    - [实验目录](crates/kallima-core/src/storage/routing.rs)将原始 UTF-8 ID 映射到 64 位哈希空间，以有序半开区间路由。拆合时仅重写受影响的叶页并返回新根。旧根可独立读回。详见[格式约定](docs/COW_MANIFEST_DESIGN.md#31-小空间保持原路径)和 [MinIO 实测](BENCHMARKS.md#slice-35)。
+    - 仅单元测试和显式 Cargo 特性 `experimental-routing` 编译此模块。默认引擎仍使用 v3 单流协议。根发布、跨片写入和回收隔离分阶段验收。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在单流兼容性验证之后继续验证目录、根提交、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在目录验证之后继续验证根提交、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

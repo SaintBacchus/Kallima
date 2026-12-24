@@ -13,6 +13,7 @@ storage-oss = ["dep:opendal", "dep:object_store_opendal"]
 ann-usearch = ["dep:usearch"]
 tokenizer-jieba = ["dep:jieba-rs"]
 failpoints = []
+experimental-routing = []
 
 [dependencies]
 bytes.workspace = true

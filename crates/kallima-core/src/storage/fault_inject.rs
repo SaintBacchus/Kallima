@@ -26,6 +26,8 @@ pub enum FailpointKind {
     SegmentMultipartComplete,
     /// Immutable deletion bitmap sidecar put (`ns/{ns}/segments/{seg}.{gen}.del`).
     DelBitmapPut,
+    /// Creation of an immutable routing leaf.
+    RoutingPagePut,
     /// Numbered immutable Manifest CAS (`ns/{ns}/manifests/{epoch}.json`).
     ManifestCas,
     /// The manifest has been committed, but its successful PUT response is lost.
@@ -49,6 +51,7 @@ impl FailpointKind {
             FailpointKind::SegmentMultipartUpload => "segment_multipart_upload",
             FailpointKind::SegmentMultipartComplete => "segment_multipart_complete",
             FailpointKind::DelBitmapPut => "del_bitmap_put",
+            FailpointKind::RoutingPagePut => "routing_page_put",
             FailpointKind::ManifestCas => "manifest_cas",
             FailpointKind::ManifestCasResponse => "manifest_cas_response",
             FailpointKind::GcDelete => "gc_delete",
@@ -70,6 +73,7 @@ impl FailpointKind {
                 Some(FailpointKind::SegmentMultipartComplete)
             }
             "del_bitmap_put" | "del_put" => Some(FailpointKind::DelBitmapPut),
+            "routing_page_put" => Some(FailpointKind::RoutingPagePut),
             "manifest_cas" | "manifest" => Some(FailpointKind::ManifestCas),
             "manifest_cas_response" => Some(FailpointKind::ManifestCasResponse),
             "gc_delete" | "delete" => Some(FailpointKind::GcDelete),
@@ -210,6 +214,11 @@ impl FaultInjector {
             .is_some_and(|(_, n)| n.parse::<u64>().is_ok())
         {
             Some(FailpointKind::RetirementFence)
+        } else if key
+            .rsplit_once('/')
+            .is_some_and(|(dir, file)| dir.ends_with("/routing") && file.ends_with(".json"))
+        {
+            Some(FailpointKind::RoutingPagePut)
         } else if key.contains("/manifests/") && key.ends_with(".json") {
             Some(FailpointKind::ManifestCas)
         } else if key.contains("/segments/") && key.ends_with(".del") {
