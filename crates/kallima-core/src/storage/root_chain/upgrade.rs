@@ -671,6 +671,19 @@ impl Upgrade {
     }
 
     pub async fn finish(&self) -> Result<Root> {
+        type Builder =
+            fn(Arc<StorageClient>, RootLog, String, Root) -> std::future::Ready<Result<Proposal>>;
+        self.finish_with(None::<Builder>).await
+    }
+
+    /// The higher layer may attach a verified projection of the sealed segments.
+    /// It gets no authority to change the checkpoint, directory or journal.
+    pub(crate) async fn finish_with<F, Fut>(&self, build: Option<F>) -> Result<Root>
+    where
+        F: FnOnce(Arc<StorageClient>, RootLog, String, Root) -> Fut,
+        Fut: std::future::Future<Output = Result<Proposal>>,
+    {
+        let require_index = build.is_some();
         let log = &self.log;
         let legacy = self.seal_prefix().await?;
         let p = &self.prepare;
@@ -683,20 +696,56 @@ impl Upgrade {
             view.checkpoint = Some(anchor.clone());
             view.parent = Some(anchor);
             view.legacy = Some(legacy.clone());
+            if let Some(build) = build {
+                let provisional = log.proposal(view.clone())?.root;
+                let staged =
+                    build(log.store.clone(), log.clone(), log.ns.clone(), provisional).await?;
+                view.legacy_index = Some(
+                    staged
+                        .root
+                        .view
+                        .legacy_index
+                        .filter(|idx| idx.has_lengths())
+                        .ok_or_else(|| corrupt("missing staged text index"))?,
+                );
+                view.check_indexes()?;
+                // The validator above reads KCOL. Recheck all sealed payloads
+                // before publication, including vector indexes it did not read.
+                let source = log.checked_prepare(p).await?;
+                log.preflight(&source).await?;
+            }
             let proposal = log.proposal(view)?;
             log.validate_view(&proposal.root).await?;
+            log.verify_staged_indexes(&proposal.root, None).await?;
             let path = log
                 .store
                 .manifest_epoch_key(&log.physical(), proposal.root.epoch());
             let _result = log.store.put_create(&path, proposal.bytes()).await;
         }
-        let tip = log
-            .latest()
+        // A later commit can add the same features to an unindexed cutover.
+        // Prove the first routed epoch on the active chain. A retired slot
+        // could have been recreated, so a direct GET cannot settle a retry.
+        let (head, first) = log
+            .strict()
+            .verified(require_index.then_some(p.epoch + 1))
             .await
             .map_err(|e| KallimaError::CommitUnknown(e.to_string()))?
             .ok_or_else(|| KallimaError::CommitUnknown("upgrade root not yet visible".into()))?;
+        let tip = if require_index {
+            let bytes = first.ok_or_else(|| {
+                KallimaError::CommitUnknown("cutover root no longer on active chain".into())
+            })?;
+            log.decode(&bytes)?
+        } else {
+            head
+        };
         if tip.view.legacy.as_ref() != Some(&legacy) {
             return Err(corrupt("different cutover won"));
+        }
+        if require_index && !tip.has_text_index() {
+            return Err(KallimaError::PreconditionFailed(
+                "a concurrent cutover won without a text index".into(),
+            ));
         }
         Ok(tip)
     }

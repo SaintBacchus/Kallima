@@ -31,6 +31,36 @@ enum Coverage {
     Impacts,
 }
 
+impl crate::storage::root_chain::Upgrade {
+    /// Publish a sealed offline KSEG build and its primary and text indexes in
+    /// the first routed root. Build segments with compact_bounded first and
+    /// fence legacy access for the entire cutover, as required by Upgrade.
+    /// Existing KSEG vector indexes are retained, including named spaces.
+    ///
+    /// All controllers and takeover workers must use this method. The v3
+    /// prepare ticket carries no index intent. A concurrent ordinary finish
+    /// can win the slot, in which case this method cannot promise an indexed
+    /// first root and returns a precondition failure. Upgrade readers before
+    /// opting in to text pruning and impact features.
+    /// A retry returns the original cutover root while its epoch remains on
+    /// the active chain. After retirement it reports CommitUnknown. No
+    /// intermediate root is committed.
+    pub async fn finish_indexed(&self) -> Result<Root> {
+        self.finish_with(Some(|store, log, namespace, root| async move {
+            let writer = RoutedWriter {
+                store,
+                log,
+                initial: WriteState {
+                    namespace,
+                    ..Default::default()
+                },
+            };
+            writer.index_at(root, Coverage::Impacts).await
+        }))
+        .await
+    }
+}
+
 impl RoutedWriter {
     /// Stage immutable primary-key indexes. Publish with RootLog::commit.
     /// The proposal belongs to this exact root; after a conflict rebuild it.
@@ -60,6 +90,10 @@ impl RoutedWriter {
 
     async fn prepare_index(&self, coverage: Coverage) -> Result<Proposal> {
         let root = self.log.select_read_root(None).await?;
+        self.index_at(root, coverage).await
+    }
+
+    async fn index_at(&self, root: Root, coverage: Coverage) -> Result<Proposal> {
         let text = coverage >= Coverage::Lengths || root.has_text_index();
         let impacts = coverage >= Coverage::Impacts || root.has_text_impacts();
         let mut index = None;

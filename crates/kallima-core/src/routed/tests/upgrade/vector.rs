@@ -52,10 +52,16 @@ async fn fixture(
         .ok_or("missing manifest")?;
     assert_eq!(manifest.segments.len(), 2);
     assert_eq!(manifest.segments[0].deleted_count, 1);
-    Upgrade::begin(store, NS, ISOLATED).await?.finish().await?;
+    let upgrade = Upgrade::begin(store, NS, ISOLATED).await?;
+    upgrade.finish().await?;
     let writer = RoutedWriter::open(client(objects), NS).await?;
     let log = writer.root_log();
     log.commit(&writer.prepare_text_index().await?).await?;
+    // An index added in a later commit cannot prove an indexed cutover.
+    assert!(matches!(
+        Box::pin(upgrade.finish_indexed()).await,
+        Err(crate::KallimaError::PreconditionFailed(_))
+    ));
     log.switch(TopologyChange::Split {
         parent: 1,
         at: 1 << 63,
@@ -254,5 +260,102 @@ async fn sparse_ivf_named_slot_ranges_and_exact_filtered_reads() -> TestResult {
     let filtered = view.search_vector(&q, space, 16).await?;
     assert_eq!(filtered.vector, ann.vector);
     assert_eq!(cold.fault_injector().fired_count(FailpointKind::ReadGet), 0);
+    Ok(())
+}
+
+#[cfg(feature = "ft-tantivy")]
+#[tokio::test]
+async fn indexed_cutover_exposes_text_and_vectors_in_one_root() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let store = client(&objects);
+    let engine = KallimaEngine::open_with(
+        EngineConfig {
+            storage: StorageConfig::Memory,
+            cache: CacheConfig {
+                dir: dir.path().join("build"),
+                ..Default::default()
+            },
+            default_fulltext_engine: "tantivy-split-v2".into(),
+            default_vector_engine: "ivf-rabitq-v1".into(),
+            ..Default::default()
+        },
+        default_registry(),
+        Arc::new(ManualClock::new(1000)),
+        store.clone(),
+    )?;
+    let docs = (0..512)
+        .map(|i| UpsertDoc {
+            id: format!("doc{i:04}"),
+            text: Some(if i == 17 { "orchid rare" } else { "orchid" }.into()),
+            vector: Some(axis(i)),
+            ..Default::default()
+        })
+        .collect();
+    engine.upsert(NS, docs).await?;
+    let built = engine.compact_bounded(NS, 256, 1 << 22).await?;
+    assert_eq!(built.segments_after, 2);
+    engine.shutdown().await;
+    let ticket = Upgrade::begin(store.clone(), NS, ISOLATED).await?;
+    ticket.seal().await?;
+    assert!(LazySnapshot::open(client(&objects), NS, 2000, Current)
+        .await
+        .is_err());
+    store.fault_injector().add_rule(
+        FaultRule::once(FailpointKind::ReadRange, FaultAction::NotFound).with_key_contains(".kseg"),
+    );
+    assert!(Box::pin(ticket.finish_indexed()).await.is_err());
+    assert!(LazySnapshot::open(client(&objects), NS, 2000, Current)
+        .await
+        .is_err());
+    let retry = Upgrade::resume(client(&objects), NS, ISOLATED).await?;
+    let (a, b) = tokio::join!(
+        Box::pin(retry.finish_indexed()),
+        Box::pin(ticket.finish_indexed()),
+    );
+    let first = a?;
+    assert_eq!(b?, first);
+    assert_eq!(first.epoch(), 3);
+    assert!(first.has_text_index());
+    assert!(first.primary_index_bytes() > 0);
+    assert_eq!(Box::pin(ticket.finish_indexed()).await?, first);
+    let view = LazySnapshot::open(client(&objects), NS, 2000, Current).await?;
+    assert_eq!(view.root(), &first);
+    let q = RoutedQuery {
+        text: Some("rare".into()),
+        top_k: 10,
+        ..Default::default()
+    };
+    let hits = view.search_text(&q).await?;
+    assert_eq!(hits.text.len(), 1);
+    assert_eq!(hits.text[0].doc_id, "doc0017");
+    let q = RoutedQuery {
+        vector: Some(axis(17)),
+        top_k: 10,
+        ..Default::default()
+    };
+    let hits = view.search_vector(&q, None, 30).await?;
+    assert_eq!(hits.vector.len(), 10);
+    assert_eq!(hits.vector_searches, 2);
+    assert_eq!(hits.exact_fallbacks, 0);
+    for (i, hit) in hits.vector[..8].iter().enumerate() {
+        assert_eq!(hit.doc_id, format!("doc{:04}", 17 + 64 * i));
+        assert_eq!(hit.score, 1.0);
+    }
+    assert_eq!(
+        view.get_many(&["doc0017"]).await?[0]
+            .as_ref()
+            .and_then(|doc| doc.text.as_deref()),
+        Some("orchid rare")
+    );
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    writer
+        .root_log()
+        .switch(TopologyChange::Split {
+            parent: 1,
+            at: 1 << 63,
+        })
+        .await?;
+    assert_eq!(Box::pin(retry.finish_indexed()).await?, first);
     Ok(())
 }
