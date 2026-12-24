@@ -7,6 +7,10 @@ use futures::{stream, StreamExt};
 use super::*;
 use crate::storage::wal::{decode_for_generation, encode_for_generation, Setsum, WalBatch, WalOp};
 
+mod fold;
+mod spool;
+use fold::Compacted;
+
 const CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,8 @@ pub(super) struct Journal {
     setsum: Setsum,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<Compacted>,
 }
 
 impl Root {
@@ -69,20 +75,21 @@ impl Journal {
             .iter()
             .flatten()
             .map(|p| format!("streams/{}/{}.wal", p.partition, p.id))
+            .chain(self.base.iter().flat_map(Compacted::objects))
             .chain(self.closed.iter().flat_map(|span| span.directory.objects()))
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
+        self.batches.is_empty() && self.base.is_none()
     }
     pub(super) fn seq(&self) -> u64 {
-        self.batches.len() as u64
+        self.floor().saturating_add(self.batches.len() as u64)
     }
     pub(super) fn has_history(&self) -> bool {
         !self.closed.is_empty()
     }
 
     fn current_start(&self) -> u64 {
-        self.closed.last().map_or(0, |s| s.through)
+        self.closed.last().map_or(self.floor(), |s| s.through)
     }
 
     pub(super) fn close(&mut self, directory: &RoutingRoot) {
@@ -95,9 +102,12 @@ impl Journal {
     }
 
     pub(super) fn follows(&self, old: &Self, retired: Option<&RoutingRoot>) -> bool {
+        if self.base != old.base {
+            return retired.is_none() && self.replaces(old);
+        }
         let Some(directory) = retired else {
             return self == old
-                || (self.seq() == old.seq() + 1
+                || (Some(self.seq()) == old.seq().checked_add(1)
                     && self.closed == old.closed
                     && self.batches.starts_with(&old.batches));
         };
@@ -270,15 +280,23 @@ impl RootLog {
             return Err(corrupt("routing mismatch"));
         }
         let journal = &root.view.journal;
-        let mut heads = BTreeMap::<u64, u64>::new();
-        let mut sum = Setsum::default();
+        let (mut heads, mut sum) = if let Some(base) = &journal.base {
+            self.replay_runs(base, &mut apply).await?;
+            (base.heads.clone(), base.sum)
+        } else {
+            (BTreeMap::new(), Setsum::default())
+        };
         let mut bytes = 0u64;
-        let mut previous = 0;
+        let mut previous = journal.floor();
         let mut previous_epoch = None;
         let mut closed = journal.closed.iter();
         let mut historical = None;
         for (index, group) in journal.batches.iter().enumerate() {
-            if index as u64 == previous {
+            let index = journal
+                .floor()
+                .checked_add(index as u64)
+                .ok_or_else(|| corrupt("routed offset overflow"))?;
+            if index == previous {
                 if let Some(span) = closed.next() {
                     let old = Directory::open(
                         self.store.clone(),
@@ -304,7 +322,8 @@ impl RootLog {
             let directory = historical.as_ref().unwrap_or(directory);
             let seq = root
                 .legacy_seq()
-                .checked_add(index as u64 + 1)
+                .checked_add(index)
+                .and_then(|n| n.checked_add(1))
                 .ok_or_else(|| corrupt("sequence overflow"))?;
             if group.is_empty() || group.windows(2).any(|p| p[0].partition >= p[1].partition) {
                 return Err(corrupt("invalid stream group"));

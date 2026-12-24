@@ -81,6 +81,18 @@ struct VecSlotsMapping {
     doc_idx_to_slot: Vec<i32>,
 }
 
+fn check_vec_entry(entry: &KsegEntrySpec) -> Result<()> {
+    if entry.encoding != EntryEncoding::Raw
+        || entry.compressed_len != entry.raw_len
+        || entry.offset.checked_add(entry.raw_len).is_none()
+    {
+        return Err(KallimaError::CorruptArtifact(
+            "invalid Raw KRBQ entry extent".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Ensures `seg_dir/vec_header.bin` exists locally (fetching ONLY `[0..partitions_off]` of `vec.idx`
 /// via bounded HTTP `Range` if cold) and parses [`KrbqCoarseIndex`].
 /// Returns `(coarse, was_warm)`.
@@ -102,15 +114,12 @@ pub async fn ensure_krbq_coarse_header_for(
     seg_dir: &Path,
     space: Option<&str>,
 ) -> Result<(KrbqCoarseIndex, bool)> {
-    if vec_entry.encoding != EntryEncoding::Raw {
-        return Err(KallimaError::CorruptArtifact(
-            "lazy KRBQ partition range requires Raw vec.idx entry".into(),
-        ));
-    }
+    check_vec_entry(vec_entry)?;
     let header_path = seg_dir.join(vec_header_cache_file_for(space));
     if header_path.exists() {
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
+        coarse.header.id_bytes_len(vec_entry.raw_len)?;
         return Ok((coarse, true));
     }
 
@@ -122,12 +131,10 @@ pub async fn ensure_krbq_coarse_header_for(
             KallimaError::CorruptArtifact(format!("missing segment {seg_key} for KRBQ header"))
         })?;
     let hdr = KrbqHeader::parse(&probe)?;
+    // Validate the entire layout against the footer before issuing more ranges. A cold
+    // probe can already contain a small artifact's ID table, but never fetch it just to check.
+    hdr.validate_offsets(&probe, vec_entry.raw_len)?;
     let need = hdr.coarse_prefix_bytes();
-    if need as u64 > vec_entry.raw_len {
-        return Err(KallimaError::CorruptArtifact(
-            "KRBQ coarse prefix exceeds vec.idx entry length".into(),
-        ));
-    }
 
     let full_prefix = if probe.len() >= need {
         probe[..need].to_vec()
@@ -244,9 +251,16 @@ impl LazyRabitqHandle {
         vector_count: usize,
         vector_dim: usize,
     ) -> Result<Self> {
+        check_vec_entry(&vec_entry)?;
         let header_path = seg_dir.join(vec_header_cache_file_for(space.as_deref()));
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
+        coarse.header.id_bytes_len(vec_entry.raw_len)?;
+        if coarse.header.num_vecs != vector_count || coarse.header.dim != vector_dim {
+            return Err(KallimaError::CorruptArtifact(
+                "KRBQ vector metadata mismatch".into(),
+            ));
+        }
         let ratio = match coarse.header.bits {
             RabitqBits::Bits4 => 0.16,
             RabitqBits::Bits1 => 0.18,
@@ -1332,4 +1346,117 @@ fn parse_vec_slots_mapping(
         slot_to_doc_idx,
         doc_idx_to_slot,
     })
+}
+
+#[cfg(test)]
+mod krbq_ids {
+    use super::*;
+    use crate::index::vector::ivf_rabitq::IvfRabitqVectorReader;
+    use crate::storage::kseg::{
+        extract_kseg_v2_entry_atomic, parse_kseg_v2_footer, parse_kseg_v2_trailer,
+        VEC_ARTIFACT_FILE,
+    };
+
+    #[tokio::test]
+    async fn krbq_frozen_legacy_and_wide_remote_ranges() {
+        for version in [1, 2] {
+            let name = format!("krbq_v{version}");
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/golden")
+                .join(&name)
+                .join("ns")
+                .join(format!("golden_{name}"))
+                .join("segments");
+            let segment = fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "kseg"))
+                .unwrap();
+            let raw = fs::read(segment).unwrap();
+            let (off, len, crc) = parse_kseg_v2_trailer(&raw).unwrap();
+            let footer =
+                parse_kseg_v2_footer(&raw[off as usize..off as usize + len as usize], crc).unwrap();
+            let entry = footer.entry(VEC_ARTIFACT_FILE).unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            extract_kseg_v2_entry_atomic(
+                entry,
+                &raw[entry.offset as usize..entry.end() as usize],
+                temp.path(),
+            )
+            .unwrap();
+            let path = temp.path().join(VEC_ARTIFACT_FILE);
+            let old = IvfRabitqVectorReader::open(&path, 0.16).unwrap();
+            let h = old.coarse().header;
+            assert_eq!(h.version, version);
+            let data = fs::read(path).unwrap();
+            let table = h.doc_ids_off as usize;
+            let end = table + (h.num_vecs + 1) * 4;
+            let mut wide = data[..table].to_vec();
+            wide[4..6].copy_from_slice(&3u16.to_le_bytes());
+            for item in data[table..end].as_chunks::<4>().0 {
+                wide.extend_from_slice(item);
+                wide.extend_from_slice(&[0; 4]);
+            }
+            wide.extend_from_slice(&data[end..]);
+
+            let store =
+                Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory).unwrap());
+            let key = ObjPath::from("ns/check/segments/index.kseg");
+            let mut spec = entry.clone();
+            spec.raw_len = wide.len() as u64;
+            spec.compressed_len = spec.raw_len;
+            spec.encoding = EntryEncoding::Raw;
+            spec.offset = 0;
+            let mut corrupt = wide.clone();
+            corrupt[table + 8..table + 16].fill(255);
+            store.put_overwrite(&key, corrupt.into()).await.unwrap();
+            let cache = temp.path().join("cache");
+            assert!(ensure_krbq_coarse_header(&store, &key, &spec, &cache)
+                .await
+                .is_err());
+            store.put_overwrite(&key, wide.into()).await.unwrap();
+            for warm in [false, true] {
+                let (coarse, cached) = ensure_krbq_coarse_header(&store, &key, &spec, &cache)
+                    .await
+                    .unwrap();
+                assert_eq!(cached, warm);
+                assert_eq!(coarse.header.version, 3);
+                assert_eq!(coarse.is_hierarchical(), version == 2);
+                assert_eq!(
+                    fs::metadata(cache.join(VEC_HEADER_CACHE_FILE))
+                        .unwrap()
+                        .len(),
+                    h.coarse_prefix_bytes() as u64
+                );
+            }
+            let lazy = LazyRabitqHandle::open_from_cached_header(
+                cache.clone(),
+                key.clone(),
+                store.clone(),
+                spec.clone(),
+                None,
+                h.num_vecs,
+                h.num_vecs,
+                h.dim,
+            )
+            .unwrap();
+            let q = vec![1.; h.dim];
+            let (hits, _) = lazy
+                .search_dense_slots_async(&q, &q, h.metric, 3, false, false, |_| true)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 3);
+            spec.offset = u64::MAX;
+            assert!(ensure_krbq_coarse_header(&store, &key, &spec, &cache)
+                .await
+                .is_err());
+            spec.offset = 0;
+            spec.raw_len = h.doc_ids_off;
+            spec.compressed_len = spec.raw_len;
+            assert!(ensure_krbq_coarse_header(&store, &key, &spec, &cache)
+                .await
+                .is_err());
+        }
+    }
 }

@@ -93,6 +93,11 @@ fn eligible(key: &str, checkpoint: u64) -> bool {
         .and_then(|s| s.strip_suffix(".json"))
     {
         ulid(id)
+    } else if let Some(id) = key
+        .strip_prefix("runs/")
+        .and_then(|v| v.strip_suffix(".krun"))
+    {
+        ulid(id)
     } else if let Some((part, id)) = key
         .strip_prefix("streams/")
         .and_then(|s| s.strip_suffix(".wal"))

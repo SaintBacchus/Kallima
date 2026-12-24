@@ -7646,8 +7646,27 @@ impl KallimaEngine {
         Ok(rep)
     }
 
-    /// Forces a full major compaction for `ns`, collapsing all LSM tiers and deletion bitmaps
-    /// into a single clean base `.kseg` (`del_gen == 0`).
+    /// Merge every tier into clean, capacity-limited base segments.
+    /// The byte limit counts canonical document JSON, vector data and slot
+    /// maps per output. It is not a bound on compressed or index file sizes.
+    pub async fn compact_bounded(
+        &self,
+        ns: &str,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> Result<CompactionReport> {
+        reject_sys_table_mutation(ns, "compact_bounded")?;
+        validate_namespace_id(ns)?;
+        let rep = self
+            .inner
+            .compactor
+            .compact_bounded(ns, max_rows, max_bytes)
+            .await?;
+        self.sync_scheduler_after_compaction(ns);
+        Ok(rep)
+    }
+
+    /// Forces a full major compaction into clean base segments (`del_gen == 0`).
     pub async fn compact_full(&self, ns: &str) -> Result<CompactionReport> {
         reject_sys_table_mutation(ns, "compact_full")?;
         validate_namespace_id(ns)?;

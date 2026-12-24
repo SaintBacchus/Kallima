@@ -181,10 +181,11 @@ impl RoutedWriter {
                     .quota
                     .max_wal_pending_bytes
                     .map(|n| n.saturating_sub(wal)),
-                state
-                    .quota
-                    .max_storage_bytes
-                    .map(|n| n.saturating_sub(wal).saturating_sub(segments)),
+                state.quota.max_storage_bytes.map(|n| {
+                    n.saturating_sub(wal)
+                        .saturating_sub(segments)
+                        .saturating_sub(base.run_bytes())
+                }),
             ]
             .into_iter()
             .flatten()

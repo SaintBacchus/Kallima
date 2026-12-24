@@ -160,6 +160,9 @@ fn features(view: &View) -> Vec<String> {
     if !view.journal.is_empty() {
         features.push("partition_wal_v1".into());
     }
+    if view.journal.has_runs() {
+        features.push("sorted_runs_v1".into());
+    }
     if view.journal.has_history() {
         features.push("routing_history_v1".into());
     }

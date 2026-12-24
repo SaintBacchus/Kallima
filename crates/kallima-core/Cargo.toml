@@ -13,9 +13,10 @@ storage-oss = ["dep:opendal", "dep:object_store_opendal"]
 ann-usearch = ["dep:usearch"]
 tokenizer-jieba = ["dep:jieba-rs"]
 failpoints = []
-experimental-routing = []
+experimental-routing = ["dep:tempfile"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 bytes.workspace = true
 crc32fast.workspace = true
 futures.workspace = true

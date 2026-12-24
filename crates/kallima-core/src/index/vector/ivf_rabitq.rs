@@ -2,7 +2,7 @@
 //! - Deterministic 2-round FWHT orthogonal rotation (`0` bytes of rotation matrix)
 //! - Extended 4-bit RaBitQ FastScan (`AVX2 _mm256_shuffle_epi8` / `NEON vqtbl1q_u8` / scalar parity)
 //!   with optional 1-bit `u64` POPCNT 32x ultra-compact mode (`ivf-rabitq-1bit-v1`)
-//! - Self-describing partition-addressable `KRBQ` v1 binary layout so Layer 3 can fetch ONLY
+//! - Self-describing partition-addressable `KRBQ` v1/v2/v3 binary layout so Layer 3 can fetch ONLY
 //!   `[Header + f16 Centroids + Partition Directory]` + `nprobe` hit partitions via HTTP `Range`
 //! - 3-pass 2C2G out-of-core streaming builder (`VectorBackend::build_streaming`) with bounded
 //!   per-partition disk spill buffers.
@@ -34,6 +34,9 @@ use crate::types::{AttrValue, DistanceMetric, Filter, VectorHit, VectorRecord};
 pub const KRBQ_MAGIC: &[u8; 4] = b"KRBQ";
 pub const KRBQ_VERSION: u16 = 1;
 pub const KRBQ_VERSION_2: u16 = 2;
+/// v3 widens only the standalone tail's ID offsets. The L1 flag selects flat vs. hierarchical.
+/// A distinct version (not an optional flag) makes older readers fail closed.
+pub const KRBQ_VERSION_3: u16 = 3;
 pub const KRBQ_HEADER_SIZE: usize = 80;
 
 pub const KRBQ_FLAG_F16_CENTROIDS: u32 = 1 << 0;
@@ -101,6 +104,8 @@ pub struct IvfRabitqVectorBackend {
     bits: RabitqBits,
     nprobe_ratio: f32,
     hierarchical_threshold: usize,
+    #[cfg(test)]
+    force_wide_ids: bool,
 }
 
 impl Default for IvfRabitqVectorBackend {
@@ -115,6 +120,8 @@ impl IvfRabitqVectorBackend {
             bits,
             nprobe_ratio: nprobe_ratio.clamp(0.02, 1.0),
             hierarchical_threshold: DEFAULT_HIERARCHICAL_THRESHOLD,
+            #[cfg(test)]
+            force_wide_ids: false,
         }
     }
 
@@ -134,7 +141,65 @@ impl IvfRabitqVectorBackend {
     }
 }
 
-/// Parsed 80-byte `KRBQ` v1/v2 file header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdWidth {
+    Narrow,
+    Wide,
+}
+
+impl IdWidth {
+    fn for_bytes(total: u64) -> Self {
+        if total > u64::from(u32::MAX) {
+            Self::Wide
+        } else {
+            Self::Narrow
+        }
+    }
+
+    fn version(self, hierarchical: bool) -> u16 {
+        match (self, hierarchical) {
+            (Self::Wide, _) => KRBQ_VERSION_3,
+            (Self::Narrow, true) => KRBQ_VERSION_2,
+            (Self::Narrow, false) => KRBQ_VERSION,
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::Narrow => 4,
+            Self::Wide => 8,
+        }
+    }
+
+    fn write(self, out: &mut impl Write, offset: u64) -> Result<()> {
+        match self {
+            Self::Narrow => {
+                let offset = u32::try_from(offset).map_err(|_| {
+                    KallimaError::InvalidArgument("KRBQ ID offset exceeds narrow layout".into())
+                })?;
+                out.write_all(&offset.to_le_bytes())?;
+            }
+            Self::Wide => out.write_all(&offset.to_le_bytes())?,
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read(self, table: &[u8], i: usize) -> u64 {
+        match self {
+            Self::Narrow => u64::from(le_u32(table, i * 4)),
+            Self::Wide => le_u64(table, i * 8),
+        }
+    }
+}
+
+fn next_id_offset(offset: u64, len: usize) -> Result<u64> {
+    offset
+        .checked_add(len as u64)
+        .ok_or_else(|| KallimaError::InvalidArgument("KRBQ ID byte count overflow".into()))
+}
+
+/// Parsed 80-byte `KRBQ` v1/v2/v3 file header.
 #[derive(Debug, Clone, Copy)]
 pub struct KrbqHeader {
     pub version: u16,
@@ -159,7 +224,7 @@ impl KrbqHeader {
             return Err(KallimaError::CorruptArtifact("invalid KRBQ header".into()));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != KRBQ_VERSION && version != KRBQ_VERSION_2 {
+        if !matches!(version, KRBQ_VERSION | KRBQ_VERSION_2 | KRBQ_VERSION_3) {
             return Err(KallimaError::CorruptArtifact(format!(
                 "unsupported KRBQ version: {version}"
             )));
@@ -178,6 +243,19 @@ impl KrbqHeader {
         let doc_ids_off = le_u64(bytes, 64);
         let flags = le_u32(bytes, 72);
 
+        let required = KRBQ_FLAG_F16_CENTROIDS | KRBQ_FLAG_HAS_DOC_IDS | KRBQ_FLAG_HAS_SLOT_MAP;
+        let known = required | KRBQ_FLAG_HAS_FILTER_SUMMARIES | KRBQ_FLAG_HIERARCHICAL_L1;
+        let hierarchical = flags & KRBQ_FLAG_HIERARCHICAL_L1 != 0;
+        if flags & required != required
+            || flags & !known != 0
+            || (version == KRBQ_VERSION && hierarchical)
+            || (version == KRBQ_VERSION_2 && !hierarchical)
+            || (nlist == 0) != (num_vecs == 0)
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KRBQ flags or partition count".into(),
+            ));
+        }
         if dim == 0 || !padded_dim.is_power_of_two() || padded_dim < dim || padded_dim < 16 {
             return Err(KallimaError::CorruptArtifact(
                 "invalid KRBQ dim or padded_dim".into(),
@@ -186,13 +264,15 @@ impl KrbqHeader {
         if centroids_off < KRBQ_HEADER_SIZE as u64
             || dir_off < centroids_off
             || partitions_off < dir_off
+            || doc_ids_off < partitions_off
+            || usize::try_from(partitions_off).is_err()
         {
             return Err(KallimaError::CorruptArtifact(
                 "invalid KRBQ section offsets".into(),
             ));
         }
 
-        Ok(Self {
+        let header = Self {
             version,
             bits,
             metric,
@@ -207,12 +287,109 @@ impl KrbqHeader {
             partitions_off,
             doc_ids_off,
             flags,
-        })
+        };
+        header.fixed_bytes()?;
+        Ok(header)
+    }
+
+    fn id_width(&self) -> IdWidth {
+        if self.version == KRBQ_VERSION_3 {
+            IdWidth::Wide
+        } else {
+            IdWidth::Narrow
+        }
+    }
+
+    /// Everything except the ID strings: prefix, partitions, offsets and slot map.
+    fn fixed_bytes(&self) -> Result<u64> {
+        let count = self.num_vecs as u64; // u32 on disk
+        self.doc_ids_off
+            .checked_add((count + 1) * self.id_width().bytes() as u64)
+            .and_then(|n| n.checked_add(count * 8))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ tail size overflow".into()))
+    }
+
+    /// Also usable for a remote Raw vec.idx without fetching the standalone tail.
+    pub(crate) fn id_bytes_len(&self, file_len: u64) -> Result<u64> {
+        let len = file_len.checked_sub(self.fixed_bytes()?).ok_or_else(|| {
+            KallimaError::CorruptArtifact("truncated KRBQ ID table or slot map".into())
+        })?;
+        if (self.id_width() == IdWidth::Narrow && len > u64::from(u32::MAX))
+            || (self.num_vecs == 0 && len != 0)
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KRBQ ID byte length".into(),
+            ));
+        }
+        Ok(len)
+    }
+
+    /// The remote prefix may stop anywhere before or within the offset table.
+    /// For a full artifact the final entry must agree exactly with its actual length.
+    pub(crate) fn validate_offsets(&self, bytes: &[u8], file_len: u64) -> Result<u64> {
+        let total = self.id_bytes_len(file_len)?;
+        let width = self.id_width();
+        if self.doc_ids_off < bytes.len() as u64 {
+            let table = &bytes[self.doc_ids_off as usize..];
+            let mut prev = 0;
+            for i in 0..(table.len() / width.bytes()).min(self.num_vecs.saturating_add(1)) {
+                let end = width.read(table, i);
+                if end < prev
+                    || end > total
+                    || (i == 0 && end != 0)
+                    || (i == self.num_vecs && end != total)
+                {
+                    return Err(KallimaError::CorruptArtifact(format!(
+                        "invalid KRBQ ID offset {i}"
+                    )));
+                }
+                prev = end;
+            }
+        }
+        Ok(total)
     }
 
     #[inline]
     pub fn is_hierarchical(&self) -> bool {
-        self.version == KRBQ_VERSION_2 && (self.flags & KRBQ_FLAG_HIERARCHICAL_L1) != 0
+        (self.flags & KRBQ_FLAG_HIERARCHICAL_L1) != 0
+    }
+
+    /// Validate before scheduling any partition Range GET, including lazily hydrated L2 groups.
+    fn validate_leaves(
+        &self,
+        entries: &[KrbqPartitionDirEntry],
+        first: usize,
+        count: usize,
+    ) -> Result<()> {
+        let mut cursor = entries.first().map_or(self.partitions_off, |d| d.offset);
+        let mut rows = 0u64;
+        if cursor < self.partitions_off || (first == 0 && cursor != self.partitions_off) {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KRBQ partition start".into(),
+            ));
+        }
+        for entry in entries {
+            if entry.offset != cursor {
+                return Err(KallimaError::CorruptArtifact(
+                    "noncontiguous KRBQ partitions".into(),
+                ));
+            }
+            cursor = cursor
+                .checked_add(u64::from(entry.byte_len))
+                .ok_or_else(|| {
+                    KallimaError::CorruptArtifact("KRBQ partition end overflow".into())
+                })?;
+            rows += u64::from(entry.count);
+        }
+        if rows != count as u64
+            || cursor > self.doc_ids_off
+            || (first + entries.len() == self.nlist && cursor != self.doc_ids_off)
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KRBQ partition extent".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of leading bytes of `vec.idx` required for Layer 3 cold `vec_header.bin`:
@@ -800,6 +977,7 @@ impl KrbqCoarseIndex {
             });
         }
 
+        header.validate_leaves(&directory, 0, header.num_vecs)?;
         let summaries = if (header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0 {
             let sum_bytes = header
                 .nlist
@@ -844,7 +1022,7 @@ impl KrbqCoarseIndex {
         let c_off = header.centroids_off as usize;
         let d_off = header.dir_off as usize;
         let p_off = header.partitions_off as usize;
-        if bytes.len() < d_off || c_off + 8 > d_off {
+        if bytes.len() < d_off || d_off - c_off < 8 {
             return Err(KallimaError::CorruptArtifact(format!(
                 "truncated KRBQ v2 L1 coarse prefix: need {d_off}, got {}",
                 bytes.len()
@@ -886,6 +1064,9 @@ impl KrbqCoarseIndex {
         }
 
         let mut l1_groups = Vec::with_capacity(n_l1);
+        let mut next_leaf = 0;
+        let mut next_block = header.dir_off;
+        let mut rows = 0u64;
         for g in 0..n_l1 {
             let base = l1_groups_start + g * KRBQ_L1_GROUP_ENTRY_BYTES;
             let leaf_start = le_u32(bytes, base);
@@ -893,9 +1074,11 @@ impl KrbqCoarseIndex {
             let l2_block_off = le_u64(bytes, base + 8);
             let l2_block_len = le_u32(bytes, base + 16);
             let total_vecs = le_u32(bytes, base + 20);
-            if (leaf_start as usize)
-                .checked_add(leaf_count as usize)
-                .is_none_or(|end| end > header.nlist)
+            if leaf_count == 0
+                || leaf_start as usize != next_leaf
+                || (leaf_start as usize)
+                    .checked_add(leaf_count as usize)
+                    .is_none_or(|end| end > header.nlist)
             {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "KRBQ v2 L1 group {g} leaf range {leaf_start}+{leaf_count} > nlist {}",
@@ -912,7 +1095,7 @@ impl KrbqCoarseIndex {
                     "KRBQ v2 L1 group {g} l2_block_len mismatch: header={l2_block_len}, expected={expected_l2_len}"
                 )));
             }
-            if l2_block_off < header.dir_off
+            if l2_block_off != next_block
                 || l2_block_off
                     .checked_add(l2_block_len as u64)
                     .is_none_or(|end| end > header.partitions_off)
@@ -921,6 +1104,9 @@ impl KrbqCoarseIndex {
                     "KRBQ v2 L1 group {g} l2_block out of bounds"
                 )));
             }
+            rows += u64::from(total_vecs);
+            next_leaf += leaf_count as usize;
+            next_block += u64::from(l2_block_len);
             l1_groups.push(L1GroupEntry {
                 leaf_start,
                 leaf_count,
@@ -930,6 +1116,14 @@ impl KrbqCoarseIndex {
             });
         }
 
+        if next_leaf != header.nlist
+            || next_block != header.partitions_off
+            || rows != header.num_vecs as u64
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "incomplete KRBQ L1 coverage".into(),
+            ));
+        }
         let has_summaries = (header.flags & KRBQ_FLAG_HAS_FILTER_SUMMARIES) != 0;
         let l1_summaries = if has_summaries {
             let sum_end = l1_groups_end
@@ -1003,6 +1197,7 @@ impl KrbqCoarseIndex {
             }
             coarse.rot_centroids_f16 = rot_centroids_f16;
             coarse.centroid_norm_sq = centroid_norm_sq;
+            header.validate_leaves(&directory, 0, header.num_vecs)?;
             coarse.directory = directory;
             coarse.summaries = summaries;
         }
@@ -1274,6 +1469,8 @@ impl KrbqCoarseIndex {
                 count,
             });
         }
+        self.header
+            .validate_leaves(&directory, ge.leaf_start as usize, ge.total_vecs as usize)?;
         let summaries = if has_summaries {
             let mut out = Vec::with_capacity(lc);
             for i in 0..lc {
@@ -1398,6 +1595,11 @@ impl KrbqCoarseIndex {
                     let mut mask = 0u16;
                     for j in 0..valid {
                         let vec_slot = le_u32(part_bytes, (start + j) * 4);
+                        if vec_slot as usize >= self.header.num_vecs {
+                            return Err(KallimaError::CorruptArtifact(
+                                "KRBQ slot out of bounds".into(),
+                            ));
+                        }
                         if allow_fn(vec_slot) {
                             mask |= 1u16 << j;
                         }
@@ -1463,6 +1665,11 @@ impl KrbqCoarseIndex {
 
                 for idx in 0..count {
                     let vec_slot = le_u32(part_bytes, idx * 4);
+                    if vec_slot as usize >= self.header.num_vecs {
+                        return Err(KallimaError::CorruptArtifact(
+                            "KRBQ slot out of bounds".into(),
+                        ));
+                    }
                     if !allow_fn(vec_slot) {
                         continue;
                     }
@@ -1720,9 +1927,9 @@ impl VectorBackend for IvfRabitqVectorBackend {
               + 'a),
         summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
     ) -> Result<IndexArtifact> {
-        if dim == 0 {
+        if dim == 0 || dim > (1 << 31) {
             return Err(KallimaError::InvalidArgument(
-                "vector dim must be > 0".into(),
+                "KRBQ dimension or padded dimension out of u32 range".into(),
             ));
         }
         if let Some(parent) = output_path.parent() {
@@ -1749,9 +1956,16 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let mut rng = DetRng::new(0x4B52_4251_534D_504Cu64 ^ (dim as u64));
         let mut scratch = vec![0.0f32; dim];
         let mut n = 0usize;
+        let mut total_id_bytes = 0u64;
 
         for item in stream_factory()? {
             let rec = item?;
+            if n == u32::MAX as usize {
+                return Err(KallimaError::InvalidArgument(
+                    "KRBQ vector count exceeds u32".into(),
+                ));
+            }
+            total_id_bytes = next_id_offset(total_id_bytes, rec.doc_id.len())?;
             if rec.vector.len() != dim {
                 return Err(KallimaError::DimensionMismatch {
                     expected: dim,
@@ -1903,8 +2117,27 @@ impl VectorBackend for IvfRabitqVectorBackend {
             BufWriter::with_capacity(64 * 1024, File::create(&id_offsets_path)?);
         let mut id_bytes_writer =
             BufWriter::with_capacity(64 * 1024, File::create(&id_bytes_path)?);
-        id_off_writer.write_all(&0u32.to_le_bytes())?;
-        let mut id_bytes_cursor: u32 = 0;
+        // Counting bytes in Pass 1 keeps the spill and final artifact byte-identical for small IDs.
+        let width = IdWidth::for_bytes(total_id_bytes);
+        #[cfg(test)]
+        let width = if self.force_wide_ids {
+            IdWidth::Wide
+        } else {
+            width
+        };
+        let mut id_bytes_cursor = 0u64;
+        width.write(&mut id_off_writer, 0)?;
+        let mut append_id = |slot: usize, id: &str| -> Result<()> {
+            id_bytes_cursor = next_id_offset(id_bytes_cursor, id.len())?;
+            if slot >= n || id_bytes_cursor > total_id_bytes {
+                return Err(KallimaError::CorruptArtifact(
+                    "KRBQ stream grew between passes".into(),
+                ));
+            }
+            width.write(&mut id_off_writer, id_bytes_cursor)?;
+            id_bytes_writer.write_all(id.as_bytes())?;
+            Ok(())
+        };
 
         let pass2_threads = budget.num_threads.max(1);
         let bits = self.bits;
@@ -1955,17 +2188,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
                         actual: rec.vector.len(),
                     });
                 }
-                let id_b = rec.doc_id.as_bytes();
-                id_bytes_writer.write_all(id_b)?;
-                id_bytes_cursor =
-                    id_bytes_cursor
-                        .checked_add(id_b.len() as u32)
-                        .ok_or_else(|| {
-                            KallimaError::InvalidArgument(
-                                "total doc_id bytes exceed u32::MAX".into(),
-                            )
-                        })?;
-                id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
+                append_id(slot_idx, &rec.doc_id)?;
 
                 let (best_c, f_add, f_rescale, f_error) = quantize_single_vector_into(
                     &rec.vector,
@@ -2080,17 +2303,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
                         actual: rec.vector.len(),
                     });
                 }
-                let id_b = rec.doc_id.as_bytes();
-                id_bytes_writer.write_all(id_b)?;
-                id_bytes_cursor =
-                    id_bytes_cursor
-                        .checked_add(id_b.len() as u32)
-                        .ok_or_else(|| {
-                            KallimaError::InvalidArgument(
-                                "total doc_id bytes exceed u32::MAX".into(),
-                            )
-                        })?;
-                id_off_writer.write_all(&id_bytes_cursor.to_le_bytes())?;
+                append_id(slot_idx, &rec.doc_id)?;
 
                 batch.push((slot_idx, rec.vector));
                 slot_idx += 1;
@@ -2122,14 +2335,14 @@ impl VectorBackend for IvfRabitqVectorBackend {
         drop(centroids);
         drop(rot_centroids_dequant);
 
-        if slot_idx != n {
+        if slot_idx != n || id_bytes_cursor != total_id_bytes {
             return Err(KallimaError::CorruptArtifact(format!(
-                "streaming vector count changed between passes: pass1={n}, pass2={slot_idx}"
+                "KRBQ stream changed between passes: vectors {n}/{slot_idx}, ID bytes {total_id_bytes}/{id_bytes_cursor}"
             )));
         }
 
         // =====================================================================
-        // Pass 3: Assemble final self-describing `KRBQ` v1 (flat) or v2 (2-level hierarchical) file
+        // Pass 3: Assemble flat or 2-level hierarchical KRBQ with the selected ID offset width.
         // =====================================================================
         let centroids_off = KRBQ_HEADER_SIZE as u64;
         let has_summaries = part_summaries.is_some();
@@ -2141,6 +2354,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let out_file = File::create(output_path)?;
         let mut w = BufWriter::with_capacity(128 * 1024, out_file);
 
+        let expected_size;
         if let Some(ref plan) = hier_plan {
             flags |= KRBQ_FLAG_HIERARCHICAL_L1;
             let n_l1 = plan.groups.len();
@@ -2208,7 +2422,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             let doc_ids_off = cursor;
 
             let header = KrbqHeader {
-                version: KRBQ_VERSION_2,
+                version: width.version(true),
                 bits: self.bits,
                 metric,
                 dim,
@@ -2225,6 +2439,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
             };
 
             // 1. Write 80B Header + L1 Coarse Prefix (`< 512 KiB` even at 10M x 768d!)
+            expected_size = header
+                .fixed_bytes()?
+                .checked_add(total_id_bytes)
+                .ok_or_else(|| KallimaError::InvalidArgument("KRBQ file size overflow".into()))?;
             write_krbq_header(&mut w, &header)?;
             w.write_all(&(n_l1 as u32).to_le_bytes())?;
             w.write_all(&0u32.to_le_bytes())?;
@@ -2297,7 +2515,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             let doc_ids_off = cursor;
 
             let header = KrbqHeader {
-                version: KRBQ_VERSION,
+                version: width.version(false),
                 bits: self.bits,
                 metric,
                 dim,
@@ -2313,6 +2531,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 flags,
             };
 
+            expected_size = header
+                .fixed_bytes()?
+                .checked_add(total_id_bytes)
+                .ok_or_else(|| KallimaError::InvalidArgument("KRBQ file size overflow".into()))?;
             write_krbq_header(&mut w, &header)?;
             w.write_all(&rot_centroids_f16)?;
             for &nsq in &centroid_norm_sq {
@@ -2372,7 +2594,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 let rec_off = idx * spill_rec_bytes;
                 let vec_slot = le_u32(&part_records_buf, rec_off);
                 w.write_all(&vec_slot.to_le_bytes())?;
-                slot_to_part[vec_slot as usize] = (p as u32, idx as u32);
+                let location = slot_to_part.get_mut(vec_slot as usize).ok_or_else(|| {
+                    KallimaError::CorruptArtifact("invalid KRBQ spill slot".into())
+                })?;
+                *location = (p as u32, idx as u32);
             }
 
             // 2. Write `factors: [(f_add, f_rescale, f_error); cnt]`
@@ -2462,6 +2687,11 @@ impl VectorBackend for IvfRabitqVectorBackend {
         w.flush()?;
         drop(w);
         let size_bytes = fs::metadata(output_path)?.len();
+        if size_bytes != expected_size {
+            return Err(KallimaError::CorruptArtifact(
+                "KRBQ spill size mismatch".into(),
+            ));
+        }
 
         Ok(IndexArtifact {
             engine_id: self.engine_id().to_string(),
@@ -2477,7 +2707,14 @@ impl VectorBackend for IvfRabitqVectorBackend {
     }
 }
 
-/// Zero-copy `mmap`-backed local reader for `KRBQ` v1 files.
+/// Narrow artifacts retain their existing hash lookup. Wide artifacts keep only slot numbers
+/// on the heap, avoiding a second copy of potentially more than 4 GiB of ID strings.
+enum IdLookup {
+    Narrow(HashMap<String, usize>),
+    Wide(Vec<u32>),
+}
+
+/// Zero-copy `mmap`-backed local reader for `KRBQ` v1/v2/v3 files.
 pub struct IvfRabitqVectorReader {
     mmap: Mmap,
     coarse: KrbqCoarseIndex,
@@ -2485,7 +2722,7 @@ pub struct IvfRabitqVectorReader {
     id_offsets_start: usize,
     id_bytes_start: usize,
     slot_map_start: usize,
-    id_to_slot: HashMap<String, usize>,
+    id_to_slot: IdLookup,
 }
 
 impl IvfRabitqVectorReader {
@@ -2496,65 +2733,42 @@ impl IvfRabitqVectorReader {
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&mmap)?;
         let h = coarse.header;
 
-        // Validate partition byte ranges against mmap length.
-        for (i, entry) in coarse.directory.iter().enumerate() {
-            let start = entry.offset as usize;
-            let end = start.checked_add(entry.byte_len as usize).ok_or_else(|| {
-                KallimaError::CorruptArtifact("KRBQ partition end overflow".into())
-            })?;
-            if end > mmap.len() {
-                return Err(KallimaError::CorruptArtifact(format!(
-                    "KRBQ partition {i} out of bounds: {end} > {}",
-                    mmap.len()
-                )));
-            }
-        }
-
+        // The immutable artifact's length independently fixes the terminal offset.
+        // Validate as u64 before narrowing any offset for indexing into this mapping.
+        let total = h.validate_offsets(&mmap, mmap.len() as u64)?;
+        let width = h.id_width();
         let id_offsets_start = h.doc_ids_off as usize;
-        let id_offsets_len = h
-            .num_vecs
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ id_offsets overflow".into()))?;
-        let id_bytes_start = id_offsets_start
-            .checked_add(id_offsets_len)
-            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ id_bytes_start overflow".into()))?;
-        if id_bytes_start > mmap.len() {
-            return Err(KallimaError::CorruptArtifact(
-                "truncated KRBQ id_offsets table".into(),
-            ));
-        }
-
-        let total_id_bytes = le_u32(&mmap, id_offsets_start + h.num_vecs * 4) as usize;
-        let slot_map_start = id_bytes_start
-            .checked_add(total_id_bytes)
-            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ slot_map_start overflow".into()))?;
-        let slot_map_end = h
-            .num_vecs
-            .checked_mul(8)
-            .and_then(|v| slot_map_start.checked_add(v))
-            .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ slot_map overflow".into()))?;
-        if slot_map_end > mmap.len() {
-            return Err(KallimaError::CorruptArtifact(
-                "truncated KRBQ doc_id or slot_map tail".into(),
-            ));
-        }
-
-        let mut id_to_slot = HashMap::with_capacity(h.num_vecs);
+        let slot_map_start = mmap.len() - h.num_vecs * 8;
+        let id_bytes_start = slot_map_start - total as usize;
+        let table = &mmap[id_offsets_start..id_bytes_start];
+        let mut lookup = match width {
+            IdWidth::Narrow => IdLookup::Narrow(HashMap::with_capacity(h.num_vecs)),
+            IdWidth::Wide => IdLookup::Wide(Vec::with_capacity(h.num_vecs)),
+        };
+        let mut start = 0;
         for i in 0..h.num_vecs {
-            let o0 = id_offsets_start + i * 4;
-            let s = le_u32(&mmap, o0) as usize;
-            let e = le_u32(&mmap, o0 + 4) as usize;
-            if s > e || e > total_id_bytes {
-                return Err(KallimaError::CorruptArtifact(format!(
-                    "corrupt KRBQ id_offsets at slot {i}"
-                )));
+            let end = width.read(table, i + 1);
+            let id = std::str::from_utf8(
+                &mmap[id_bytes_start + start as usize..id_bytes_start + end as usize],
+            )
+            .map_err(|err| {
+                KallimaError::CorruptArtifact(format!("invalid KRBQ UTF-8 doc_id: {err}"))
+            })?;
+            match &mut lookup {
+                IdLookup::Narrow(map) => {
+                    map.insert(id.to_owned(), i);
+                }
+                IdLookup::Wide(slots) => slots.push(i as u32),
             }
-            let id_str = std::str::from_utf8(&mmap[id_bytes_start + s..id_bytes_start + e])
-                .map_err(|err| {
-                    KallimaError::CorruptArtifact(format!("invalid KRBQ UTF-8 doc_id: {err}"))
-                })?;
-            id_to_slot.insert(id_str.to_string(), i);
+            start = end;
+        }
+        if let IdLookup::Wide(slots) = &mut lookup {
+            // Secondary sort by slot preserves the old last-write-wins lookup for duplicate IDs.
+            slots.sort_unstable_by_key(|&i| {
+                let a = width.read(table, i as usize) as usize;
+                let b = width.read(table, i as usize + 1) as usize;
+                (&mmap[id_bytes_start + a..id_bytes_start + b], i)
+            });
         }
 
         // Validate slot_to_part entries so query hot paths never panic on corrupt indices.
@@ -2562,7 +2776,10 @@ impl IvfRabitqVectorReader {
             let base = slot_map_start + i * 8;
             let pid = le_u32(&mmap, base) as usize;
             let in_part = le_u32(&mmap, base + 4) as usize;
-            if pid >= h.nlist || in_part >= coarse.directory[pid].count as usize {
+            if pid >= h.nlist
+                || in_part >= coarse.directory[pid].count as usize
+                || le_u32(&mmap, coarse.directory[pid].offset as usize + in_part * 4) as usize != i
+            {
                 return Err(KallimaError::CorruptArtifact(format!(
                     "corrupt KRBQ slot_to_part entry at slot {i}"
                 )));
@@ -2577,7 +2794,7 @@ impl IvfRabitqVectorReader {
             id_offsets_start,
             id_bytes_start,
             slot_map_start,
-            id_to_slot,
+            id_to_slot: lookup,
         })
     }
 
@@ -2588,11 +2805,23 @@ impl IvfRabitqVectorReader {
 
     #[inline]
     fn doc_id(&self, slot: usize) -> &str {
-        let o0 = self.id_offsets_start + slot * 4;
-        let s = le_u32(&self.mmap, o0) as usize;
-        let e = le_u32(&self.mmap, o0 + 4) as usize;
+        let width = self.coarse.header.id_width();
+        let table = &self.mmap[self.id_offsets_start..self.id_bytes_start];
+        let s = width.read(table, slot) as usize;
+        let e = width.read(table, slot + 1) as usize;
         std::str::from_utf8(&self.mmap[self.id_bytes_start + s..self.id_bytes_start + e])
             .unwrap_or("")
+    }
+
+    fn lookup(&self, id: &str) -> Option<usize> {
+        match &self.id_to_slot {
+            IdLookup::Narrow(map) => map.get(id).copied(),
+            IdLookup::Wide(slots) => {
+                let end = slots.partition_point(|&i| self.doc_id(i as usize) <= id);
+                let slot = slots[end.checked_sub(1)?] as usize;
+                (self.doc_id(slot) == id).then_some(slot)
+            }
+        }
     }
 
     /// Searches and returns raw [`RabitqCandidate`]s with error bounds (for online exact rerank pruning).
@@ -2620,7 +2849,7 @@ impl IvfRabitqVectorReader {
             if allow_set.len() <= direct_cutoff {
                 let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(allow_set.len());
                 for id in allow_set {
-                    if let Some(&slot) = self.id_to_slot.get(id) {
+                    if let Some(slot) = self.lookup(id) {
                         let base = self.slot_map_start + slot * 8;
                         let pid = le_u32(&self.mmap, base) as usize;
                         let in_part = le_u32(&self.mmap, base + 4) as usize;
@@ -2768,7 +2997,7 @@ impl VectorReader for IvfRabitqVectorReader {
             if allow_set.len() <= direct_cutoff {
                 let mut targets: Vec<(usize, usize, usize)> = Vec::with_capacity(allow_set.len());
                 for id in allow_set {
-                    if let Some(&slot) = self.id_to_slot.get(id) {
+                    if let Some(slot) = self.lookup(id) {
                         let base = self.slot_map_start + slot * 8;
                         let pid = le_u32(&self.mmap, base) as usize;
                         let in_part = le_u32(&self.mmap, base + 4) as usize;
@@ -3682,4 +3911,156 @@ pub fn rebalance_krbq_partitions(
             vectors_reassigned,
         },
     ))
+}
+
+#[cfg(test)]
+mod krbq_ids {
+    use super::*;
+
+    fn build(path: &Path, hierarchical: bool, wide: bool) -> Vec<VectorRecord> {
+        let mut backend = IvfRabitqVectorBackend::new(
+            if hierarchical {
+                RabitqBits::Bits1
+            } else {
+                RabitqBits::Bits4
+            },
+            1.0,
+        )
+        .with_hierarchical_threshold(if hierarchical { 0 } else { usize::MAX });
+        backend.force_wide_ids = wide;
+        let records: Vec<_> = (0..72)
+            .map(|i| VectorRecord {
+                doc_id: if i == 1 || i == 69 {
+                    "雪🦋".into()
+                } else {
+                    format!("id-{}", 72 - i)
+                },
+                vector: vec![1., (i % 9) as f32, (i / 9) as f32],
+            })
+            .collect();
+        let budget = BuildBudget {
+            num_threads: if hierarchical { 2 } else { 1 },
+            ..BuildBudget::default()
+        };
+        backend
+            .build(&records, 3, DistanceMetric::Dot, path, &budget)
+            .unwrap();
+        records
+    }
+
+    #[test]
+    fn krbq_wide_offsets_preserve_both_layouts_and_duplicate_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        for hierarchical in [false, true] {
+            let legacy = dir.path().join("old");
+            let wide = dir.path().join("wide");
+            let rows = build(&legacy, hierarchical, false);
+            build(&wide, hierarchical, true);
+            let old = IvfRabitqVectorReader::open(&legacy, 1.0).unwrap();
+            let new = IvfRabitqVectorReader::open(&wide, 1.0).unwrap();
+            let h = old.coarse().header;
+            assert_eq!(h.version, if hierarchical { 2 } else { 1 });
+            assert_eq!(new.coarse().header.version, 3);
+            assert_eq!(new.coarse().is_hierarchical(), hierarchical);
+            // Reconstruct the exact expected new file independently of the offset codec.
+            let mut expected = old.mmap[..h.doc_ids_off as usize].to_vec();
+            expected[4..6].copy_from_slice(&3u16.to_le_bytes());
+            let mut pos = 0u64;
+            expected.extend_from_slice(&pos.to_le_bytes());
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(old.doc_id(i), row.doc_id);
+                assert_eq!(new.doc_id(i), row.doc_id);
+                pos += row.doc_id.len() as u64;
+                expected.extend_from_slice(&pos.to_le_bytes());
+            }
+            expected.extend_from_slice(&old.mmap[old.id_bytes_start..]);
+            assert_eq!(expected, &new.mmap[..]);
+            for reader in [&old, &new] {
+                assert_eq!(reader.lookup("雪🦋"), Some(69));
+                assert_eq!(reader.lookup(""), None);
+                assert_eq!(reader.lookup("id-0"), None);
+                assert_eq!(reader.lookup("id-72"), Some(0));
+            }
+            let query = &rows[7].vector;
+            assert_eq!(
+                old.search(query, 10, None).unwrap(),
+                new.search(query, 10, None).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn krbq_id_width_at_u32_boundary_without_large_allocation() {
+        let limit = u64::from(u32::MAX);
+        let beyond = next_id_offset(limit, 1).unwrap();
+        let narrow = IdWidth::for_bytes(limit);
+        let wide = IdWidth::for_bytes(beyond);
+        assert_eq!((narrow.version(false), narrow.version(true)), (1, 2));
+        assert_eq!((wide.version(false), wide.version(true)), (3, 3));
+        let mut buf = vec![];
+        narrow.write(&mut buf, limit).unwrap();
+        assert_eq!(narrow.read(&buf, 0), limit);
+        assert!(narrow.write(&mut buf, beyond).is_err());
+        assert!(next_id_offset(u64::MAX, 1).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        build(&path, false, true);
+        let mut bytes = fs::read(path).unwrap();
+        let h = KrbqHeader::parse(&bytes).unwrap();
+        bytes.truncate(h.doc_ids_off as usize);
+        for i in 0..=h.num_vecs {
+            let offset = match i {
+                0 => 0,
+                1 => limit,
+                _ => beyond,
+            };
+            wide.write(&mut bytes, offset).unwrap();
+            assert_eq!(wide.read(&bytes[h.doc_ids_off as usize..], i), offset);
+        }
+        let logical_len = h.fixed_bytes().unwrap() + beyond;
+        assert_eq!(h.validate_offsets(&bytes, logical_len).unwrap(), beyond);
+        assert!(h.validate_offsets(&bytes, logical_len - 1).is_err());
+        assert!(h.validate_offsets(&bytes, logical_len + 1).is_err());
+    }
+
+    #[test]
+    fn krbq_rejects_corrupt_offsets_slots_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        for wide in [false, true] {
+            build(&path, false, wide);
+            let valid = fs::read(&path).unwrap();
+            let h = KrbqHeader::parse(&valid).unwrap();
+            let start = h.doc_ids_off as usize;
+            let width = h.id_width().bytes();
+            let reject = |bytes: &[u8]| {
+                fs::write(&path, bytes).unwrap();
+                assert!(matches!(
+                    IvfRabitqVectorReader::open(&path, 1.0),
+                    Err(KallimaError::CorruptArtifact(_))
+                ));
+            };
+            for (offset, bytes) in [
+                (4, 99u16.to_le_bytes().to_vec()),
+                (64, u64::MAX.to_le_bytes().to_vec()),
+                (h.dir_off as usize, u64::MAX.to_le_bytes().to_vec()),
+                (h.partitions_off as usize, u32::MAX.to_le_bytes().to_vec()),
+                (start, vec![1]),
+                (start + 2 * width, vec![1]),
+                (start + width, vec![255; width]),
+                (start + h.num_vecs * width, vec![0; width]),
+                (start + (h.num_vecs + 1) * width, vec![255]),
+            ] {
+                let mut bad = valid.clone();
+                bad[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                reject(&bad);
+            }
+            reject(&valid[..start + width - 1]);
+            reject(&valid[..valid.len() - 1]);
+            let mut trailing = valid.clone();
+            trailing.push(0);
+            reject(&trailing);
+        }
+    }
 }

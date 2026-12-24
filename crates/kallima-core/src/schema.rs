@@ -562,6 +562,31 @@ impl Default for ColumnCatalog {
     }
 }
 
+/// Global counts across all output chunks retain the same deterministic
+/// frequency and type decisions as a single large segment.
+#[derive(Default)]
+pub(crate) struct PromotionCounts(BTreeMap<String, (usize, DType)>);
+
+impl PromotionCounts {
+    pub(crate) fn observe(&mut self, doc: &Document) {
+        for (k, v) in &doc.attributes {
+            if RESERVED_COLUMN_NAMES.contains(&k.as_str()) {
+                continue;
+            }
+            let vdt = infer_dtype_from_attr(v);
+            self.0
+                .entry(k.clone())
+                .and_modify(|(cnt, dt)| {
+                    *cnt += 1;
+                    if *dt != vdt {
+                        *dt = common_supertype(dt, &vdt).unwrap_or(DType::Utf8);
+                    }
+                })
+                .or_insert((1, vdt));
+        }
+    }
+}
+
 impl ColumnCatalog {
     /// Returns `true` when no columns have been allocated, promoted, or dropped yet.
     #[inline]
@@ -722,34 +747,24 @@ impl ColumnCatalog {
     ///
     /// Deterministic ranking: highest document frequency first, ties broken lexicographically by name.
     pub fn promote_from_docs(&mut self, docs: &[Document], epoch: u64) -> Result<()> {
-        let mut counts: BTreeMap<&str, (usize, DType)> = BTreeMap::new();
+        let mut counts = PromotionCounts::default();
         for doc in docs {
-            for (k, v) in &doc.attributes {
-                if RESERVED_COLUMN_NAMES.contains(&k.as_str()) {
-                    continue;
-                }
-                let vdt = infer_dtype_from_attr(v);
-                counts
-                    .entry(k.as_str())
-                    .and_modify(|(cnt, dt)| {
-                        *cnt += 1;
-                        if *dt != vdt {
-                            *dt = common_supertype(dt, &vdt).unwrap_or(DType::Utf8);
-                        }
-                    })
-                    .or_insert((1, vdt));
-            }
+            counts.observe(doc);
         }
+        self.promote_counts(counts, epoch)
+    }
 
+    pub(crate) fn promote_counts(&mut self, counts: PromotionCounts, epoch: u64) -> Result<()> {
+        let counts = counts.0;
         // Update inferred dtype on existing non-schema-declared columns if widened.
         let mut candidates: Vec<(&str, usize, DType)> = Vec::new();
-        for (name, (cnt, dt)) in counts {
+        for (name, (cnt, dt)) in &counts {
             if let Some(existing) = self.columns.get_mut(name) {
-                if !existing.schema_declared && existing.dtype != dt {
-                    existing.dtype = common_supertype(&existing.dtype, &dt).unwrap_or(DType::Utf8);
+                if !existing.schema_declared && &existing.dtype != dt {
+                    existing.dtype = common_supertype(&existing.dtype, dt).unwrap_or(DType::Utf8);
                 }
             } else {
-                candidates.push((name, cnt, dt));
+                candidates.push((name, *cnt, dt.clone()));
             }
         }
 

@@ -28,6 +28,8 @@ pub enum FailpointKind {
     DelBitmapPut,
     /// Creation of an immutable routing leaf.
     RoutingPagePut,
+    /// An immutable, sorted run replacing complete routed WAL groups.
+    RunPut,
     /// Numbered immutable Manifest CAS (`ns/{ns}/manifests/{epoch}.json`).
     ManifestCas,
     /// The manifest has been committed, but its successful PUT response is lost.
@@ -51,6 +53,7 @@ impl FailpointKind {
             FailpointKind::SegmentMultipartUpload => "segment_multipart_upload",
             FailpointKind::SegmentMultipartComplete => "segment_multipart_complete",
             FailpointKind::DelBitmapPut => "del_bitmap_put",
+            FailpointKind::RunPut => "run_put",
             FailpointKind::RoutingPagePut => "routing_page_put",
             FailpointKind::ManifestCas => "manifest_cas",
             FailpointKind::ManifestCasResponse => "manifest_cas_response",
@@ -73,6 +76,7 @@ impl FailpointKind {
                 Some(FailpointKind::SegmentMultipartComplete)
             }
             "del_bitmap_put" | "del_put" => Some(FailpointKind::DelBitmapPut),
+            "run_put" => Some(FailpointKind::RunPut),
             "routing_page_put" => Some(FailpointKind::RoutingPagePut),
             "manifest_cas" | "manifest" => Some(FailpointKind::ManifestCas),
             "manifest_cas_response" => Some(FailpointKind::ManifestCasResponse),
@@ -207,7 +211,9 @@ impl FaultInjector {
 
     /// Classifies an object-store PUT key into its semantic Kallima failpoint kind.
     pub fn classify_put_key(key: &str) -> Option<FailpointKind> {
-        if (key.contains("/wal/") || key.contains("/streams/")) && key.ends_with(".wal") {
+        if key.contains("/runs/") && key.ends_with(".krun") {
+            Some(FailpointKind::RunPut)
+        } else if (key.contains("/wal/") || key.contains("/streams/")) && key.ends_with(".wal") {
             Some(FailpointKind::WalPut)
         } else if key
             .rsplit_once("/incarnations/")

@@ -134,11 +134,17 @@ fn encode_frame(
     };
 
     let crc = crc32fast::hash(&payload);
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+    let len = u32::try_from(payload.len())
+        .map_err(|_| KallimaError::InvalidArgument("WAL frame exceeds u32 payload limit".into()))?;
+    let mut out = Vec::with_capacity(
+        HEADER_LEN
+            .checked_add(payload.len())
+            .ok_or_else(|| KallimaError::InvalidArgument("WAL frame length overflow".into()))?,
+    );
     out.extend_from_slice(WAL_MAGIC);
     out.extend_from_slice(&WAL_VERSION.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&payload);
     Ok((Bytes::from(out), crc))
@@ -186,7 +192,7 @@ fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
     let payload_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let expected_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
 
-    if HEADER_LEN + payload_len != bytes.len() {
+    if HEADER_LEN.checked_add(payload_len) != Some(bytes.len()) {
         return Err(KallimaError::CorruptArtifact(
             "KWAL payload length mismatch".into(),
         ));
