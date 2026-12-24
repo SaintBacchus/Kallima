@@ -154,6 +154,22 @@ impl RootLog {
         Ok(log)
     }
 
+    /// Bind a continuation to its recorded lifetime without creating any
+    /// objects or preloading an unrelated, possibly much larger, latest WAL.
+    /// head() compares the live generation before deriving any object path.
+    pub(crate) fn for_cursor(
+        store: Arc<StorageClient>,
+        ns: &str,
+        generation: String,
+    ) -> Result<Self> {
+        validate_namespace_id(ns)?;
+        Ok(Self {
+            store,
+            ns: ns.into(),
+            generation,
+        })
+    }
+
     fn check_layout(ns: &str, listing: &NamespaceRemoteListing) -> Result<()> {
         if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(ns.into()));
@@ -172,10 +188,10 @@ impl RootLog {
 
     async fn head(&self) -> Result<Option<u64>> {
         let listing = self.store.inspect_namespace(&self.ns).await?;
-        Self::check_layout(&self.ns, &listing)?;
         if listing.generation.as_deref() != self.generation() {
             return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
         }
+        Self::check_layout(&self.ns, &listing)?;
         Ok(listing.latest_manifest_epoch)
     }
 
@@ -293,16 +309,17 @@ impl RootLog {
         let Some(epoch) = self.head().await? else {
             return Ok(None);
         };
-        self.verify_from(epoch, wanted).await.map(Some)
+        self.verify_from(epoch, wanted, true).await.map(Some)
     }
 
     async fn verify_from(
         &self,
         mut epoch: u64,
         wanted: Option<u64>,
+        validate_latest: bool,
     ) -> Result<(Root, Option<Bytes>)> {
         for _ in 0..4 {
-            let proof = self.read_chain(epoch, wanted).await;
+            let proof = self.read_chain(epoch, wanted, validate_latest).await;
             // A new checkpoint can retire and reopen the slot we just read.
             // Discard the entire proof (including any candidate) on head advance.
             match self.head().await? {
@@ -320,6 +337,7 @@ impl RootLog {
         &self,
         mut epoch: u64,
         wanted: Option<u64>,
+        validate_latest: bool,
     ) -> Result<(Root, Option<Bytes>)> {
         let physical = generation_ns(&self.ns, self.generation());
         let mut head: Option<Root> = None;
@@ -344,11 +362,29 @@ impl RootLog {
                 if root.view.parent != latest.view.checkpoint {
                     return Err(corrupt("checkpoint identity mismatch"));
                 }
-                self.validate_view(latest).await?;
+                if validate_latest {
+                    self.validate_view(latest).await?;
+                }
                 return Ok((latest.clone(), candidate));
             }
             child = Some(root);
             epoch -= 1;
+        }
+    }
+
+    /// Select metadata only. The reader must validate the selected directory
+    /// and its complete WAL frontier during replay before exposing any rows.
+    /// Later appends are not part of the pinned view.
+    pub(crate) async fn select_read_root(&self, wanted: Option<u64>) -> Result<Root> {
+        let missing = || match wanted {
+            Some(n) => KallimaError::SnapshotExpired(format!("root {n} is no longer active")),
+            None => KallimaError::NamespaceNotFound(self.ns.clone()),
+        };
+        let epoch = self.head().await?.ok_or_else(missing)?;
+        let (tip, candidate) = self.verify_from(epoch, wanted, false).await?;
+        match wanted {
+            None => Ok(tip),
+            Some(_) => self.decode(&candidate.ok_or_else(missing)?),
         }
     }
 

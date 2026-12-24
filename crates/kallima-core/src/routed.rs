@@ -15,7 +15,9 @@ use crate::storage::wal::{WalBatch, WalOp};
 use crate::storage::StorageClient;
 use crate::{Document, SupersedeResult};
 
+mod snapshot;
 mod validate;
+pub use snapshot::{RoutedPage, RoutedSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -94,6 +96,12 @@ impl RoutedWriter {
             .latest()
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.clone()))?;
+        let (dir, docs) = self.materialize(&root).await?;
+        Ok((root, dir, docs))
+    }
+
+    async fn materialize(&self, root: &Root) -> Result<(Directory, BTreeMap<String, Document>)> {
+        let ns = &self.initial.namespace;
         let dir = Directory::open(
             self.store.clone(),
             ns,
@@ -103,7 +111,7 @@ impl RoutedWriter {
         .await?;
         let mut docs = BTreeMap::new();
         self.log
-            .replay_batches(&root, &dir, |op| match op {
+            .replay_batches(root, &dir, |op| match op {
                 WalOp::Upsert { document } => {
                     docs.insert(document.id.clone(), document);
                 }
@@ -113,7 +121,7 @@ impl RoutedWriter {
                 _ => unreachable!("validated replacement or delete"),
             })
             .await?;
-        Ok((root, dir, docs))
+        Ok((dir, docs))
     }
 
     /// Materialized reference replay, including unexpired and expired records.
@@ -122,9 +130,8 @@ impl RoutedWriter {
         Ok((root, docs))
     }
 
-    pub async fn prepare(&self, changes: &[Change], now: i64) -> Result<PreparedBatch> {
-        let (base, dir, mut docs) = self.load().await?;
-        let mut state = if base.wal_seq() == 0 {
+    fn state(&self, base: &Root) -> Result<WriteState> {
+        let state = if base.wal_seq() == 0 {
             self.initial.clone()
         } else {
             serde_json::from_str(base.write_state())
@@ -135,6 +142,12 @@ impl RoutedWriter {
                 "routed write state mismatch".into(),
             ));
         }
+        Ok(state)
+    }
+
+    pub async fn prepare(&self, changes: &[Change], now: i64) -> Result<PreparedBatch> {
+        let (base, dir, mut docs) = self.load().await?;
+        let mut state = self.state(&base)?;
         let (ops, revisions) =
             validate::normalize(changes, base.epoch(), now, &mut docs, &mut state)?;
         let proposal = if ops.is_empty() {

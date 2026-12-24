@@ -72,7 +72,7 @@ pub(super) fn normalize(
     }
     let mut ops = Vec::with_capacity(changes.len());
     let mut results = Vec::new();
-    let mut ts = now;
+    let mut batch_ts = now;
     let mut live = docs.values().filter(|d| d.is_alive(now)).count() as u64;
     for Change { op, condition } in changes {
         // An acknowledged revision can invalidate its own precondition.
@@ -123,13 +123,14 @@ pub(super) fn normalize(
                     let next = t
                         .checked_add(1)
                         .ok_or_else(|| PreconditionFailed("document timestamp exhausted".into()))?;
-                    ts = ts.max(next);
+                    batch_ts = batch_ts.max(next);
                 }
             }
             WriteCondition::None | WriteCondition::IfManifestEpochEq { .. } => {}
         }
         // A later unconditional write must not lower a version advanced by CAS
         // under a frozen or backward-moving clock.
+        let mut ts = batch_ts;
         let mut advance = |id: &str| -> Result<()> {
             if let Some(old) = docs.get(id).filter(|d| d.is_alive(now)) {
                 ts =
@@ -171,7 +172,10 @@ pub(super) fn normalize(
                 let Some(d) = docs.get_mut(&p.id).filter(|d| d.is_alive(now)) else {
                     continue;
                 };
-                p.apply_to(d, ts);
+                // Only a matched CAS advances the transaction clock. A local
+                // version bump must not extend TTL or date unrelated writes.
+                p.apply_to(d, batch_ts);
+                d.updated_at_ms = ts;
                 validate_validity_window(d.valid_from_ms, d.valid_until_ms)?;
                 live -= u64::from(!d.is_alive(now));
                 ops.push(WalOp::Upsert {

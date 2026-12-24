@@ -307,3 +307,6 @@ async fn clock_regression_and_revision_key_reuse_cannot_bypass_conditions() -> T
     assert_eq!(writer.replay().await?, before);
     Ok(())
 }
+
+mod oracle;
+mod reads;

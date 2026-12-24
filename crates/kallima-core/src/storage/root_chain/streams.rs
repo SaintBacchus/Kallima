@@ -42,6 +42,13 @@ pub(super) struct Journal {
     setsum: Setsum,
 }
 
+impl Root {
+    /// Inclusive local sequence numbers. Streams absent from this map are empty.
+    pub fn stream_heads(&self) -> &BTreeMap<u64, u64> {
+        &self.view.journal.heads
+    }
+}
+
 impl Journal {
     pub(super) fn is_empty(&self) -> bool {
         self.batches.is_empty()

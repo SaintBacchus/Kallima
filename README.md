@@ -205,7 +205,7 @@ async fn main() -> kallima_core::Result<()> {
 - [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, Suite 1 (`lite` / `large-100k` / **`1m` million-scale streaming**), Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results**.
 - [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Phase 2 kernel deepening design spec (Slices 6–10, all delivered).
 - [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) — Phase 3 master architecture spec (Slices 11–21: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & Query IR, Guardrails & `__sys_*`, HLL Stats & `EXPLAIN`, `ColumnId`, Streaming Compaction, Bi-Temporal & Graph Memory, 10M Cold Search, `kallima-cli`, and ClickHouse-style Regression Fortress).
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones through Slice-37, the [implementation sequence for Slices 38–46](docs/ROADMAP.md#cow-roadmap), and the release and integration backlog.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones through Slice-38, the [implementation sequence for Slices 39–46](docs/ROADMAP.md#cow-roadmap), and the release and integration backlog.
 - [AGENTS.md](AGENTS.md) — Architectural invariants, development resource selection, and verification workflow.
 
 ---

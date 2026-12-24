@@ -153,7 +153,7 @@ async fn delayed_creates_cannot_reclaim_retired_slots() -> TestResult {
         store.put_create(&slot, late.bytes()).await?;
         let reader = RootLog::bind(client(&objects), NS).await?;
         // Resume a verifier that listed this slot before the checkpoint won.
-        let (tip, proof) = reader.verify_from(epoch, Some(epoch)).await?;
+        let (tip, proof) = reader.verify_from(epoch, Some(epoch), true).await?;
         assert_eq!(tip, checkpoint);
         assert!(proof.is_none());
         assert!(matches!(
