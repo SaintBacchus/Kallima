@@ -933,14 +933,32 @@ pub fn parse_kseg_v2_trailer(tail: &[u8]) -> Option<(u64, u32, u32)> {
 
 /// Verifies CRC32 and deserializes a `.kseg v2` footer JSON payload.
 pub fn parse_kseg_v2_footer(footer_bytes: &[u8], expected_crc32: u32) -> Result<KsegV2Footer> {
-    let actual_crc = crc32fast::hash(footer_bytes);
+    parse_kseg_v2_footer_parts(footer_bytes, &[], expected_crc32)
+}
+
+/// Read a footer split across a supplementary Range and the initial tail.
+/// Check the original byte sequence, including whitespace, before parsing.
+/// Chaining slices avoids another allocation proportional to the footer length.
+pub(crate) fn parse_kseg_v2_footer_parts(
+    prefix: &[u8],
+    suffix: &[u8],
+    expected_crc32: u32,
+) -> Result<KsegV2Footer> {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(prefix);
+    crc.update(suffix);
+    let actual_crc = crc.finalize();
     if actual_crc != expected_crc32 {
         return Err(KallimaError::CorruptArtifact(format!(
             "kseg v2 footer CRC32 mismatch: expected {expected_crc32:#x}, got {actual_crc:#x}"
         )));
     }
-    serde_json::from_slice(footer_bytes)
-        .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt kseg v2 footer JSON: {e}")))
+    if suffix.is_empty() {
+        serde_json::from_slice(prefix)
+    } else {
+        serde_json::from_reader(prefix.chain(suffix))
+    }
+    .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt kseg v2 footer JSON: {e}")))
 }
 
 pub fn read_cached_kseg_v2_footer(seg_dir: &Path) -> Result<Option<KsegV2Footer>> {

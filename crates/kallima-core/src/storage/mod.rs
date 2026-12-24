@@ -925,10 +925,10 @@ impl StorageClient {
         let strip = format!("{prefix}/");
         let keys = match &self.s3_heads {
             Some(s3) if !include_objects => match s3.small_head(self, ns, &strip).await? {
-                Some(keys) => keys,
-                None => {
+                head::HeadPage::Complete(keys) => keys,
+                head::HeadPage::Logs(first) => {
                     return Ok(NamespaceInventory {
-                        head: self.large_head(ns, None).await?,
+                        head: self.large_head(ns, None, first).await?,
                         ..Default::default()
                     })
                 }

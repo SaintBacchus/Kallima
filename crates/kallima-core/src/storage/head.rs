@@ -14,6 +14,65 @@ const MAX_HINTS: usize = 4096;
 // compare below it. Fall back to scanning that log without a cursor.
 const OFFSET_LIMIT: u64 = 100_000_000_000;
 
+pub(super) enum HeadPage {
+    Complete(Vec<ObjectMeta>),
+    Logs(Option<WalPrefix>),
+}
+
+/// Only WALs from an ordered first page in the original namespace layout.
+/// This value is single-use and is never retained in a performance hint.
+pub(super) struct WalPrefix {
+    marker: ObjectMeta,
+    after: ObjPath,
+    seqs: Vec<u64>,
+}
+
+impl WalPrefix {
+    fn from_truncated(ordered: bool, prefix: &str, keys: &[ObjectMeta]) -> Option<Self> {
+        // Without a delimiter StartAfter=g covers g/, generation,
+        // incarnations/ and tombstone.json before reaching wal/. Accept
+        // only the original layout and fail closed on unexpected keys.
+        if !ordered || keys.len() != LARGE_HEAD_KEYS {
+            return None;
+        }
+        let (marker, rest) = keys.split_first()?;
+        if marker.location.as_ref().strip_prefix(prefix)? != "generation" {
+            return None;
+        }
+        let mut previous = marker.location.as_ref();
+        let mut seqs = Vec::new();
+        for key in rest {
+            let path = key.location.as_ref();
+            if path <= previous {
+                return None;
+            }
+            previous = path;
+            let name = path.strip_prefix(prefix)?;
+            if name.starts_with("manifests/") || name.starts_with("segments/") {
+                continue;
+            }
+            let digits = name.strip_prefix("wal/")?.strip_suffix(".wal")?;
+            if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let seq = digits.parse::<u64>().ok()?;
+            if seq >= OFFSET_LIMIT {
+                return None;
+            }
+            seqs.push(seq);
+        }
+        // Strict lexical order means the last key is a WAL iff any was seen.
+        if seqs.is_empty() {
+            return None;
+        }
+        Some(Self {
+            marker: marker.clone(),
+            after: keys.last()?.location.clone(),
+            seqs,
+        })
+    }
+}
+
 pub(super) struct S3Heads {
     client: Arc<dyn PaginatedListStore>,
     ordered: bool,
@@ -42,9 +101,9 @@ impl S3Heads {
         store: &StorageClient,
         ns: &str,
         prefix: &str,
-    ) -> Result<Option<Vec<ObjectMeta>>> {
+    ) -> Result<HeadPage> {
         if self.large(ns) {
-            return Ok(None);
+            return Ok(HeadPage::Logs(None));
         }
         store.lists.fetch_add(1, Ordering::Relaxed);
         let page = store
@@ -66,16 +125,20 @@ impl S3Heads {
             })
             .await?;
         if page.page_token.is_none() {
-            return Ok(Some(page.result.objects));
+            return Ok(HeadPage::Complete(page.result.objects));
         }
-        // Discard the truncated page. Resolve the active generation and
-        // list only its logs instead of walking every segment directory.
+        // Never forward a continuation token under a different prefix.
+        let wal = WalPrefix::from_truncated(
+            self.ordered && page.result.common_prefixes.is_empty(),
+            prefix,
+            &page.result.objects,
+        );
         let mut hints = self.large.lock().unwrap_or_else(|e| e.into_inner());
         if hints.len() >= MAX_HINTS {
             hints.clear();
         }
         hints.insert(ns.to_owned());
-        Ok(None)
+        Ok(HeadPage::Logs(wal))
     }
 }
 
@@ -163,6 +226,36 @@ impl StorageClient {
         Ok((generation, deleted))
     }
 
+    /// Finish the WAL scan before reading manifests or rechecking control.
+    /// The offset is the last physical key, even if GC just deleted that key.
+    async fn resume_wal(
+        &self,
+        ns: &str,
+        mut first: WalPrefix,
+    ) -> Result<Option<(String, Vec<u64>)>> {
+        let marker = &first.marker;
+        let tag = marker.e_tag.as_deref().filter(|s| !s.is_empty());
+        let (generation, mut tail) = match tokio::try_join!(
+            self.read_generation(ns, &marker.location, tag),
+            self.positions(self.wal_prefix(ns), Some(first.after), ".wal"),
+        ) {
+            Ok(pair) => pair,
+            // Retirement can remove the generation marker after page one.
+            Err(KallimaError::NamespaceDeleted(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if tail
+            .first()
+            .zip(first.seqs.last())
+            .is_some_and(|(next, prev)| next <= prev)
+        {
+            // A non-canonical tail or ignored StartAfter must not duplicate WALs.
+            return Ok(None);
+        }
+        first.seqs.append(&mut tail);
+        Ok(Some((generation, first.seqs)))
+    }
+
     /// Only hot refresh and post-append verification accept partial log tails.
     /// A new manifest can still require WALs before the old local cursor.
     pub(crate) async fn inspect_hot_namespace(
@@ -173,7 +266,8 @@ impl StorageClient {
         seq: u64,
     ) -> Result<NamespaceRemoteListing> {
         if self.s3_heads.as_ref().is_some_and(|s| s.large(ns)) {
-            self.large_head(ns, Some((generation, epoch, seq))).await
+            self.large_head(ns, Some((generation, epoch, seq)), None)
+                .await
         } else {
             self.inspect_namespace(ns).await
         }
@@ -183,10 +277,19 @@ impl StorageClient {
         &self,
         ns: &str,
         cursor: Option<(Option<&str>, Option<u64>, u64)>,
+        first: Option<WalPrefix>,
     ) -> Result<NamespaceRemoteListing> {
-        let (mut generation, mut deleted) = match cursor {
-            Some((g, _, _)) => (g.map(str::to_owned), false),
-            None => self.head_control(ns).await?,
+        let mut first_wals = None;
+        let (mut generation, mut deleted) = match (cursor, first) {
+            (Some((g, _, _)), _) => (g.map(str::to_owned), false),
+            (None, Some(page)) => match self.resume_wal(ns, page).await? {
+                Some((marker, seqs)) => {
+                    first_wals = Some(seqs);
+                    (Some(marker), false)
+                }
+                None => self.head_control(ns).await?,
+            },
+            (None, None) => self.head_control(ns).await?,
         };
         for attempt in 0..3 {
             let physical = generation_ns(ns, generation.as_deref());
@@ -202,9 +305,14 @@ impl StorageClient {
                 .map(|n| self.manifest_epoch_key(&physical, n));
             // WAL first. If GC already removed a committed WAL, the subsequent
             // manifest read must see the compaction that covered it.
-            let wal_seqs = self
-                .positions(self.wal_prefix(&physical), wal_offset, ".wal")
-                .await?;
+            // A generation change consumes and invalidates the whole prefix.
+            let wal_seqs = match first_wals.take() {
+                Some(seqs) => seqs,
+                None => {
+                    self.positions(self.wal_prefix(&physical), wal_offset, ".wal")
+                        .await?
+                }
+            };
             let (manifest_epochs, (observed, tombstone)) = tokio::try_join!(
                 self.positions(self.manifests_prefix(&physical), manifest_offset, ".json"),
                 self.head_control(ns),
@@ -239,6 +347,133 @@ mod tests {
     use bytes::Bytes;
     use object_store::memory::InMemory;
 
+    const NS: &str = "logs";
+
+    async fn fixture() -> Result<(StorageClient, Vec<ObjectMeta>)> {
+        let store = StorageClient::new(Arc::new(InMemory::new()), Some("db".into()));
+        store.ensure_generation(NS).await?;
+        store
+            .put_create(&store.manifest_epoch_key(NS, 1), Bytes::new())
+            .await?;
+        for seq in 1..=140 {
+            store
+                .put_create(&store.wal_key(NS, seq), Bytes::new())
+                .await?;
+        }
+        let mut keys = store.list_metas(&store.ns_prefix(NS)).await?;
+        keys.sort_by(|a, b| a.location.cmp(&b.location));
+        keys.truncate(LARGE_HEAD_KEYS);
+        assert_eq!(keys.last().unwrap().location, store.wal_key(NS, 126));
+        Ok((store, keys))
+    }
+
+    fn first(keys: &[ObjectMeta]) -> Option<WalPrefix> {
+        WalPrefix::from_truncated(true, "db/ns/logs/", keys)
+    }
+
+    #[tokio::test]
+    async fn truncated_pages_require_order_and_full_control_coverage() -> Result<()> {
+        let (store, keys) = fixture().await?;
+        let good = first(&keys).unwrap();
+        assert_eq!(good.seqs, (1..=126).collect::<Vec<_>>());
+        assert_eq!(good.after, store.wal_key(NS, 126));
+        assert!(WalPrefix::from_truncated(false, "db/ns/logs/", &keys).is_none());
+        assert!(first(&keys[..127]).is_none());
+        let mut page = keys.clone();
+        page.swap(43, 44);
+        assert!(first(&page).is_none());
+        let mut page = keys.clone();
+        page[0].location = store.key("ns/logs/g/00000000000000000001/generation");
+        assert!(first(&page).is_none());
+        for bad in [
+            "incarnations/00000000000000000001",
+            "tombstone.json",
+            "wal/0000000000000.wal",
+            "wal/+00000000000.wal",
+        ] {
+            let mut page = keys.clone();
+            page[1].location = store.key(&format!("ns/logs/{bad}"));
+            assert!(first(&page).is_none(), "{bad}");
+        }
+        let mut page = keys.clone();
+        for (i, item) in page.iter_mut().enumerate().skip(2) {
+            item.location = store.segment_key(NS, &format!("{i:04}"));
+        }
+        assert!(first(&page).is_none());
+        let mut page = keys.clone();
+        page[127].location = store.wal_key(NS, OFFSET_LIMIT - 1);
+        assert!(first(&page).is_some());
+        page[127].location = store.wal_key(NS, OFFSET_LIMIT);
+        assert!(first(&page).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_wals_resume_across_append_compaction_and_gc() -> Result<()> {
+        let (store, keys) = fixture().await?;
+        // Deterministically interleave a manifest publication and GC between
+        // page one and the continuation. Even the StartAfter key disappears.
+        store
+            .put_create(&store.manifest_epoch_key(NS, 2), Bytes::new())
+            .await?;
+        for seq in 1..=130 {
+            store.delete_key(&store.wal_key(NS, seq)).await?;
+        }
+        store
+            .put_create(&store.wal_key(NS, 141), Bytes::new())
+            .await?;
+        let before = store.metrics();
+        let state = store.large_head(NS, None, first(&keys)).await?;
+        // After the first page: WAL tail, manifests and control. This
+        // assertion catches silently taking the old four-LIST fallback.
+        assert_eq!(store.metrics().lists - before.lists, 3);
+        assert_eq!(state.manifest_epochs, [1, 2]);
+        assert_eq!(state.latest_manifest_epoch, Some(2));
+        assert_eq!(
+            state.wal_seqs,
+            (1..=126).chain(131..=141).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_control_never_reuses_a_retired_wal_prefix() -> Result<()> {
+        let (store, keys) = fixture().await?;
+        store
+            .put_create(&store.tombstone_key(NS), Bytes::new())
+            .await?;
+        let deleted = store.large_head(NS, None, first(&keys)).await?;
+        assert!(deleted.has_tombstone);
+        // With a cached generation the fence must be detected by the
+        // *final* control check, even while every old object still exists.
+        store
+            .put_create(
+                &store.key("ns/logs/incarnations/00000000000000000001"),
+                Bytes::new(),
+            )
+            .await?;
+        let physical = generation_ns(NS, Some("r-1"));
+        store
+            .put_create(&store.wal_key(&physical, 7), Bytes::new())
+            .await?;
+        store
+            .put_create(&store.manifest_epoch_key(&physical, 3), Bytes::new())
+            .await?;
+        let fresh = store.large_head(NS, None, first(&keys)).await?;
+        assert_eq!(fresh.generation.as_deref(), Some("r-1"));
+        assert_eq!(fresh.manifest_epochs, [3]);
+        assert_eq!(fresh.wal_seqs, [7]);
+        assert!(!fresh.has_tombstone);
+        // On a different cold reader the initial generation GET can race
+        // with a completed purge. Resolve the actual incarnation instead.
+        store.delete_key(&keys[0].location).await?;
+        let cold = StorageClient::new(store.store.clone(), Some("db".into()));
+        let retried = cold.large_head(NS, None, first(&keys)).await?;
+        assert_eq!(retried.generation.as_deref(), Some("r-1"));
+        assert_eq!(retried.wal_seqs, [7]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn s3_refresh_never_uses_a_partial_inventory_after_a_head_change() -> Result<()> {
         let store = StorageClient::new(Arc::new(InMemory::new()), Some("db".into()));
@@ -258,10 +493,12 @@ mod tests {
                 .put_create(&store.segment_key(ns, &format!("old{n}")), Bytes::new())
                 .await?;
         }
-        let head = store.large_head(ns, None).await?;
+        let head = store.large_head(ns, None, None).await?;
         assert_eq!(head.generation.as_deref(), initial);
         assert_eq!(head.wal_seqs, [1, 2, 3, 4]);
-        let tail = store.large_head(ns, Some((initial, Some(1), 3))).await?;
+        let tail = store
+            .large_head(ns, Some((initial, Some(1), 3)), None)
+            .await?;
         assert_eq!(tail.wal_seqs, [3, 4]);
         assert_eq!(tail.latest_manifest_epoch, Some(1));
 
@@ -270,7 +507,9 @@ mod tests {
         store
             .put_create(&store.manifest_epoch_key(ns, 2), Bytes::new())
             .await?;
-        let changed = store.large_head(ns, Some((initial, Some(1), 3))).await?;
+        let changed = store
+            .large_head(ns, Some((initial, Some(1), 3)), None)
+            .await?;
         assert_eq!(changed.latest_manifest_epoch, Some(2));
         assert_eq!(changed.wal_seqs, [1, 2, 3, 4]);
         store
@@ -278,7 +517,7 @@ mod tests {
             .await?;
         assert!(
             store
-                .large_head(ns, Some((initial, Some(2), 4)))
+                .large_head(ns, Some((initial, Some(2), 4)), None)
                 .await?
                 .has_tombstone
         );
@@ -293,7 +532,7 @@ mod tests {
                 .put_create(&store.wal_key(&physical, 1), Bytes::new())
                 .await?;
             let prior = if n == 1 { initial } else { Some("r-1") };
-            let fresh = store.large_head(ns, Some((prior, None, 1))).await?;
+            let fresh = store.large_head(ns, Some((prior, None, 1)), None).await?;
             assert_eq!(fresh.generation.as_deref(), Some(generation.as_str()));
             assert_eq!(fresh.wal_seqs, [1]);
             assert!(!fresh.has_tombstone);

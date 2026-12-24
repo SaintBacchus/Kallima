@@ -265,7 +265,7 @@ sequenceDiagram
    - 在获取写锁前按估计大小触发同步压缩。获得锁并刷新后，仅对本批涉及的键模拟变更，在发送 WAL 前按净增加量预留内存。单租户上限 `max_delta_bytes_per_ns` 默认 `16 MiB`，全局上限 `max_total_delta_bytes` 默认 `64 MiB`。无法容纳的批次返回 `KLM-3002`。并发写入中的预留也占用全局额度，失败时自动释放。这里统计文档、边和删除标记的估计常驻字节，进程 RSS 还包括序列化缓冲、分配器和其他开销。
    - 热句柄、历史读句柄、Delta、已知大小的在途 I/O 和压缩构建预算均要求内存预留成功。热句柄和压缩构建使用估算值，未预知大小的整对象读取不会预先计入 I/O 预算。
 4. **一致性级别（Query Consistency）**：
-   - **`strong`（默认）** 在查询前核对代际、最新清单和 WAL 水位。原生 S3 首次用一次最多 128 个键的 LIST 探测，小空间通常一次即可完成。若响应被截断，丢弃该页，改为按代际分别读取 WAL、清单和控制对象。对按字典序返回的 S3，请求从 `ns/{ns}/g` 之后开始，覆盖 `g/`、`generation`、`incarnations/`、`manifests/`、`tombstone.json` 和 `wal/`。
+   - **`strong`（默认）** 在查询前核对代际、最新清单和 WAL 水位。原生 S3 首次用一次最多 128 个键的 LIST 探测，小空间通常一次即可完成。若响应被截断，按代际分别读取 WAL、清单和控制对象。只有有序 S3 首次探测覆盖初始代控制键并已进入规范 WAL 前缀时，才能续读该页之后的 WAL。无论是否续读，都在 WAL 扫描完成后重新读取清单并核对控制对象。对按字典序返回的 S3，请求从 `ns/{ns}/g` 之后开始，覆盖 `g/`、`generation`、`incarnations/`、`manifests/`、`tombstone.json` 和 `wal/`。
    - 大空间的热刷新从本地水位附近读取，先查 WAL 再核对清单，避免在压缩回收前读到旧清单、回收后又漏读 WAL。代际、墓碑状态或清单版本变化时重新读取该代的完整日志位置。只在内存保留有界的扫描策略提示。较多的定向请求可以减少大前缀的分页和响应量，额外往返仍需按目标网络评估。
    - GC、孤儿扫描和完整性检查使用完整对象清单，不使用热刷新游标。快速校验（`verify_checksums=false`）读取清单，检查 WAL 序号、段与删除位图的引用和存在性。它不会下载这些数据对象，无法发现内容损坏。深度校验仍会读取数据并校验内容。
    - **`eventual`（低延迟模式）**：在可配置窗口（如 5 秒）内直接信任本地缓存执行查询，**零对象存储网络 RTT**，适合高频对话读取场景。
@@ -1013,6 +1013,9 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
   - **Slice 63C（低可见比例的分区读取）**
     - [过滤查询](docs/COW_MANIFEST_DESIGN.md#sparse-ivf)可使用 KRBQ v1 末尾的反向位置表合并两轮分区预取，按真实槽号复核可见块。部分前缀独立缓存，完整分区和 ID 表格式不变。下载后的合并响应按物理顺序拆分和释放，结果仍按粗排顺序打分。见[冷、热查对照](BENCHMARKS.md#slice-63c)。
+
+  - **Slice 63D（冷查元数据）**
+    - 初始代的有序 S3 LIST 可按最后一个实际 WAL 键续读。KSG2 段尾只补全缺失的 footer 前缀，再校验完整 CRC32。固定并发和自适应并发均可在额度充足时重叠读取文档元数据与向量头。见[一致性条件](docs/COW_MANIFEST_DESIGN.md#cold-query-metadata)和[冷查对照](BENCHMARKS.md#slice-63d)。
 
   - **Slice 64（Range 并发与串行依赖）**
     - [调度器](docs/COW_MANIFEST_DESIGN.md#range-scheduling)默认固定并发 4。设置 `io.adaptive_ranges = true` 后，按已观测启动延迟选择 4、8 或 16 路，始终受 `max_parallel_ranges`、全局优先级、内存和在途字节限制。Python 可用 `kallima.open(..., adaptive_ranges=True, max_parallel_ranges=16)`。旧配置文件沿用默认值。Rust 完整列出 `IoConfig` 字段时需补充新开关。

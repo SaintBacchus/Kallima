@@ -2337,9 +2337,11 @@ impl NamespaceCacheManager {
             let e = (footer_end - tail_start) as usize;
             parse_kseg_v2_footer(&tail[s..e], footer_crc)?
         } else {
-            let f_bytes = self
+            // The tail already contains the end of this footer. Fetch only
+            // its missing prefix and exclude the trailer from the CRC.
+            let prefix = self
                 .storage
-                .get_range(&key, footer_offset..footer_end)
+                .get_range(&key, footer_offset..tail_start)
                 .await?
                 .ok_or_else(|| {
                     KallimaError::CorruptArtifact(format!(
@@ -2347,7 +2349,13 @@ impl NamespaceCacheManager {
                         key
                     ))
                 })?;
-            parse_kseg_v2_footer(&f_bytes, footer_crc)?
+            if prefix.len() as u64 != tail_start - footer_offset {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "invalid footer prefix length in {key}"
+                )));
+            }
+            let suffix = &tail[..tail.len() - KSEG_V2_TRAILER_LEN];
+            crate::storage::kseg::parse_kseg_v2_footer_parts(&prefix, suffix, footer_crc)?
         };
 
         let use_lazy_ft = can_footer_use_lazy_ft(&footer, wants_lazy_ft);
@@ -2428,10 +2436,15 @@ impl NamespaceCacheManager {
         }
         let io = self.storage.io_config();
         let available = self.memory.available_bytes();
-        let overlap = io.adaptive_ranges
-            && io.max_parallel_ranges > 1
+        // Fixed and adaptive requests both acquire the scheduler's shared
+        // Range slots, foreground permits and in-flight byte reservations.
+        // Fixed mode does not split large transfers, so retain serial
+        // hydration without a byte semaphore or room for its full budget.
+        let overlap = io.max_parallel_ranges > 1
             && io.max_foreground_concurrency > 1
             && available >= 2 * MAX_METADATA_PROBE_BYTES
+            && (io.adaptive_ranges
+                || (io.max_inflight_bytes != 0 && available >= io.max_inflight_bytes))
             && (io.max_inflight_bytes == 0
                 || io.max_inflight_bytes >= 2 * MAX_METADATA_PROBE_BYTES);
         let headers = async {
