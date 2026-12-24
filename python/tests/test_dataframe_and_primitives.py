@@ -525,6 +525,7 @@ def test_columnar_kcol_and_kseg_v2_range_cold_query_python_sdk(tmp_path):
 
     st = cold.metrics()["storage"]
     assert st["range_gets"] >= 2
+    assert 1 <= st["peak_parallel_ranges"] <= st["range_gets"]
     assert st["bytes_downloaded"] < seg_bytes * 0.15
 
 
@@ -640,6 +641,7 @@ def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):
         auto_orphan_sweep=True,
         tick_interval_ms=100,
         max_parallel_ranges=2,
+        adaptive_ranges=True,
         docs_range_overfetch_bytes=0,
         io_max_retries=1,
     ) as db:

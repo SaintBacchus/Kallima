@@ -1927,6 +1927,7 @@ def open(
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
+    adaptive_ranges: bool = False,
     docs_range_overfetch_bytes: int = 384 * 1024,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 32 * 1024 * 1024,
@@ -1941,6 +1942,10 @@ def open(
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
     """Opens an in-process embedded `KallimaClient`.
+
+    `adaptive_ranges=True` allows each query to vary its Range concurrency with
+    measured request latency and available memory. `max_parallel_ranges` remains
+    the upper bound (default 4). Use a larger bound for high-latency stores.
 
     `docs_range_overfetch_bytes` caps the total extra compressed bytes read
     across gaps between `docs.kcol` text ranges in one ranked query (384 KiB
@@ -2060,6 +2065,7 @@ def open(
         },
         "io": {
             "max_parallel_ranges": int(max_parallel_ranges),
+            "adaptive_ranges": bool(adaptive_ranges),
             "docs_range_overfetch_bytes": int(docs_range_overfetch_bytes),
             "max_retries": int(io_max_retries),
             "max_bg_bytes_per_sec": int(max_bg_bytes_per_sec),

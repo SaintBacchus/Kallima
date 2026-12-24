@@ -130,7 +130,7 @@
 - [x] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。[1024、1536 维实测](../BENCHMARKS.md#slice-61)覆盖冷查、同题、换题和驱逐。
 - [x] **Slice-62　向量扫描与候选选择**。[按行号检查可见性，减少热查全排序](COW_MANIFEST_DESIGN.md#vector-cpu)。[零 HTTP 对照](../BENCHMARKS.md#slice-62)包含首组未达标记录和两次独立复测。
 - [ ] **Slice-63　高维向量与过滤探测**。[以精确召回约束分区数和早停](COW_MANIFEST_DESIGN.md#probe-recall)。
-- [ ] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。
+- [x] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。[直连与延迟对照](../BENCHMARKS.md#slice-64)保留固定 4 默认值。
 - [ ] **Slice-65　大词典和内部多段**。[按页读取词项信息，减少普通全文查询回退](COW_MANIFEST_DESIGN.md#large-term-info)。
 - [ ] **Slice-66　受预算约束的并行建索引**。[分别验证全文和向量的扩展效率](COW_MANIFEST_DESIGN.md#parallel-index-build)。
 - [ ] **Slice-67　离线批量导入**。[并行生成不可变段，整批原子发布](COW_MANIFEST_DESIGN.md#bulk-import)。

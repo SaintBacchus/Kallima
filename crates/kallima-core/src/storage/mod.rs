@@ -294,7 +294,8 @@ enum CachedKencEntry {
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
     s3_heads: Option<head::S3Heads>,
-    range_cost: range_cost::RangeCost,
+    /// Native adaptive Range GETs only. The scheduler owns their retries.
+    s3_ranges: Option<Arc<dyn ObjectStore>>,
     prefix: Option<String>,
     simulated_get_delay: Option<Duration>,
     io: IoScheduler,
@@ -457,11 +458,26 @@ impl StorageClient {
                 let ordered = builder
                     .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express)
                     .is_some_and(|v| v == "false");
+                let range_builder = io_cfg.adaptive_ranges.then(|| builder.clone());
                 let s3 = builder
                     .build()
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
                 let s3 = Arc::new(s3);
                 let mut client = Self::new_with_io(s3.clone(), prefix.clone(), io_cfg);
+                if let Some(builder) = range_builder {
+                    // Preserve the endpoint, transport settings and credential
+                    // provider. SDK retries otherwise hide 429s and contaminate
+                    // startup samples with backoff. Leave all other IO alone.
+                    let ranges = builder
+                        .with_credentials(Arc::clone(s3.credentials()))
+                        .with_retry(object_store::RetryConfig {
+                            max_retries: 0,
+                            ..Default::default()
+                        })
+                        .build()
+                        .map_err(|e| KallimaError::Storage(e.to_string()))?;
+                    client.s3_ranges = Some(Arc::new(ranges));
+                }
                 client.s3_heads = Some(head::S3Heads::new(s3, ordered));
                 return Ok(client);
             }
@@ -487,7 +503,7 @@ impl StorageClient {
             store,
             prefix: clean_prefix,
             s3_heads: None,
-            range_cost: range_cost::RangeCost::default(),
+            s3_ranges: None,
             simulated_get_delay: None,
             io: IoScheduler::new(io_cfg),
             gets: AtomicU64::new(0),
@@ -1154,11 +1170,72 @@ impl StorageClient {
         range: Range<u64>,
         priority: IoPriority,
     ) -> Result<Option<Bytes>> {
-        let delay = self.simulated_get_delay;
+        let io = self.io_config();
+        let limit = io.max_inflight_bytes;
+        let bytes = range.end.saturating_sub(range.start);
+        if !io.adaptive_ranges || limit == 0 || bytes <= limit {
+            return Ok(self
+                .get_physical_chunk(path, range, priority)
+                .await?
+                .map(|p| p.bytes));
+        }
+
+        // Bound the assembly by the first response's real object size. A full
+        // chunk can end exactly at EOF; starting another GET there yields 416.
+        let first_end = range.start + limit;
+        let Some(first) = self
+            .get_physical_chunk(path, range.start..first_end, priority)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let object = first.object.ok_or_else(|| {
+            KallimaError::Storage("missing object metadata for split Range".into())
+        })?;
+        let stop = range.end.min(object.size);
+        if stop <= first_end {
+            return Ok(Some(first.bytes));
+        }
+
+        let bytes = stop - range.start;
+        let _query = crate::runtime::reserve_current_query_memory(bytes)?;
+        let _retained = self.io.reserve_range_assembly(bytes)?;
+        let mut joined = {
+            // The first transfer permit is already released; charge its body
+            // during the copy just like the other chunks during their GETs.
+            let _first = self.io.reserve_range_assembly(limit)?;
+            let mut joined = range_cost::assembly_buffer(bytes)?;
+            joined.extend_from_slice(&first.bytes);
+            drop(first.bytes);
+            joined
+        };
+        let mut start = first_end;
+        while start < stop {
+            let end = start.saturating_add(limit).min(stop);
+            let Some(part) = self.get_physical_chunk(path, start..end, priority).await? else {
+                return Ok(None);
+            };
+            if part.object.as_ref() != Some(&object) {
+                return Err(KallimaError::Storage(
+                    "object changed during split Range".into(),
+                ));
+            }
+            joined.extend_from_slice(&part.bytes);
+            start = end;
+        }
+        Ok(Some(joined.into()))
+    }
+
+    async fn get_physical_chunk(
+        &self,
+        path: &ObjPath,
+        range: Range<u64>,
+        priority: IoPriority,
+    ) -> Result<Option<range_cost::RangeChunk>> {
         let path_key = path.as_ref().to_string();
         let out = self
             .io
-            .execute_range_dedup(path_key, range.clone(), priority, || async {
+            .execute_chunk_dedup(path_key, range.clone(), priority, true, || async {
                 #[cfg(any(test, feature = "failpoints"))]
                 self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
                     .await?;
@@ -1169,11 +1246,8 @@ impl StorageClient {
                 let _inflight = RangeInflightGuard {
                     inflight: &self.range_inflight,
                 };
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                }
                 match self.fetch_range_bytes(path, range.clone()).await {
-                    Ok(bytes) => {
+                    Ok(range_cost::RangeChunk { bytes, object }) => {
                         #[cfg(any(test, feature = "failpoints"))]
                         let bytes = self.maybe_corrupt_read_bytes(
                             fault_inject::FailpointKind::ReadRange,
@@ -1183,7 +1257,15 @@ impl StorageClient {
                         let len = bytes.len() as u64;
                         self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
                         self.record_egress(path, len);
-                        Ok(Some(bytes))
+                        if let Some(meta) = &object {
+                            let expected = range.end.min(meta.size).saturating_sub(range.start);
+                            if len != expected {
+                                return Err(KallimaError::CorruptArtifact(
+                                    "invalid Range response length".into(),
+                                ));
+                            }
+                        }
+                        Ok(Some(range_cost::RangeChunk { bytes, object }))
                     }
                     Err(object_store::Error::NotFound { .. }) => Ok(None),
                     Err(e) => Err(KallimaError::Storage(e.to_string())),
@@ -1193,11 +1275,11 @@ impl StorageClient {
         if let Some(prof) = crate::runtime::current_profile() {
             prof.add_range_gets(1);
             if let Some(ref b) = out {
-                prof.add_bytes_downloaded(b.len() as u64);
+                prof.add_bytes_downloaded(b.bytes.len() as u64);
             }
         }
         if let Some(ref b) = out {
-            crate::runtime::record_current_bytes_read(b.len() as u64)?;
+            crate::runtime::record_current_bytes_read(b.bytes.len() as u64)?;
         }
         Ok(out)
     }

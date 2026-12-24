@@ -2829,6 +2829,7 @@ impl NativeEngine {
         storage.set_item("retries", m.storage.retries)?;
         storage.set_item("bg_io_ops", m.storage.bg_io_ops)?;
         storage.set_item("range_dedup_hits", m.storage.range_dedup_hits)?;
+        storage.set_item("peak_parallel_ranges", m.storage.peak_parallel_ranges)?;
         storage.set_item("hedged_reads", m.storage.hedged_reads)?;
         storage.set_item("bg_throttled_us", m.storage.bg_throttled_us)?;
 

@@ -590,6 +590,10 @@ pub struct IoConfig {
     /// Max concurrent Range reads per execution context, shared across segments and prefetch batches (default: 4).
     #[serde(default = "default_max_parallel_ranges")]
     pub max_parallel_ranges: usize,
+    /// Adapt Range concurrency to measured latency and byte headroom, within
+    /// `max_parallel_ranges`. Off by default to preserve fixed fan-out.
+    #[serde(default)]
+    pub adaptive_ranges: bool,
     /// Gap threshold in bytes for coalescing adjacent `.kseg v2` Range entries (default: 8 KiB).
     #[serde(default = "default_range_coalesce_gap_bytes")]
     pub range_coalesce_gap_bytes: u64,
@@ -662,6 +666,7 @@ impl Default for IoConfig {
             max_prewarm_concurrency: default_prewarm_io_concurrency(),
             max_background_concurrency: default_bg_io_concurrency(),
             max_parallel_ranges: default_max_parallel_ranges(),
+            adaptive_ranges: false,
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
             docs_range_overfetch_bytes: default_docs_range_overfetch_bytes(),
             max_retries: default_io_max_retries(),
@@ -1032,6 +1037,20 @@ mod tests {
             prod.io.max_parallel_ranges,
             EngineConfig::default().io.max_parallel_ranges
         );
+    }
+
+    #[test]
+    fn adaptive_ranges_is_opt_in_and_preserves_the_explicit_ceiling() {
+        let legacy: EngineConfig = serde_json::from_str(r#"{"io":{}}"#).unwrap();
+        assert!(!legacy.io.adaptive_ranges);
+        assert_eq!(legacy.io.max_parallel_ranges, 4);
+        let cfg =
+            EngineConfig::from_toml_str("[io]\nadaptive_ranges = true\nmax_parallel_ranges = 1")
+                .unwrap();
+        let restored: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.io.adaptive_ranges);
+        assert_eq!(restored.io.max_parallel_ranges, 1);
     }
 
     #[test]

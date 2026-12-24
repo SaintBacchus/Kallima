@@ -2211,47 +2211,24 @@ impl NamespaceCacheManager {
                 &lazy_named,
             );
             hydration.dirty = true;
-            let mut all_warm = self
-                .hydrate_query_entries(
+            let entries = self.hydrate_query_entries(
+                &key,
+                &missing,
+                &seg_dir,
+                needs.lazy_docs_ok.then_some(&footer),
+                footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+                None,
+            );
+            let all_warm = self
+                .hydrate_with_vectors(
                     &key,
-                    &missing,
                     &seg_dir,
-                    needs.lazy_docs_ok.then_some(&footer),
-                    footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
-                    None,
+                    &footer,
+                    use_lazy_primary,
+                    &lazy_named,
+                    entries,
                 )
                 .await?;
-            if use_lazy_primary {
-                if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
-                    let (_, hdr_warm) = ensure_krbq_coarse_header_for(
-                        &self.storage,
-                        &key,
-                        vec_entry,
-                        &seg_dir,
-                        None,
-                    )
-                    .await?;
-                    if !hdr_warm {
-                        all_warm = false;
-                    }
-                }
-            }
-            for space in &lazy_named {
-                let vec_name = named_vec_artifact_file(space);
-                if let Some(vec_entry) = footer.entry(&vec_name) {
-                    let (_, hdr_warm) = ensure_krbq_coarse_header_for(
-                        &self.storage,
-                        &key,
-                        vec_entry,
-                        &seg_dir,
-                        Some(space),
-                    )
-                    .await?;
-                    if !hdr_warm {
-                        all_warm = false;
-                    }
-                }
-            }
             hydration.dirty = !all_warm;
             return Ok(all_warm);
         }
@@ -2403,42 +2380,83 @@ impl NamespaceCacheManager {
                 remote_needed.push(entry);
             }
         }
-        self.hydrate_query_entries(
+        let entries = async {
+            let result = self
+                .hydrate_query_entries(
+                    &key,
+                    &remote_needed,
+                    &seg_dir,
+                    needs.lazy_docs_ok.then_some(&footer),
+                    footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
+                    Some((
+                        tail_start,
+                        &tail[..footer_offset.saturating_sub(tail_start) as usize],
+                    )),
+                )
+                .await;
+            drop(tail);
+            drop(hinted);
+            result
+        };
+        self.hydrate_with_vectors(
             &key,
-            &remote_needed,
             &seg_dir,
-            needs.lazy_docs_ok.then_some(&footer),
-            footer.entry(FT_ARTIFACT_FILE).filter(|_| use_lazy_ft),
-            Some((
-                tail_start,
-                &tail[..footer_offset.saturating_sub(tail_start) as usize],
-            )),
+            &footer,
+            use_lazy_primary,
+            &lazy_named,
+            entries,
         )
         .await?;
-        drop(tail);
-        drop(hinted);
-        if use_lazy_primary {
-            if let Some(vec_entry) = footer.entry(VEC_ARTIFACT_FILE) {
-                let _ =
-                    ensure_krbq_coarse_header_for(&self.storage, &key, vec_entry, &seg_dir, None)
-                        .await?;
-            }
-        }
-        for space in &lazy_named {
-            let vec_name = named_vec_artifact_file(space);
-            if let Some(vec_entry) = footer.entry(&vec_name) {
-                let _ = ensure_krbq_coarse_header_for(
-                    &self.storage,
-                    &key,
-                    vec_entry,
-                    &seg_dir,
-                    Some(space),
-                )
-                .await?;
-            }
-        }
         write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
         Ok(false)
+    }
+
+    /// Once the footer is validated, KRBQ prefixes have no dependency on
+    /// document or full-text metadata. Both paths for opening a KSEG share
+    /// the same ordering and only publish a cold footer after both succeed.
+    async fn hydrate_with_vectors(
+        &self,
+        key: &object_store::path::Path,
+        seg_dir: &Path,
+        footer: &KsegV2Footer,
+        primary: bool,
+        named: &BTreeSet<String>,
+        entries: impl std::future::Future<Output = Result<bool>>,
+    ) -> Result<bool> {
+        if !primary && named.is_empty() {
+            return entries.await;
+        }
+        let io = self.storage.io_config();
+        let available = self.memory.available_bytes();
+        let overlap = io.adaptive_ranges
+            && io.max_parallel_ranges > 1
+            && io.max_foreground_concurrency > 1
+            && available >= 2 * MAX_METADATA_PROBE_BYTES
+            && (io.max_inflight_bytes == 0
+                || io.max_inflight_bytes >= 2 * MAX_METADATA_PROBE_BYTES);
+        let headers = async {
+            let spaces = primary
+                .then_some(None)
+                .into_iter()
+                .chain(named.iter().map(|s| Some(s.as_str())));
+            let mut warm = true;
+            for space in spaces {
+                let name = space.map(named_vec_artifact_file);
+                if let Some(entry) = footer.entry(name.as_deref().unwrap_or(VEC_ARTIFACT_FILE)) {
+                    let (_, cached) =
+                        ensure_krbq_coarse_header_for(&self.storage, key, entry, seg_dir, space)
+                            .await?;
+                    warm &= cached;
+                }
+            }
+            Ok::<_, KallimaError>(warm)
+        };
+        let (entries_warm, headers_warm) = if overlap {
+            tokio::try_join!(entries, headers)?
+        } else {
+            (entries.await?, headers.await?)
+        };
+        Ok(entries_warm && headers_warm)
     }
 
     /// All three independent readers share the query's range slots. A document
@@ -3615,6 +3633,9 @@ fn missing_entries_for_needs(
     }
     missing
 }
+
+#[cfg(test)]
+mod range_tests;
 
 #[cfg(test)]
 mod generation_tests {

@@ -1004,6 +1004,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [懒加载的标量过滤与时间窗口](docs/COW_MANIFEST_DESIGN.md#vector-cpu)保留 KCOL 行号位图，叠加删除和新版本遮罩。无过滤且时间窗口覆盖全部行时，仅检查探测行的跨段和增量覆盖。段无删除且没有更新来源时可跳过该检查。探测量和直读阈值仍按原策略决定。
     - 近似候选按估算分和物理槽号选取固定预算的前缀，再排序。常规自适应精排保留误差上界可能入选的候选，按第 K 大下界裁剪。沿用已有分区、行缓存和精排预算。见[零 HTTP 查询对照](BENCHMARKS.md#slice-62)。
 
+  - **Slice 64（Range 并发与串行依赖）**
+    - [调度器](docs/COW_MANIFEST_DESIGN.md#range-scheduling)默认固定并发 4。设置 `io.adaptive_ranges = true` 后，按已观测启动延迟选择 4、8 或 16 路，始终受 `max_parallel_ranges`、全局优先级、内存和在途字节限制。Python 可用 `kallima.open(..., adaptive_ranges=True, max_parallel_ranges=16)`。旧配置文件沿用默认值。Rust 完整列出 `IoConfig` 字段时需补充新开关。
+    - 同一查询的跨段、预取和竞速请求共享额度。限流后降低新增请求的并发，取消或超时释放占用。原生 S3 自适应 Range 复用凭据，交由调度器统一重试。超出字节上限的自适应 Range 按物理区间串读，核对文件长度和版本标识。其他对象操作仍按原有规则调度。
+    - 段尾解析后，在预算允许时同时读取独立的向量头和段内元数据。见[直连与 20 ms 冷查对照](BENCHMARKS.md#slice-64)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

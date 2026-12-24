@@ -129,6 +129,15 @@ impl RecordingObjectStore {
             p.peak = p.peak.max(p.active);
             p.gate.as_ref().filter(|_| p.seen.len() <= 2).cloned()
         };
+        // Another worker may cancel this read while it is still suspended at
+        // the barrier. Count a dropped future as finished, just like a response.
+        struct ActiveRead<'a>(&'a Mutex<FtProbe>);
+        impl Drop for ActiveRead<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().active -= 1;
+            }
+        }
+        let active = ActiveRead(&self.ft_probe);
         let result = if let Some(gate) = gate {
             // The watchdog only prevents a serial regression from hanging the suite.
             tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
@@ -142,8 +151,8 @@ impl RecordingObjectStore {
             tokio::task::yield_now().await;
             Ok(())
         };
-        let mut probe = self.ft_probe.lock().unwrap();
-        probe.active -= 1;
+        drop(active);
+        let probe = self.ft_probe.lock().unwrap();
         if probe.cancel_on_pair && probe.seen.len() == 2 {
             kallima_core::runtime::current_exec_context()
                 .unwrap()

@@ -1,4 +1,4 @@
-//! Passive estimates from completed native S3 Range requests.
+//! Passive startup estimates from completed Range requests. Only native S3 measures bandwidth.
 
 use std::ops::Range;
 use std::sync::Mutex;
@@ -13,6 +13,34 @@ const MIN_BODY_BYTES: usize = 32 * 1024;
 const MAX_STARTUP_US: u64 = 500_000;
 // The transport may already have buffered much of the body with the headers.
 const MAX_BYTES_PER_SEC: u64 = 256 * 1024 * 1024;
+
+// Keep the size and available validators with the body, including when
+// single-flight elects another query as the leader for this exact chunk.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RangeObject {
+    pub size: u64,
+    etag: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct RangeChunk {
+    pub bytes: Bytes,
+    pub object: Option<RangeObject>,
+}
+
+/// Grow once to the reserved byte count, without geometric spare capacity.
+pub(super) fn assembly_buffer(bytes: u64) -> crate::error::Result<Vec<u8>> {
+    let exhausted = || crate::error::KallimaError::ResourceExhausted {
+        pool: "range assembly",
+        requested: bytes,
+        available: 0,
+    };
+    let size = usize::try_from(bytes).map_err(|_| exhausted())?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(size).map_err(|_| exhausted())?;
+    Ok(buffer)
+}
 
 #[derive(Default)]
 pub(super) struct RangeCost(Mutex<(u64, u64)>);
@@ -36,6 +64,10 @@ impl RangeCost {
         }
     }
 
+    pub(super) fn startup_us(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
     fn estimate(&self) -> Option<(u64, u64)> {
         let (us, rate) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
         (us != 0 && rate != 0).then_some((us, rate))
@@ -45,7 +77,7 @@ impl RangeCost {
 impl StorageClient {
     /// Smoothed request startup in microseconds and body throughput in bytes/second.
     pub(crate) fn range_cost(&self) -> Option<(u64, u64)> {
-        self.range_cost.estimate()
+        self.io.range_cost.estimate()
     }
 
     /// Called per physical attempt, inside scheduler admission, dedup and retry.
@@ -53,29 +85,49 @@ impl StorageClient {
         &self,
         path: &ObjPath,
         range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        if self.s3_heads.is_none() {
-            return self.store.get_range(path, range).await;
+    ) -> object_store::Result<RangeChunk> {
+        let start = Instant::now();
+        if let Some(delay) = self.simulated_get_delay {
+            tokio::time::sleep(delay).await;
         }
-        // Match ObjectStore::get_range, splitting the two awaits to time them.
-        let expected = range.clone();
+        let native = self.s3_heads.is_some();
+        let adaptive = self.io_config().adaptive_ranges;
+        if !native && !adaptive {
+            return Ok(RangeChunk {
+                bytes: self.store.get_range(path, range).await?,
+                object: None,
+            });
+        }
+        // A bounded GET supplies the full object size without a separate HEAD.
         let opts = GetOptions {
-            range: Some(range.into()),
+            range: Some(range.clone().into()),
             ..Default::default()
         };
-        let start = Instant::now();
-        let response = self.store.get_opts(path, opts).await?;
+        let store = self.s3_ranges.as_ref().unwrap_or(&self.store);
+        let mut response = store.get_opts(path, opts).await?;
         let headers = Instant::now();
-        let complete = response.range == expected;
+        let complete = response.range == range;
+        let object = adaptive.then(|| RangeObject {
+            size: response.meta.size,
+            etag: response.meta.e_tag.take(),
+            version: response.meta.version.take(),
+        });
         let bytes = response.bytes().await?;
-        if complete && !bytes.is_empty() && bytes.len() as u64 == expected.end - expected.start {
-            self.range_cost.record(
-                headers.duration_since(start),
-                headers.elapsed(),
-                bytes.len(),
-            );
+        if complete && !bytes.is_empty() && bytes.len() as u64 == range.end - range.start {
+            if native {
+                self.io.range_cost.record(
+                    headers.duration_since(start),
+                    headers.elapsed(),
+                    bytes.len(),
+                );
+            } else if bytes.len() <= 512 * 1024 {
+                // Only native S3 has a meaningful header timestamp.
+                self.io
+                    .range_cost
+                    .record(start.elapsed(), Duration::ZERO, 0);
+            }
         }
-        Ok(bytes)
+        Ok(RangeChunk { bytes, object })
     }
 }
 

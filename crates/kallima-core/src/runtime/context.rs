@@ -6,6 +6,9 @@
 //! - Tight scan / scoring / compaction loops call [`check_current_interrupt`] on every iteration;
 //!   the bitmask `(iter & 0x7FF) == 0` amortizes overhead to < 1 ns while guaranteeing < 1 ms abort.
 
+mod ranges;
+pub(crate) use ranges::RangeWindow;
+
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +90,7 @@ pub struct ExecutionContext {
     pub guardrails: Option<Arc<QueryGuardrailTracker>>,
     clock: Arc<dyn Clock>,
     range_slots: OnceLock<Semaphore>,
+    pub(crate) range_window: RangeWindow,
 }
 
 impl ExecutionContext {
@@ -100,6 +104,7 @@ impl ExecutionContext {
             guardrails: None,
             clock,
             range_slots: OnceLock::new(),
+            range_window: RangeWindow::default(),
         })
     }
 
@@ -113,6 +118,7 @@ impl ExecutionContext {
             guardrails: None,
             clock,
             range_slots: OnceLock::new(),
+            range_window: RangeWindow::default(),
         })
     }
 
@@ -233,6 +239,7 @@ impl ExecutionContextBuilder {
             guardrails: self.guardrails,
             clock: self.clock,
             range_slots: OnceLock::new(),
+            range_window: RangeWindow::default(),
         })
     }
 }

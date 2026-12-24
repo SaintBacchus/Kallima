@@ -64,6 +64,7 @@ max_foreground_concurrency = 16   # Max concurrent foreground reads/metadata cal
 max_prewarm_concurrency = 4       # Max concurrent prewarm/prefetch IO calls
 max_background_concurrency = 2    # Max concurrent background IO calls (2C2G-safe)
 max_parallel_ranges = 4           # Max concurrent Range GETs per query across segments and prefetch batches
+adaptive_ranges = false          # Enable latency-based scheduling within max_parallel_ranges (e.g. 16 for remote S3)
 range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB
 docs_range_overfetch_bytes = 393216 # Extra compressed bytes per ranked query for native S3 text gaps (0 disables)
 max_retries = 3                   # Retries for transient 429/5xx/network errors (0 disables; never retries OCC conflicts)
