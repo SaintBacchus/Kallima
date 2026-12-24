@@ -1,0 +1,328 @@
+//! Exercise exact rows separately from the partition and consistency reads.
+use super::*;
+use crate::clock::SystemClock;
+use crate::index::spi::{BuildBudget, VectorBackend};
+use crate::index::vector::ivf_rabitq::IvfRabitqVectorBackend;
+use crate::runtime::{with_exec_context, ExecutionContext, MemoryManager};
+use crate::storage::generation_ns;
+use crate::storage::kseg::{
+    named_docs_vec_file, named_vec_artifact_file, write_docs_vec_bin_streaming, DOCS_VEC_FILE,
+    VEC_ARTIFACT_FILE,
+};
+use crate::types::VectorRecord;
+use std::borrow::Cow;
+use tempfile::TempDir;
+
+const N: usize = 3;
+
+fn axis(dim: usize, axis: usize, value: f32) -> Vec<f32> {
+    let mut v = vec![0.; dim];
+    v[axis] = value;
+    v
+}
+
+struct Fixture {
+    dir: TempDir,
+    store: Arc<StorageClient>,
+    dim: usize,
+    cache: Arc<SegmentedBlockCache>,
+    bytes: Vec<u8>,
+}
+
+impl Fixture {
+    fn new(dim: usize) -> Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir()?,
+            store: Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?),
+            dim,
+            cache: SegmentedBlockCache::new(1 << 20, MemoryManager::new(8 << 20)),
+            bytes: Vec::new(),
+        })
+    }
+
+    // Pack real KRBQ and KDVC entries in a single object, including an unaligned row start.
+    fn add_space(&mut self, space: Option<&str>, sign: f32) -> Result<LazyRabitqHandle> {
+        let records: Vec<_> = (0..N)
+            .map(|i| VectorRecord {
+                doc_id: i.to_string(),
+                vector: axis(self.dim, i, sign),
+            })
+            .collect();
+        let header = self.dir.path().join(vec_header_cache_file_for(space));
+        IvfRabitqVectorBackend::new_4bit().build(
+            &records,
+            self.dim,
+            DistanceMetric::Cosine,
+            &header,
+            &BuildBudget::default(),
+        )?;
+        let name = space
+            .map(named_docs_vec_file)
+            .unwrap_or_else(|| DOCS_VEC_FILE.into());
+        let sidecar = self.dir.path().join(&name);
+        write_docs_vec_bin_streaming(
+            N,
+            self.dim,
+            &[0, 1, 2],
+            records.iter().map(|r| {
+                Ok(Cow::Owned(
+                    r.vector.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))
+            }),
+            &sidecar,
+        )?;
+        let mut append = |name: String, bytes: Vec<u8>| {
+            let entry = KsegEntrySpec {
+                name,
+                offset: self.bytes.len() as u64,
+                raw_len: bytes.len() as u64,
+                compressed_len: bytes.len() as u64,
+                encoding: EntryEncoding::Raw,
+                crc32: 0,
+            };
+            self.bytes.extend(bytes);
+            entry
+        };
+        let index = append(
+            space
+                .map(named_vec_artifact_file)
+                .unwrap_or_else(|| VEC_ARTIFACT_FILE.into()),
+            fs::read(header)?,
+        );
+        let docs = append(name, fs::read(sidecar)?);
+        LazyRabitqHandle::open_from_cached_header_with_cache_for_space(
+            self.dir.path().to_owned(),
+            self.store.segment_key("search", "segment"),
+            space.map(str::to_owned),
+            self.store.clone(),
+            Some(self.cache.clone()),
+            index,
+            Some(docs),
+            N,
+            N,
+            self.dim,
+        )
+    }
+
+    async fn put(&self, key: &ObjPath, bytes: &[u8]) -> Result<()> {
+        self.store.put_overwrite(key, bytes.to_vec().into()).await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn exact_rows_repeat_rescore_and_evict_without_page_overfetch() -> Result<()> {
+    for dim in [1024, 1536] {
+        let mut f = Fixture::new(dim)?;
+        let mut h = f.add_space(None, 1.)?;
+        f.put(&h.seg_key, &f.bytes).await?;
+        let q = axis(dim, 0, 1.);
+        let other = axis(dim, 1, 1.);
+        let rows = [("1".into(), 1), ("0".into(), 0)];
+        let bytes = (dim * 4) as u64;
+        let metric = DistanceMetric::Cosine;
+
+        h.block_cache = Some(SegmentedBlockCache::new(0, MemoryManager::new(8 << 20)));
+        let before = f.store.metrics();
+        let oracle = h.score_rows_via_range(&rows, &q, metric, false).await?;
+        assert_eq!(
+            h.score_rows_via_range(&rows, &q, metric, false).await?,
+            oracle
+        );
+        assert_eq!(f.store.metrics().range_gets - before.range_gets, 2);
+        h.block_cache = Some(f.cache.clone());
+        let bypass = with_exec_context(
+            ExecutionContext::background(Arc::new(SystemClock)),
+            h.score_rows_via_range(&rows, &q, metric, false),
+        )
+        .await?;
+        assert_eq!(bypass, oracle);
+        assert_eq!(f.cache.stats().entries, 0);
+
+        let before = f.store.metrics();
+        assert_eq!(
+            h.score_rows_via_range(&rows, &q, metric, false).await?,
+            oracle
+        );
+        let cold = f.store.metrics();
+        assert_eq!(cold.range_gets - before.range_gets, 1);
+        assert_eq!(cold.bytes_downloaded - before.bytes_downloaded, 2 * bytes);
+        assert_eq!(
+            h.score_rows_via_range(&rows, &q, metric, false).await?,
+            oracle
+        );
+        let changed = h.score_rows_via_range(&rows, &other, metric, false).await?;
+        assert_eq!((changed[0].score, changed[1].score), (1., 0.));
+        assert_eq!(
+            h.score_rows_via_range(&rows, &q, DistanceMetric::Dot, false)
+                .await?,
+            oracle
+        );
+        let l2 = h
+            .score_rows_via_range(&rows, &q, DistanceMetric::L2, false)
+            .await?;
+        assert_eq!((l2[0].score, l2[1].score), (-2., 0.));
+        assert_eq!(f.store.metrics().range_gets, cold.range_gets);
+
+        let mixed = [("2".into(), 2), ("0".into(), 0)];
+        let hits = h.score_rows_via_range(&mixed, &q, metric, false).await?;
+        assert_eq!(hits[1], oracle[1]);
+        assert_eq!(
+            f.store.metrics().bytes_downloaded - cold.bytes_downloaded,
+            bytes
+        );
+
+        // One row fits the probation tier. A second cold row must evict the first.
+        let small = SegmentedBlockCache::new(4 * bytes, MemoryManager::new(8 << 20));
+        h.block_cache = Some(small.clone());
+        let before = f.store.metrics().range_gets;
+        for i in [0, 1, 0] {
+            let hit = h
+                .score_rows_via_range(&rows[i..=i], &q, metric, false)
+                .await?;
+            assert_eq!(hit[0], oracle[i]);
+        }
+        assert_eq!(f.store.metrics().range_gets - before, 3);
+        assert!(small.stats().evictions > 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn absolute_ranges_separate_named_vectors_and_recreated_namespaces() -> Result<()> {
+    let mut f = Fixture::new(1024)?;
+    let primary = f.add_space(None, 1.)?;
+    let named = f.add_space(Some("title"), -1.)?;
+    f.put(&primary.seg_key, &f.bytes).await?;
+    let rows = [("0".into(), 0)];
+    let q = axis(f.dim, 0, 1.);
+    let metric = DistanceMetric::Cosine;
+    let before = f.store.metrics().range_gets;
+    for (h, expected) in [(&primary, 1.), (&named, -1.), (&primary, 1.), (&named, -1.)] {
+        let hits = h.score_rows_via_range(&rows, &q, metric, false).await?;
+        assert_eq!(hits[0].score, expected);
+    }
+    assert_eq!(f.store.metrics().range_gets - before, 2);
+
+    let key = f
+        .store
+        .segment_key(&generation_ns("search", Some("r-1")), "segment");
+    let Some(entry) = primary.docs_vec_entry.clone() else {
+        panic!("fixture missing sidecar")
+    };
+    let start = docs_vec_row_byte_range(entry.offset, N, f.dim, 0).start as usize;
+    f.bytes[start..start + 4].copy_from_slice(&(-1f32).to_le_bytes());
+    f.put(&key, &f.bytes).await?;
+    let open = |entry| {
+        LazyRabitqHandle::open_from_cached_header_with_cache(
+            f.dir.path().to_owned(),
+            key.clone(),
+            f.store.clone(),
+            Some(f.cache.clone()),
+            primary.vec_entry.clone(),
+            Some(entry),
+            N,
+            N,
+            f.dim,
+        )
+    };
+    let rebuilt = open(entry.clone())?;
+    assert_eq!(
+        rebuilt
+            .score_rows_via_range(&rows, &q, metric, false)
+            .await?[0]
+            .score,
+        -1.
+    );
+    assert_eq!(
+        primary
+            .score_rows_via_range(&rows, &q, metric, false)
+            .await?[0]
+            .score,
+        1.
+    );
+    assert_eq!(f.store.metrics().range_gets - before, 3);
+    let mut broken = entry;
+    broken.offset = u64::MAX;
+    assert!(open(broken).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_responses_never_poison_concurrent_exact_row_fills() -> Result<()> {
+    let mut f = Fixture::new(1536)?;
+    let h = Arc::new(f.add_space(None, 1.)?);
+    let rows = [("1".into(), 1), ("2".into(), 2)];
+    let q = axis(f.dim, 2, 1.);
+    let metric = DistanceMetric::Cosine;
+    let before = f.store.metrics().range_gets;
+    assert!(h
+        .score_rows_via_range(&[("bad".into(), N)], &q, metric, false)
+        .await
+        .is_err());
+    assert_eq!(f.store.metrics().range_gets, before);
+    let end = f.bytes.len();
+    f.put(&h.seg_key, &f.bytes[..end - 1]).await?;
+    assert!(h
+        .score_rows_via_range(&rows, &q, metric, false)
+        .await
+        .is_err());
+    let mut corrupt = f.bytes.clone();
+    corrupt[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    f.put(&h.seg_key, &corrupt).await?;
+    assert!(h
+        .score_rows_via_range(&rows, &q, metric, false)
+        .await
+        .is_err());
+    assert_eq!(f.cache.stats().entries, 0);
+    f.put(&h.seg_key, &f.bytes).await?;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn = || {
+        let (h, rows, q, barrier) = (h.clone(), rows.clone(), q.clone(), barrier.clone());
+        tokio::spawn(async move {
+            barrier.wait().await;
+            h.score_rows_via_range(&rows, &q, metric, false).await
+        })
+    };
+    let (a, b) = tokio::join!(spawn(), spawn());
+    let expected = a.map_err(std::io::Error::other)??;
+    assert_eq!(b.map_err(std::io::Error::other)??, expected);
+    assert_eq!(expected[1].score, 1.);
+    let stats = f.cache.stats();
+    assert_eq!(stats.entries, 2);
+    assert_eq!(
+        stats.probation_bytes + stats.protected_bytes,
+        (f.dim * 8) as u64
+    );
+    let before = f.store.metrics().range_gets;
+    assert_eq!(
+        h.score_rows_via_range(&rows, &q, metric, false).await?,
+        expected
+    );
+    assert_eq!(f.store.metrics().range_gets, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_dense_search_keeps_exact_order_without_range_reads() -> Result<()> {
+    let mut f = Fixture::new(1024)?;
+    let mut h = f.add_space(None, 1.)?;
+    f.put(&h.seg_key, &f.bytes).await?;
+    let q = axis(f.dim, 0, 1.);
+    h.block_cache = None;
+    let (oracle, stats) = h
+        .search_dense_slots_async(&q, &q, DistanceMetric::Cosine, N, true, false, |_| true)
+        .await?;
+    assert!(stats.exact_reranked > 0);
+    h.block_cache = Some(f.cache.clone());
+    for cold in [true, false] {
+        let before = f.store.metrics().range_gets;
+        let (hits, _) = h
+            .search_dense_slots_async(&q, &q, DistanceMetric::Cosine, N, true, false, |_| true)
+            .await?;
+        assert_eq!(hits, oracle);
+        assert_eq!(f.store.metrics().range_gets > before, cold);
+    }
+    Ok(())
+}

@@ -139,6 +139,11 @@ impl SegmentedBlockCache {
         self.memory.available_bytes()
     }
 
+    /// Skip lookups (including key allocation) for blocks we could never admit.
+    pub(super) fn can_hold(&self, bytes: u64) -> bool {
+        bytes > 0 && bytes <= self.capacity_bytes
+    }
+
     /// Looks up `key`. If `bypass_cache` is `false`, a hit in `Probation` promotes to `Protected`.
     pub fn get(&self, key: &BlockCacheKey, bypass_cache: bool) -> Option<Arc<[u8]>> {
         if self.capacity_bytes == 0 {
@@ -182,8 +187,24 @@ impl SegmentedBlockCache {
     /// Inserts `data` into the `Probation` segment unless `bypass_cache` is `true` or the block
     /// exceeds the probation/total budget. Never evicts `Protected` entries during normal insertion!
     pub fn insert(&self, key: BlockCacheKey, data: Arc<[u8]>, bypass_cache: bool) -> bool {
-        let len = data.len() as u64;
-        if bypass_cache || len == 0 || self.capacity_bytes == 0 || len > self.capacity_bytes {
+        self.insert_inner(key, data, bypass_cache, true)
+    }
+
+    /// Keep a concurrent fill of the same immutable range, including any promotion.
+    /// Copy just the row, and only after the cache has reserved space for it.
+    pub(super) fn insert_row(&self, key: BlockCacheKey, row: &[u8], bypass_cache: bool) -> bool {
+        self.insert_inner(key, row, bypass_cache, false)
+    }
+
+    fn insert_inner(
+        &self,
+        key: BlockCacheKey,
+        data: impl AsRef<[u8]> + Into<Arc<[u8]>>,
+        bypass_cache: bool,
+        replace: bool,
+    ) -> bool {
+        let len = data.as_ref().len() as u64;
+        if bypass_cache || !self.can_hold(len) {
             if bypass_cache {
                 self.bypassed_inserts.fetch_add(1, Ordering::Relaxed);
             }
@@ -193,7 +214,11 @@ impl SegmentedBlockCache {
         // First make room inside `Probation` locally (WITHOUT touching `Protected`!) before reserving global RAM.
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            drop(st.unlink(&key));
+            if replace {
+                drop(st.unlink(&key));
+            } else if st.entries.contains_key(&key) {
+                return true;
+            }
             self.trim_probation_locked(&mut st, len);
             // If `Protected` + `len` still exceeds total capacity (single huge block), skip admitting
             // rather than letting a cold one-shot block wipe out the hot `Protected` working set!
@@ -215,6 +240,7 @@ impl SegmentedBlockCache {
             return false;
         };
 
+        let data = data.into();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent fill may already have published this immutable
         // block and promoted it. Keep its tier and release our reservation.

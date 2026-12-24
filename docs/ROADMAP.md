@@ -127,7 +127,7 @@
 
 - [x] **Slice-59　KCOL 顺序解压与压实**。[逐块供给全文构建，统计旧段时跳过正文](COW_MANIFEST_DESIGN.md#kcol-build)。[同参千万条实测](../BENCHMARKS.md#slice-59)记录首次构建与旧段归并的耗时、流量和峰值内存。
 - [x] **Slice-60　中英文分词版本升级**。[保留构词字和否定词，验证 Python 的 Jieba 选项与旧段迁移](COW_MANIFEST_DESIGN.md#tokenizer-upgrade)。[公开语料实测](../BENCHMARKS.md#slice-60)后保留原默认值，双语 v2 和英文词干 v2 均按需启用。
-- [ ] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。
+- [x] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。[1024、1536 维实测](../BENCHMARKS.md#slice-61)覆盖冷查、同题、换题和驱逐。
 - [ ] **Slice-62　向量扫描与候选选择**。[按行号检查可见性，减少热查全排序](COW_MANIFEST_DESIGN.md#vector-cpu)。
 - [ ] **Slice-63　高维向量与过滤探测**。[以精确召回约束分区数和早停](COW_MANIFEST_DESIGN.md#probe-recall)。
 - [ ] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。

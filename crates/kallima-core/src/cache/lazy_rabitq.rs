@@ -10,10 +10,10 @@
 //!    and fetches ONLY missing partitions via `StorageClient::get_ranges_coalesced`
 //! 4. Scores candidates with AVX2/NEON FastScan + RaBitQ error-bound pruning (with cooperative
 //!    per-2048-row cancellation checks)
-//! 5. Fetches ONLY surviving top candidates' exact `f32` rows from `docs_vec.bin` via coalesced
-//!    bounded HTTP `Range` GETs for bit-exact `f32` reranking!
+//! 5. Reuses cached exact `f32` rows and fetches missing survivors from `docs_vec.bin`
+//!    via coalesced bounded HTTP `Range` GETs. Scores are always query-specific.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -272,6 +272,23 @@ impl LazyRabitqHandle {
         };
         let nprobe = coarse.default_nprobe(ratio);
         let raw_docs_vec = docs_vec_entry.filter(|e| e.encoding == EntryEncoding::Raw);
+        // Validate the whole Raw extent once, before deriving any absolute row keys.
+        if let Some(entry) = &raw_docs_vec {
+            let expected = vector_count
+                .checked_mul(vector_dim)
+                .and_then(|n| n.checked_add(doc_count))
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_add(DOCS_VEC_HEADER_SIZE));
+            if vector_count > doc_count
+                || expected.map(|n| n as u64) != Some(entry.raw_len)
+                || entry.raw_len != entry.compressed_len
+                || entry.offset.checked_add(entry.raw_len).is_none()
+            {
+                return Err(KallimaError::CorruptArtifact(
+                    "inconsistent KRBQ rerank sidecar".into(),
+                ));
+            }
+        }
         Ok(Self {
             seg_dir,
             seg_key,
@@ -597,21 +614,10 @@ impl LazyRabitqHandle {
         docs: &MmapDocStore,
         pred: &dyn DocIdPredicate,
     ) -> Result<(Vec<VectorHit>, usize)> {
-        let expected = self
-            .vector_count
-            .checked_mul(self.vector_dim)
-            .and_then(|n| n.checked_add(self.doc_count))
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|n| n.checked_add(DOCS_VEC_HEADER_SIZE));
         if docs.len() != self.doc_count
-            || self.vector_count > self.doc_count
             || self.coarse.header.metric != DistanceMetric::Cosine
             || self.vector_dim != unit.len()
-            || self.docs_vec_entry.as_ref().is_none_or(|e| {
-                Some(e.raw_len) != expected.map(|n| n as u64)
-                    || e.raw_len != e.compressed_len
-                    || e.offset.checked_add(e.raw_len).is_none()
-            })
+            || self.docs_vec_entry.is_none()
         {
             return Err(KallimaError::CorruptArtifact(
                 "inconsistent KRBQ rerank sidecar".into(),
@@ -1326,77 +1332,119 @@ impl LazyRabitqHandle {
             ));
         };
 
-        let profile = current_profile();
-        let mut ranges: Vec<Range<u64>> = Vec::with_capacity(rows.len());
-        for &(_, vec_slot) in rows {
-            ranges.push(docs_vec_row_byte_range(
-                dv_entry.offset,
-                self.doc_count,
-                self.vector_dim,
-                vec_slot,
-            ));
+        if q_prepared.len() != self.vector_dim {
+            return Err(KallimaError::DimensionMismatch {
+                expected: self.vector_dim,
+                actual: q_prepared.len(),
+            });
         }
-        // Key by the immutable segment and absolute range, so a named
-        // sidecar can never borrow a row from the primary space. Tiny
-        // rows would cost more cache metadata than payload.
+
+        enum Row {
+            Hit(Arc<[u8]>),
+            Miss(Range<u64>, Option<BlockCacheKey>),
+        }
+
+        let profile = current_profile();
+        // The physical object and absolute range identify the same bytes across
+        // query paths, but separate generations and named vector columns.
+        let row_bytes = self.vector_dim * 4;
         let cache = self
             .block_cache
             .as_deref()
-            .filter(|_| routed && self.vector_dim >= 64);
+            .filter(|bc| self.vector_dim >= 64 && bc.can_hold(row_bytes as u64));
         let bypass = current_bypass_cache();
-        let key = |r: &Range<u64>| {
-            BlockCacheKey::new(
-                self.seg_key.as_ref(),
-                format!("rerank/{}-{}", r.start, r.end),
-            )
-        };
-        let mut cached = Vec::with_capacity(rows.len());
+        let mut plan = Vec::with_capacity(rows.len());
         let mut missing = Vec::new();
-        for r in &ranges {
-            let prior = cache.and_then(|bc| bc.get(&key(r), bypass));
-            if prior.is_none() {
-                missing.push(r.clone());
+        let mut seen = HashSet::with_capacity(rows.len());
+        for (i, (doc_id, slot)) in rows.iter().enumerate() {
+            check_current_interrupt(i)?;
+            if *slot >= self.vector_count || !seen.insert(doc_id.as_str()) {
+                return Err(KallimaError::CorruptArtifact(
+                    "out-of-bounds or duplicate vector row in rerank".into(),
+                ));
             }
-            cached.push(prior);
+            let range =
+                docs_vec_row_byte_range(dv_entry.offset, self.doc_count, self.vector_dim, *slot);
+            let key = if let Some(bc) = cache {
+                let key = BlockCacheKey::new(
+                    self.seg_key.as_ref(),
+                    format!("rerank/{}-{}", range.start, range.end),
+                );
+                if let Some(bytes) = bc.get(&key, bypass) {
+                    if bytes.len() != row_bytes {
+                        return Err(KallimaError::CorruptArtifact(
+                            "invalid cached vector row length".into(),
+                        ));
+                    }
+                    plan.push(Row::Hit(bytes));
+                    continue;
+                }
+                Some(key)
+            } else {
+                None
+            };
+            missing.push(range.clone());
+            plan.push(Row::Miss(range, key));
         }
-        let t_io = Instant::now();
-        let spans = self
-            .storage
-            .get_ranges_coalesced(&self.seg_key, &missing, current_io_priority())
-            .await?;
-        if let Some(ref p) = profile {
-            p.add_rerank_io_us(t_io.elapsed().as_micros() as u64);
-        }
+        drop(seen);
+
+        let spans = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let t_io = Instant::now();
+            let spans = self
+                .storage
+                .get_ranges_coalesced(&self.seg_key, &missing, current_io_priority())
+                .await?;
+            if let Some(ref p) = profile {
+                p.add_rerank_io_us(t_io.elapsed().as_micros() as u64);
+            }
+            spans
+        };
 
         let t_cpu = Instant::now();
         let mut hits = Vec::with_capacity(rows.len());
         let mut scratch = Vec::new();
-        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
-        for (i, ((doc_id, _), range)) in rows.iter().zip(ranges.iter()).enumerate() {
+        let mut fills = Vec::new();
+        for (i, ((doc_id, _), row)) in rows.iter().zip(plan).enumerate() {
             check_current_interrupt(i)?;
-            if seen.insert(doc_id.as_str(), 1).is_some() {
-                return Err(KallimaError::CorruptArtifact(
-                    "duplicate vector row in rerank".into(),
-                ));
-            }
-            let raw_bytes = if let Some(bytes) = &cached[i] {
-                bytes.as_ref()
-            } else {
-                let idx = spans.partition_point(|span| span.span.end <= range.start);
-                let span = spans
-                    .get(idx)
-                    .filter(|s| s.span.start <= range.start && s.span.end >= range.end)
-                    .ok_or_else(|| {
-                        KallimaError::CorruptArtifact("missing vector row range".into())
-                    })?;
-                let start = (range.start - span.span.start) as usize;
-                let end = (range.end - span.span.start) as usize;
-                span.data
-                    .as_ref()
-                    .and_then(|b| b.get(start..end))
-                    .ok_or_else(|| {
-                        KallimaError::CorruptArtifact("missing or truncated vector row".into())
-                    })?
+            let raw_bytes = match row {
+                Row::Hit(ref bytes) => bytes.as_ref(),
+                Row::Miss(range, key) => {
+                    let idx = spans.partition_point(|span| span.span.end <= range.start);
+                    let span = spans
+                        .get(idx)
+                        .filter(|s| s.span.start <= range.start && s.span.end >= range.end)
+                        .ok_or_else(|| {
+                            KallimaError::CorruptArtifact("missing vector row range".into())
+                        })?;
+                    let start = (range.start - span.span.start) as usize;
+                    let end = (range.end - span.span.start) as usize;
+                    let raw = span
+                        .data
+                        .as_ref()
+                        .filter(|b| b.len() as u64 == span.span.end - span.span.start)
+                        .and_then(|b| b.get(start..end))
+                        .ok_or_else(|| {
+                            KallimaError::CorruptArtifact("missing or truncated vector row".into())
+                        })?;
+                    // The routed scorer already checks finiteness during decoding.
+                    if !routed
+                        && raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|b| !f32::from_le_bytes(*b).is_finite())
+                    {
+                        return Err(KallimaError::CorruptArtifact(
+                            "non-finite vector row in rerank".into(),
+                        ));
+                    }
+                    if let Some(key) = key {
+                        fills.push((key, raw));
+                    }
+                    raw
+                }
             };
             let score = match metric {
                 DistanceMetric::Cosine if routed => {
@@ -1408,13 +1456,16 @@ impl LazyRabitqHandle {
                 DistanceMetric::Dot => crate::simd::dot_f32_bytes(q_prepared, raw_bytes),
                 DistanceMetric::L2 => -crate::simd::l2_sq_f32_bytes(q_prepared, raw_bytes),
             };
-            if let Some(bc) = cache.filter(|_| cached[i].is_none()) {
-                bc.insert(key(range), Arc::from(raw_bytes), bypass);
-            }
             hits.push(VectorHit {
                 doc_id: doc_id.clone(),
                 score,
             });
+        }
+        // Do not publish a partial fill if another row in the response was corrupt.
+        if let Some(bc) = cache {
+            for (key, raw) in fills {
+                bc.insert_row(key, raw, bypass);
+            }
         }
         if let Some(ref p) = profile {
             p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
@@ -1520,6 +1571,9 @@ fn parse_vec_slots_mapping(
         doc_idx_to_slot,
     })
 }
+
+#[cfg(test)]
+mod row_tests;
 
 #[cfg(test)]
 mod krbq_ids {
