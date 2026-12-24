@@ -13,6 +13,7 @@ use crate::cache::delta::{
     estimate_attr_heap_bytes, estimate_edge_heap_bytes, DeltaOverlay, SegmentPlusDeltaPredicate,
 };
 use crate::cache::doc_store::MmapDocStore;
+use crate::cache::lazy_rabitq::LazyPredicate;
 use crate::cache::{
     ActiveSegment, BlockCacheStats, CacheMetrics, CacheStatus, HotNamespace, NamespaceCacheManager,
     NamespaceCacheSnapshot, OpenedSegment, SegmentNeeds, SegmentedBlockCache,
@@ -58,7 +59,7 @@ use crate::schema::{
     validate_column_name, validate_snapshot_name, ColumnCatalog, FieldSpec, NamespaceSchema,
     PinnedSnapshot, SchemaMode, SnapshotInfo, SnapshotRef, WriteCondition,
 };
-use crate::storage::kcol::KcolReader;
+use crate::storage::kcol::{KcolReader, RowBitset};
 use crate::storage::kseg::{DOCS_KCOL_FILE, DOCS_VEC_FILE};
 use crate::storage::layout::stats::TableStats;
 use crate::storage::manifest::{
@@ -4601,22 +4602,18 @@ impl KallimaEngine {
                             check_current_interrupt_now()?;
                             let newer_segs = &segments[idx + 1..];
                             let t_f = Instant::now();
-                            let base_allow = evaluate_segment_filter(
+                            let pred = lazy_vector_predicate(
                                 seg,
+                                newer_segs,
+                                &delta,
                                 req.filter.as_ref(),
                                 now_ms,
                                 req.validity,
                                 Some(&catalog),
                             )?;
                             collector.add_filter_us(t_f.elapsed().as_micros() as u64);
-                            let pred = SegmentPlusDeltaPredicate::new(
-                                &base_allow,
-                                seg,
-                                newer_segs,
-                                &delta,
-                            );
                             let (hits, wrote_cache) = lazy
-                                .search_async(
+                                .search_impl(
                                     q_vec,
                                     q_prepared,
                                     metric,
@@ -4624,10 +4621,11 @@ impl KallimaEngine {
                                     req.top_k,
                                     req.rerank_exact,
                                     &seg.reader.docs,
-                                    &pred,
+                                    pred,
                                     req.filter.as_ref(),
                                     Some(&catalog),
                                     schema.as_ref(),
+                                    None,
                                 )
                                 .await?;
                             if wrote_cache {
@@ -4667,18 +4665,18 @@ impl KallimaEngine {
                         check_current_interrupt_now()?;
                         let newer_segs = &segments[idx + 1..];
                         let t_f = Instant::now();
-                        let base_allow = evaluate_segment_filter(
+                        let pred = lazy_vector_predicate(
                             seg,
+                            newer_segs,
+                            &delta,
                             req.filter.as_ref(),
                             now_ms,
                             req.validity,
                             Some(&catalog),
                         )?;
                         collector.add_filter_us(t_f.elapsed().as_micros() as u64);
-                        let pred =
-                            SegmentPlusDeltaPredicate::new(&base_allow, seg, newer_segs, &delta);
                         let (hits, wrote_cache) = lazy
-                            .search_async(
+                            .search_impl(
                                 q_vec,
                                 q_prepared,
                                 metric,
@@ -4686,10 +4684,11 @@ impl KallimaEngine {
                                 req.top_k,
                                 req.rerank_exact,
                                 &seg.reader.docs,
-                                &pred,
+                                pred,
                                 req.filter.as_ref(),
                                 Some(&catalog),
                                 schema.as_ref(),
+                                None,
                             )
                             .await?;
                         if wrote_cache {
@@ -9784,6 +9783,47 @@ fn segment_ft_filter_safe(seg: &ActiveSegment, filter: &Filter, catalog: &Column
     true
 }
 
+fn kcol_filter_bits(
+    kcol: &KcolReader,
+    filter: Option<&Filter>,
+    now_ms: i64,
+    validity: ValidityScope,
+    catalog: Option<&ColumnCatalog>,
+) -> Result<RowBitset> {
+    let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
+    if let Some(valid_bs) = kcol.eval_validity_bitset(validity, now_ms) {
+        bs.and_with(&valid_bs);
+    }
+    Ok(bs)
+}
+
+fn lazy_vector_predicate<'a>(
+    seg: &'a ActiveSegment,
+    newer: &'a [ActiveSegment],
+    delta: &'a DeltaOverlay,
+    filter: Option<&Filter>,
+    now_ms: i64,
+    validity: ValidityScope,
+    catalog: Option<&ColumnCatalog>,
+) -> Result<LazyPredicate<'a>> {
+    let kcol = seg.reader.docs.kcol().ok_or_else(|| {
+        KallimaError::CorruptArtifact("lazy partition range requires docs.kcol".into())
+    })?;
+    let bs = kcol_filter_bits(kcol, filter, now_ms, validity, catalog)?;
+    // Decide before masking. The ID-based predicate exposed an exact set
+    // only for explicit filters or a restrictive TTL/validity window.
+    if filter.is_some() || bs.count_ones() != kcol.len() {
+        return Ok(LazyPredicate::Visible(mask_hidden_rows(
+            seg, kcol, newer, delta, bs,
+        )));
+    }
+    if seg.del_bitmap.is_empty() && newer.is_empty() && delta.is_empty() {
+        return Ok(LazyPredicate::All);
+    }
+    // Without a selective predicate, check overlays only on probed rows.
+    Ok(LazyPredicate::Overlay { seg, newer, delta })
+}
+
 /// Evaluates `filter` + TTL gate + bi-temporal `validity` scope on a segment, preferring
 /// `docs.kcol`'s built-in inverted Bitmap & ZoneMap scalar/bi-temporal indexes and falling
 /// back transparently for legacy `.kseg v1` segments.
@@ -9795,10 +9835,7 @@ fn evaluate_segment_filter(
     catalog: Option<&ColumnCatalog>,
 ) -> Result<DocFilterSet> {
     if let Some(kcol) = seg.reader.docs.kcol() {
-        let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
-        if let Some(valid_bs) = kcol.eval_validity_bitset(validity, now_ms) {
-            bs.and_with(&valid_bs);
-        }
+        let bs = kcol_filter_bits(kcol, filter, now_ms, validity, catalog)?;
         if filter.is_none() && bs.count_ones() == kcol.len() {
             return Ok(DocFilterSet::All);
         }
@@ -9832,12 +9869,19 @@ fn compute_visible_kcol_bitset(
     validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<crate::storage::kcol::RowBitset> {
-    let mut bs = kcol.evaluate_filter_bitset_with_catalog(filter, now_ms, catalog)?;
-    if let Some(valid_bs) = kcol.eval_validity_bitset(validity, now_ms) {
-        bs.and_with(&valid_bs);
-    }
+    let bs = kcol_filter_bits(kcol, filter, now_ms, validity, catalog)?;
+    Ok(mask_hidden_rows(seg, kcol, newer_segs, delta, bs))
+}
+
+fn mask_hidden_rows(
+    seg: &ActiveSegment,
+    kcol: &KcolReader,
+    newer_segs: &[ActiveSegment],
+    delta: &DeltaOverlay,
+    mut bs: RowBitset,
+) -> RowBitset {
     if bs.is_empty() {
-        return Ok(bs);
+        return bs;
     }
     let has_del = !seg.del_bitmap.is_empty();
     let has_shadow = !delta.is_empty() || !newer_segs.is_empty();
@@ -9863,7 +9907,7 @@ fn compute_visible_kcol_bitset(
             bs.clear(idx);
         }
     }
-    Ok(bs)
+    bs
 }
 
 #[inline]
@@ -10696,5 +10740,95 @@ impl ExactStatsOracle for KcolSegmentOracle {
         hi: Option<(f64, bool)>,
     ) -> Option<u64> {
         self.sum_kcol(|k, cat| k.zonemap_surviving_rows_with_catalog(field, lo, hi, Some(cat)))
+    }
+}
+
+#[cfg(test)]
+mod lazy_vector_tests {
+    use super::*;
+    use crate::storage::del_bitmap::DeletionBitmap;
+    use crate::storage::kcol::write_kcol;
+
+    fn segment(dir: &std::path::Path, docs: &[Document]) -> Result<ActiveSegment> {
+        write_kcol(docs, &dir.join(DOCS_KCOL_FILE))?;
+        Ok(ActiveSegment {
+            reader: Arc::new(OpenedSegment {
+                seg_id: "test".into(),
+                seg_dir: dir.to_owned(),
+                docs: MmapDocStore::open(dir)?,
+                ft_reader: None,
+                ft_is_lazy: false,
+                vec_reader: None,
+                lazy_rabitq: None,
+                named_vec_readers: BTreeMap::new(),
+                named_lazy_rabitq: BTreeMap::new(),
+                edges: None,
+                has_remote_ft: false,
+                has_remote_vec: false,
+                has_remote_lossless_vec: false,
+                has_remote_edges: false,
+                remote_named_vec_spaces: BTreeSet::new(),
+                remote_named_lossless_spaces: BTreeSet::new(),
+            }),
+            del_gen: 0,
+            del_bitmap: Arc::new(DeletionBitmap::new()),
+        })
+    }
+
+    #[test]
+    fn lazy_rows_match_id_predicate_and_preserve_filtered_probe_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut docs: Vec<_> = (0..9)
+            .map(|i| Document {
+                id: format!("d{i}"),
+                attributes: BTreeMap::from([("keep".into(), AttrValue::Bool(i != 7))]),
+                ..Document::default()
+            })
+            .collect();
+        docs[4].expires_at_ms = Some(20);
+        docs[5].valid_from_ms = Some(25);
+        docs[6].valid_until_ms = Some(20);
+        let mut seg = segment(&dir.path().join("base"), &docs)?;
+        let newer = [segment(&dir.path().join("new"), &docs[1..2])?];
+        let mut wal = DeltaOverlay::new(0);
+        wal.deleted_ids.insert(docs[2].id.clone());
+        wal.upserts.insert(docs[3].id.clone(), docs[3].clone());
+        let filter = Filter::Eq {
+            field: "keep".into(),
+            value: AttrValue::Bool(true),
+        };
+        let empty = DeltaOverlay::new(0);
+        assert!(matches!(
+            lazy_vector_predicate(&seg, &[], &empty, None, 10, ValidityScope::All, None)?,
+            LazyPredicate::All
+        ));
+        Arc::make_mut(&mut seg.del_bitmap).insert(0);
+        let kcol = seg.reader.docs.kcol().unwrap();
+        for (later, delta) in [(&[][..], &empty), (&newer[..], &wal)] {
+            for (now, scope) in [
+                (10, ValidityScope::All),
+                (10, ValidityScope::Current),
+                (20, ValidityScope::All),
+                (20, ValidityScope::AtMs(25)),
+            ] {
+                for scalar in [None, Some(&filter)] {
+                    let base = evaluate_segment_filter(&seg, scalar, now, scope, None)?;
+                    let old = SegmentPlusDeltaPredicate::new(&base, &seg, later, delta);
+                    let new = lazy_vector_predicate(&seg, later, delta, scalar, now, scope, None)?;
+                    assert_eq!(
+                        matches!(new, LazyPredicate::Visible(_)),
+                        old.exact_allow_set().is_some()
+                    );
+                    for (row, doc) in docs.iter().enumerate() {
+                        assert_eq!(
+                            new.allows(kcol, row as u32),
+                            old.allows(&doc.id),
+                            "row {row}, now {now}, scope {scope:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

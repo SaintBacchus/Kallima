@@ -25,7 +25,9 @@ use tokio::sync::OnceCell;
 use ulid::Ulid;
 
 use crate::cache::block_cache::{BlockCacheKey, SegmentedBlockCache};
+use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::MmapDocStore;
+use crate::cache::ActiveSegment;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::DocIdPredicate;
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
@@ -37,11 +39,92 @@ use crate::runtime::context::{
     check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
 };
 use crate::schema::{ColumnCatalog, NamespaceSchema};
+use crate::storage::kcol::{KcolReader, RowBitset};
 use crate::storage::kseg::{
     docs_vec_row_byte_range, EntryEncoding, KsegEntrySpec, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC,
 };
 use crate::storage::{current_io_priority, StorageClient};
 use crate::types::{DistanceMetric, Filter, VectorHit};
+
+/// Only a scalar/TTL/validity restriction (or an existing exact ID set) changes
+/// the probe and direct-read budgets. A deletion or WAL overlay alone does not.
+pub(crate) enum LazyPredicate<'a> {
+    Ids(&'a dyn DocIdPredicate),
+    Visible(RowBitset),
+    All,
+    Overlay {
+        seg: &'a ActiveSegment,
+        newer: &'a [ActiveSegment],
+        delta: &'a DeltaOverlay,
+    },
+}
+
+impl LazyPredicate<'_> {
+    fn filtered(&self) -> bool {
+        match self {
+            Self::Ids(pred) => pred.exact_allow_set().is_some(),
+            Self::Visible(_) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn allows(&self, kcol: &KcolReader, row: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Visible(rows) => rows.contains(row as usize),
+            Self::Ids(pred) => pred.allows(kcol.doc_id(row)),
+            Self::Overlay { seg, newer, delta } => {
+                if seg.is_idx_deleted(row) {
+                    return false;
+                }
+                if newer.is_empty() && delta.is_empty() {
+                    return true;
+                }
+                let id = kcol.doc_id(row);
+                !delta.is_shadowed(id)
+                    && !newer.iter().any(|s| s.has_live_id_unexpired_unchecked(id))
+            }
+        }
+    }
+
+    fn direct_indices(&self, kcol: &KcolReader, cutoff: usize) -> Option<Vec<u32>> {
+        match self {
+            Self::Visible(rows) if rows.count_ones() <= cutoff => Some(rows.iter_ones().collect()),
+            Self::Ids(pred) => pred
+                .exact_allow_set()
+                .filter(|set| set.len() <= cutoff)
+                .map(|set| {
+                    set.iter()
+                        .filter(|id| pred.allows(id))
+                        .filter_map(|id| kcol.get_idx(id))
+                        .collect()
+                }),
+            _ => None,
+        }
+    }
+}
+
+/// Full adaptive reranking must retain candidates outside the approximate
+/// budget: their upper bounds can still qualify them for exact scoring.
+fn order_candidates(rows: &mut Vec<RabitqCandidate>, limit: Option<usize>) {
+    let cmp = |a: &RabitqCandidate, b: &RabitqCandidate| {
+        b.est_score
+            .total_cmp(&a.est_score)
+            .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+    };
+    if let Some(k) = limit.filter(|&k| k < rows.len()) {
+        rows.select_nth_unstable_by(k, cmp);
+        rows.truncate(k);
+    }
+    rows.sort_by(cmp);
+}
+
+fn kth_lower_bound(rows: &[RabitqCandidate], top_k: usize) -> f32 {
+    let idx = top_k.max(1).min(rows.len()) - 1;
+    let mut bounds: Vec<_> = rows.iter().map(|c| c.lower_bound).collect();
+    *bounds.select_nth_unstable_by(idx, |a, b| b.total_cmp(a)).1
+}
 
 pub const VEC_HEADER_CACHE_FILE: &str = "vec_header.bin";
 pub const DOCS_VEC_SLOTS_CACHE_FILE: &str = "docs_vec_slots.bin";
@@ -594,7 +677,7 @@ impl LazyRabitqHandle {
             top_k,
             rerank_exact,
             docs,
-            pred,
+            LazyPredicate::Ids(pred),
             filter,
             catalog,
             schema,
@@ -634,7 +717,7 @@ impl LazyRabitqHandle {
                 limit,
                 true,
                 docs,
-                pred,
+                LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
                 // defaults. Bloom tags cannot preserve e.g. epsilon-based
                 // numeric equality across types. Do not prune a second time.
@@ -648,7 +731,7 @@ impl LazyRabitqHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn search_impl(
+    pub(crate) async fn search_impl(
         &self,
         q_vec: &[f32],
         q_prepared: &[f32],
@@ -657,7 +740,7 @@ impl LazyRabitqHandle {
         top_k: usize,
         rerank_exact: bool,
         docs: &MmapDocStore,
-        pred: &dyn DocIdPredicate,
+        pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
         catalog: Option<&ColumnCatalog>,
         schema: Option<&NamespaceSchema>,
@@ -698,29 +781,26 @@ impl LazyRabitqHandle {
         // Step 1: Cost-guided ultra-selective filter fast-path -> skip ALL partitions,
         //         fetch ONLY the allowed rows directly from `docs_vec.bin` via Range!
         // =====================================================================
-        if let Some(allow_set) = pred.exact_allow_set() {
+        let filtered = pred.filtered();
+        if filtered && (local_lossless || self.docs_vec_entry.is_some()) {
             let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
                 self.coarse.header.num_vecs,
                 self.coarse.header.dim,
                 self.coarse.header.nlist,
                 !local_lossless,
             );
-            if allow_set.len() <= direct_cutoff
-                && (!routed || allow_set.len() <= candidate_k)
-                && (local_lossless || self.docs_vec_entry.is_some())
-            {
+            let cutoff = if routed {
+                direct_cutoff.min(candidate_k)
+            } else {
+                direct_cutoff
+            };
+            if let Some(indices) = pred.direct_indices(kcol, cutoff) {
                 if let Some(ref p) = profile {
                     p.add_partitions_pruned(self.coarse.header.nlist as u64);
                 }
-                let mut rows: Vec<(String, usize)> = Vec::with_capacity(allow_set.len());
-                for (i, id) in allow_set.iter().enumerate() {
+                let mut rows: Vec<(String, usize)> = Vec::with_capacity(indices.len());
+                for (i, doc_idx) in indices.into_iter().enumerate() {
                     check_current_interrupt(i)?;
-                    if !pred.allows(id) {
-                        continue;
-                    }
-                    let Some(doc_idx) = kcol.get_idx(id) else {
-                        continue;
-                    };
                     let vec_slot_opt = match slots_map {
                         None => Some(doc_idx as usize),
                         Some(m) => {
@@ -733,7 +813,7 @@ impl LazyRabitqHandle {
                         }
                     };
                     if let Some(slot) = vec_slot_opt {
-                        rows.push((id.clone(), slot));
+                        rows.push((kcol.doc_id(doc_idx).to_owned(), slot));
                     }
                 }
                 if rows.is_empty() {
@@ -781,7 +861,7 @@ impl LazyRabitqHandle {
         let pq = self.coarse.prepare_query(q_vec)?;
         // A routed search always has a visibility predicate, just like
         // the materialized plan's mask, even without a user filter.
-        let is_filtered = routed || filter.is_some() || pred.exact_allow_set().is_some();
+        let is_filtered = routed || filter.is_some() || filtered;
         let filter_fn = filter
             .map(|f| move |sum: &KrbqPartitionSummary| sum.may_match_filter(f, catalog, schema));
         let pred_ref: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)> = filter_fn
@@ -842,7 +922,7 @@ impl LazyRabitqHandle {
                             None => vec_slot,
                             Some(m) => m.slot_to_doc_idx[vec_slot as usize],
                         };
-                        pred.allows(kcol.doc_id(doc_idx))
+                        pred.allows(kcol, doc_idx)
                     },
                     &mut candidates,
                 )?;
@@ -887,21 +967,16 @@ impl LazyRabitqHandle {
             return Ok((Vec::new(), wrote_cache));
         }
 
-        candidates.sort_by(|a, b| {
-            b.est_score
-                .total_cmp(&a.est_score)
-                .then_with(|| a.vec_slot.cmp(&b.vec_slot))
-        });
-
-        if routed {
-            candidates.truncate(candidate_k);
-        }
-        let slot_to_doc_id = |vec_slot: u32| -> String {
+        order_candidates(
+            &mut candidates,
+            (routed || !rerank_exact).then_some(candidate_k),
+        );
+        let slot_to_doc_id = |vec_slot: u32| {
             let doc_idx = match slots_map {
                 None => vec_slot,
                 Some(m) => m.slot_to_doc_idx[vec_slot as usize],
             };
-            kcol.doc_id(doc_idx).to_string()
+            kcol.doc_id(doc_idx)
         };
 
         // =====================================================================
@@ -912,7 +987,7 @@ impl LazyRabitqHandle {
                 .into_iter()
                 .take(candidate_k)
                 .map(|c| VectorHit {
-                    doc_id: slot_to_doc_id(c.vec_slot),
+                    doc_id: slot_to_doc_id(c.vec_slot).to_owned(),
                     score: c.est_score,
                 })
                 .collect();
@@ -935,23 +1010,22 @@ impl LazyRabitqHandle {
                 }
                 reranked += 1;
                 let doc_id = slot_to_doc_id(cand.vec_slot);
-                let exact = score_local(&doc_id).unwrap_or(cand.est_score);
+                let exact = score_local(doc_id).unwrap_or(cand.est_score);
                 push_top_k(&mut heap, candidate_k, exact, idx);
             }
             if let Some(ref p) = profile {
                 p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
                 p.add_reranked_exact(reranked);
             }
-            let hits = finalize_heap(heap, |idx| slot_to_doc_id(candidates[idx].vec_slot));
+            let hits = finalize_heap(heap, |idx| {
+                slot_to_doc_id(candidates[idx].vec_slot).to_owned()
+            });
             return Ok((hits, wrote_cache));
         }
 
         // Subcase 3b: Remote `Raw` `docs_vec.bin` -> error-bound prune + ONE coalesced row-Range batch!
         if self.docs_vec_entry.is_some() {
-            let eval_k = top_k.max(1).min(candidates.len());
-            let mut lower_bounds: Vec<f32> = candidates.iter().map(|c| c.lower_bound).collect();
-            lower_bounds.sort_by(|a, b| b.total_cmp(a));
-            let kth_lower = lower_bounds[eval_k - 1];
+            let kth_lower = kth_lower_bound(&candidates, top_k);
 
             let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
             let rerank_cap = if is_filtered {
@@ -969,7 +1043,10 @@ impl LazyRabitqHandle {
                     break;
                 }
                 if idx < min_rerank || cand.upper_bound >= kth_lower {
-                    survivors.push((slot_to_doc_id(cand.vec_slot), cand.vec_slot as usize));
+                    survivors.push((
+                        slot_to_doc_id(cand.vec_slot).to_owned(),
+                        cand.vec_slot as usize,
+                    ));
                 }
             }
 
@@ -990,7 +1067,7 @@ impl LazyRabitqHandle {
             .into_iter()
             .take(candidate_k)
             .map(|c| VectorHit {
-                doc_id: slot_to_doc_id(c.vec_slot),
+                doc_id: slot_to_doc_id(c.vec_slot).to_owned(),
                 score: c.est_score,
             })
             .collect();
@@ -1135,13 +1212,10 @@ impl LazyRabitqHandle {
             ));
         }
 
-        candidates.sort_by(|a, b| {
-            b.est_score
-                .total_cmp(&a.est_score)
-                .then_with(|| a.vec_slot.cmp(&b.vec_slot))
-        });
+        let approx_only = !rerank_exact || self.docs_vec_entry.is_none();
+        order_candidates(&mut candidates, approx_only.then_some(top_k));
 
-        if !rerank_exact || self.docs_vec_entry.is_none() {
+        if approx_only {
             let out = candidates
                 .into_iter()
                 .take(top_k)
@@ -1158,10 +1232,7 @@ impl LazyRabitqHandle {
             ));
         }
 
-        let eval_k = top_k.max(1).min(candidates.len());
-        let mut lower_bounds: Vec<f32> = candidates.iter().map(|c| c.lower_bound).collect();
-        lower_bounds.sort_by(|a, b| b.total_cmp(a));
-        let kth_lower = lower_bounds[eval_k - 1];
+        let kth_lower = kth_lower_bound(&candidates, top_k);
 
         let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
         let rerank_cap = if is_filtered {
@@ -1583,6 +1654,49 @@ mod krbq_ids {
         extract_kseg_v2_entry_atomic, parse_kseg_v2_footer, parse_kseg_v2_trailer,
         VEC_ARTIFACT_FILE,
     };
+
+    #[test]
+    fn partial_candidate_selection_matches_full_sort_and_preserves_rerank_bounds() {
+        let scores = [0.5, -0.0, 0.0, -0.25, 0.5];
+        let input: Vec<_> = (0..513)
+            .rev()
+            .map(|i| {
+                let est = scores[i % scores.len()];
+                RabitqCandidate {
+                    vec_slot: i as u32,
+                    est_score: est,
+                    lower_bound: est - (i % 7) as f32 / 16.0,
+                    upper_bound: if i == 3 { 1.0 } else { est + 0.25 },
+                }
+            })
+            .collect();
+        let mut expected = input.clone();
+        expected.sort_by(|a, b| {
+            b.est_score
+                .total_cmp(&a.est_score)
+                .then(a.vec_slot.cmp(&b.vec_slot))
+        });
+        let mut bounds: Vec<_> = input.iter().map(|c| c.lower_bound).collect();
+        bounds.sort_by(|a, b| b.total_cmp(a));
+        for k in [0, 1, 10, 64, 300, 512, 513, 1024] {
+            let mut actual = input.clone();
+            order_candidates(&mut actual, Some(k));
+            let key = |c: &RabitqCandidate| (c.vec_slot, c.est_score.to_bits());
+            assert!(actual.iter().map(key).eq(expected.iter().take(k).map(key)));
+            assert_eq!(
+                kth_lower_bound(&input, k).to_bits(),
+                bounds[k.clamp(1, bounds.len()) - 1].to_bits()
+            );
+        }
+        let mut adaptive = input;
+        order_candidates(&mut adaptive, None);
+        let cutoff = kth_lower_bound(&adaptive, 10);
+        assert_eq!(adaptive.len(), expected.len());
+        assert!(adaptive
+            .iter()
+            .skip(64)
+            .any(|c| c.vec_slot == 3 && c.upper_bound >= cutoff));
+    }
 
     #[test]
     fn row_map_rejects_inconsistent_vector_sidecars() {
