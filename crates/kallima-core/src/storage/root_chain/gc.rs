@@ -119,7 +119,10 @@ fn eligible(key: &str, checkpoint: u64) -> bool {
 
 impl View {
     fn data_objects(&self) -> impl Iterator<Item = String> + '_ {
-        self.directory.objects().chain(self.journal.objects())
+        self.directory
+            .objects()
+            .chain(self.journal.objects())
+            .chain(self.build.iter().flat_map(Build::objects))
     }
 
     pub(super) fn check_references(&self) -> Result<()> {
@@ -213,6 +216,7 @@ impl RootLog {
     /// retention window may reach across a checkpoint. Read held roots by
     /// their full identity, never by trusting the contents of a retired slot.
     async fn mark(&self, base: &Root) -> Result<BTreeSet<String>> {
+        self.validate_build(base).await?;
         let mut live = BTreeSet::new();
         let mut marked = BTreeMap::new();
         let mut protect = |root: &Root| {

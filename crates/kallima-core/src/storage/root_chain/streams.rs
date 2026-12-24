@@ -7,7 +7,7 @@ use futures::{stream, StreamExt};
 use super::*;
 use crate::storage::wal::{decode_for_generation, encode_for_generation, Setsum, WalBatch, WalOp};
 
-mod fold;
+pub(super) mod fold;
 mod spool;
 use fold::Compacted;
 
@@ -143,6 +143,11 @@ impl RootLog {
         state: String,
         byte_limit: Option<u64>,
     ) -> Result<Proposal> {
+        if base.view.build.as_ref().is_some_and(Build::offline) {
+            return Err(KallimaError::PreconditionFailed(
+                "offline publication in progress".into(),
+            ));
+        }
         if batch.ops.is_empty()
             || batch.seq != base.wal_seq() + 1
             || directory.root() != base.directory()
@@ -281,7 +286,7 @@ impl RootLog {
         }
         let journal = &root.view.journal;
         let (mut heads, mut sum) = if let Some(base) = &journal.base {
-            self.replay_runs(base, &mut apply).await?;
+            self.replay_runs(base, &mut apply, None).await?;
             (base.heads.clone(), base.sum)
         } else {
             (BTreeMap::new(), Setsum::default())

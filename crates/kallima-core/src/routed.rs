@@ -165,7 +165,21 @@ impl RoutedWriter {
     }
 
     pub async fn prepare(&self, changes: &[Change], now: i64) -> Result<PreparedBatch> {
+        self.prepare_changes(changes, now, false).await
+    }
+
+    async fn prepare_changes(
+        &self,
+        changes: &[Change],
+        now: i64,
+        offline: bool,
+    ) -> Result<PreparedBatch> {
         let (base, dir, mut docs, mut state) = self.load().await?;
+        if offline && !base.can_import() {
+            return Err(KallimaError::PreconditionFailed(
+                "import requires an empty routed namespace".into(),
+            ));
+        }
         let (ops, revisions) =
             validate::normalize(changes, base.epoch(), now, &mut docs, &mut state)?;
         let proposal = if ops.is_empty() {
@@ -212,6 +226,26 @@ impl RoutedWriter {
                 revisions,
             },
         })
+    }
+
+    /// Stage a normalized offline batch in an empty routed namespace.
+    /// The input WAL remains private until all assigned ranges are published.
+    pub async fn begin_import(
+        &self,
+        changes: &[Change],
+        now_ms: i64,
+        cuts: Vec<String>,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> Result<crate::storage::root_chain::BuildTicket> {
+        RootLog::validate_build_limits(&cuts, max_rows, max_bytes)?;
+        let batch = self.prepare_changes(changes, now_ms, true).await?;
+        let input = batch
+            .proposal
+            .ok_or_else(|| KallimaError::InvalidArgument("empty import".into()))?;
+        self.log
+            .begin_import_proposal(input, cuts, max_rows, max_bytes)
+            .await
     }
 
     pub async fn commit(&self, batch: &PreparedBatch) -> Result<Receipt> {

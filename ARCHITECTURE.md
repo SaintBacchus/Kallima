@@ -937,6 +937,9 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 44（后台预算与背压）**
     - [共享预算池](crates/kallima-core/src/storage/root_chain/budget.rs)按通知处理一个命名空间。限制同时运行的整理任务，每空间最多一项，读写分别限速，临时归并文件按实际写入预留字节。默认 SDK 不启动后台分片整理。
     - [同参数实验](BENCHMARKS.md#slice-44)核对拆合时磁盘额度不足的退让、恢复后继续追加及第二轮清空积压。
+  - **Slice 45（并行范围任务，本机验证）**
+    - [构建协议](crates/kallima-core/src/storage/root_chain/streams/fold/workers.rs)将输入、ID 范围、接管令牌和验收结果绑定到根。离线导入一次发布。已有分区日志可在前台继续追加时整理，通过保留截点之后的完整批次接回新根。
+    - [MinIO 故障验证](BENCHMARKS.md#slice-45)覆盖同一台机器上的独立进程和隔离容器。本次按本地多容器模拟验收，真实跨机压实留作后续验证。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

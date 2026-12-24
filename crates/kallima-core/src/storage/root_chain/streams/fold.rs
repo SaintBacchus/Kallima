@@ -3,11 +3,15 @@
 //! Legacy KSEG and WAL objects remain immutable underneath the overlay.
 use super::spool::Spool;
 use super::*;
+pub(in crate::storage::root_chain) mod workers;
+use workers::Origin;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Run {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     count: u32,
     size: u64,
     crc32: u32,
@@ -35,6 +39,38 @@ impl Compacted {
 }
 
 impl Journal {
+    // Check the candidate, not the frozen input. Splitting a WAL into many
+    // small runs can increase its footprint, and foreground appends still count.
+    // Project only the persisted policy from the writer's state.
+    fn check_storage_quota(&self, base: &Root) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Policy {
+            quota: crate::config::NamespaceQuota,
+        }
+        let policy: Policy = serde_json::from_str(&self.state).map_err(corrupt)?;
+        let Some(limit) = policy.quota.max_storage_bytes else {
+            return Ok(());
+        };
+        let (wal, segments) = base.legacy_sizes();
+        let current = self
+            .base
+            .iter()
+            .flat_map(|b| &b.runs)
+            .map(|r| r.size)
+            .chain([wal, segments, self.bytes])
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| corrupt("active storage size overflow"))?;
+        if current > limit {
+            return Err(KallimaError::QuotaExceeded {
+                namespace: base.view.namespace_id.clone(),
+                resource: "max_storage_bytes",
+                current,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     pub(in crate::storage::root_chain) fn has_runs(&self) -> bool {
         self.base.is_some()
     }
@@ -76,22 +112,35 @@ impl Root {
 }
 
 impl RootLog {
-    fn run_binding(&self, through: u64, id: &str) -> String {
-        format!("krun1:{}:{}:{through}:{id}", self.ns, self.generation)
+    fn run_binding(&self, through: u64, id: &str, origin: Option<&Origin>) -> String {
+        let mut tag = format!("krun1:{}:{}:{through}:{id}", self.ns, self.generation);
+        if let Some(o) = origin {
+            tag.push_str(&o.binding());
+        }
+        tag
     }
 
-    async fn upload_run(&self, frontier: &mut Compacted, ops: Vec<WalOp>) -> Result<()> {
+    async fn upload_run(
+        &self,
+        frontier: &mut Compacted,
+        ops: Vec<WalOp>,
+        worker: Option<(&BuildTicket, usize)>,
+    ) -> Result<()> {
         let id = Ulid::new().to_string();
         let count = u32::try_from(ops.len()).map_err(corrupt)?;
         let seq = frontier.runs.len() as u64 + 1;
+        let origin = worker.map(|(ticket, part)| Origin::new(ticket, part, seq));
         let packet = WalBatch {
             seq,
             written_at_ms: 0,
             ops,
         };
-        let (payload, crc32) =
-            encode_for_generation(&packet, Some(&self.run_binding(frontier.through, &id)))?;
+        let (payload, crc32) = encode_for_generation(
+            &packet,
+            Some(&self.run_binding(frontier.through, &id, origin.as_ref())),
+        )?;
         let run = Run {
+            origin,
             id,
             count,
             size: payload.len() as u64,
@@ -114,6 +163,7 @@ impl RootLog {
         &self,
         base: &Compacted,
         apply: &mut impl FnMut(WalOp),
+        byte_limit: Option<u64>,
     ) -> Result<()> {
         if base.through == 0
             || base.heads.is_empty()
@@ -146,17 +196,31 @@ impl RootLog {
                 .get_bytes(&path)
                 .await?
                 .ok_or_else(|| corrupt("missing compacted run"))?;
-            let (batch, crc) =
-                decode_for_generation(&payload, Some(&self.run_binding(base.through, &run.id)))?;
-            if batch.seq != index as u64 + 1
+            let (batch, crc) = decode_for_generation(
+                &payload,
+                Some(&self.run_binding(base.through, &run.id, run.origin.as_ref())),
+            )?;
+            if batch.seq
+                != run
+                    .origin
+                    .as_ref()
+                    .map_or(index as u64 + 1, Origin::sequence)
                 || batch.ops.len() != run.count as usize
                 || payload.len() as u64 != run.size
                 || crc != run.crc32
             {
                 return Err(corrupt("invalid run coverage"));
             }
-            sum.insert(Setsum::from_wal(batch.seq, batch.ops.len(), crc));
+            sum.insert(Setsum::from_wal(index as u64 + 1, batch.ops.len(), crc));
+            let mut remaining = byte_limit;
             for op in batch.ops {
+                if let Some(available) = remaining {
+                    remaining = Some(
+                        available
+                            .checked_sub(encode(&op)?.len() as u64)
+                            .ok_or_else(|| corrupt("worker run exceeds input byte limit"))?,
+                    );
+                }
                 let id = key(&op)?;
                 if prior.as_deref().is_some_and(|p| p >= id) {
                     return Err(corrupt("unsorted or duplicate compacted row"));
@@ -192,6 +256,11 @@ impl RootLog {
         {
             return Err(KallimaError::InvalidArgument("invalid run capacity".into()));
         }
+        if base.view.build.is_some() {
+            return Err(KallimaError::PreconditionFailed(
+                "parallel build already active".into(),
+            ));
+        }
         let journal = &base.view.journal;
         if journal.batches.is_empty() {
             return Err(KallimaError::PreconditionFailed(
@@ -214,6 +283,26 @@ impl RootLog {
         })
         .await?;
         status?;
+        let next = self
+            .flush_spool(journal, spool, max_rows, max_bytes, None)
+            .await?;
+        let mut view = self.edit(&base)?;
+        view.journal.base = Some(next);
+        view.journal.batches.clear();
+        view.journal.closed.clear();
+        view.journal.bytes = 0;
+        view.journal.check_storage_quota(&base)?;
+        self.proposal(view)
+    }
+
+    async fn flush_spool(
+        &self,
+        journal: &Journal,
+        spool: Spool,
+        max_rows: usize,
+        max_bytes: u64,
+        worker: Option<(&BuildTicket, usize)>,
+    ) -> Result<Compacted> {
         let mut next = Compacted {
             through: journal.seq(),
             heads: journal.heads.clone(),
@@ -234,20 +323,16 @@ impl RootLog {
                 });
             }
             if ops.len() == max_rows || bytes > max_bytes - size {
-                self.upload_run(&mut next, std::mem::take(&mut ops)).await?;
+                self.upload_run(&mut next, std::mem::take(&mut ops), worker)
+                    .await?;
                 bytes = 0;
             }
             bytes += size;
             ops.push(op);
         }
         if !ops.is_empty() {
-            self.upload_run(&mut next, ops).await?;
+            self.upload_run(&mut next, ops, worker).await?;
         }
-        let mut view = self.edit(&base)?;
-        view.journal.base = Some(next);
-        view.journal.batches.clear();
-        view.journal.closed.clear();
-        view.journal.bytes = 0;
-        self.proposal(view)
+        Ok(next)
     }
 }

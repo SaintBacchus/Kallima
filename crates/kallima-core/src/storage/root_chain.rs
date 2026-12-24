@@ -24,6 +24,8 @@ pub use gc::GcPlan;
 use gc::Reclamation;
 use guards::Guards;
 pub use guards::Protection;
+use streams::fold::workers::Build;
+pub use streams::fold::workers::{BuildTicket, PartOutput};
 use streams::Journal;
 use upgrade::Legacy;
 pub use upgrade::{InFlightAppend, Isolation, Upgrade};
@@ -61,6 +63,10 @@ struct View {
     directory: RoutingRoot,
     #[serde(default, skip_serializing_if = "Journal::is_empty")]
     journal: Journal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_build: Option<BuildTicket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy: Option<Legacy>,
     #[serde(default, skip_serializing_if = "Guards::is_empty")]
@@ -112,10 +118,7 @@ impl Root {
                 || self.view.checkpoint == self.view.parent)
             && self.directory().follows(parent.directory())
             && self.view.legacy == parent.view.legacy
-            && self.view.journal.follows(
-                &parent.view.journal,
-                (self.directory() != parent.directory()).then_some(parent.directory()),
-            )
+            && self.view.build_follows(&parent.view)
             && self
                 .view
                 .guards
@@ -156,6 +159,9 @@ pub struct RootLog {
 
 fn features(view: &View) -> Vec<String> {
     let mut features = FEATURES.map(String::from).to_vec();
+    if view.build.is_some() || view.last_build.is_some() {
+        features.push("parallel_build_v1".into());
+    }
     if view.legacy.is_some() {
         features.push("sealed_v3_v1".into());
     }
@@ -257,6 +263,11 @@ impl RootLog {
     ) -> Result<Proposal> {
         if let Some(previous) = base {
             self.check_scope(previous)?;
+            if previous.view.build.is_some() && directory.root() != previous.directory() {
+                return Err(KallimaError::PreconditionFailed(
+                    "active build holds the directory".into(),
+                ));
+            }
             if !directory.root().follows(previous.directory()) {
                 return Err(KallimaError::PreconditionFailed(
                     "unrelated routing directory".into(),
@@ -278,6 +289,8 @@ impl RootLog {
                 checkpoint: None,
                 directory: directory.root().clone(),
                 journal: Journal::default(),
+                build: None,
+                last_build: None,
                 legacy: None,
                 guards: Guards::default(),
                 attempts: BTreeMap::new(),
@@ -372,6 +385,8 @@ impl RootLog {
             root.directory().clone(),
         )
         .await?;
+        // Unpublished worker output is checked at registration, publication
+        // and GC. It must never prevent a cold bind or a task cancellation.
         self.replay_batches(root, &directory, |_| {}).await
     }
 

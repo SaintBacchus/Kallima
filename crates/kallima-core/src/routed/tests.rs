@@ -316,3 +316,4 @@ mod search;
 mod maintenance;
 mod topology;
 mod upgrade;
+mod workers;
