@@ -6,7 +6,7 @@ use super::*;
 use crate::storage::{
     kcol::{KcolReader, KCOL_BLOCK_SIZE as BLOCK},
     kseg::DocsFrame,
-    root_chain::points::{BodyFilter, Builder, Index, Location, Span},
+    root_chain::points::{BodyFilter, Builder, Impacts, Index, Location, Sample, Span},
 };
 use std::collections::BTreeSet;
 
@@ -23,29 +23,45 @@ struct Projection {
     rows: Vec<Document>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Coverage {
+    Primary,
+    Lengths,
+    Pruning,
+    Impacts,
+}
+
 impl RoutedWriter {
     /// Stage immutable primary-key indexes. Publish with RootLog::commit.
     /// The proposal belongs to this exact root; after a conflict rebuild it.
     pub async fn prepare_primary_index(&self) -> Result<Proposal> {
-        self.prepare_index(false, false).await
+        self.prepare_index(Coverage::Primary).await
     }
 
     /// Stage exact body lengths for the sealed KCOL layer. Compatible KSP2
-    /// sources also publish a cross-segment index (text_pruning_v1).
+    /// sources also publish cross-segment summaries (text_pruning_v1)
+    /// and eligible frequent-term blocks (text_impacts_v1).
     /// Upgrade all routed readers before committing this feature.
     pub async fn prepare_text_index(&self) -> Result<Proposal> {
-        self.prepare_index(true, true).await
+        self.prepare_index(Coverage::Impacts).await
+    }
+
+    /// Request cross-segment pruning without introducing a new dependency
+    /// on impact blocks. Preserve those blocks if already published.
+    pub async fn prepare_text_pruning(&self) -> Result<Proposal> {
+        self.prepare_index(Coverage::Pruning).await
     }
 
     /// Request the lengths-only format for older readers or splits without
     /// verifiable tokenizer metadata. Never downgrade a published feature.
     pub async fn prepare_text_lengths(&self) -> Result<Proposal> {
-        self.prepare_index(true, false).await
+        self.prepare_index(Coverage::Lengths).await
     }
 
-    async fn prepare_index(&self, text: bool, prune: bool) -> Result<Proposal> {
+    async fn prepare_index(&self, coverage: Coverage) -> Result<Proposal> {
         let root = self.log.select_read_root(None).await?;
-        let text = text || root.has_text_index();
+        let text = coverage >= Coverage::Lengths || root.has_text_index();
+        let impacts = coverage >= Coverage::Impacts || root.has_text_impacts();
         let mut index = None;
         let mut limit = self.initial.quota.max_storage_bytes;
         if let Some((source, batches)) = self.log.legacy_input(&root).await? {
@@ -53,7 +69,7 @@ impl RoutedWriter {
             check_manifest(&source)?;
             if !source.segments.is_empty() {
                 let prune = root.has_text_pruning()
-                    || (prune
+                    || (coverage >= Coverage::Pruning
                         && cfg!(feature = "ft-tantivy")
                         && source
                             .segments
@@ -94,12 +110,16 @@ impl RoutedWriter {
                         }
                         let mut filter =
                             prune.then(|| BodyFilter::new(reference.doc_count, reference.del_gen));
+                        if prune && impacts && i == 0 {
+                            builder.impacts =
+                                lengths::sample(&self.store, &physical, reference, seg).await?;
+                        }
                         let lengths = lengths::collect(
                             &self.store,
                             &physical,
                             reference,
                             seg,
-                            filter.as_mut(),
+                            filter.as_mut().map(|f| (f, &mut builder.impacts)),
                         )
                         .await?;
                         builder.add_lengths(i, &reference.seg_id, &lengths)?;

@@ -23,7 +23,7 @@ pub(super) async fn collect(
     physical: &str,
     reference: &SegmentRef,
     seg: &ActiveSegment,
-    mut filter: Option<&mut BodyFilter>,
+    mut filter: Option<(&mut BodyFilter, &mut Impacts)>,
 ) -> Result<Vec<u32>> {
     if reference.tokenizer_id != DEFAULT_TOKENIZER_ID {
         return Err(KallimaError::UnsupportedManifest(
@@ -35,7 +35,7 @@ pub(super) async fn collect(
         KallimaError::UnsupportedManifest("text lengths require KCOL documents".into())
     })?;
     let mut result = Vec::with_capacity(docs.len());
-    let mut record = |row: u32, value: Option<String>| {
+    visit(store, physical, reference, seg, 1, |row, value| {
         crate::runtime::check_current_interrupt(row as usize)?;
         if row as usize != result.len() {
             return Err(invalid());
@@ -44,16 +44,60 @@ pub(super) async fn collect(
             0
         } else {
             let tokens = body_tokens(value.as_deref())?;
-            if let Some(filter) = &mut filter {
+            if let Some((filter, impacts)) = &mut filter {
+                impacts.row(kcol.doc_id(row), &tokens);
                 let (from, until, _) = kcol.bitemporal(row);
                 filter.row(&tokens, kcol.timestamps(row).2, from, until);
             }
             tokens.len() as u32
         });
         Ok(())
-    };
+    })
+    .await?;
+    if result.len() != reference.doc_count {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+// Sample at most 32 frames spread across the first segment. No sampled
+// frequency or document ID is used in scoring.
+pub(super) async fn sample(
+    store: &StorageClient,
+    physical: &str,
+    reference: &SegmentRef,
+    seg: &ActiveSegment,
+) -> Result<Impacts> {
+    let stride = seg.reader.docs.len().div_ceil(BLOCK * 32).max(1);
+    let mut sample = Sample::default();
+    visit(store, physical, reference, seg, stride, |row, value| {
+        crate::runtime::check_current_interrupt(row as usize)?;
+        if !seg.is_idx_deleted(row) {
+            sample.observe(body_tokens(value.as_deref())?);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(sample.select())
+}
+
+async fn visit(
+    store: &StorageClient,
+    physical: &str,
+    reference: &SegmentRef,
+    seg: &ActiveSegment,
+    stride: usize,
+    mut record: impl FnMut(u32, Option<String>) -> Result<()>,
+) -> Result<()> {
+    let docs = &seg.reader.docs;
+    let kcol = docs.kcol().ok_or_else(invalid)?;
     if !docs.is_lazy() {
-        kcol.scan_text(|row, _, text| record(row, text))?;
+        kcol.scan_text(|row, _, text| {
+            if (row as usize / BLOCK).is_multiple_of(stride) {
+                record(row, text)?;
+            }
+            Ok(())
+        })?;
     } else {
         let path = store.segment_key(physical, &reference.seg_id);
         let mut next = 0;
@@ -62,7 +106,7 @@ pub(super) async fn collect(
             let first = next;
             let mut range = docs.text_frame(first).ok_or_else(invalid)?.range;
             next += 1;
-            while next < pages {
+            while stride == 1 && next < pages {
                 let frame = docs.text_frame(next).ok_or_else(invalid)?;
                 if frame.range.start != range.end || frame.range.end - range.start > MERGE_BYTES {
                     break;
@@ -70,12 +114,14 @@ pub(super) async fn collect(
                 range.end = frame.range.end;
                 next += 1;
             }
+            let end_page = next;
+            next += stride - 1;
             let bytes = store
                 .get_range(&path, range.clone())
                 .await?
                 .filter(|b| b.len() as u64 == range.end - range.start)
                 .ok_or_else(invalid)?;
-            for page in first..next {
+            for page in first..end_page {
                 let frame = docs.text_frame(page).ok_or_else(invalid)?;
                 let start = (frame.range.start - range.start) as usize;
                 let end = (frame.range.end - range.start) as usize;
@@ -91,10 +137,7 @@ pub(super) async fn collect(
             }
         }
     }
-    if result.len() != reference.doc_count {
-        return Err(invalid());
-    }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]

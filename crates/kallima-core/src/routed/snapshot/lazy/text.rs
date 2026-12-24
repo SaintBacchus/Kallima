@@ -3,7 +3,10 @@ use super::visible::Owners;
 use super::*;
 use crate::cache::{ActiveSegment, SegmentNeeds};
 use crate::runtime::{check_current_interrupt, check_current_interrupt_now as check};
-use crate::storage::root_chain::with_scratch_limit;
+use crate::storage::root_chain::{
+    points::{Pruning, LEADERS},
+    with_scratch_limit,
+};
 use crate::types::{tokenize_with, TextHit, TextMatchMode, DEFAULT_TOKENIZER_ID};
 use legacy::text::Local;
 use rank::Corpus;
@@ -91,7 +94,12 @@ impl LazySnapshot {
         check()?;
         Self::check_cut(&self.reader.log, &self.root).await?;
         let mut record = None;
-        let result = with_scratch_limit(2 << 30, Box::pin(self.search_body(q, &mut record))).await;
+        let result = with_scratch_limit(2 << 30, Box::pin(self.search_body(q, &mut record)))
+            .await
+            .map(|mut hits| {
+                hits.fused = crate::query::rrf_fuse(&hits.text, &[], q.rrf, q.top_k);
+                hits
+            });
         Self::check_cut(&self.reader.log, &self.root).await?;
         let hits = result?;
         check()?;
@@ -143,31 +151,53 @@ impl LazySnapshot {
             let plan = self.negatives.plan(&terms, q, m.segments.len(), record);
             // Do not refetch probabilistic evidence after a complete exact
             // walk. A predicate changes both eligible rows and corpus totals.
-            let pruning = if q.filter.is_none() && !plan.has_evidence() {
-                stats
-                    .pruning(log, m, &terms.tokens, terms.slop.is_some())
-                    .await?
+            let mut pruning = if q.filter.is_none() && !plan.has_evidence() {
+                stats.pruning(log, m, &terms.tokens).await?
             } else {
                 None
             };
             let now = self.eval_ts_ms();
             let at = self.validity().eval_at_ms(now);
-            let reusable = |object: usize| {
-                pruning
-                    .as_ref()?
+            let reusable = |index: &Pruning, object: usize| {
+                index
                     .visible(object, now, at)
                     .filter(|_| owners.unchanged(object as u32))
             };
-            // Include the exact global corpus once when every segment still
-            // has its published visibility, even if all terms are absent.
+            // Resolve the catalog before fetching any Bloom or posting pages.
+            // A new ID can change the corpus without masking a single base row.
             let global = pruning
                 .as_ref()
-                .filter(|_| (0..m.segments.len()).all(|i| reusable(i).is_some()));
-            if let Some(index) = global {
-                let counts = negative::Summary::try_from(index.totals)?;
+                .filter(|p| (0..m.segments.len()).all(|i| reusable(p, i).is_some()))
+                .map(|p| p.totals);
+            if let (Some(totals), Some(index)) = (global, &pruning) {
+                let counts = negative::Summary::try_from(totals)?;
                 corpus.merge(counts)?;
                 hits.indexed_rows += counts.rows;
+                let top = q.branch_k.unwrap_or(q.top_k);
+                if top <= LEADERS
+                    && hits.exact_rows == 0
+                    && terms.slop.is_none()
+                    && terms.tokens.len() == 1
+                {
+                    if let Some((df, blocks)) = stats.impacts(log, index, &terms.tokens[0]).await? {
+                        let selected = corpus.competitive(df, blocks, terms.boost, top);
+                        let ids = stats
+                            .leaders(log, selected.iter().map(|(_, block)| block))
+                            .await?;
+                        hits.text = rank::merge_leaders(selected, ids, top);
+                        hits.posting_candidates = usize::try_from(df).map_err(|_| damaged())?;
+                        hits.segment_searches = m.segments.len();
+                        return Ok(hits);
+                    }
+                }
             }
+            let candidates = if let Some(p) = &mut pruning {
+                stats
+                    .candidates(log, m, p, &terms.tokens, terms.slop.is_some())
+                    .await?
+            } else {
+                Vec::new()
+            };
             for (obj, reference) in m.segments.iter().enumerate() {
                 check()?;
                 hits.segment_searches += 1;
@@ -176,13 +206,17 @@ impl LazySnapshot {
                     hits.indexed_rows += summary.rows;
                     continue;
                 }
-                let published = reusable(obj).map(negative::Summary::try_from).transpose()?;
+                let published = pruning
+                    .as_ref()
+                    .and_then(|p| reusable(p, obj))
+                    .map(negative::Summary::try_from)
+                    .transpose()?;
                 if let Some(summary) = published {
                     if global.is_none() {
                         corpus.merge(summary)?;
                         hits.indexed_rows += summary.rows;
                     }
-                    if pruning.as_ref().is_some_and(|p| !p.candidates[obj]) {
+                    if candidates.get(obj) == Some(&false) {
                         if let Some(entry) = record.as_mut() {
                             entry.mark(obj, summary);
                         }
@@ -259,7 +293,6 @@ impl LazySnapshot {
             }
         }
         corpus.finish(&terms, q.branch_k.unwrap_or(q.top_k), &mut hits)?;
-        hits.fused = crate::query::rrf_fuse(&hits.text, &[], q.rrf, q.top_k);
         Ok(hits)
     }
 }

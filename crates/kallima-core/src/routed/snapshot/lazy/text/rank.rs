@@ -1,9 +1,27 @@
 //! Retain only matching rows while global document frequencies accumulate.
 //! The bounded spool also handles a query matching the whole collection.
 use super::*;
-use crate::storage::root_chain::Spool;
+use crate::storage::root_chain::{points::Impact, Spool};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+
+// Share the precise f32 operation order of scorer::score_single_field
+// between exhaustive scoring and the block cutoff.
+fn idf(n: f32, df: u64) -> f32 {
+    let d = df as f32;
+    (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
+}
+
+const K1: f32 = 1.2;
+fn norm(length: u32, average: f32) -> f32 {
+    const B: f32 = 0.75;
+    K1 * (1.0 - B + B * (length as f32 / average))
+}
+
+fn contribution(idf: f32, tf: u32, norm: f32) -> f32 {
+    let tf = tf as f32;
+    idf * (tf * (K1 + 1.0)) / (tf + norm)
+}
 
 struct Ranked(TextHit);
 impl PartialEq for Ranked {
@@ -84,6 +102,39 @@ impl Corpus {
         Ok(())
     }
 
+    // Each block score is an exact upper bound for all its members.
+    // Include every equal score at the cutoff, even across distinct
+    // (tf, length) pairs that round to the same f32.
+    pub(super) fn competitive(
+        &self,
+        df: u64,
+        blocks: Vec<Impact>,
+        boost: f32,
+        top: usize,
+    ) -> Vec<(f32, Impact)> {
+        let n = self.docs as f32;
+        let average = (self.length as f32 / n).max(1.0);
+        let weight = idf(n, df);
+        let mut ranked: Vec<_> = blocks
+            .into_iter()
+            .filter_map(|block| {
+                let score = contribution(weight, block.0, norm(block.1, average)) * boost;
+                (score > 0.).then_some((score, block))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut remaining = top as u64;
+        for (score, block) in &ranked {
+            remaining = remaining.saturating_sub(block.2);
+            if remaining == 0 {
+                let end = ranked.partition_point(|(s, _)| s >= score);
+                ranked.truncate(end);
+                break;
+            }
+        }
+        ranked
+    }
+
     pub(super) fn finish(self, terms: &Terms, top: usize, hits: &mut RoutedHits) -> Result<()> {
         if self.candidates == 0 {
             return Ok(());
@@ -98,14 +149,7 @@ impl Corpus {
         } else {
             1.0
         };
-        let idfs: Vec<_> = self
-            .df
-            .iter()
-            .map(|&df| {
-                let d = df as f32;
-                (1.0 + (n - d + 0.5) / (d + 0.5)).ln() * weight
-            })
-            .collect();
+        let idfs: Vec<_> = self.df.iter().map(|&df| idf(n, df) * weight).collect();
         let mut heap = BinaryHeap::new();
         let mut seen = 0;
         for row in self.rows.sorted()? {
@@ -115,15 +159,10 @@ impl Corpus {
             if !tail.is_empty() || words.len() != idfs.len() + 1 {
                 return Err(damaged());
             }
-            let length = u32::from_le_bytes(words[0]) as f32;
-            // Match scorer::score_single_field, including operation order.
-            const K1: f32 = 1.2;
-            const B: f32 = 0.75;
-            let norm = K1 * (1.0 - B + B * (length / average));
+            let norm = norm(u32::from_le_bytes(words[0]), average);
             let mut score = 0.0;
             for (&idf, word) in idfs.iter().zip(&words[1..]) {
-                let tf = u32::from_le_bytes(*word) as f32;
-                score += idf * (tf * (K1 + 1.0)) / (tf + norm);
+                score += contribution(idf, u32::from_le_bytes(*word), norm);
             }
             score *= terms.boost;
             if score > 0.0 {
@@ -143,9 +182,53 @@ impl Corpus {
     }
 }
 
+pub(super) fn merge_leaders(
+    blocks: Vec<(f32, Impact)>,
+    ids: Vec<Vec<String>>,
+    top: usize,
+) -> Vec<TextHit> {
+    let mut heap = BinaryHeap::new();
+    for ((score, _), group) in blocks.into_iter().zip(ids) {
+        for doc_id in group {
+            heap.push(Ranked(TextHit { doc_id, score }));
+            if heap.len() > top {
+                heap.pop();
+            }
+        }
+    }
+    heap.into_sorted_vec().into_iter().map(|v| v.0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutoff_keeps_equal_scores_across_blocks_and_omits_rounded_zero() -> Result<()> {
+        let terms = Terms {
+            tokens: vec!["term".into()],
+            slop: None,
+            boost: 1.,
+        };
+        let mut c = Corpus::new(&terms)?;
+        c.docs = 100;
+        c.length = 300;
+        // At average length three, doubling TF from one to two and
+        // increasing length from one to three preserves the exact score.
+        let blocks = || -> Result<Vec<Impact>> {
+            serde_json::from_str("[[1,1,16,[0,1,1,0]],[1,5,16,[1,1,1,0]],[2,3,16,[2,1,1,0]]]")
+                .map_err(|_| damaged())
+        };
+        let ranked = c.competitive(48, blocks()?, 1., 1);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0.to_bits(), ranked[1].0.to_bits());
+        let winners = merge_leaders(ranked, vec![vec!["z".into()], vec!["a".into()]], 1);
+        assert_eq!(winners[0].doc_id, "a");
+        c.docs = 10_000_000;
+        c.length = 3 * c.docs;
+        assert!(c.competitive(c.docs, blocks()?, 1., 10).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn spill_order_and_tie_cut_match_full_corpus() -> Result<()> {

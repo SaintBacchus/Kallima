@@ -109,6 +109,8 @@ struct Catalog {
     totals: Totals,
     segments: Vec<Summary>,
     groups: Vec<Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impacts: impacts::Directory,
 }
 
 #[derive(Default)]
@@ -192,15 +194,24 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, file: &mut Packed, count: usize) -> Result<Option<Span>> {
+    pub(super) fn finish(
+        mut self,
+        file: &mut Packed,
+        count: usize,
+        impacts: Impacts,
+    ) -> Result<(Option<Span>, bool)> {
         if self.catalog.segments.is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
         if self.catalog.segments.len() != count {
             return Err(invalid());
         }
         self.flush(file)?;
-        file.page(&encode(&self.catalog)?).map(Some)
+        self.catalog.impacts = impacts.write(file, self.catalog.totals.docs)?;
+        Ok((
+            Some(file.page(&encode(&self.catalog)?)?),
+            !self.catalog.impacts.is_empty(),
+        ))
     }
 }
 
@@ -222,7 +233,9 @@ impl Root {
 pub(crate) struct Pruning {
     pub totals: Totals,
     summaries: Vec<Summary>,
-    pub candidates: Vec<bool>,
+    groups: Vec<Group>,
+    end: u64,
+    pub(super) impacts: impacts::Directory,
 }
 
 impl Pruning {
@@ -375,7 +388,6 @@ impl TextStats {
         log: &RootLog,
         source: &Manifest,
         tokens: &[String],
-        phrase: bool,
     ) -> Result<Option<Pruning>> {
         let Some(span) = self.index.terms else {
             return Ok(None);
@@ -390,14 +402,32 @@ impl TextStats {
         self.check_segments(log, source)?;
         let catalog: Catalog = self.index.page(log, span).await?;
         catalog.check(&source.segments)?;
+        let end = impacts::check(&self.index, &catalog.impacts, span.0)?;
+        Ok(Some(Pruning {
+            totals: catalog.totals,
+            summaries: catalog.segments,
+            groups: catalog.groups,
+            end,
+            impacts: catalog.impacts,
+        }))
+    }
+
+    pub(crate) async fn candidates(
+        &self,
+        log: &RootLog,
+        source: &Manifest,
+        plan: &mut Pruning,
+        tokens: &[String],
+        phrase: bool,
+    ) -> Result<Vec<bool>> {
         let hashes: Vec<_> = tokens.iter().map(|t| hash_id(t)).collect();
         let mut candidates = vec![phrase; source.segments.len()];
         let (mut first, mut previous) = (0, 0);
-        for mut group in catalog.groups {
+        for group in &mut plan.groups {
             let range = first..group.end;
             let refs = source.segments.get(range.clone()).ok_or_else(invalid)?;
             previous = group
-                .resolve(log, &self.index, refs, previous, span.0)
+                .resolve(log, &self.index, refs, previous, plan.end)
                 .await?;
             group
                 .probe(
@@ -411,11 +441,7 @@ impl TextStats {
                 .await?;
             first = group.end;
         }
-        Ok(Some(Pruning {
-            totals: catalog.totals,
-            summaries: catalog.segments,
-            candidates,
-        }))
+        Ok(candidates)
     }
 }
 
@@ -478,11 +504,16 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>();
             let start = store.metrics().range_gets;
-            let choice = stats
-                .pruning(&log, &source, &keys, phrase)
+            let mut choice = stats
+                .pruning(&log, &source, &keys)
                 .await?
                 .ok_or_else(invalid)?;
-            assert_eq!(choice.candidates, expected);
+            assert_eq!(
+                stats
+                    .candidates(&log, &source, &mut choice, &keys, phrase)
+                    .await?,
+                expected
+            );
             assert_eq!(choice.totals.rows, 103_001);
             assert_eq!((choice.totals.docs, choice.totals.length), (3, 6));
             assert!(choice.visible(2, 7, Some(2)).is_some());

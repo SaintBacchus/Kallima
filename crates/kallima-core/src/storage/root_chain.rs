@@ -203,6 +203,13 @@ fn features(view: &View) -> Vec<String> {
             .is_some_and(points::Index::has_terms)
         {
             features.push("text_pruning_v1".into());
+            if view
+                .legacy_index
+                .as_ref()
+                .is_some_and(points::Index::has_impacts)
+            {
+                features.push("text_impacts_v1".into());
+            }
         }
     }
     if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {

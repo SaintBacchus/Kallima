@@ -1,5 +1,7 @@
 //! Compare exact global corpus statistics and final ordering with the
 //! independently tokenized, fully materialized snapshot on the same cut.
+mod frequent;
+
 use super::*;
 use crate::storage::root_chain::TopologyChange;
 use crate::{AttrValue, Filter, TextMatchMode, ValidityScope::Current};

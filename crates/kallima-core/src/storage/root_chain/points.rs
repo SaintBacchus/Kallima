@@ -1,9 +1,11 @@
 //! One immutable packed object per covered layer. The root checksums the
 //! sparse directory, then each parent checks the exact Range of its children.
 //! A negative is authoritative only within a committed, matching layer.
+mod impacts;
+pub(crate) use impacts::{Impact, Impacts, Sample, LEADERS};
 mod lengths;
 mod terms;
-pub(crate) use terms::{BodyFilter, Totals};
+pub(crate) use terms::{BodyFilter, Pruning, Totals};
 mod scan;
 use super::*;
 pub(crate) use lengths::TextStats;
@@ -38,6 +40,8 @@ pub(crate) struct Index {
     lengths: Option<Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terms: Option<Span>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    impacts: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,6 +126,7 @@ pub(crate) struct Builder {
     file: Packed,
     lengths: Vec<lengths::Segment>,
     terms: terms::Writer,
+    pub(crate) impacts: Impacts,
 }
 
 impl Builder {
@@ -130,6 +135,7 @@ impl Builder {
             sort: Spool::new(131072, LIMIT as u64)?,
             lengths: Vec::new(),
             terms: Default::default(),
+            impacts: Default::default(),
             file: Packed {
                 out: BufWriter::new(NamedTempFile::new()?),
                 scratch: budget::Scratch::default(),
@@ -165,8 +171,9 @@ impl Builder {
             mut file,
             lengths,
             terms,
+            impacts,
         } = self;
-        let terms = terms.finish(&mut file, lengths.len())?;
+        let (terms, impacts) = terms.finish(&mut file, lengths.len(), impacts)?;
         let lengths = if lengths.is_empty() {
             None
         } else {
@@ -198,6 +205,7 @@ impl Builder {
             directory,
             lengths,
             terms,
+            impacts,
             size: file.size,
             crc: file.crc.finalize(),
         };
@@ -265,7 +273,14 @@ impl Index {
         ))
     }
 
+    pub(super) fn has_impacts(&self) -> bool {
+        self.impacts
+    }
+
     pub(super) fn check(&self, binding: u32) -> Result<()> {
+        if self.impacts && self.terms.is_none() {
+            return Err(invalid());
+        }
         let Span(start, n, _, _) = self.directory;
         if let Some(terms) = self.terms {
             if terms.range(self)?.end != self.lengths.ok_or_else(invalid)?.0 {

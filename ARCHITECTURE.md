@@ -979,6 +979,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [带词项目录的 KPI](docs/COW_MANIFEST_DESIGN.md#text-pruning)按组聚合各段 Bloom 块，按段和全局保存非空文档数与精确词数。新根要求 `text_pruning_v1`，沿用不可变对象和根发布流程。
     - [路由全文查询](crates/kallima-core/src/routed/snapshot/lazy/text.rs)先检查覆盖、有效期和增量遮罩，再裁剪确定缺词的段。可能命中的段仍查原倒排，过滤或可见性发生变化时保留逐行判定。见[千万条同参实测](BENCHMARKS.md#slice-56)。
 
+  - **Slice 57（高频单词项与 Top-K 提前终止）**
+    - [同词频、同正文长度的分组](docs/COW_MANIFEST_DESIGN.md#text-impacts)按完整文档频率评分。分支 K 不超过 16 时只读取可能进入结果的 ID 页，边界同分组全部参与比较。未收录的词、过滤、可见性变化和可见增量继续走原有查询。
+    - 新页仅随 KPI 发布，要求 `text_impacts_v1`。旧根仍按原格式读取，普通重建不会自动提升旧根所需的读取版本。见[千万条全量评分对照](BENCHMARKS.md#slice-57)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
