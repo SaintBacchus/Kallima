@@ -175,6 +175,16 @@ impl RootLog {
     /// data, and retain expired latest versions for historical read times.
     /// Save proposal bytes before commit when recovery is required.
     pub async fn prepare_compaction(&self, max_rows: usize, max_bytes: u64) -> Result<Proposal> {
+        self.prepare_compaction_at(self.select_read_root(None).await?, max_rows, max_bytes)
+            .await
+    }
+
+    pub(in crate::storage::root_chain) async fn prepare_compaction_at(
+        &self,
+        base: Root,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> Result<Proposal> {
         if max_rows == 0
             || max_rows > u32::MAX as usize
             || max_bytes == 0
@@ -182,7 +192,6 @@ impl RootLog {
         {
             return Err(KallimaError::InvalidArgument("invalid run capacity".into()));
         }
-        let base = self.select_read_root(None).await?;
         let journal = &base.view.journal;
         if journal.batches.is_empty() {
             return Err(KallimaError::PreconditionFailed(

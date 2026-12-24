@@ -1039,6 +1039,8 @@ impl StorageClient {
                 .await?;
             if let Some(ref b) = res {
                 let len = b.len() as u64;
+                #[cfg(any(test, feature = "experimental-routing"))]
+                root_chain::budget::transfer(len, false).await;
                 self.io.throttle_background_bytes(priority, len).await?;
                 crate::runtime::record_current_bytes_read(len)?;
             }
@@ -1346,6 +1348,8 @@ impl StorageClient {
                     if let Some(pt) = fault_inject::FaultInjector::classify_put_key(path.as_ref()) {
                         self.check_io_fault(pt, path).await?;
                     }
+                    #[cfg(any(test, feature = "experimental-routing"))]
+                    root_chain::budget::transfer(len, true).await;
                     let opts = PutOptions::from(PutMode::Create);
                     match self
                         .store

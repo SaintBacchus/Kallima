@@ -12,6 +12,8 @@ use super::routing::{Directory, RoutingRoot};
 use super::{generation_ns, validate_namespace_id, NamespaceRemoteListing, StorageClient};
 use crate::error::{KallimaError, Result};
 
+pub(super) mod budget;
+pub use budget::{MaintenanceBudget, MaintenanceOutcome, MaintenancePool, MaintenanceReport};
 mod gc;
 mod guards;
 mod streams;

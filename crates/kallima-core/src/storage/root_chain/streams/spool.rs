@@ -3,6 +3,7 @@
 //! later runs win ties even if a document's local clock went backwards.
 use super::key;
 use crate::error::{KallimaError, Result};
+use crate::storage::root_chain::budget::Scratch;
 use crate::storage::wal::WalOp;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -122,6 +123,9 @@ fn checksum(index: u64, id: &str, data: &[u8]) -> [u8; 4] {
 // counts outside the files so truncating at a frame boundary is also fatal.
 struct Run {
     dir: TempDir,
+    // Fields drop in declaration order: unlink every part before returning
+    // its space to other jobs, including on a failed merge or partial write.
+    scratch: Scratch,
     depth: usize,
     rows: u64,
     files: u64,
@@ -129,6 +133,14 @@ struct Run {
 }
 
 impl Run {
+    fn seal_part(out: &mut BufWriter<File>, reserved: u64) -> Result<()> {
+        out.flush()?;
+        if out.get_ref().metadata()?.len() != reserved {
+            return Err(damaged());
+        }
+        Ok(())
+    }
+
     fn write(
         limits: Limits,
         depth: usize,
@@ -143,13 +155,14 @@ impl Run {
         }
         let mut run = Self {
             dir: builder.tempdir()?,
+            scratch: Scratch::default(),
             depth,
             rows: 0,
             files: 1,
             max_frame: 0,
         };
         let mut out = BufWriter::new(File::create_new(run.dir.path().join("1"))?);
-        let (mut count, mut bytes) = (0, 0);
+        let (mut count, mut bytes, mut reserved) = (0, 0, 0u64);
         for row in rows {
             let (id, data) = row?;
             let size = data.len() as u64;
@@ -157,24 +170,31 @@ impl Run {
                 return Err(damaged());
             }
             if count == limits.rows || bytes > limits.bytes - size {
-                out.flush()?;
+                Self::seal_part(&mut out, reserved)?;
                 run.files += 1;
                 out = BufWriter::new(File::create_new(
                     run.dir.path().join(run.files.to_string()),
                 )?);
-                (count, bytes) = (0, 0);
+                (count, bytes, reserved) = (0, 0, 0);
             }
-            out.write_all(&(id.len() as u64).to_le_bytes())?;
-            out.write_all(id.as_bytes())?;
-            out.write_all(&size.to_le_bytes())?;
-            out.write_all(&checksum(run.rows, &id, &data))?;
-            out.write_all(&data)?;
+            // Capacity limits count operation payload. Disk admission counts
+            // the exact same slices the writer is about to append.
+            let id_len = (id.len() as u64).to_le_bytes();
+            let data_len = size.to_le_bytes();
+            let crc = checksum(run.rows, &id, &data);
+            let frame: [&[u8]; 5] = [&id_len, id.as_bytes(), &data_len, &crc, &data];
+            let disk_bytes = frame.iter().map(|part| part.len() as u64).sum();
+            reserved = reserved.checked_add(disk_bytes).ok_or_else(damaged)?;
+            run.scratch.reserve(disk_bytes)?;
+            for part in frame {
+                out.write_all(part)?;
+            }
             run.max_frame = run.max_frame.max(data.len());
             run.rows += 1;
             count += 1;
             bytes += size;
         }
-        out.flush()?;
+        Self::seal_part(&mut out, reserved)?;
         Ok(run)
     }
 }
@@ -316,6 +336,27 @@ mod tests {
 
     fn size(op: &WalOp) -> Result<usize> {
         Ok(serde_json::to_vec(op).map_err(std::io::Error::other)?.len())
+    }
+
+    #[test]
+    fn framed_lengths_cover_row_and_byte_rollovers_until_reader_drop() -> Result<()> {
+        let limits = Limits { rows: 2, bytes: 5 };
+        let rows = [("a", 1), ("b", 1), ("c", 4), ("雪", 2)]
+            .into_iter()
+            .map(|(id, n)| Ok((id.to_owned(), vec![0; n])));
+        let run = Run::write(limits, 0, rows)?;
+        let path = run.dir.path().to_owned();
+        assert_eq!(run.files, 3);
+        // Two u64 lengths, the UTF-8 ID, a u32 checksum and the payload.
+        for (part, size) in [("1", 44), ("2", 25), ("3", 25)] {
+            assert_eq!(path.join(part).metadata()?.len(), size);
+        }
+        let mut merge = Merge::new(vec![run])?;
+        assert!(merge.next().transpose()?.is_some());
+        assert!(path.exists());
+        drop(merge);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

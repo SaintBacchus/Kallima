@@ -934,10 +934,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 43（有界归并与完整批次发布）**
     - [有序输入](crates/kallima-core/src/compact/merge.rs)用 K 路归并选出最新可见 ID。[分段](crates/kallima-core/src/compact/chunks.rs)按行数和逻辑输入字节封口，所有输出一次提交。默认每段 25 万行、256 MiB。新 `KRBQ v3` 仅在 ID 字节偏移超出 u32 时使用。
     - [分区流整理](crates/kallima-core/src/storage/root_chain/streams/fold.rs)按完整根水位替换已提交批次，保留删除标记。旧根和快照仍保护其全部输入。[故障与实测](BENCHMARKS.md#slice-43)区分 v3 KSEG 和 v4 的有序操作文件。
+  - **Slice 44（后台预算与背压）**
+    - [共享预算池](crates/kallima-core/src/storage/root_chain/budget.rs)按通知处理一个命名空间。限制同时运行的整理任务，每空间最多一项，读写分别限速，临时归并文件按实际写入预留字节。默认 SDK 不启动后台分片整理。
+    - [同参数实验](BENCHMARKS.md#slice-44)核对拆合时磁盘额度不足的退让、恢复后继续追加及第二轮清空积压。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)继续验证后台预算与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)继续验证并行构建、故障接管与自动拆合。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 
