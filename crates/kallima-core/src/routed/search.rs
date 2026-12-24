@@ -30,15 +30,7 @@ pub struct RoutedQuery {
 
 impl RoutedQuery {
     pub(super) fn validate_rrf(&self) -> Result<()> {
-        if !self.rrf.k.is_finite()
-            || self.rrf.k < 0.
-            || [self.rrf.vector_weight, self.rrf.bm25_weight]
-                .iter()
-                .any(|w| !w.is_finite() || *w < 0.)
-        {
-            return Err(invalid("invalid RRF parameters"));
-        }
-        Ok(())
+        self.rrf.validate()
     }
 }
 

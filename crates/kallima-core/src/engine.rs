@@ -1655,6 +1655,12 @@ impl KallimaEngine {
             .circuit_breakers
             .check_top_k(&limits, req.top_k)?;
 
+        validate_query_scores(
+            req.vector.as_deref(),
+            &req.multi_vectors,
+            req.graph.as_ref(),
+            req.rrf,
+        )?;
         if !req.rrf_k.is_finite() || req.rrf_k <= 0.0 {
             return Err(KallimaError::InvalidArgument(format!(
                 "multi_query rrf_k must be finite and > 0, got {}",
@@ -4336,10 +4342,12 @@ impl KallimaEngine {
             self.inner.circuit_breakers.check_filter_regex(&limits, f)?;
             f.validate()?;
         }
-        validate_multi_vector_queries(&req.multi_vectors)?;
-        if let Some(ref g) = req.graph {
-            validate_graph_query_options(g)?;
-        }
+        validate_query_scores(
+            req.vector.as_deref(),
+            &req.multi_vectors,
+            req.graph.as_ref(),
+            req.rrf,
+        )?;
         let est_dim = req.vector.as_ref().map_or(0, Vec::len)
             + req
                 .multi_vectors
@@ -6747,6 +6755,12 @@ impl KallimaEngine {
     /// Compiles a hybrid [`QueryRequest`] into a frontend-agnostic [`LogicalPlan`].
     pub fn compile_query_plan(ns: &str, req: &QueryRequest) -> Result<LogicalPlan> {
         let table = TableId::parse(ns)?;
+        validate_query_scores(
+            req.vector.as_deref(),
+            &req.multi_vectors,
+            req.graph.as_ref(),
+            req.rrf,
+        )?;
         Ok(LogicalPlan::from_query_request(table, req))
     }
 
@@ -7006,6 +7020,12 @@ impl KallimaEngine {
     ) -> Result<ExplainReport> {
         validate_namespace_id(ns)?;
         let table = TableId::parse(ns)?;
+        validate_query_scores(
+            req.vector.as_deref(),
+            &req.multi_vectors,
+            req.graph.as_ref(),
+            req.rrf,
+        )?;
         let raw_plan = LogicalPlan::from_query_request(table, &req);
         let (stats, schema, oracle) = self.collect_table_stats_and_oracle(ns).await?;
         let ctx = CatalogContext::from_namespace(ns, schema, Some(&stats));
@@ -10367,6 +10387,38 @@ fn validate_named_vectors_input(doc_id: &str, named: &BTreeMap<String, Vec<f32>>
     Ok(())
 }
 
+/// Run before opening a namespace or reading a historical snapshot. A non-finite
+/// squared norm also catches finite components that overflow f32 normalization.
+fn validate_query_scores(
+    vector: Option<&[f32]>,
+    named: &[NamedVectorQuery],
+    graph: Option<&GraphQueryOptions>,
+    rrf: RrfConfig,
+) -> Result<()> {
+    rrf.validate()?;
+    if let Some(q) = vector {
+        if q.is_empty() || !crate::simd::norm_sq_f32(q).is_finite() {
+            return Err(KallimaError::InvalidArgument(
+                "query vector must be non-empty with finite values and finite squared norm".into(),
+            ));
+        }
+    }
+    validate_multi_vector_queries(named)?;
+    if let Some(opts) = graph {
+        validate_graph_query_options(opts)?;
+    }
+    let total_weight = f64::from(rrf.bm25_weight)
+        + f64::from(rrf.vector_weight)
+        + named.iter().map(|v| f64::from(v.weight)).sum::<f64>()
+        + graph.map_or(0.0, |g| f64::from(g.weight));
+    if total_weight > f64::from(f32::MAX) * (1.0 + f64::from(rrf.k)) {
+        return Err(KallimaError::InvalidArgument(
+            "combined branch weights can overflow the fused score".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_multi_vector_queries(queries: &[NamedVectorQuery]) -> Result<()> {
     if queries.len() > MAX_NAMED_VECTOR_SPACES {
         return Err(KallimaError::InvalidArgument(format!(
@@ -10382,9 +10434,9 @@ fn validate_multi_vector_queries(queries: &[NamedVectorQuery]) -> Result<()> {
                 nv.name
             )));
         }
-        if nv.vector.iter().any(|f| !f.is_finite()) {
+        if !crate::simd::norm_sq_f32(&nv.vector).is_finite() {
             return Err(KallimaError::InvalidArgument(format!(
-                "multi_vectors query for space '{}' contains non-finite float values",
+                "multi_vectors query for space '{}' has non-finite components or squared norm",
                 nv.name
             )));
         }

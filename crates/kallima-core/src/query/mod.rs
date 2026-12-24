@@ -14,6 +14,29 @@ pub struct RrfConfig {
     pub vector_weight: f32,
 }
 
+impl RrfConfig {
+    pub(crate) fn validate(self) -> crate::error::Result<()> {
+        if [self.k, self.vector_weight, self.bm25_weight]
+            .iter()
+            .any(|w| !w.is_finite() || *w < 0.0)
+        {
+            return Err(crate::error::KallimaError::InvalidArgument(
+                "RRF k and weights must be finite and non-negative".into(),
+            ));
+        }
+        // A first-place contribution is at most weight / (k + 1).
+        // Check in f64 so a large, valid denominator can still scale it down.
+        if f64::from(self.vector_weight) + f64::from(self.bm25_weight)
+            > f64::from(f32::MAX) * (1.0 + f64::from(self.k))
+        {
+            return Err(crate::error::KallimaError::InvalidArgument(
+                "RRF weights can overflow the fused score".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for RrfConfig {
     fn default() -> Self {
         Self {

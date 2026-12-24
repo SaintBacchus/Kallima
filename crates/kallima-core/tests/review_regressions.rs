@@ -259,3 +259,64 @@ async fn historical_and_live_reads_share_the_current_qps_window() -> Result<()> 
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_scores_fail_before_namespace_or_snapshot_io() -> Result<()> {
+    use kallima_core::{MultiQueryRequest, MultiQueryTarget, QueryRequest};
+    let store = Store::new();
+    let db = store.open("validation")?;
+    let before = db.metrics().storage;
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let req = QueryRequest {
+            vector: Some(vec![bad, 1.]),
+            as_of: Some(SnapshotRef::Tag("missing".into())),
+            ..Default::default()
+        };
+        assert!(matches!(
+            db.query(NS, req.clone()).await,
+            Err(KallimaError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            db.explain(NS, req.clone(), false).await,
+            Err(KallimaError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            KallimaEngine::compile_query_plan(NS, &req),
+            Err(KallimaError::InvalidArgument(_))
+        ));
+        let multi = MultiQueryRequest {
+            targets: vec![MultiQueryTarget::new(NS)],
+            vector: req.vector,
+            ..Default::default()
+        };
+        assert!(matches!(
+            db.multi_query(multi).await,
+            Err(KallimaError::InvalidArgument(_))
+        ));
+    }
+    for bad in [-1., f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        for branch in 0..3 {
+            let mut req = QueryRequest::default();
+            match branch {
+                0 => req.rrf.k = bad,
+                1 => req.rrf.vector_weight = bad,
+                _ => req.rrf.bm25_weight = bad,
+            }
+            assert!(matches!(
+                db.query(NS, req).await,
+                Err(KallimaError::InvalidArgument(_))
+            ));
+        }
+    }
+    let mut req = QueryRequest::default();
+    req.rrf.k = 0.;
+    req.rrf.vector_weight = f32::MAX;
+    req.rrf.bm25_weight = f32::MAX;
+    assert!(matches!(
+        db.query(NS, req).await,
+        Err(KallimaError::InvalidArgument(_))
+    ));
+    let after = db.metrics().storage;
+    assert_eq!((before.gets, before.lists), (after.gets, after.lists));
+    Ok(())
+}
