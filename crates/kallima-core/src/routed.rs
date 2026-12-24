@@ -1,0 +1,210 @@
+//! Fixed-topology experimental group commits. The reference path replays the
+//! bound root to check conditions. It does not auto-upgrade a live v3 writer.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::config::NamespaceQuota;
+use crate::error::{KallimaError, Result};
+use crate::schema::{NamespaceSchema, WriteCondition};
+use crate::storage::root_chain::{Proposal, Root, RootLog};
+use crate::storage::routing::Directory;
+use crate::storage::wal::{WalBatch, WalOp};
+use crate::storage::StorageClient;
+use crate::{Document, SupersedeResult};
+
+mod validate;
+
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub op: WalOp,
+    pub condition: WriteCondition,
+}
+
+#[derive(Debug, Clone)]
+pub struct Receipt {
+    pub wal_seq: u64,
+    pub revisions: Vec<SupersedeResult>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct WriteState {
+    namespace: String,
+    quota: NamespaceQuota,
+    schema: Option<NamespaceSchema>,
+    vector_dim: Option<usize>,
+    named_dims: BTreeMap<String, usize>,
+    keys: BTreeMap<String, SupersedeResult>,
+    wal_seq: u64,
+}
+
+pub struct PreparedBatch {
+    namespace: String,
+    generation: Option<String>,
+    proposal: Option<Proposal>,
+    receipt: Receipt,
+}
+
+impl PreparedBatch {
+    /// Persist before commit if recovery after process loss is required.
+    /// A fully deduplicated group does not need a new proposal.
+    pub fn proposal_bytes(&self) -> Option<Bytes> {
+        self.proposal.as_ref().map(Proposal::bytes)
+    }
+}
+
+pub struct RoutedWriter {
+    store: Arc<StorageClient>,
+    log: RootLog,
+    initial: WriteState,
+}
+
+impl RoutedWriter {
+    pub async fn open(store: Arc<StorageClient>, ns: &str) -> Result<Self> {
+        Self::open_with(store, ns, NamespaceQuota::default(), None).await
+    }
+
+    /// Bootstrap policy only. Once the first batch wins, all writers inherit
+    /// its durable policy, including writers that staged against a stale root.
+    pub async fn open_with(
+        store: Arc<StorageClient>,
+        ns: &str,
+        quota: NamespaceQuota,
+        schema: Option<NamespaceSchema>,
+    ) -> Result<Self> {
+        let log = RootLog::bind(store.clone(), ns).await?;
+        Ok(Self {
+            store,
+            log,
+            initial: WriteState {
+                namespace: ns.to_owned(),
+                quota,
+                schema,
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn load(&self) -> Result<(Root, Directory, BTreeMap<String, Document>)> {
+        let ns = &self.initial.namespace;
+        let root = self
+            .log
+            .latest()
+            .await?
+            .ok_or_else(|| KallimaError::NamespaceNotFound(ns.clone()))?;
+        let dir = Directory::open(
+            self.store.clone(),
+            ns,
+            self.log.generation(),
+            root.directory().clone(),
+        )
+        .await?;
+        let mut docs = BTreeMap::new();
+        self.log
+            .replay_batches(&root, &dir, |op| match op {
+                WalOp::Upsert { document } => {
+                    docs.insert(document.id.clone(), document);
+                }
+                WalOp::Delete { id } => {
+                    docs.remove(&id);
+                }
+                _ => unreachable!("validated replacement or delete"),
+            })
+            .await?;
+        Ok((root, dir, docs))
+    }
+
+    /// Materialized reference replay, including unexpired and expired records.
+    pub async fn replay(&self) -> Result<(Root, BTreeMap<String, Document>)> {
+        let (root, _, docs) = self.load().await?;
+        Ok((root, docs))
+    }
+
+    pub async fn prepare(&self, changes: &[Change], now: i64) -> Result<PreparedBatch> {
+        let (base, dir, mut docs) = self.load().await?;
+        let mut state = if base.wal_seq() == 0 {
+            self.initial.clone()
+        } else {
+            serde_json::from_str(base.write_state())
+                .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?
+        };
+        if state.namespace != self.initial.namespace || state.wal_seq != base.wal_seq() {
+            return Err(KallimaError::CorruptArtifact(
+                "routed write state mismatch".into(),
+            ));
+        }
+        let (ops, revisions) =
+            validate::normalize(changes, base.epoch(), now, &mut docs, &mut state)?;
+        let proposal = if ops.is_empty() {
+            None
+        } else {
+            state.wal_seq = state
+                .wal_seq
+                .checked_add(1)
+                .ok_or_else(|| KallimaError::InvalidArgument("WAL sequence exhausted".into()))?;
+            let limit = [
+                state.quota.max_wal_pending_bytes,
+                state.quota.max_storage_bytes,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let encoded = serde_json::to_string(&state)
+                .map_err(|e| KallimaError::Serialization(e.to_string()))?;
+            let batch = WalBatch {
+                seq: state.wal_seq,
+                written_at_ms: now,
+                ops,
+            };
+            Some(
+                self.log
+                    .stage_batch(&base, &dir, batch, encoded, limit)
+                    .await?,
+            )
+        };
+        Ok(PreparedBatch {
+            namespace: self.initial.namespace.clone(),
+            generation: self.log.generation().map(str::to_owned),
+            proposal,
+            receipt: Receipt {
+                wal_seq: state.wal_seq,
+                revisions,
+            },
+        })
+    }
+
+    pub async fn commit(&self, batch: &PreparedBatch) -> Result<Receipt> {
+        if batch.namespace != self.initial.namespace
+            || batch.generation.as_deref() != self.log.generation()
+        {
+            return Err(KallimaError::PreconditionFailed("foreign batch".into()));
+        }
+        if let Some(proposal) = &batch.proposal {
+            self.log.commit(proposal).await?;
+        }
+        Ok(batch.receipt.clone())
+    }
+
+    pub async fn recover(&self, bytes: Bytes) -> Result<Root> {
+        self.log.recover(bytes).await
+    }
+
+    pub async fn write(&self, changes: &[Change], now: i64) -> Result<Receipt> {
+        for _ in 0..4 {
+            let batch = self.prepare(changes, now).await?;
+            match self.commit(&batch).await {
+                // Only a verified, different winner permits a fresh evaluation.
+                Err(KallimaError::PreconditionFailed(_)) => continue,
+                outcome => return outcome,
+            }
+        }
+        Err(KallimaError::ConflictExhausted(
+            self.initial.namespace.clone(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

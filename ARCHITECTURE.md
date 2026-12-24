@@ -913,9 +913,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [实验根日志](crates/kallima-core/src/storage/root_chain.rs)用编号条件创建发布完整路由视图。有效链从当前头验证至检查点。提交结果依据活动槽内的原始字节判定，头推进后丢弃旧证明重查。
     - 证据不足时返回不可自动重试的 `KLM-4005`，持原提案可在重启后查证。根协议本身不删除任何对象。详见 [MinIO 故障验证](BENCHMARKS.md#slice-36)。
 
+  - **Slice 37（固定路由的多 WAL 合批）**
+    - [实验写入端](crates/kallima-core/src/routed.rs)在同一固定根上检查条件与幂等键，将分区载荷并行上传后统一提交。读者按已验证的清单重放，校验 CRC、集合校验和、各流水位和批内位置。[MinIO 实测](BENCHMARKS.md#slice-37)覆盖部分上传、重试和跨片生效。
+    - 仅在隔离前缀使用。当前按全量重放验收，未对生产引擎开启多流写入。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在根提交验证之后继续验证跨片批写、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在跨片批写验证之后继续验证读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

@@ -11,6 +11,9 @@ use super::routing::{Directory, RoutingRoot};
 use super::{generation_ns, validate_namespace_id, NamespaceRemoteListing, StorageClient};
 use crate::error::{KallimaError, Result};
 
+mod streams;
+use streams::Journal;
+
 const VERSION: u32 = 4;
 const FEATURES: [&str; 2] = ["root_chain_v1", "routing_v1"];
 
@@ -42,6 +45,8 @@ struct View {
     parent: Option<Identity>,
     checkpoint: Option<Identity>,
     directory: RoutingRoot,
+    #[serde(default, skip_serializing_if = "Journal::is_empty")]
+    journal: Journal,
 }
 
 /// Complete snapshot. Only a verified chain can return one to callers.
@@ -52,6 +57,13 @@ pub struct Root {
 }
 
 impl Root {
+    pub fn wal_seq(&self) -> u64 {
+        self.view.journal.seq()
+    }
+    pub(crate) fn write_state(&self) -> &str {
+        &self.view.journal.state
+    }
+
     pub fn epoch(&self) -> u64 {
         self.view.epoch
     }
@@ -77,6 +89,7 @@ impl Root {
             && (self.view.checkpoint == parent.view.checkpoint
                 || self.view.checkpoint == self.view.parent)
             && self.directory().follows(parent.directory())
+            && self.view.journal.follows(&parent.view.journal)
     }
 }
 
@@ -107,6 +120,14 @@ pub struct RootLog {
     store: Arc<StorageClient>,
     ns: String,
     generation: String,
+}
+
+fn features(view: &View) -> Vec<String> {
+    let mut features = FEATURES.map(String::from).to_vec();
+    if !view.journal.is_empty() {
+        features.push("partition_wal_v1".into());
+    }
+    features
 }
 
 impl RootLog {
@@ -176,6 +197,11 @@ impl RootLog {
     ) -> Result<Proposal> {
         if let Some(previous) = base {
             self.check_scope(previous)?;
+            if !previous.view.journal.is_empty() && previous.directory() != directory.root() {
+                return Err(KallimaError::InvalidArgument(
+                    "partition WAL requires fixed routing".into(),
+                ));
+            }
             if !directory.root().follows(previous.directory()) {
                 return Err(KallimaError::PreconditionFailed(
                     "unrelated routing directory".into(),
@@ -205,13 +231,18 @@ impl RootLog {
             parent,
             checkpoint,
             directory: directory.root().clone(),
+            journal: base.map(|r| r.view.journal.clone()).unwrap_or_default(),
         };
+        self.proposal(view)
+    }
+
+    fn proposal(&self, view: View) -> Result<Proposal> {
         let crc32 = crc32fast::hash(&encode(&view)?);
         let root = Root { view, crc32 };
         self.check_scope(&root)?;
         let bytes = encode(&Envelope {
             schema_version: VERSION,
-            required_features: FEATURES.map(String::from).into(),
+            required_features: features(&root.view),
             view: root.view.clone(),
             crc32,
         })?;
@@ -220,7 +251,7 @@ impl RootLog {
 
     fn decode(&self, data: &[u8]) -> Result<Root> {
         let frame: Envelope = serde_json::from_slice(data).map_err(corrupt)?;
-        if frame.schema_version != VERSION || frame.required_features != FEATURES {
+        if frame.schema_version != VERSION || frame.required_features != features(&frame.view) {
             return Err(KallimaError::UnsupportedManifest(
                 "incompatible root layout".into(),
             ));
@@ -245,15 +276,15 @@ impl RootLog {
         Ok(root)
     }
 
-    async fn validate_directory(&self, root: &Root) -> Result<()> {
-        Directory::open(
+    async fn validate_view(&self, root: &Root) -> Result<()> {
+        let directory = Directory::open(
             self.store.clone(),
             &self.ns,
             self.generation(),
             root.directory().clone(),
         )
         .await?;
-        Ok(())
+        self.replay_batches(root, &directory, |_| {}).await
     }
 
     /// Verify exactly the chain above the head's checkpoint. A delayed PUT can
@@ -313,7 +344,7 @@ impl RootLog {
                 if root.view.parent != latest.view.checkpoint {
                     return Err(corrupt("checkpoint identity mismatch"));
                 }
-                self.validate_directory(latest).await?;
+                self.validate_view(latest).await?;
                 return Ok((latest.clone(), candidate));
             }
             child = Some(root);
@@ -375,7 +406,7 @@ impl RootLog {
         if latest.as_ref().map(Root::identity) != root.view.parent {
             return Err(KallimaError::PreconditionFailed("base changed".into()));
         }
-        self.validate_directory(root).await?;
+        self.validate_view(root).await?;
         let key = self
             .store
             .manifest_epoch_key(&generation_ns(&self.ns, self.generation()), root.epoch());

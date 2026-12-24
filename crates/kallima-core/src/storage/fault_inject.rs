@@ -207,7 +207,7 @@ impl FaultInjector {
 
     /// Classifies an object-store PUT key into its semantic Kallima failpoint kind.
     pub fn classify_put_key(key: &str) -> Option<FailpointKind> {
-        if key.contains("/wal/") && key.ends_with(".wal") {
+        if (key.contains("/wal/") || key.contains("/streams/")) && key.ends_with(".wal") {
             Some(FailpointKind::WalPut)
         } else if key
             .rsplit_once("/incarnations/")

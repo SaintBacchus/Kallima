@@ -22,6 +22,8 @@ pub mod index;
 pub mod observability;
 pub mod plan;
 pub mod query;
+#[cfg(any(test, feature = "experimental-routing"))]
+pub mod routed;
 pub mod runtime;
 pub mod schema;
 pub mod simd;
