@@ -21,6 +21,28 @@ fn check_schema_version(version: u32, ns: &str, epoch: u64) -> Result<()> {
     Ok(())
 }
 
+// Older engines treated unknown tokenizer IDs as bilingual-bigram-v1.
+// Gate their reads at the manifest boundary, including branches and metadata
+// commits. Derive the feature from live segments so downgrades can remove it.
+const TOKENIZER_V2: &str = "tokenizer_v2";
+
+#[derive(Serialize)]
+struct StoredManifest<'a> {
+    #[serde(flatten)]
+    manifest: &'a Manifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_features: Option<[&'static str; 1]>,
+}
+
+impl<'a> StoredManifest<'a> {
+    fn new(manifest: &'a Manifest) -> Self {
+        Self {
+            manifest,
+            required_features: manifest.tokenizer_v2().map(|_| [TOKENIZER_V2]),
+        }
+    }
+}
+
 /// Inspect only the format contract before interpreting the body as a single WAL.
 /// Serde skips unrelated fields without constructing a JSON tree. A future layout
 /// need not even contain the fields required by today's Manifest.
@@ -35,9 +57,11 @@ fn check_format(bytes: &[u8], ns: &str, epoch: u64) -> Result<()> {
         KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
     })?;
     check_schema_version(requirements.schema_version, ns, epoch)?;
-    // v1–v3 implement no opt-in layout features. Optional extension fields remain
-    // forward-readable, but a mandatory feature must never be silently stripped.
-    if let Some(feature) = requirements.required_features.first() {
+    if let Some(feature) = requirements
+        .required_features
+        .iter()
+        .find(|f| *f != TOKENIZER_V2)
+    {
         return Err(KallimaError::UnsupportedManifest(format!(
             "{ns} epoch {epoch} requires feature {feature:?}"
         )));
@@ -148,6 +172,21 @@ pub struct Manifest {
 pub const MAX_MANIFEST_IDEMPOTENCY_KEYS: usize = 1024;
 
 impl Manifest {
+    // Even a mixed source requires a capable reader. Routed full-text
+    // operations additionally require every segment to use the same ID.
+    pub(crate) fn tokenizer_v2(&self) -> Option<&str> {
+        use crate::types::{TOKENIZER_BILINGUAL_BIGRAM_V2, TOKENIZER_EN_STEM_V2};
+        let segments = if self.segments.is_empty() {
+            self.active_segment.as_slice()
+        } else {
+            &self.segments
+        };
+        segments.iter().find_map(|r| match r.tokenizer_id.as_str() {
+            id @ (TOKENIZER_BILINGUAL_BIGRAM_V2 | TOKENIZER_EN_STEM_V2) => Some(id),
+            _ => None,
+        })
+    }
+
     pub fn new_empty(namespace_id: &str, now_ms: i64) -> Self {
         Self {
             generation: None,
@@ -381,7 +420,7 @@ async fn create_initial_manifest_in(
         manifest.generation = Some(store.ensure_generation(ns).await?);
     }
     let key = store.manifest_epoch_key(&generation_ns(ns, manifest.generation.as_deref()), 0);
-    let bytes = serde_json::to_vec_pretty(&manifest)
+    let bytes = serde_json::to_vec_pretty(&StoredManifest::new(&manifest))
         .map_err(|e| KallimaError::Serialization(e.to_string()))?;
     let _ = store.put_create(&key, Bytes::from(bytes)).await?;
     confirm_publication(store, ns, &manifest).await
@@ -448,7 +487,7 @@ pub(crate) async fn commit_from_validated_base(
     }
     let commit = Commit {
         commit_id: Some(ulid::Ulid::new().to_string()),
-        manifest: next_manifest,
+        manifest: StoredManifest::new(next_manifest),
     };
     let bytes = Bytes::from(
         serde_json::to_vec_pretty(&commit)

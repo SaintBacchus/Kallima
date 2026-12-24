@@ -2667,6 +2667,9 @@ impl NamespaceCacheManager {
             _ => MmapDocStore::open(seg_dir)?,
         };
 
+        if needs.fulltext {
+            crate::types::validate_tokenizer_id(&seg_ref.tokenizer_id)?;
+        }
         let ft_path = ft_artifact_path(seg_dir);
         let (ft_reader, ft_is_lazy) = if needs.fulltext && ft_path.exists() {
             let backend = self.registry.get_fulltext(&seg_ref.fulltext_engine)?;
@@ -2720,6 +2723,15 @@ impl NamespaceCacheManager {
                 (None, false)
             }
         };
+
+        if let Some(id) = ft_reader.as_ref().and_then(|ft| ft.tokenizer_id()) {
+            if id != seg_ref.tokenizer_id {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "segment {seg_id} tokenizer mismatch: manifest {}, index {id}",
+                    seg_ref.tokenizer_id
+                )));
+            }
+        }
 
         let vec_path = vec_artifact_path(seg_dir);
         let vec_reader = if needs.vector && vec_path.exists() {

@@ -991,6 +991,11 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [旧段归并](crates/kallima-core/src/compact/chunks.rs)先按主键和存活属性统计列类型，跳过 KCOL 正文。第二遍按胜出的段与物理行号取值。每个合并任务最多保留 16 个读者的当前页，合计目标上限 8 MiB。超大页单独使用，切换读者或构建索引前释放，最终输出开始构建前释放所有输入页。
     - [全文构建](docs/COW_MANIFEST_DESIGN.md#kcol-build)从暂存 KCOL 顺序读取，每页最多 256 行。投影仍使用原列目录和时间字段。KSP2 按 Tantivy 已提交的段选择索引组件，避免将清理中的旧文件打包。共享读者、随机点读和磁盘格式不变。见[千万行压实对照](BENCHMARKS.md#slice-59)。
 
+  - **Slice 60（分词版本与旧段迁移）**
+    - `bilingual-bigram-v2` 对连续中日韩文字保留所有相邻双字词，孤立字符用单字，英文保留否定词 not。`en-stem-v2` 额外对纯 ASCII 字母词按 Snowball 英文规则提取词干。两个 v1 ID 和缺省解码不变。Python 包提供可选的 `tokenizer-jieba` 功能。
+    - 常规路径按段分词及高亮，增量沿用引擎配置。含 v2 段的清单要求 `tokenizer_v2`，旧客户端不能错误地按 v1 重开。先升级所有客户端再用 `compact_full` 切换。原快照仍按原清单读取。回退也需要用新版程序按旧 ID 重新压实。
+    - 实验路由将统一的 v2 ID 写入升级准备记录、封印和派生统计，声明 `routed_tokenizer_v2`。迁移前先在常规路径统一分词版本，再重建词长、词项裁剪和提前终止索引。混合版本和不支持的 ID 拒绝路由全文操作，仍可点读。全新路由根和没有持久化段的升级维持双语 v1。参见[准入标准](docs/COW_MANIFEST_DESIGN.md#tokenizer-upgrade)和[分组实测](BENCHMARKS.md#slice-60)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

@@ -104,7 +104,7 @@ pub trait FullTextBackend: Send + Sync {
         budget: &BuildBudget,
         tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
-        let _ = tokenizer_id;
+        require_default_tokenizer(self.engine_id(), tokenizer_id)?;
         self.build(docs, output_path, budget)
     }
 
@@ -134,9 +134,20 @@ pub trait FullTextBackend: Send + Sync {
         artifact_path: &Path,
         tokenizer_id: &str,
     ) -> Result<Box<dyn FullTextReader>> {
-        let _ = tokenizer_id;
+        require_default_tokenizer(self.engine_id(), tokenizer_id)?;
         self.open(artifact_path)
     }
+}
+
+// A plugin using the legacy build/open defaults cannot promise to honor a
+// different tokenizer. Only a plugin implementing the versioned SPI may do so.
+fn require_default_tokenizer(engine: &str, id: &str) -> Result<()> {
+    if id != crate::types::DEFAULT_TOKENIZER_ID {
+        return Err(KallimaError::UnsupportedEngine(format!(
+            "{engine} does not support tokenizer {id}"
+        )));
+    }
+    Ok(())
 }
 
 /// A borrowed primary key and its unscored body term frequencies.
@@ -145,6 +156,11 @@ pub type BodyPostingVisitor<'a> = dyn FnMut(&str, &[u32]) -> Result<()> + 'a;
 /// Lightweight, thread-safe read-only handle for BM25 and scalar/TTL filtering.
 pub trait FullTextReader: Send + Sync {
     fn engine_id(&self) -> &'static str;
+
+    /// Tokenizer recorded in the artifact, also used for hit highlighting.
+    fn tokenizer_id(&self) -> Option<&str> {
+        None
+    }
 
     /// Whether a body term summary built with this tokenizer can safely rule
     /// out a postings lookup. A caller-supplied fallback is not proof of the

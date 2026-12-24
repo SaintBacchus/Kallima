@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]
+tokenizer-jieba = ["kallima-core/tokenizer-jieba"]
 ann-usearch = ["kallima-core/ann-usearch"]
 
 [dependencies]

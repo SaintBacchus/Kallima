@@ -15,7 +15,7 @@
   - Universal `PutMode::Create` (`If-None-Match: *` / `x-oss-forbid-overwrite`) WAL + heterogeneous **Group Commit** + per-namespace/global `DeltaOverlay` memory backpressure + numbered immutable Manifest CAS (`manifests/{epoch:012}.json`).
   - **Multi-Segment Tiered LSM + `KDEL` Deletion Bitmaps** (50×–750× lower write amplification) + `Setsum` verification + **Layer 1 priority-isolated async IO scheduler** (transient 429/5xx retry + Range coalescing) + **Layer 4 event-driven autonomous Compaction & budgeted orphan sweeper** (`shutdown()` graceful stop).
 - **Advanced Bilingual Hybrid Search & Retrieval-Native `docs.kcol` + `.kseg v2`**:
-  - Bilingual BM25 (**Phrase with slop, Prefix, Fuzzy Levenshtein, multi-field boosts, UTF-8 highlighted snippets**, pluggable tokenizers `bilingual-bigram-v1` / `en-stem-v1` / optional `jieba-v1`) + Vector Search + extended Filter DSL (`Eq/Ne/Gt/Gte/Lt/Lte/In/Contains/ContainsAny/ContainsAll/Exists/IsNull/Prefix/Regex`) + Score-Calibrated RRF + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch`.
+  - Bilingual BM25 (**Phrase with slop, Prefix, Fuzzy Levenshtein, multi-field boosts, UTF-8 highlighted snippets**, [versioned tokenizers](#tokenizer-versions) for bilingual bigrams, English stemming and optional Jieba) + Vector Search + extended Filter DSL (`Eq/Ne/Gt/Gte/Lt/Lte/In/Contains/ContainsAny/ContainsAll/Exists/IsNull/Prefix/Regex`) + Score-Calibrated RRF + Exponential Half-Life Time-Decay + TTL Auto-Forgetting + Vector-Preserving `patch`.
   - Independently byte-addressable **`docs.kcol`** columnar store (dictionary + inverted Bitmap + 256-row ZoneMap) cuts cold `count`/`aggregate`/`scan`/`get`/BM25 object-storage egress by **98%–99.45%** via coalesced HTTP `Range` GETs.
 - **Million-scale `ivf-rabitq-v1` vector component benchmark**
   - Layer 0 runtime SIMD (`AVX2+FMA+F16C` / `NEON`) powers 2-round deterministic FWHT orthogonal rotation, 16-vector parallel `vpshufb`/`vqtbl1q_u8` 4-bit FastScan, and 32× 1-bit POPCNT (`ivf-rabitq-1bit-v1`).
@@ -132,6 +132,25 @@ The Python SDK also supports `db.get(ns, ids)`, `db.count(ns)`, `db.aggregate(ns
 The [agent memory tools](integrations/README.md) now identify relationships by the complete, case-sensitive UTF-8 tuple of source, relation and destination. Repeating a tuple updates one edge. Legacy edges remain readable with their original IDs. There is no automatic migration, so re-adding a legacy tuple under the new ID can create a second edge. If a document commits and the separate relationship write fails or times out, the response includes `partial_commit: true`, the document `id`, `namespace`, `wal_seq` and `edges_confirmed: false`. Check the graph before retrying the relationship.
 
 ---
+
+### Tokenizer versions
+
+Select a tokenizer when opening the engine. The existing default remains `bilingual-bigram-v1`.
+
+- `bilingual-bigram-v2` keeps every adjacent pair in a continuous CJK span, including 中国 and 上海. It preserves the English word “not”. Use phrase mode to require a sequence like “not active”. Standard BM25 uses OR.
+- `en-stem-v2` applies the same rules and Snowball English stemming to alphabetic ASCII words. `en-stem-v1` retains the original suffix rules.
+- To enable `jieba-v1`, build the Python wheel with `python3 scripts/dev.py maturin build --release -m crates/kallima-py/Cargo.toml --features extension-module,tokenizer-jieba`. The standard wheel rejects a Jieba index with an explicit error.
+
+Upgrade all readers and writers before publishing v2 segments. Existing segments retain their recorded tokenizer. Uncompacted updates use the current configuration. To migrate a namespace, open it with the desired tokenizer and rebuild from stored documents.
+
+```python
+import kallima
+
+with kallima.open("./data/kallima", default_tokenizer="en-stem-v2") as db:
+    db.compact("docs", force_full=True)
+```
+
+Leave pinned snapshots on their original version. To roll the active namespace back, use a v2-capable binary to compact with the old tokenizer before reverting clients. See [quality and cold-read measurements](BENCHMARKS.md#slice-60).
 
 ## Embedded Rust Quickstart
 

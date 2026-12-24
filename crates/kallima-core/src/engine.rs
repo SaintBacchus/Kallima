@@ -5248,7 +5248,7 @@ impl KallimaEngine {
                         &mut gap_budget,
                     )?;
                     collector_cpu.add_doc_hydrate_us(t_hyd.elapsed().as_micros() as u64);
-                    for (c, mut doc) in winners {
+                    for (c, mut doc, tokenizer) in winners {
                         overlay_access_on_doc(&mut doc, &delta, hot_handle.as_deref());
                         if req.include_attributes {
                             if let Some(ref s) = schema {
@@ -5262,7 +5262,7 @@ impl KallimaEngine {
                                     &doc,
                                     q_text,
                                     &req.fulltext_options,
-                                    &default_tokenizer,
+                                    tokenizer.unwrap_or(&default_tokenizer),
                                 )
                             });
                             collector_cpu.add_snippet_us(t_snip.elapsed().as_micros() as u64);
@@ -9693,13 +9693,13 @@ fn docs_gap_budget(segments: &[ActiveSegment], winners: usize, limit: u64) -> u6
 /// using a partial docs reader need a separate batch of text ranges.
 fn load_query_winners<'a>(
     hits: &'a [FusedHit],
-    segments: &[ActiveSegment],
-    delta: &DeltaOverlay,
+    segments: &'a [ActiveSegment],
+    delta: &'a DeltaOverlay,
     req: &QueryRequest,
     now_ms: i64,
     catalog: &ColumnCatalog,
     gap_budget: &mut u64,
-) -> Result<Vec<(&'a FusedHit, Document)>> {
+) -> Result<Vec<(&'a FusedHit, Document, Option<&'a str>)>> {
     let mut winners = Vec::with_capacity(hits.len());
     let mut batches = BTreeMap::new();
     let mut positions = Vec::new();
@@ -9731,7 +9731,13 @@ fn load_query_winners<'a>(
                 rows.push((positions.len(), row));
                 positions.push(winners.len());
             }
-            winners.push((hit, doc));
+            let tokenizer = match source {
+                LiveDocSource::Segment(reader, _) if req.fulltext_options.include_snippets => {
+                    reader.ft_reader.as_ref().and_then(|ft| ft.tokenizer_id())
+                }
+                _ => None,
+            };
+            winners.push((hit, doc, tokenizer));
         }
     }
     if !positions.is_empty() {

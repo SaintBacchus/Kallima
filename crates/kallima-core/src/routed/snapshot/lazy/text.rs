@@ -7,8 +7,8 @@ use crate::storage::root_chain::{
     points::{Pruning, LEADERS},
     with_scratch_limit,
 };
-use crate::types::{tokenize_with, TextHit, TextMatchMode, DEFAULT_TOKENIZER_ID};
-use legacy::text::Local;
+use crate::types::{tokenize_with, TextHit, TextMatchMode};
+use legacy::text::{BodyCompatibility, Local};
 use rank::Corpus;
 mod negative;
 mod rank;
@@ -25,7 +25,7 @@ struct Terms {
 }
 
 impl Terms {
-    fn new(q: &RoutedQuery) -> Result<Self> {
+    fn new(q: &RoutedQuery, tokenizer: &str) -> Result<Self> {
         if let Some(f) = &q.filter {
             f.validate()?;
         }
@@ -42,7 +42,7 @@ impl Terms {
                 "expected a body-only BM25 or phrase query".into(),
             ));
         }
-        let mut tokens = tokenize_with(DEFAULT_TOKENIZER_ID, q.text.as_deref().unwrap_or_default());
+        let mut tokens = tokenize_with(tokenizer, q.text.as_deref().unwrap_or_default());
         let slop = match q.options.mode {
             TextMatchMode::Standard => {
                 let mut seen = BTreeSet::new();
@@ -63,11 +63,8 @@ impl Terms {
         })
     }
 
-    fn incremental(&self, corpus: &mut Corpus, doc: Document) -> Result<()> {
-        let tokens = tokenize_with(
-            DEFAULT_TOKENIZER_ID,
-            doc.text.as_deref().unwrap_or_default(),
-        );
+    fn incremental(&self, corpus: &mut Corpus, doc: Document, tokenizer: &str) -> Result<()> {
+        let tokens = tokenize_with(tokenizer, doc.text.as_deref().unwrap_or_default());
         let len = u32::try_from(tokens.len()).map_err(|_| damaged())?;
         corpus.include(len)?;
         let tf: Vec<u32> = if let Some(slop) = self.slop {
@@ -114,13 +111,17 @@ impl LazySnapshot {
         q: &RoutedQuery,
         record: &mut Option<negative::Evidence>,
     ) -> Result<RoutedHits> {
-        let terms = Arc::new(Terms::new(q)?);
+        let tokenizer = self.root.body_tokenizer();
+        let terms = Arc::new(Terms::new(q, tokenizer)?);
         let mut hits = RoutedHits::default();
         if q.top_k == 0 || terms.tokens.is_empty() || terms.boost == 0. {
             return Ok(hits);
         }
         let log = &self.reader.log;
         let (edits, source, state) = pending::Pending::open(self, None).await?;
+        if let Some(m) = &source {
+            BodyCompatibility::for_source(&self.root, m).check()?;
+        }
         let stats = log.text_stats(&self.root).await?;
         let base = source.as_ref().filter(|s| !s.segments.is_empty());
         if base.is_some() && stats.is_none() {
@@ -141,7 +142,7 @@ impl LazySnapshot {
                     .is_none_or(|f| f.matches_attrs(&doc.attributes))
                 {
                     hits.exact_rows += 1;
-                    terms.incremental(&mut corpus, doc)?;
+                    terms.incremental(&mut corpus, doc, tokenizer)?;
                 }
                 Ok(())
             },

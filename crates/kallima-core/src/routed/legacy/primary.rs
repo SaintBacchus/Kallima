@@ -67,6 +67,9 @@ impl RoutedWriter {
         if let Some((source, batches)) = self.log.legacy_input(&root).await? {
             limit = state(&source, &batches)?.quota.max_storage_bytes;
             check_manifest(&source)?;
+            if text {
+                text::BodyCompatibility::for_source(&root, &source).check()?;
+            }
             if !source.segments.is_empty() {
                 let prune = root.has_text_pruning()
                     || (coverage >= Coverage::Pruning
@@ -80,10 +83,15 @@ impl RoutedWriter {
                 for (i, reference) in source.segments.iter().enumerate() {
                     crate::runtime::check_current_interrupt_now()?;
                     let (_temp, cache) = scratch_cache(self.store.clone())?;
+                    // New versions require an attested backend tokenizer even
+                    // for lengths-only indexes, before sampling any documents.
+                    let verify = prune
+                        || (text
+                            && reference.tokenizer_id != crate::types::TOKENIZER_BILINGUAL_BIGRAM);
                     let needs = SegmentNeeds {
                         lazy_docs_ok: true,
-                        fulltext: prune,
-                        lazy_ft_ok: prune,
+                        fulltext: verify,
+                        lazy_ft_ok: verify,
                         ..SegmentNeeds::DOCS_ONLY
                     };
                     let (segments, _) = cache
@@ -98,7 +106,7 @@ impl RoutedWriter {
                     check_segment(&source, reference, seg, &needs)?;
                     let object = u32::try_from(i).map_err(|_| invalid())?;
                     if text {
-                        if prune
+                        if verify
                             && !seg.reader.ft_reader.as_ref().is_some_and(|reader| {
                                 reader.supports_body_summary(&reference.tokenizer_id)
                             })
@@ -124,7 +132,7 @@ impl RoutedWriter {
                         .await?;
                         builder.add_lengths(i, &reference.seg_id, &lengths)?;
                         if let Some(filter) = filter {
-                            builder.add_body_filter(i, filter)?;
+                            builder.add_body_filter(i, filter, &reference.tokenizer_id)?;
                         }
                     }
                     add_segment(&mut builder, object, &source, reference, seg)?;

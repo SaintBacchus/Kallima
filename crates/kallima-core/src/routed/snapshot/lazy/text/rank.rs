@@ -202,6 +202,7 @@ pub(super) fn merge_leaders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::TOKENIZER_BILINGUAL_BIGRAM;
 
     #[test]
     fn cutoff_keeps_equal_scores_across_blocks_and_omits_rounded_zero() -> Result<()> {
@@ -246,7 +247,7 @@ mod tests {
                 text: Some(["b", "a b", "a a a", "c", "a b b", ""][i % 6].into()),
                 ..Default::default()
             };
-            terms.incremental(&mut c, doc.clone())?;
+            terms.incremental(&mut c, doc.clone(), TOKENIZER_BILINGUAL_BIGRAM)?;
             docs.push(doc);
         }
         let mut hits = RoutedHits::default();
@@ -256,7 +257,7 @@ mod tests {
         };
         let corpus: Vec<_> = docs
             .iter()
-            .map(|d| FieldTokenizedDoc::from_document(d, DEFAULT_TOKENIZER_ID, &[]))
+            .map(|d| FieldTokenizedDoc::from_document(d, TOKENIZER_BILINGUAL_BIGRAM, &[]))
             .collect();
         let mut options = crate::FullTextOptions::default();
         options.field_boosts.insert("text".into(), 0.75);

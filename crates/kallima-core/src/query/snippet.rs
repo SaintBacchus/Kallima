@@ -4,8 +4,8 @@
 //! English, Chinese/CJK bigrams & Jieba words, `Standard`, `Phrase`, `Prefix`, and `Fuzzy` modes.
 
 use crate::types::{
-    damerau_levenshtein_bounded, is_cjk, stem_en_ascii, tokenize_with, AttrValue, Document,
-    FullTextOptions, TextMatchMode, TOKENIZER_EN_STEM,
+    damerau_levenshtein_bounded, is_cjk, stem_en_ascii, stem_en_v2, tokenize_with, AttrValue,
+    Document, FullTextOptions, TextMatchMode, TOKENIZER_EN_STEM, TOKENIZER_EN_STEM_V2,
 };
 
 /// Generates a highlighted snippet (`<= options.snippet_max_chars` visible Unicode chars, plus
@@ -128,6 +128,8 @@ fn find_highlight_char_spans(
                     .collect();
                 let word_norm = if use_stem && word_lower.bytes().all(|b| b.is_ascii_alphabetic()) {
                     stem_en_ascii(&word_lower)
+                } else if tokenizer_id == TOKENIZER_EN_STEM_V2 {
+                    stem_en_v2(&word_lower)
                 } else {
                     word_lower
                 };

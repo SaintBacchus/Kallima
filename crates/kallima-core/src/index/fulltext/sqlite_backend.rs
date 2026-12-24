@@ -63,6 +63,7 @@ impl FullTextBackend for SqliteFtsBackend {
         _budget: &BuildBudget,
         tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
+        crate::types::validate_tokenizer_id(tokenizer_id)?;
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -259,9 +260,11 @@ impl FullTextBackend for SqliteFtsBackend {
             )
             .ok();
 
+        let tokenizer_id = stored_tok.unwrap_or_else(|| tokenizer_id.to_string());
+        crate::types::validate_tokenizer_id(&tokenizer_id)?;
         Ok(Box::new(SqliteFtsReader {
             conn: Mutex::new(conn),
-            tokenizer_id: stored_tok.unwrap_or_else(|| tokenizer_id.to_string()),
+            tokenizer_id,
         }))
     }
 }
@@ -272,6 +275,10 @@ pub struct SqliteFtsReader {
 }
 
 impl FullTextReader for SqliteFtsReader {
+    fn tokenizer_id(&self) -> Option<&str> {
+        Some(&self.tokenizer_id)
+    }
+
     fn engine_id(&self) -> &'static str {
         ENGINE_ID
     }

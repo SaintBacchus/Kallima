@@ -7,10 +7,7 @@ use crate::index::fulltext::scorer::{score_docs_bm25_with_options_checked, Field
 use crate::plan::{batch::ColumnBatch, logical::AggMetric};
 use crate::query::{rrf_fuse, FusedHit, RrfConfig};
 use crate::storage::routing::Route;
-use crate::types::{
-    tokenize_with, DistanceMetric, Filter, FullTextOptions, TextHit, VectorHit,
-    DEFAULT_TOKENIZER_ID,
-};
+use crate::types::{tokenize_with, DistanceMetric, Filter, FullTextOptions, TextHit, VectorHit};
 use std::collections::{BTreeSet, HashSet};
 
 pub struct SharedRange<'a> {
@@ -208,11 +205,15 @@ impl RoutedPlan<'_> {
             return Err(invalid("invalid field boost"));
         }
         query.validate_rrf()?;
+        if query.text.is_some() {
+            self.snapshot.body.check()?;
+        }
+        let tokenizer = self.snapshot.root().body_tokenizer();
         let q = query.vector.as_deref().map(normalized).transpose()?;
         let tokens = query
             .text
             .as_deref()
-            .map(|s| tokenize_with(DEFAULT_TOKENIZER_ID, s))
+            .map(|s| tokenize_with(tokenizer, s))
             .unwrap_or_default();
         let extra: Vec<_> = query
             .options
@@ -229,11 +230,7 @@ impl RoutedPlan<'_> {
             }
             if !tokens.is_empty() {
                 for doc in source.eligible(query.filter.as_ref()) {
-                    corpus.push(FieldTokenizedDoc::from_document(
-                        doc,
-                        DEFAULT_TOKENIZER_ID,
-                        &extra,
-                    ));
+                    corpus.push(FieldTokenizedDoc::from_document(doc, tokenizer, &extra));
                 }
             }
             if let Some(q) = &q {

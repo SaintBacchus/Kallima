@@ -2,6 +2,32 @@
 //! scratch namespace belong to one immutable LazySnapshot only.
 use super::*;
 
+/// All routed branches share one corpus, including WAL rows with no
+/// per-segment tokenizer. Non-text reads can still use heterogeneous cuts.
+#[derive(Default)]
+pub(in crate::routed) struct BodyCompatibility(Option<String>);
+
+impl BodyCompatibility {
+    pub(in crate::routed) fn for_source(root: &Root, source: &Manifest) -> Self {
+        Self(
+            source
+                .segments
+                .iter()
+                .find(|r| r.tokenizer_id != root.body_tokenizer())
+                .map(|r| r.tokenizer_id.clone()),
+        )
+    }
+
+    pub(in crate::routed) fn check(&self) -> Result<()> {
+        if let Some(id) = &self.0 {
+            return Err(KallimaError::UnsupportedManifest(format!(
+                "mixed or unsupported routed body tokenizer '{id}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::routed) struct Local {
     cache: NamespaceCacheManager,
     _dir: Scratch,

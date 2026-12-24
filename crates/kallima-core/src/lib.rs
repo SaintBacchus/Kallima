@@ -89,5 +89,5 @@ pub use types::{
     FullTextOptions, GraphDirection, GraphHit, GraphQueryOptions, NamedVectorQuery,
     NamedVectorSpaceMeta, PatchDoc, PatchTtl, TextMatchMode, ValidityScope, DEFAULT_TOKENIZER_ID,
     MAX_GRAPH_EXPANDED_DOCS, MAX_NAMED_VECTOR_SPACES, TOKENIZER_BILINGUAL_BIGRAM,
-    TOKENIZER_EN_STEM, TOKENIZER_JIEBA,
+    TOKENIZER_BILINGUAL_BIGRAM_V2, TOKENIZER_EN_STEM, TOKENIZER_EN_STEM_V2, TOKENIZER_JIEBA,
 };

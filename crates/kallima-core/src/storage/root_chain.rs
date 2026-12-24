@@ -179,6 +179,14 @@ fn features(view: &View) -> Vec<String> {
     if view.legacy.is_some() {
         features.push("sealed_v3_v1".into());
     }
+    if view
+        .legacy
+        .as_ref()
+        .and_then(Legacy::tokenizer_v2)
+        .is_some()
+    {
+        features.push(upgrade::TOKENIZER_FEATURE.into());
+    }
     if !view.journal.is_empty() {
         features.push("partition_wal_v1".into());
     }

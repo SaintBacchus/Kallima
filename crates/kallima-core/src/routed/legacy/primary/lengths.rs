@@ -1,14 +1,14 @@
 //! Compute exact field lengths once, using the same tokenizer as the body
 //! postings. Retain lazy frame addresses for the covering primary index.
 use super::*;
-use crate::types::{tokenize_with, DEFAULT_TOKENIZER_ID};
+use crate::types::tokenize_with;
 
 // The split-v2 backend omits terms larger than this wire-format limit.
 const MAX_TERM_BYTES: usize = u16::MAX as usize - 5;
 const MERGE_BYTES: u64 = 4 << 20;
 
-fn body_tokens(text: Option<&str>) -> Result<Vec<String>> {
-    let tokens = tokenize_with(DEFAULT_TOKENIZER_ID, text.unwrap_or_default());
+fn body_tokens(tokenizer: &str, text: Option<&str>) -> Result<Vec<String>> {
+    let tokens = tokenize_with(tokenizer, text.unwrap_or_default());
     if tokens.iter().any(|term| term.len() > MAX_TERM_BYTES) {
         return Err(KallimaError::UnsupportedManifest(
             "body term exceeds the split-v2 posting limit".into(),
@@ -25,11 +25,6 @@ pub(super) async fn collect(
     seg: &ActiveSegment,
     mut filter: Option<(&mut BodyFilter, &mut Impacts)>,
 ) -> Result<Vec<u32>> {
-    if reference.tokenizer_id != DEFAULT_TOKENIZER_ID {
-        return Err(KallimaError::UnsupportedManifest(
-            "text lengths require the default body tokenizer".into(),
-        ));
-    }
     let docs = &seg.reader.docs;
     let kcol = docs.kcol().ok_or_else(|| {
         KallimaError::UnsupportedManifest("text lengths require KCOL documents".into())
@@ -43,7 +38,7 @@ pub(super) async fn collect(
         result.push(if seg.is_idx_deleted(row) {
             0
         } else {
-            let tokens = body_tokens(value.as_deref())?;
+            let tokens = body_tokens(&reference.tokenizer_id, value.as_deref())?;
             if let Some((filter, impacts)) = &mut filter {
                 impacts.row(kcol.doc_id(row), &tokens);
                 let (from, until, _) = kcol.bitemporal(row);
@@ -73,7 +68,7 @@ pub(super) async fn sample(
     visit(store, physical, reference, seg, stride, |row, value| {
         crate::runtime::check_current_interrupt(row as usize)?;
         if !seg.is_idx_deleted(row) {
-            sample.observe(body_tokens(value.as_deref())?);
+            sample.observe(body_tokens(&reference.tokenizer_id, value.as_deref())?);
         }
         Ok(())
     })
@@ -145,7 +140,7 @@ mod tests {
     use super::*;
 
     fn token_count(text: Option<&str>) -> Result<usize> {
-        body_tokens(text).map(|tokens| tokens.len())
+        body_tokens(crate::types::TOKENIZER_BILINGUAL_BIGRAM, text).map(|tokens| tokens.len())
     }
 
     #[test]

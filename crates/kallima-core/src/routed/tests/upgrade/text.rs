@@ -1,6 +1,7 @@
 //! Compare exact global corpus statistics and final ordering with the
 //! independently tokenized, fully materialized snapshot on the same cut.
 mod frequent;
+mod tokenizer;
 
 use super::*;
 use crate::storage::root_chain::TopologyChange;

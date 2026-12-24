@@ -4,6 +4,7 @@
 use super::*;
 use crate::storage::manifest::{Manifest, SegmentRef};
 use crate::storage::routing::hash_id;
+use crate::types::TOKENIZER_BILINGUAL_BIGRAM;
 
 const BLOCK_BYTES: usize = 64;
 const GROUP_BYTES: usize = 32 << 20;
@@ -109,6 +110,8 @@ struct Catalog {
     totals: Totals,
     segments: Vec<Summary>,
     groups: Vec<Group>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokenizer_v2: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     impacts: impacts::Directory,
 }
@@ -123,8 +126,20 @@ pub(super) struct Writer {
 }
 
 impl Builder {
-    pub(crate) fn add_body_filter(&mut self, object: usize, filter: BodyFilter) -> Result<()> {
-        if self.terms.catalog.segments.len() != object || self.lengths.len() != object + 1 {
+    pub(crate) fn add_body_filter(
+        &mut self,
+        object: usize,
+        filter: BodyFilter,
+        tokenizer: &str,
+    ) -> Result<()> {
+        let catalog = &mut self.terms.catalog;
+        if catalog.segments.len() != object || self.lengths.len() != object + 1 {
+            return Err(invalid());
+        }
+        if object == 0 && tokenizer != TOKENIZER_BILINGUAL_BIGRAM {
+            catalog.tokenizer_v2 = Some(tokenizer.into());
+        }
+        if catalog.tokenizer() != tokenizer {
             return Err(invalid());
         }
         self.terms.push(&mut self.file, filter)
@@ -248,6 +263,12 @@ impl Pruning {
 }
 
 impl Catalog {
+    fn tokenizer(&self) -> &str {
+        self.tokenizer_v2
+            .as_deref()
+            .unwrap_or(TOKENIZER_BILINGUAL_BIGRAM)
+    }
+
     fn check(&self, source: &[SegmentRef]) -> Result<()> {
         if self.segments.len() != source.len() || source.is_empty() {
             return Err(invalid());
@@ -256,7 +277,7 @@ impl Catalog {
         for (s, r) in self.segments.iter().zip(source) {
             let c = s.counts;
             if r.fulltext_engine != "tantivy-split-v2"
-                || r.tokenizer_id != crate::types::DEFAULT_TOKENIZER_ID
+                || r.tokenizer_id != self.tokenizer()
                 || s.del_gen != r.del_gen
                 || c.rows
                     != r.doc_count
@@ -470,12 +491,12 @@ mod tests {
             let mut lengths = vec![0; n];
             lengths[0] = 2;
             builder.add_lengths(i, id, &lengths)?;
-            builder.add_body_filter(i, filter)?;
+            builder.add_body_filter(i, filter, TOKENIZER_BILINGUAL_BIGRAM)?;
             source.segments.push(SegmentRef {
                 seg_id: id.into(),
                 fulltext_engine: "tantivy-split-v2".into(),
                 vector_engine: "flat-f32-v1".into(),
-                tokenizer_id: crate::types::DEFAULT_TOKENIZER_ID.into(),
+                tokenizer_id: TOKENIZER_BILINGUAL_BIGRAM.into(),
                 size_bytes: 1,
                 docs_tail_bytes: None,
                 doc_count: n,
@@ -523,6 +544,9 @@ mod tests {
                 assert_eq!(store.metrics().range_gets - start, 4);
             }
         }
+        catalog.tokenizer_v2 = Some(crate::types::TOKENIZER_BILINGUAL_BIGRAM_V2.into());
+        assert!(catalog.check(&source.segments).is_err());
+        catalog.tokenizer_v2 = None;
         catalog.totals.docs += 1;
         assert!(catalog.check(&source.segments).is_err());
         catalog.totals.docs -= 1;

@@ -322,6 +322,7 @@ impl TantivyBackend {
         D: std::borrow::Borrow<Document>,
         I: IntoIterator<Item = Result<D>>,
     {
+        crate::types::validate_tokenizer_id(tokenizer_id)?;
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -485,6 +486,7 @@ impl TantivyReader {
         unpacked_dir: Option<PathBuf>,
         lazy: Option<RangeCachedDirectory>,
     ) -> Result<Box<dyn FullTextReader>> {
+        crate::types::validate_tokenizer_id(&tokenizer_id)?;
         index
             .tokenizers()
             .register(TOKENIZER_NAME, WhitespaceTokenizer::default());
@@ -723,6 +725,10 @@ impl TantivyReader {
 }
 
 impl FullTextReader for TantivyReader {
+    fn tokenizer_id(&self) -> Option<&str> {
+        Some(&self.tokenizer_id)
+    }
+
     fn engine_id(&self) -> &'static str {
         self.engine_id
     }

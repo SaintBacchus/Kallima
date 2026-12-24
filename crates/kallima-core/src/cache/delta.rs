@@ -520,6 +520,7 @@ impl DeltaOverlay {
         if top_k == 0 || self.upserts.is_empty() {
             return Ok(Vec::new());
         }
+        crate::types::validate_tokenizer_id(tokenizer_id)?;
         let q_tokens = tokenize_with(tokenizer_id, query);
         if q_tokens.is_empty() {
             return Ok(Vec::new());

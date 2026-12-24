@@ -119,14 +119,19 @@ impl RoutedWriter {
             .latest()
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.clone()))?;
-        let (dir, docs, state) = self.materialize(&root).await?;
+        let (dir, docs, state, _) = self.materialize(&root).await?;
         Ok((root, dir, docs, state))
     }
 
     async fn materialize(
         &self,
         root: &Root,
-    ) -> Result<(Directory, BTreeMap<String, Document>, WriteState)> {
+    ) -> Result<(
+        Directory,
+        BTreeMap<String, Document>,
+        WriteState,
+        legacy::text::BodyCompatibility,
+    )> {
         let ns = &self.initial.namespace;
         let dir = Directory::open(
             self.store.clone(),
@@ -135,18 +140,22 @@ impl RoutedWriter {
             root.directory().clone(),
         )
         .await?;
-        let (mut docs, state) = if let Some((source, batches)) = self.log.legacy_input(root).await?
-        {
-            let docs = legacy::replay(self.store.clone(), &source, &batches).await?;
-            let state = if root.write_state().is_empty() {
-                legacy::state(&source, &batches)?
+        let (mut docs, state, body) =
+            if let Some((source, batches)) = self.log.legacy_input(root).await? {
+                let docs = legacy::replay(self.store.clone(), &source, &batches).await?;
+                let state = if root.write_state().is_empty() {
+                    legacy::state(&source, &batches)?
+                } else {
+                    self.state(root)?
+                };
+                (
+                    docs,
+                    state,
+                    legacy::text::BodyCompatibility::for_source(root, &source),
+                )
             } else {
-                self.state(root)?
+                (BTreeMap::new(), self.state(root)?, Default::default())
             };
-            (docs, state)
-        } else {
-            (BTreeMap::new(), self.state(root)?)
-        };
         self.log
             .replay_batches(root, &dir, |op| match op {
                 WalOp::Upsert { document } => {
@@ -158,7 +167,7 @@ impl RoutedWriter {
                 _ => unreachable!("validated replacement or delete"),
             })
             .await?;
-        Ok((dir, docs, state))
+        Ok((dir, docs, state, body))
     }
 
     /// Materialized reference replay, including unexpired and expired records.

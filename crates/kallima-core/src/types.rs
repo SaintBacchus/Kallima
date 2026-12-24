@@ -829,6 +829,8 @@ pub struct VectorHit {
 
 /// Built-in tokenizer registry IDs (recorded in `SegmentMeta.tokenizer_id` for zero-downtime migration).
 pub const TOKENIZER_BILINGUAL_BIGRAM: &str = "bilingual-bigram-v1";
+pub const TOKENIZER_BILINGUAL_BIGRAM_V2: &str = "bilingual-bigram-v2";
+pub const TOKENIZER_EN_STEM_V2: &str = "en-stem-v2";
 pub const TOKENIZER_EN_STEM: &str = "en-stem-v1";
 pub const TOKENIZER_JIEBA: &str = "jieba-v1";
 pub const DEFAULT_TOKENIZER_ID: &str = TOKENIZER_BILINGUAL_BIGRAM;
@@ -840,7 +842,10 @@ pub fn default_tokenizer_id() -> String {
 /// Validates that `tokenizer_id` is supported by the compiled binary.
 pub fn validate_tokenizer_id(tokenizer_id: &str) -> Result<()> {
     match tokenizer_id {
-        TOKENIZER_BILINGUAL_BIGRAM | TOKENIZER_EN_STEM => Ok(()),
+        TOKENIZER_BILINGUAL_BIGRAM
+        | TOKENIZER_EN_STEM
+        | TOKENIZER_BILINGUAL_BIGRAM_V2
+        | TOKENIZER_EN_STEM_V2 => Ok(()),
         TOKENIZER_JIEBA => {
             #[cfg(feature = "tokenizer-jieba")]
             {
@@ -858,7 +863,9 @@ pub fn validate_tokenizer_id(tokenizer_id: &str) -> Result<()> {
                 other,
                 [
                     TOKENIZER_BILINGUAL_BIGRAM,
+                    TOKENIZER_BILINGUAL_BIGRAM_V2,
                     TOKENIZER_EN_STEM,
+                    TOKENIZER_EN_STEM_V2,
                     TOKENIZER_JIEBA,
                 ],
             );
@@ -872,10 +879,74 @@ pub fn validate_tokenizer_id(tokenizer_id: &str) -> Result<()> {
 /// Tokenizes `input` using the specified registered tokenizer ID.
 pub fn tokenize_with(tokenizer_id: &str, input: &str) -> Vec<String> {
     match tokenizer_id {
+        TOKENIZER_BILINGUAL_BIGRAM_V2 => tokenize_v2(input, false),
+        TOKENIZER_EN_STEM_V2 => tokenize_v2(input, true),
         TOKENIZER_EN_STEM => tokenize_en_stem(input),
         TOKENIZER_JIEBA => tokenize_jieba_or_fallback(input),
         _ => tokenize_bilingual(input),
     }
+}
+
+/// Snowball English (Porter2), shared by the indexer and the highlighter.
+/// Leave identifiers, numbers and CJK terms untouched.
+pub(crate) fn stem_en_v2(word: &str) -> String {
+    static STEMMER: OnceLock<rust_stemmers::Stemmer> = OnceLock::new();
+    if !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return word.to_owned();
+    }
+    STEMMER
+        .get_or_init(|| rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English))
+        .stem(word)
+        .into_owned()
+}
+
+/// A stop character can be part of a name or a compound. Preserve every
+/// adjacent pair in a continuous CJK span, never crossing punctuation or
+/// ASCII. Emit a singleton only for an isolated character. English-only
+/// stopword input keeps the historical fallback, with "not" always indexed.
+fn tokenize_v2(input: &str, stem: bool) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut fallback = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            let mut word = String::from(ch.to_ascii_lowercase());
+            while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                word.push(c.to_ascii_lowercase());
+            }
+            if word != "not" && is_en_stopword(&word) {
+                if tokens.is_empty() {
+                    fallback.push(word);
+                }
+            } else {
+                tokens.push(word);
+            }
+        } else if is_cjk(ch) {
+            let mut prev = ch;
+            let start = tokens.len();
+            while let Some(c) = chars.next_if(|c| is_cjk(*c)) {
+                let mut pair = String::with_capacity(8);
+                pair.push(prev);
+                pair.push(c);
+                tokens.push(pair);
+                prev = c;
+            }
+            if tokens.len() == start {
+                tokens.push(ch.to_string());
+            }
+        }
+    }
+    if tokens.is_empty() {
+        tokens = fallback;
+    }
+    if stem {
+        for token in &mut tokens {
+            if token.is_ascii() {
+                *token = stem_en_v2(token);
+            }
+        }
+    }
+    tokens
 }
 
 #[cfg(feature = "tokenizer-jieba")]

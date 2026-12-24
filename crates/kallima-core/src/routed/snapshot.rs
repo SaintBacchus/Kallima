@@ -72,6 +72,7 @@ impl Cursor {
 pub struct RoutedSnapshot {
     root: Root,
     cut: Cut,
+    pub(super) body: legacy::text::BodyCompatibility,
     pub(super) documents: BTreeMap<String, Document>,
     pub(super) directory: Directory,
 }
@@ -240,7 +241,7 @@ impl RoutedWriter {
         }) {
             return Err(expired());
         }
-        let (directory, mut documents, state) = match self.materialize(&root).await {
+        let (directory, mut documents, state, body) = match self.materialize(&root).await {
             Ok(rows) => rows,
             Err(error) => {
                 // A missing dependency is corruption while the original root
@@ -271,6 +272,7 @@ impl RoutedWriter {
         Ok(RoutedSnapshot {
             root,
             cut,
+            body,
             directory,
             documents,
         })

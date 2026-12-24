@@ -7,7 +7,9 @@ use crate::storage::{
     manifest::{decode_manifest, Manifest, MANIFEST_SCHEMA_VERSION},
     wal::{append_for_generation, decode_for_generation, Setsum, WalBatch, WalOp},
 };
-use crate::types::DistanceMetric;
+use crate::types::{DistanceMetric, TOKENIZER_BILINGUAL_BIGRAM};
+
+pub(super) const TOKENIZER_FEATURE: &str = "routed_tokenizer_v2";
 
 #[derive(Clone, Copy)]
 pub struct Isolation {
@@ -44,6 +46,10 @@ struct Prepare {
     source_epoch: Option<u64>,
     source_crc: u32,
     confirmed: Option<(u64, Setsum)>,
+    // Bound into the prepare, seal and every legacy KPI. Absent for old
+    // sources so pre-v2 bytes and checksums remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokenizer_v2: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,9 +63,13 @@ struct Record {
 
 impl Prepare {
     fn bytes(&self) -> Result<Bytes> {
+        let mut required_features = vec!["upgrade_prepare_v1".into()];
+        if self.tokenizer_v2.is_some() {
+            required_features.push(TOKENIZER_FEATURE.into());
+        }
         encode(&Record {
             schema_version: VERSION,
-            required_features: vec!["upgrade_prepare_v1".into()],
+            required_features,
             prepare: self.clone(),
             crc32: crc32fast::hash(&encode(self)?),
         })
@@ -84,6 +94,10 @@ pub(super) struct Legacy {
 }
 
 impl Legacy {
+    pub(super) fn tokenizer_v2(&self) -> Option<&str> {
+        self.prepare.tokenizer_v2.as_deref()
+    }
+
     fn seal(&self) -> Result<Bytes> {
         let payload = encode(self)?;
         let mut out = b"KSL1".to_vec();
@@ -99,6 +113,14 @@ impl Legacy {
 }
 
 impl Root {
+    pub(crate) fn body_tokenizer(&self) -> &str {
+        self.view
+            .legacy
+            .as_ref()
+            .and_then(Legacy::tokenizer_v2)
+            .unwrap_or(TOKENIZER_BILINGUAL_BIGRAM)
+    }
+
     pub(super) fn legacy_seq(&self) -> u64 {
         self.view.legacy.as_ref().map_or(0, |l| l.last)
     }
@@ -261,6 +283,9 @@ impl RootLog {
         let (source, crc) = self.source(p.source_epoch).await?;
         if crc != p.source_crc || p.confirmed.is_none() {
             return Err(corrupt("source changed after prepare"));
+        }
+        if p.tokenizer_v2.as_deref() != source.tokenizer_v2() {
+            return Err(corrupt("source tokenizer does not match upgrade prepare"));
         }
         Ok(source)
     }
@@ -539,6 +564,7 @@ impl Upgrade {
             source_epoch: listing.latest_manifest_epoch,
             source_crc,
             confirmed: None,
+            tokenizer_v2: source.tokenizer_v2().map(str::to_owned),
         };
         let (prefix, _, sealed) = log.scan(&prepare, source, &listing).await?;
         prepare.confirmed = Some((prefix.last, prefix.tail_sum));
