@@ -19,7 +19,7 @@
 //! an opaque [`Ksp2BlockFetcher`] backed by [`crate::cache::block_cache::SegmentedBlockCache`],
 //! local `ft_blocks/` disk LRU, and `StorageClient::get_ranges_coalesced` (`IoScheduler v2`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::ops::{Deref, Range};
@@ -459,6 +459,7 @@ fn record_hotcache_ranges(
     HashMap<String, Vec<Range<usize>>>,
     HashMap<String, Vec<Range<usize>>>,
     Hints,
+    HashSet<PathBuf>,
 )> {
     let rec_dir = RecordingDirectory::open(src_dir)?;
     let index = Index::open(rec_dir.clone()).map_err(|e| KallimaError::Backend {
@@ -529,7 +530,18 @@ fn record_hotcache_ranges(
     if let Some((inv, terms)) = postings {
         hints.postings = rec_dir.record_postings(&inv, &terms).unwrap_or_default();
     }
-    Ok((open_ranges, probe_ranges, hints))
+    // The staging directory can still contain inputs of a completed merge.
+    // Only the committed components belong in the split or its fast-field count.
+    let live_files = index
+        .searchable_segment_metas()
+        .map_err(|e| KallimaError::Backend {
+            engine: "tantivy-split-v2",
+            message: format!("enumerate committed Tantivy segments: {e}"),
+        })?
+        .into_iter()
+        .flat_map(|segment| segment.list_files())
+        .collect();
+    Ok((open_ranges, probe_ranges, hints, live_files))
 }
 
 fn encode_hotcache_blob(mut slices: Vec<&Slice>) -> Vec<u8> {
@@ -628,12 +640,17 @@ pub(super) fn pack_dir_split_v2_file(
     dst_file: &Path,
     tokenizer_id: &str,
 ) -> Result<()> {
-    let (open_ranges_map, probe_ranges_map, hints) = record_hotcache_ranges(src_dir)?;
-
-    let mut files: Vec<PathBuf> = fs::read_dir(src_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.is_file())
-        .collect();
+    let (open_ranges_map, probe_ranges_map, hints, live_files) = record_hotcache_ranges(src_dir)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if live_files.contains(Path::new(&name))
+            || name.to_str().is_some_and(is_always_full_metadata_file)
+        {
+            files.push(entry.path());
+        }
+    }
     files.sort();
 
     let mut w = BufWriter::with_capacity(64 * 1024, File::create(dst_file)?);
@@ -655,9 +672,6 @@ pub(super) fn pack_dir_split_v2_file(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        if name == ".tantivy-writer.lock" || name == ".tantivy-meta.lock" || name.is_empty() {
-            continue;
-        }
         let file_len = fs::metadata(path)?.len();
         let file_len_usize = file_len as usize;
 

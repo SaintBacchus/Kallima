@@ -176,6 +176,8 @@ pub(super) fn ordered<'a>(
     for (seg, entry) in segs.iter().enumerate().skip(start) {
         let mask = &entry.working_del;
         if let Some(kcol) = entry.docs.kcol() {
+            // Mixed columns use the same block size, even in the catalog-only pass.
+            kcol.check_page_layout()?;
             let ids = (0..kcol.len() as u32).map(|idx| kcol.doc_id(idx));
             if ids.is_sorted_by(|a, b| a < b) {
                 let rows = (0..kcol.len() as u32)
@@ -227,6 +229,7 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let rows = ids.iter().map(|&id| Document {
             id: id.into(),
+            text: Some(format!("{name}/{id}")),
             ..Default::default()
         });
         if legacy {
@@ -299,6 +302,40 @@ mod tests {
                 ("雪".into(), Some((3, 0))),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_pass_skips_text_and_output_pass_keeps_interleaved_readers_separate() -> Result<()> {
+        use super::super::chunks::{MergePages, Source};
+        let tmp = tempfile::tempdir()?;
+        let segs = [
+            segment(tmp.path(), "left", &["a", "c", "e"], false)?,
+            segment(tmp.path(), "right", &["f", "b", "d"], false)?,
+            segment(tmp.path(), "json", &["g"], true)?,
+        ];
+        let catalog = crate::schema::ColumnCatalog::default();
+        let wal = BTreeMap::new();
+        let source = Source {
+            segments: &segs,
+            wal: &wal,
+            catalog: &catalog,
+            now: 0,
+        };
+        let mut pages = MergePages::default();
+        let mut seen = Vec::new();
+        for row in ordered(&segs, 0, &wal, tmp.path())? {
+            let (id, slot) = row?;
+            let mut stats = source.live(&id, slot, None)?.unwrap().into_owned();
+            assert!(stats.text.is_none());
+            let full = source.live(&id, slot, Some(&mut pages))?.unwrap();
+            let prefix = ["left", "right", "json"][slot.unwrap().0];
+            stats.text = Some(format!("{prefix}/{id}"));
+            assert_eq!(stats, *full);
+            seen.push(id);
+        }
+        assert_eq!(seen, ["a", "b", "c", "d", "e", "f", "g"]);
+        assert!(source.live("c", Some((0, 0)), Some(&mut pages)).is_err());
         Ok(())
     }
 

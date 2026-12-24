@@ -1278,7 +1278,7 @@ impl Compactor {
             for entry in merge::ordered(&working_segs, split_idx, &wal_upserts, &scratch_dir.path)?
             {
                 let (key, slot) = entry?;
-                if let Some(doc) = source.live(&key, slot)? {
+                if let Some(doc) = source.live(&key, slot, None)? {
                     promotions.observe(&doc);
                     live_rows += 1;
                 }
@@ -1416,6 +1416,7 @@ impl Compactor {
                     dimensions: &named_dims_for_pack,
                     spaces: &all_named_spaces,
                 };
+                let mut pages = chunks::MergePages::default();
                 let mut entries = merge::ordered(&working_segs, split_idx, &wal_upserts, &scratch_path)?;
                 let mut pending = None;
                 let mut emitted = 0;
@@ -1426,7 +1427,7 @@ impl Compactor {
                     }
                     for item in entries.by_ref() {
                         let (id, slot) = item?;
-                        let Some(doc) = source.live(&id, slot)? else {
+                        let Some(doc) = source.live(&id, slot, Some(&mut pages))? else {
                             continue;
                         };
                         let row = vectors.row(
@@ -1441,6 +1442,7 @@ impl Compactor {
                         }
                     }
                     let final_output = pending.is_none();
+                    pages.before_build(final_output);
                     let chunks::Chunk {
                         docs: rows,
                         primary: suffix_vec_sources,
@@ -1624,21 +1626,7 @@ impl Compactor {
 
                     let kcol_seq = KcolReader::open_sequential(&kcol_out)?;
                     let ft_path_opt = if doc_count > 0 {
-                        let mut ft_iter = (0..doc_count as u32).map(|doc_idx| {
-                            kcol_seq
-                                .load_doc_projected_with_catalog(
-                                    doc_idx,
-                                    true,
-                                    true,
-                                    None,
-                                    Some(&catalog_for_pack),
-                                )?
-                                .ok_or_else(|| {
-                                    KallimaError::CorruptArtifact(format!(
-                                        "missing staged docs.kcol row {doc_idx}"
-                                    ))
-                                })
-                        });
+                        let mut ft_iter = kcol_seq.index_documents(doc_count, &catalog_for_pack)?;
                         ft_backend.build_streaming_with_tokenizer(
                             doc_count,
                             &mut ft_iter,
@@ -1646,6 +1634,7 @@ impl Compactor {
                             &budget,
                             &tok_id,
                         )?;
+                        drop(ft_iter);
                         maybe_trim_heap();
                         Some(ft_out.as_path())
                     } else {

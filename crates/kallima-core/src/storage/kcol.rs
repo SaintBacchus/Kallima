@@ -1275,6 +1275,51 @@ pub struct KcolReader {
     id_to_idx: HashMap<String, u32>,
 }
 
+/// Owned by one compaction pass, never by the shared reader. A sorted merge
+/// can interleave readers, or revisit earlier physical rows in an older file.
+pub(crate) struct DocumentCursor<'a> {
+    reader: &'a KcolReader,
+    page: Option<usize>,
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    loads: usize,
+}
+
+impl DocumentCursor<'_> {
+    pub(crate) fn belongs_to(&self, reader: &KcolReader) -> bool {
+        std::ptr::eq(self.reader, reader)
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub(crate) fn load(&mut self, idx: u32, catalog: &ColumnCatalog) -> Result<Document> {
+        let mut doc = self
+            .reader
+            .load_doc_projected_with_catalog(idx, false, true, None, Some(catalog))?
+            .ok_or_else(|| KallimaError::CorruptArtifact(format!("missing KCOL row {idx}")))?;
+        let page = idx as usize / KCOL_BLOCK_SIZE;
+        if self.page != Some(page) {
+            // Release a potentially large page before inflating its successor.
+            // An error must not leave the cursor pointing at stale bytes.
+            self.page = None;
+            self.bytes = Vec::new();
+            self.bytes = self
+                .reader
+                .decode_chunk_bytes(self.reader.footer.text_chunks[page])?;
+            self.page = Some(page);
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
+        }
+        let count = (self.reader.len() - page * KCOL_BLOCK_SIZE).min(KCOL_BLOCK_SIZE);
+        doc.text = KcolReader::text_at(&self.bytes, count, idx as usize % KCOL_BLOCK_SIZE)?;
+        Ok(doc)
+    }
+}
+
 impl KcolReader {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_internal(path, true, None)
@@ -2979,15 +3024,51 @@ impl KcolReader {
         Self::text_at(&buf, rows_in_chunk, local)
     }
 
+    pub(crate) fn document_cursor(&self) -> Result<DocumentCursor<'_>> {
+        self.require_text()?;
+        self.check_page_layout()?;
+        Ok(DocumentCursor {
+            reader: self,
+            page: None,
+            bytes: Vec::new(),
+            #[cfg(test)]
+            loads: 0,
+        })
+    }
+
+    /// The staged reader has no ID hash table. Validate the physical layout
+    /// independently of the extra identity checks required for full replay.
+    pub(crate) fn index_documents<'a>(
+        &'a self,
+        expected: usize,
+        catalog: &'a ColumnCatalog,
+    ) -> Result<impl Iterator<Item = Result<Document>> + 'a> {
+        if self.len() != expected {
+            return Err(KallimaError::CorruptArtifact(
+                "staged KCOL row count mismatch".into(),
+            ));
+        }
+        let mut cursor = self.document_cursor()?;
+        Ok((0..self.footer.num_docs).map(move |idx| cursor.load(idx, catalog)))
+    }
+
+    pub(crate) fn check_page_layout(&self) -> Result<()> {
+        if self.footer.block_size as usize != KCOL_BLOCK_SIZE
+            || self.footer.text_chunks.len() != self.num_docs.div_ceil(KCOL_BLOCK_SIZE)
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KCOL page layout".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Point reads and full replay must agree on the row identity and page
     /// layout, including when this reader holds only KCOL metadata.
     #[cfg(any(test, feature = "experimental-routing"))]
     pub(crate) fn check_replay_layout(&self) -> Result<()> {
-        let block = self.footer.block_size as usize;
-        if block == 0
-            || self.footer.text_chunks.len() != self.num_docs.div_ceil(block)
-            || self.id_to_idx.len() != self.num_docs
-        {
+        self.check_page_layout()?;
+        if self.id_to_idx.len() != self.num_docs {
             return Err(KallimaError::CorruptArtifact(
                 "invalid KCOL replay layout".into(),
             ));
@@ -4058,6 +4139,78 @@ mod tests {
     }
 
     #[test]
+    fn compaction_cursor_decodes_each_page_once_and_can_seek_backwards() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("docs.kcol");
+        let mut docs = sample_docs(KCOL_BLOCK_SIZE * 2 + 1);
+        docs[255].text = Some(String::new());
+        docs[256].text = Some("第一页之后 · αβ".into());
+        docs[511].text = None;
+        docs[512].text = Some("短尾".into());
+        docs[512].access_count = 12;
+        docs[512].importance = Some(0.75);
+        docs[512].last_accessed_at_ms = Some(99);
+        docs[512].valid_from_ms = Some(3);
+        docs[512].valid_until_ms = Some(9);
+        docs[512].superseded_by = Some("replacement".into());
+        let mut catalog = ColumnCatalog::default();
+        catalog.adopt_legacy_column("category", DType::Utf8, 1)?;
+        catalog.adopt_legacy_column("mixed", DType::Utf8, 1)?;
+        write_kcol_with_catalog(&docs, &path, Some(&catalog))?;
+        let reader = KcolReader::open_sequential(&path)?;
+        assert!(reader.id_to_idx.is_empty() && reader.has_overflow_column());
+        assert!(reader.footer.text_chunks[0].compressed);
+        assert!(reader.index_documents(docs.len() + 1, &catalog).is_err());
+        let actual = reader
+            .index_documents(docs.len(), &catalog)?
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, docs);
+        let mut cursor = reader.document_cursor()?;
+        for (idx, doc) in docs.iter().enumerate() {
+            assert_eq!(&cursor.load(idx as u32, &catalog)?, doc);
+            assert_eq!(cursor.loads, 1 + idx / KCOL_BLOCK_SIZE);
+        }
+        for idx in [256, 511, 255, 1, 0, 512] {
+            assert_eq!(cursor.load(idx as u32, &catalog)?, docs[idx]);
+        }
+        assert_eq!(cursor.loads, 6);
+        assert!(cursor.load(docs.len() as u32, &catalog).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_cursor_fails_closed_on_invalid_page_or_layout() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("docs.kcol");
+        let docs = sample_docs(257);
+        write_kcol(&docs, &path)?;
+        let mut reader = KcolReader::open_sequential(&path)?;
+        let catalog = ColumnCatalog::default();
+        reader.footer.text_chunks[1].offset = u64::MAX;
+        {
+            let mut cursor = reader.document_cursor()?;
+            assert_eq!(cursor.load(1, &catalog)?, docs[1]);
+            assert!(matches!(
+                cursor.load(256, &catalog),
+                Err(KallimaError::CorruptArtifact(_))
+            ));
+            assert_eq!(cursor.load(2, &catalog)?, docs[2]);
+            assert_eq!(cursor.loads, 2);
+        }
+        assert!(reader
+            .index_documents(257, &catalog)?
+            .nth(256)
+            .unwrap()
+            .is_err());
+        reader.footer.block_size = 0;
+        assert!(reader.document_cursor().is_err());
+        reader.footer.block_size = KCOL_BLOCK_SIZE as u32;
+        reader.footer.text_chunks.pop();
+        assert!(reader.document_cursor().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn metadata_reader_preserves_columns_and_short_final_page() -> Result<()> {
         let dir = tempdir()?;
         let path = dir.path().join("docs.kcol");
@@ -4093,6 +4246,7 @@ mod tests {
             assert_eq!(actual, Some(expected));
         }
         assert!(reader.load_text(699).is_err());
+        assert!(reader.document_cursor().is_err());
         assert!(reader.read_all_docs().is_err());
         let mut texts = vec![None; 3];
         reader.text_rows(

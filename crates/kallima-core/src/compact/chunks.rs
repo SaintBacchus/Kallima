@@ -2,6 +2,8 @@
 //! Count source bytes before building backend-specific indexes.
 use super::*;
 use crate::schema::ColumnCatalog;
+use crate::storage::kcol::DocumentCursor;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -38,13 +40,90 @@ pub(super) struct Source<'a> {
 
 type Slot = Option<(usize, u32)>;
 
-impl Source<'_> {
-    pub fn live(&self, id: &str, slot: Slot) -> Result<Option<Cow<'_, Document>>> {
-        let row = if let Some((m, _)) = slot {
-            self.segments[m]
-                .docs
-                .load_doc_with_vector_and_catalog(id, false, Some(self.catalog))?
-                .map(Cow::Owned)
+/// Keep hot input pages across interleaved merge winners. Bound both the
+/// number of readers and the decoded bytes, independent of segment count.
+/// A single oversized page may stay live only until we switch readers.
+#[derive(Default)]
+pub(super) struct MergePages<'a> {
+    readers: VecDeque<DocumentCursor<'a>>,
+    bytes: usize,
+}
+
+impl<'a> MergePages<'a> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_READERS: usize = 16;
+
+    /// A final output cannot revisit the input. Never carry a single
+    /// exceptionally large input page across an index build either.
+    pub(super) fn before_build(&mut self, final_output: bool) {
+        if final_output || self.bytes > Self::MAX_BYTES {
+            self.readers.clear();
+            self.bytes = 0;
+        }
+    }
+
+    fn load(
+        &mut self,
+        reader: &'a KcolReader,
+        idx: u32,
+        catalog: &ColumnCatalog,
+    ) -> Result<Document> {
+        let hit = self.readers.iter().position(|p| p.belongs_to(reader));
+        let mut cursor = match hit.and_then(|pos| self.readers.remove(pos)) {
+            Some(cursor) => {
+                self.bytes -= cursor.retained_bytes();
+                cursor
+            }
+            None => {
+                if self.bytes > Self::MAX_BYTES {
+                    *self = Self::default();
+                }
+                reader.document_cursor()?
+            }
+        };
+        let doc = cursor.load(idx, catalog)?;
+        self.bytes += cursor.retained_bytes();
+        while self.bytes > Self::MAX_BYTES || self.readers.len() >= Self::MAX_READERS {
+            let Some(evicted) = self.readers.pop_back() else {
+                break;
+            };
+            self.bytes -= evicted.retained_bytes();
+        }
+        self.readers.push_front(cursor);
+        Ok(doc)
+    }
+}
+
+impl<'a> Source<'a> {
+    /// The catalog pass needs only attributes and liveness. The output pass
+    /// uses the physical winner chosen by the merge, including its original ID.
+    pub fn live(
+        &self,
+        id: &str,
+        slot: Slot,
+        pages: Option<&mut MergePages<'a>>,
+    ) -> Result<Option<Cow<'a, Document>>> {
+        let row = if let Some((m, idx)) = slot {
+            let docs = &self.segments[m].docs;
+            let doc = match (docs.kcol(), pages) {
+                (Some(reader), Some(pages)) => Some(pages.load(reader, idx, self.catalog)?),
+                (Some(reader), None) => reader.load_doc_projected_with_catalog(
+                    idx,
+                    false,
+                    true,
+                    None,
+                    Some(self.catalog),
+                )?,
+                (None, pages) => docs.load_doc_projected_with_catalog(
+                    id,
+                    pages.is_some(),
+                    false,
+                    true,
+                    None,
+                    Some(self.catalog),
+                )?,
+            };
+            doc.map(Cow::Owned)
         } else {
             self.wal.get(id).map(Cow::Borrowed)
         }

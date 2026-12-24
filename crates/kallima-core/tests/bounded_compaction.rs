@@ -305,3 +305,56 @@ async fn stale_multi_output_job_cannot_replace_the_winner_or_delete_its_segments
     assert_eq!(scan(&f.open("cold")?).await?, expected);
     Ok(())
 }
+
+#[tokio::test]
+async fn corrupt_cached_tail_aborts_merge_without_publishing_partial_output() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.open("writer")?;
+    let rows = (0..257)
+        .map(|i| UpsertDoc {
+            id: format!("doc{i:03}"),
+            text: Some(format!("original text {i}")),
+            ..Default::default()
+        })
+        .collect();
+    writer.upsert(NS, rows).await?;
+    writer.compact(NS).await?;
+    let base = f.head().await?;
+    let expected = scan(&writer).await?;
+    writer.shutdown().await;
+
+    // A no-op full compaction materializes the input KCOL in a private cache.
+    let warm = f.open("merge")?;
+    assert!(!warm.compact_full(NS).await?.performed);
+    warm.shutdown().await;
+    drop(warm);
+    let path = f
+        .dir
+        .path()
+        .join("merge/ns")
+        .join(NS)
+        .join(format!("seg_{}", base.segments[0].seg_id))
+        .join("docs.kcol");
+    let mut bytes = std::fs::read(&path)?;
+    let offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let footer: serde_json::Value = serde_json::from_slice(&bytes[offset..]).unwrap();
+    let page = &footer["text_chunks"][1];
+    let start = page["offset"].as_u64().unwrap() as usize;
+    let size = page["len"].as_u64().unwrap() as usize;
+    bytes[start..start + size].fill(0xff);
+    std::fs::write(path, bytes)?;
+
+    // The first output may already be uploaded when the last page is decoded.
+    let merger = f.open("merge")?;
+    let result = merger.compact_bounded(NS, 128, BYTES).await;
+    assert!(
+        matches!(result, Err(KallimaError::CorruptArtifact(_))),
+        "{result:?}"
+    );
+    let current = f.head().await?;
+    assert_eq!(current.epoch, base.epoch);
+    assert_eq!(current.segments, base.segments);
+    assert_eq!(current.compacted_setsum, base.compacted_setsum);
+    assert_eq!(scan(&f.open("independent")?).await?, expected);
+    Ok(())
+}

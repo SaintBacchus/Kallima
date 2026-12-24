@@ -987,6 +987,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [批量主键读取](docs/COW_MANIFEST_DESIGN.md#batch-hydration)按树层分组定位，按物理顺序合并连续投影和正文帧，分段并行读取。合并后的每个页和帧均独立校验，保留输入顺序、重复和缺失位置。
     - 同一次迁移根复核复用布局验证已读的根，保留两次独立的代际与头部检查。无需重建索引。见[同一根上的分阶段对照](BENCHMARKS.md#slice-58)。
 
+  - **Slice 59（压实按页读取正文）**
+    - [旧段归并](crates/kallima-core/src/compact/chunks.rs)先按主键和存活属性统计列类型，跳过 KCOL 正文。第二遍按胜出的段与物理行号取值。每个合并任务最多保留 16 个读者的当前页，合计目标上限 8 MiB。超大页单独使用，切换读者或构建索引前释放，最终输出开始构建前释放所有输入页。
+    - [全文构建](docs/COW_MANIFEST_DESIGN.md#kcol-build)从暂存 KCOL 顺序读取，每页最多 256 行。投影仍使用原列目录和时间字段。KSP2 按 Tantivy 已提交的段选择索引组件，避免将清理中的旧文件打包。共享读者、随机点读和磁盘格式不变。见[千万行压实对照](BENCHMARKS.md#slice-59)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

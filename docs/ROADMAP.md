@@ -125,7 +125,7 @@
 
 [设计和准入标准](COW_MANIFEST_DESIGN.md#build-search)按常规引擎、Python SDK 和实验路由分别验证。[Issue #2](https://github.com/SaintBacchus/Kallima/issues/2) 提供复测线索。每项使用当时的主线重新跑对照，逐项验收。Slice-54 和真实跨机验证仍独立保留。
 
-- [ ] **Slice-59　KCOL 顺序解压与压实**。[逐块供给全文构建，统计旧段时跳过正文](COW_MANIFEST_DESIGN.md#kcol-build)。
+- [x] **Slice-59　KCOL 顺序解压与压实**。[逐块供给全文构建，统计旧段时跳过正文](COW_MANIFEST_DESIGN.md#kcol-build)。[同参千万条实测](../BENCHMARKS.md#slice-59)记录首次构建与旧段归并的耗时、流量和峰值内存。
 - [ ] **Slice-60　中英文分词版本升级**。[保留构词字和否定词，验证 Python 的 Jieba 选项与旧段迁移](COW_MANIFEST_DESIGN.md#tokenizer-upgrade)。
 - [ ] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。
 - [ ] **Slice-62　向量扫描与候选选择**。[按行号检查可见性，减少热查全排序](COW_MANIFEST_DESIGN.md#vector-cpu)。
