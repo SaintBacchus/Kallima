@@ -8,6 +8,10 @@ use super::*;
 use crate::storage::wal::{decode_for_generation, encode_for_generation, Setsum, WalBatch, WalOp};
 
 pub(super) mod fold;
+mod proof;
+use crate::storage::ValidationTag;
+use proof::Pass;
+pub(super) use proof::ProofCache;
 pub(super) mod spool;
 use fold::Compacted;
 
@@ -244,7 +248,12 @@ impl RootLog {
         Ok(proposal)
     }
 
-    async fn read_part(&self, part: &Part, global: u64, route: u64) -> Result<Vec<(u32, WalOp)>> {
+    async fn read_part(
+        &self,
+        part: &Part,
+        global: u64,
+        route: u64,
+    ) -> Result<(Vec<(u32, WalOp)>, Option<ValidationTag>)> {
         if !part
             .id
             .parse::<Ulid>()
@@ -254,9 +263,9 @@ impl RootLog {
             return Err(corrupt("invalid fragment ID or count"));
         }
         let path = self.store.key(&part.key(self));
-        let raw = self
+        let (raw, tag) = self
             .store
-            .get_bytes(&path)
+            .get_tagged(&path)
             .await?
             .ok_or_else(|| corrupt("missing partition WAL"))?;
         if raw.len() as u64 != part.size
@@ -275,13 +284,19 @@ impl RootLog {
         if batch.seq != part.seq || batch.ops.len() != part.count as usize {
             return Err(corrupt("fragment sequence or count mismatch"));
         }
-        Ok(positions
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(batch.ops)
-            .map(|(i, op)| (u32::from_le_bytes(*i), op))
-            .collect())
+        Ok((
+            positions
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(batch.ops)
+                .map(|(i, op)| (u32::from_le_bytes(*i), op))
+                .collect(),
+            tag,
+        ))
+    }
+    pub(super) async fn validate_batches(&self, root: &Root, directory: &Directory) -> Result<()> {
+        Box::pin(self.replay_selected(root, directory, None, true, |_| {})).await
     }
 
     pub(crate) async fn replay_batches(
@@ -291,10 +306,10 @@ impl RootLog {
         apply: impl FnMut(WalOp),
     ) -> Result<()> {
         // Keep the nested read plan off the stack of commit and GC futures.
-        Box::pin(self.replay_selected(root, directory, None, apply)).await
+        Box::pin(self.replay_selected(root, directory, None, false, apply)).await
     }
 
-    /// Only compacted files can be pruned. Newer WAL groups still require
+    /// Prune indexed runs and proven negative WAL groups. Other groups require
     /// every sibling, route, sequence and original operation position.
     pub(crate) async fn replay_points(
         &self,
@@ -303,7 +318,7 @@ impl RootLog {
         keys: &BTreeSet<&str>,
         apply: impl FnMut(WalOp),
     ) -> Result<()> {
-        Box::pin(self.replay_selected(root, directory, Some(keys), apply)).await
+        Box::pin(self.replay_selected(root, directory, Some(keys), true, apply)).await
     }
 
     async fn replay_selected(
@@ -311,6 +326,7 @@ impl RootLog {
         root: &Root,
         directory: &Directory,
         keys: Option<&BTreeSet<&str>>,
+        allow_reuse: bool,
         mut apply: impl FnMut(WalOp),
     ) -> Result<()> {
         self.check_scope(root)?;
@@ -318,6 +334,7 @@ impl RootLog {
             return Err(corrupt("routing mismatch"));
         }
         let journal = &root.view.journal;
+        let mut pass = Pass::begin(self, root, allow_reuse).await?;
         let (mut heads, mut sum) = if let Some(base) = &journal.base {
             let hits = match keys {
                 Some(ids) => self.locate_runs(root, ids).await?,
@@ -325,6 +342,14 @@ impl RootLog {
             };
             if let Some(hits) = hits {
                 self.replay_hits(base, hits, &mut apply).await?;
+                if let Some(p) = &mut pass {
+                    p.keep_runs(p.runs().cloned());
+                }
+            } else if let Some(p) = &mut pass {
+                let proof = self
+                    .prove_runs(base, p.runs(), &p.tags, keys, &mut apply)
+                    .await?;
+                p.keep_runs(proof);
             } else {
                 self.scan_runs(base, None, |_, _, op| {
                     if selected(keys, &op)? {
@@ -339,6 +364,7 @@ impl RootLog {
             (BTreeMap::new(), Setsum::default())
         };
         let mut bytes = 0u64;
+        let mut parts = 0usize;
         let mut previous = journal.floor();
         let mut previous_epoch = None;
         let mut closed = journal.closed.iter();
@@ -380,13 +406,13 @@ impl RootLog {
             if group.is_empty() || group.windows(2).any(|p| p[0].partition >= p[1].partition) {
                 return Err(corrupt("invalid stream group"));
             }
-            let mut reads = stream::iter(group)
-                .map(|p| async move { (p, self.read_part(p, seq, directory.epoch()).await) })
-                .buffer_unordered(CONCURRENCY);
-            let mut rows = Vec::new();
-            while let Some((p, result)) = reads.next().await {
+            // Derive the complete frontier even for unchanged fragments.
+            parts = parts.saturating_add(group.len());
+            for p in group {
                 let head = heads.entry(p.partition).or_default();
-                *head += 1;
+                *head = head
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("stream exhausted"))?;
                 if *head != p.seq {
                     return Err(corrupt("stream gap"));
                 }
@@ -394,7 +420,26 @@ impl RootLog {
                 bytes = bytes
                     .checked_add(p.size)
                     .ok_or_else(|| corrupt("stream size overflow"))?;
-                for (position, op) in result? {
+            }
+            if pass
+                .as_mut()
+                .is_some_and(|p| p.reuse(seq, directory.root(), group, keys))
+            {
+                continue;
+            }
+            let mut proof = pass
+                .as_ref()
+                .and_then(|p| p.group(directory.root(), group, parts));
+            let mut reads = stream::iter(group)
+                .map(|p| async move { (p, self.read_part(p, seq, directory.epoch()).await) })
+                .buffer_unordered(CONCURRENCY);
+            let mut rows = Vec::new();
+            while let Some((p, result)) = reads.next().await {
+                let (entries, tag) = result?;
+                if let Some(g) = &mut proof {
+                    g.record(self.store.key(&p.key(self)), tag);
+                }
+                for (position, op) in entries {
                     if directory.route(key(&op)?) != p.partition {
                         return Err(corrupt("fragment misrouted"));
                     }
@@ -406,9 +451,15 @@ impl RootLog {
                 if position as usize != i {
                     return Err(corrupt("batch position gap or duplicate"));
                 }
+                if let Some(g) = &mut proof {
+                    g.include(key(&op)?);
+                }
                 if selected(keys, &op)? {
                     apply(op);
                 }
+            }
+            if let (Some(pass), Some(valid)) = (&mut pass, proof) {
+                pass.checked(seq, valid);
             }
         }
         if closed.next().is_some()
@@ -417,6 +468,9 @@ impl RootLog {
             || bytes != journal.bytes
         {
             return Err(corrupt("stream frontier mismatch"));
+        }
+        if let Some(pass) = pass {
+            pass.finish();
         }
         Ok(())
     }

@@ -2,6 +2,7 @@ mod compaction;
 mod incremental;
 mod lazy;
 mod primary;
+mod validation;
 use super::*;
 use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
 use object_store::memory::InMemory;

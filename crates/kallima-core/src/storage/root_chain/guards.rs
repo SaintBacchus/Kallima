@@ -97,7 +97,7 @@ impl RootLog {
         if root.identity() != *target {
             return Err(corrupt(format!("protected root {} replaced", target.epoch)));
         }
-        self.validate_view(&root).await?;
+        self.strict().validate_view(&root).await?;
         Ok(root)
     }
 
@@ -128,6 +128,7 @@ impl RootLog {
         validate_snapshot_name(name)?;
         // The base and historical bytes must come from the *same* active-chain proof.
         let (base, active) = self
+            .strict()
             .verified(Some(epoch))
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(self.ns.clone()))?;

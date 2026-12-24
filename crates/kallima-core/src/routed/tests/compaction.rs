@@ -41,7 +41,8 @@ async fn checkpoint(writer: &RoutedWriter) -> Result<()> {
 async fn partial_runs_cannot_retire_a_parent_or_split_a_committed_batch() -> TestResult {
     let objects = Arc::new(InMemory::new());
     let store = client(&objects);
-    let log = RootLog::bind(store.clone(), NS).await?;
+    let mut log = RootLog::bind(store.clone(), NS).await?;
+    log.enable_incremental_validation();
     let single = Directory::single(store.clone(), NS, log.generation()).await?;
     log.commit(&log.prepare(None, &single, false)?).await?;
     let writer = RoutedWriter::open(client(&objects), NS).await?;

@@ -447,6 +447,7 @@ impl Upgrade {
         let generation = listing.generation.clone().ok_or_else(unsupported)?;
         Ok((
             RootLog {
+                proofs: None,
                 store,
                 ns: ns.into(),
                 generation,

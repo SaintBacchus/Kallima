@@ -14,6 +14,10 @@ mod range_cost;
 pub mod root_chain;
 #[cfg(any(test, feature = "experimental-routing"))]
 pub mod routing;
+#[cfg(any(test, feature = "experimental-routing"))]
+mod validation_tags;
+#[cfg(any(test, feature = "experimental-routing"))]
+pub(crate) use validation_tags::ValidationTag;
 pub mod wal;
 
 use std::collections::HashMap;
@@ -992,6 +996,19 @@ impl StorageClient {
     }
 
     pub async fn get_bytes(&self, path: &ObjPath) -> Result<Option<Bytes>> {
+        Ok(self
+            .get_with_meta(path, |_| ())
+            .await?
+            .map(|(bytes, ())| bytes))
+    }
+
+    /// Select metadata from the same GET as the payload, including on retries.
+    /// A subsequent LIST or HEAD could already observe a different object.
+    async fn get_with_meta<T: Default>(
+        &self,
+        path: &ObjPath,
+        select: impl Fn(&object_store::ObjectMeta) -> T,
+    ) -> Result<Option<(Bytes, T)>> {
         use tracing::Instrument;
         let priority = current_io_priority();
         let span = tracing::debug_span!(
@@ -1014,6 +1031,8 @@ impl StorageClient {
                     }
                     match self.store.get(path).await {
                         Ok(res) => {
+                            let metadata = select(&res.meta);
+                            let size = res.meta.size;
                             let bytes = res
                                 .bytes()
                                 .await
@@ -1030,14 +1049,15 @@ impl StorageClient {
                             if let Some(prof) = crate::runtime::current_profile() {
                                 prof.add_bytes_downloaded(len);
                             }
-                            Ok(Some(bytes))
+                            let metadata = if len == size { metadata } else { T::default() };
+                            Ok(Some((bytes, metadata)))
                         }
                         Err(object_store::Error::NotFound { .. }) => Ok(None),
                         Err(e) => Err(KallimaError::Storage(e.to_string())),
                     }
                 })
                 .await?;
-            if let Some(ref b) = res {
+            if let Some((b, _)) = &res {
                 let len = b.len() as u64;
                 #[cfg(any(test, feature = "experimental-routing"))]
                 root_chain::budget::transfer(len, false).await;
@@ -1045,7 +1065,7 @@ impl StorageClient {
                 crate::runtime::record_current_bytes_read(len)?;
             }
             match res {
-                Some(raw) if raw.len() >= 4 && &raw[0..4] == crypto::KENC_MAGIC => {
+                Some((raw, metadata)) if raw.len() >= 4 && &raw[0..4] == crypto::KENC_MAGIC => {
                     let provider = self.key_provider.as_ref().ok_or_else(|| {
                         KallimaError::CorruptArtifact(format!(
                             "encrypted KENC v1 object '{}' requires an active KeyProvider",
@@ -1054,7 +1074,7 @@ impl StorageClient {
                     })?;
                     let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
                     let plain = crypto::decrypt_kenc_v1(provider.as_ref(), &ns_id, &rel_key, &raw)?;
-                    Ok(Some(Bytes::from(plain)))
+                    Ok(Some((Bytes::from(plain), metadata)))
                 }
                 other => Ok(other),
             }

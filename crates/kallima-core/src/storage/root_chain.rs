@@ -163,6 +163,7 @@ impl Proposal {
 
 #[derive(Clone)]
 pub struct RootLog {
+    proofs: Option<streams::ProofCache>,
     store: Arc<StorageClient>,
     ns: String,
     generation: String,
@@ -195,6 +196,17 @@ fn features(view: &View) -> Vec<String> {
 }
 
 impl RootLog {
+    pub(crate) fn enable_incremental_validation(&mut self) {
+        self.proofs.get_or_insert_with(Default::default);
+    }
+
+    fn strict(&self) -> Self {
+        Self {
+            proofs: None,
+            ..self.clone()
+        }
+    }
+
     /// For isolated experimental namespaces only. No upgrade of a live v3 namespace.
     pub async fn bind(store: Arc<StorageClient>, ns: &str) -> Result<Self> {
         validate_namespace_id(ns)?;
@@ -216,6 +228,7 @@ impl RootLog {
             store,
             ns: ns.into(),
             generation,
+            proofs: None,
         };
         if listing.latest_manifest_epoch.is_some() {
             log.latest()
@@ -238,6 +251,7 @@ impl RootLog {
             store,
             ns: ns.into(),
             generation,
+            proofs: None,
         })
     }
 
@@ -403,7 +417,7 @@ impl RootLog {
         .await?;
         // Unpublished worker output is checked at registration, publication
         // and GC. It must never prevent a cold bind or a task cancellation.
-        self.replay_batches(root, &directory, |_| {}).await
+        self.validate_batches(root, &directory).await
     }
 
     /// Verify exactly the chain above the head's checkpoint. A delayed PUT can
@@ -509,11 +523,15 @@ impl RootLog {
     }
 
     pub async fn latest(&self) -> Result<Option<Root>> {
-        Ok(self.verified(None).await?.map(|(root, _)| root))
+        Ok(self.strict().verified(None).await?.map(|(root, _)| root))
     }
 
     /// Acknowledgement requires the exact proposal on the active chain.
     pub async fn resolve(&self, proposal: &Proposal) -> Result<Root> {
+        self.strict().resolve_active(proposal).await
+    }
+
+    async fn resolve_active(&self, proposal: &Proposal) -> Result<Root> {
         self.check_scope(&proposal.root)?;
         let unknown = |reason: &str| {
             KallimaError::CommitUnknown(format!(
@@ -552,7 +570,7 @@ impl RootLog {
     pub async fn commit(&self, proposal: &Proposal) -> Result<Root> {
         let root = &proposal.root;
         self.check_scope(root)?;
-        let latest = self.latest().await?;
+        let latest = self.verified(None).await?.map(|(root, _)| root);
         if latest
             .as_ref()
             .is_some_and(|current| current.epoch() >= root.epoch())
@@ -570,7 +588,7 @@ impl RootLog {
         // Even an AlreadyExists or a transport failure can follow a successful
         // first PUT. Neither permits deleting staged data or rebuilding a batch.
         let _outcome = self.store.put_create(&key, proposal.bytes()).await;
-        self.resolve(proposal).await
+        self.resolve_active(proposal).await
     }
 }
 

@@ -4,6 +4,8 @@
 use super::super::points::Builder;
 use super::spool::Spool;
 use super::*;
+mod proof;
+pub(super) use self::proof::RunProof;
 pub(in crate::storage::root_chain) mod workers;
 use workers::Origin;
 #[cfg(test)]
@@ -22,6 +24,14 @@ struct Run {
 impl Run {
     fn key(&self) -> String {
         format!("runs/{}.krun", self.id)
+    }
+
+    fn path(&self, log: &RootLog) -> object_store::path::Path {
+        log.store.key(&format!(
+            "ns/{}/{}",
+            generation_ns(&log.ns, log.generation()),
+            self.key()
+        ))
     }
 }
 
@@ -190,12 +200,7 @@ impl RootLog {
             size: payload.len() as u64,
             crc32,
         };
-        let path = self.store.key(&format!(
-            "ns/{}/{}",
-            generation_ns(&self.ns, self.generation()),
-            run.key()
-        ));
-        self.store.put_create(&path, payload).await?;
+        self.store.put_create(&run.path(self), payload).await?;
         frontier
             .output_sum
             .insert(Setsum::from_wal(seq, count as usize, crc32));
@@ -208,18 +213,23 @@ impl RootLog {
             .runs
             .get(index)
             .ok_or_else(|| corrupt("run index out of bounds"))?;
-        let path = self.store.key(&format!(
-            "ns/{}/{}",
-            generation_ns(&self.ns, self.generation()),
-            run.key()
-        ));
         let payload = self
             .store
-            .get_bytes(&path)
+            .get_bytes(&run.path(self))
             .await?
             .ok_or_else(|| corrupt("missing compacted run"))?;
+        self.decode_run(base, index, run, &payload)
+    }
+
+    fn decode_run(
+        &self,
+        base: &Compacted,
+        index: usize,
+        run: &Run,
+        payload: &[u8],
+    ) -> Result<Vec<WalOp>> {
         let (batch, crc) = decode_for_generation(
-            &payload,
+            payload,
             Some(&self.run_binding(base.through, &run.id, run.origin.as_ref())),
         )?;
         if batch.seq

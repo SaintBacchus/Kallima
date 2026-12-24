@@ -75,6 +75,18 @@ pub struct RoutedWriter {
 }
 
 impl RoutedWriter {
+    /// Reuse validation only on stores with strong per-object identity and
+    /// consistent listings. Every cold bind and explicit audit remains strict.
+    /// Proofs are bounded, process-local and shared by subsequent clones.
+    pub fn enable_incremental_validation(&mut self) {
+        self.log.enable_incremental_validation();
+    }
+
+    /// Use the same validation context for topology changes and compaction.
+    pub fn root_log(&self) -> &RootLog {
+        &self.log
+    }
+
     pub async fn open(store: Arc<StorageClient>, ns: &str) -> Result<Self> {
         Self::open_with(store, ns, NamespaceQuota::default(), None).await
     }
