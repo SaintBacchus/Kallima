@@ -140,7 +140,10 @@ impl RootLog {
             .ok_or_else(|| corrupt("missing upgrade evidence"))
     }
 
-    pub(super) async fn check_legacy_layout(&self, listing: &NamespaceRemoteListing) -> Result<()> {
+    pub(super) async fn check_legacy_layout(
+        &self,
+        listing: &NamespaceRemoteListing,
+    ) -> Result<Root> {
         let epoch = listing.latest_manifest_epoch.ok_or_else(unsupported)?;
         let bytes = self.raw_root(epoch).await?;
         let tip = self.decode(&bytes).map_err(|_| unsupported())?;
@@ -148,7 +151,7 @@ impl RootLog {
         if tip.epoch() != epoch || listing.wal_seqs.last().copied() != Some(legacy.next()?) {
             return Err(corrupt("missing seal or post-seal WAL"));
         }
-        Ok(())
+        Ok(tip)
     }
 
     async fn source(&self, epoch: Option<u64>) -> Result<(Manifest, u32)> {

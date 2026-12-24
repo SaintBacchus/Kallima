@@ -567,6 +567,72 @@ async fn lazy_routed_tombstone_and_expired_replacement_mask_unread_legacy_rows()
     Ok(())
 }
 
+fn seekable_rows(keys: impl Iterator<Item = i64>, mut state: u32) -> Vec<UpsertDoc> {
+    keys.map(|i| {
+        let mut row = seed(&format!("key-{i:04}"));
+        row.vector = None;
+        row.attributes
+            .insert("rank".into(), crate::AttrValue::I64(i));
+        row.text = Some(
+            (0..600)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    char::from(b' ' + (state >> 26) as u8)
+                })
+                .collect(),
+        );
+        row
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn batched_points_keep_interleaved_segment_frames_separate() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let engine = legacy(client(&objects), clock.clone(), temp.path().to_owned())?;
+    for second in [false, true] {
+        // Interleave the two sources but keep the 4:1 size ratio so the
+        // second compaction retains the first segment.
+        let rows = seekable_rows(
+            (0..5120).filter(|i| (i % 5 == 0) == second),
+            u32::from(second),
+        );
+        engine.upsert(NS, rows).await?;
+        engine.compact(NS).await?;
+        clock.set_ms(1_100);
+    }
+    engine.shutdown().await;
+    let store = client(&objects);
+    let source = load_latest_manifest(&store, NS)
+        .await?
+        .ok_or("missing segments")?;
+    assert_eq!(source.segments.len(), 2);
+    Upgrade::begin(store, NS, ISOLATED).await?.finish().await?;
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    writer
+        .log
+        .commit(&writer.prepare_primary_index().await?)
+        .await?;
+    let oracle = writer.snapshot(1_200, ValidityScope::All).await?;
+    let store = client(&objects);
+    let view = LazySnapshot::open(store.clone(), NS, 1_200, ValidityScope::All).await?;
+    let keys = (0..5120).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
+    let mut ids = keys.iter().rev().map(String::as_str).collect::<Vec<_>>();
+    ids.extend(["key-0512", "absent", "key-0511", "key-2047"]);
+    let before = store.metrics().range_gets;
+    let actual = view.get_many(&ids).await?;
+    // One directory, one branch, one leaf group, then one projection
+    // group and one text group per physical object, regardless of ID order.
+    assert_eq!(store.metrics().range_gets - before, 7);
+    assert_eq!(actual.len(), ids.len());
+    for (id, row) in ids.iter().zip(actual) {
+        assert_eq!(row.as_ref(), oracle.get(id), "{id}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_projection() -> TestResult
 {
@@ -575,25 +641,7 @@ async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_project
     let objects = Arc::new(InMemory::new());
     let clock = Arc::new(ManualClock::new(1_000));
     let engine = legacy(client(&objects), clock, temp.path().to_owned())?;
-    let mut state = 7u32;
-    let data = (0..1027)
-        .map(|i| {
-            let mut row = seed(&format!("key-{i:04}"));
-            row.vector = None;
-            row.attributes
-                .insert("rank".into(), crate::AttrValue::I64(i));
-            row.text = Some(
-                (0..600)
-                    .map(|_| {
-                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                        char::from(b' ' + (state >> 26) as u8)
-                    })
-                    .collect(),
-            );
-            row
-        })
-        .collect();
-    engine.upsert(NS, data).await?;
+    engine.upsert(NS, seekable_rows(0..1027, 7)).await?;
     engine.compact(NS).await?;
     engine.delete(NS, vec!["key-0002".into()]).await?;
     engine.compact(NS).await?;
@@ -618,12 +666,52 @@ async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_project
     );
     // Directory, one branch, one exact leaf, scalar projection and one KCOL page.
     assert_eq!(store.metrics().range_gets - before, 5);
-    let all = (0..1028).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
-    let all = all.iter().map(String::as_str).collect::<Vec<_>>();
-    let results = view.get_many(&all).await?;
-    for (id, result) in all.into_iter().zip(results) {
-        assert_eq!(result.as_ref(), oracle.get(id), "{id}");
+
+    // Three adjacent leaves and five adjacent projection/text frames. Record
+    // each physical response size so fault offsets do not depend on Zstd.
+    let keys = (0..1028).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
+    let mut all = keys.iter().rev().map(String::as_str).collect::<Vec<_>>();
+    all.extend(["key-0513", "key-0002", "absent", "key-1026", "key-0000"]);
+    let before = store.metrics().range_gets;
+    let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observer: Arc<crate::storage::EgressObserver> = {
+        let sizes = sizes.clone();
+        let store = store.clone();
+        Arc::new(move |_, bytes| {
+            // Each step here depends on the previous Range. Ignore whole
+            // object GETs used to prove the snapshot before and after it.
+            let mut sizes = sizes.lock().unwrap_or_else(|e| e.into_inner());
+            if store.metrics().range_gets - before > sizes.len() as u64 {
+                sizes.push(bytes as usize);
+            }
+        })
+    };
+    store.add_egress_observer(Arc::downgrade(&observer));
+    let expected: Vec<_> = all.iter().map(|id| oracle.get(id).cloned()).collect();
+    assert_eq!(view.get_many(&all).await?, expected);
+    drop(observer);
+    assert_eq!(store.metrics().range_gets - before, 5);
+    let sizes = sizes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(sizes.len(), 5);
+    // Damage only the final subpage of each merged response. A partial
+    // result or a cached success from the previous call is never valid.
+    for (i, size) in sizes.into_iter().enumerate().skip(2) {
+        store.fault_injector().add_rule(
+            FaultRule::once(
+                ReadRange,
+                FaultAction::FlipBitRead {
+                    byte_offset: size - 1,
+                    bit_mask: 4,
+                },
+            )
+            .with_skip_hits(i as u64),
+        );
+        assert!(matches!(
+            view.get_many(&all).await,
+            Err(KallimaError::CorruptArtifact(_))
+        ));
     }
+    assert_eq!(view.get_many(&all).await?, expected);
     super::scan::compare(&view, &oracle).await?;
     let head = view.page(511).await?;
     let token = head.next.ok_or("missing projection cursor")?;

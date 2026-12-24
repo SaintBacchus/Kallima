@@ -252,52 +252,51 @@ impl Projection {
     }
 }
 
-type Group<'a> = Vec<(&'a str, u32)>;
-
-async fn read_block(
+async fn read_uncovered(
     reader: &RoutedWriter,
     source: &Manifest,
-    reference: &SegmentRef,
-    index: &Index,
-    span: Span,
-    group: Group<'_>,
+    object: u32,
+    group: &[(String, Location)],
     rows: &mut BTreeMap<String, Document>,
 ) -> Result<()> {
-    let block: Projection = index.page(&reader.log, span).await?;
-    block.validate(reference)?;
-    let mut positions = Vec::new();
-    for (slot, &(id, row)) in group.iter().enumerate() {
-        if row as usize / BLOCK != block.page
-            || block
-                .rows
-                .get(row as usize % BLOCK)
-                .is_none_or(|d| d.id != id)
-        {
+    let reference = source.segments.get(object as usize).ok_or_else(invalid)?;
+    // Only open the addressed segment for JSONL, non-seekable KCOL
+    // or vector sidecars. An inconsistent coordinate is never a miss.
+    let ns = generation_ns(&source.namespace_id, source.generation.as_deref());
+    let (_temp, cache) = scratch_cache(reader.store.clone())?;
+    let needs = SegmentNeeds {
+        lazy_docs_ok: true,
+        ..SegmentNeeds::DOCS_AND_LOSSLESS_VEC
+    };
+    let (segments, _) = cache
+        .open_manifest_segments_with(&ns, std::slice::from_ref(reference), &[], needs.clone())
+        .await?;
+    let seg = segments.first().ok_or_else(invalid)?;
+    check_segment(source, reference, seg, &needs)?;
+    let docs = &seg.reader.docs;
+    for (slot, (id, Location(_, row, _))) in group.iter().enumerate() {
+        crate::runtime::check_current_interrupt(slot)?;
+        let row = *row;
+        if docs.get_meta(id).is_none_or(|meta| meta.doc_idx != row) || seg.is_idx_deleted(row) {
             return Err(invalid());
         }
-        positions.push((slot, row));
+        let mut doc = docs
+            .load_doc_projected_with_catalog(
+                id,
+                !docs.is_lazy(),
+                true,
+                true,
+                None,
+                Some(&source.column_catalog),
+            )?
+            .filter(|d| d.id == *id)
+            .ok_or_else(invalid)?;
+        if docs.is_lazy() {
+            doc.text = docs.load_remote_text(row).await?;
+        }
+        rows.insert(id.clone(), doc);
     }
-    let ns = generation_ns(&source.namespace_id, source.generation.as_deref());
-    let key = reader.store.segment_key(&ns, &reference.seg_id);
-    let bytes = reader
-        .store
-        .get_range(&key, block.frame.range.clone())
-        .await?
-        .ok_or_else(invalid)?;
-    let raw = block.frame.decode(&bytes)?;
-    let mut texts = vec![None; group.len()];
-    KcolReader::decode_text_rows(
-        &raw,
-        block.compressed,
-        block.rows.len(),
-        &positions,
-        &mut texts,
-    )?;
-    for ((id, row), text) in group.into_iter().zip(texts) {
-        let mut doc = block.rows[row as usize % BLOCK].clone();
-        doc.text = text;
-        rows.insert(id.to_owned(), doc);
-    }
+
     Ok(())
 }
 
@@ -339,58 +338,7 @@ pub(in crate::routed) async fn lookup_many(
     let mut delta = DeltaOverlay::new(source.compacted_wal_seq);
     let mut rows = BTreeMap::new();
     if let Some((index, hits)) = reader.log.locate_legacy(root, &needed).await? {
-        let mut groups = BTreeMap::<(u32, Option<Span>), Group<'_>>::new();
-        for (id, &Location(obj, row, span)) in &hits {
-            groups.entry((obj, span)).or_default().push((id, row));
-        }
-        for ((obj, span), group) in groups {
-            let reference = source.segments.get(obj as usize).ok_or_else(invalid)?;
-            if let Some(span) = span {
-                read_block(reader, source, reference, index, span, group, &mut rows).await?;
-            } else {
-                // JSONL, non-seekable KCOL or vector sidecars: only open the
-                // addressed segment. An inconsistent coordinate is never a miss.
-                let ns = generation_ns(&source.namespace_id, source.generation.as_deref());
-                let (_temp, cache) = scratch_cache(reader.store.clone())?;
-                let needs = SegmentNeeds {
-                    lazy_docs_ok: true,
-                    ..SegmentNeeds::DOCS_AND_LOSSLESS_VEC
-                };
-                let (segments, _) = cache
-                    .open_manifest_segments_with(
-                        &ns,
-                        std::slice::from_ref(reference),
-                        &[],
-                        needs.clone(),
-                    )
-                    .await?;
-                let seg = segments.first().ok_or_else(invalid)?;
-                check_segment(source, reference, seg, &needs)?;
-                let docs = &seg.reader.docs;
-                for (id, row) in group {
-                    if docs.get_meta(id).is_none_or(|meta| meta.doc_idx != row)
-                        || seg.is_idx_deleted(row)
-                    {
-                        return Err(invalid());
-                    }
-                    let mut doc = docs
-                        .load_doc_projected_with_catalog(
-                            id,
-                            !docs.is_lazy(),
-                            true,
-                            true,
-                            None,
-                            Some(&source.column_catalog),
-                        )?
-                        .filter(|d| d.id == id)
-                        .ok_or_else(invalid)?;
-                    if docs.is_lazy() {
-                        doc.text = docs.load_remote_text(row).await?;
-                    }
-                    rows.insert(id.to_owned(), doc);
-                }
-            }
-        }
+        rows = Box::pin(scan::hydrate_points(reader, source, index, hits)).await?;
     } else {
         for id in needed {
             if let Some(row) = base_row(reader.store.clone(), source, id).await? {

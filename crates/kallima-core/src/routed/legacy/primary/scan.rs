@@ -1,4 +1,4 @@
-//! Ordered, unpatched winners from the immutable v3 layer. A scan retains
+//! Unpatched winners from the immutable v3 layer. A scan retains
 //! addresses for one bounded window only. An older unindexed root uses the
 //! same physical reader after an external merge of unmasked addresses.
 use super::*;
@@ -107,8 +107,7 @@ impl BaseScan {
                 source,
                 index,
                 &hits,
-                &self.projections,
-                &self.text,
+                Mode::Scan(&self.projections, &self.text),
             ))
             .await
             {
@@ -169,6 +168,61 @@ async fn unindexed(
     sort.sorted()
 }
 
+// A point batch owns its result, so scan window limits must not reject
+// a previously readable document. Use exact, request-local page reads.
+enum Mode<'a> {
+    Scan(&'a Ahead, &'a Ahead),
+    Points,
+}
+
+pub(super) async fn hydrate_points(
+    reader: &RoutedWriter,
+    source: &Manifest,
+    index: &Index,
+    hits: BTreeMap<String, Location>,
+) -> Result<BTreeMap<String, Document>> {
+    let mut hits: Vec<_> = hits.into_iter().collect();
+    hits.sort_unstable_by_key(|(_, loc)| (loc.0, loc.2, loc.1));
+    let mut remaining = hits.as_slice();
+    let mut out = BTreeMap::new();
+    while let Some((_, first)) = remaining.first() {
+        check_current_interrupt_now()?;
+        // Uncovered rows share one segment open. Write directly into the
+        // output instead of allocating a window as large as the segment.
+        if let Location(obj, _, None) = *first {
+            let n = remaining.partition_point(|(_, loc)| loc.0 == obj && loc.2.is_none());
+            let (group, tail) = remaining.split_at(n);
+            read_uncovered(reader, source, obj, group, &mut out).await?;
+            remaining = tail;
+            continue;
+        }
+        // Finish a projection before splitting the batch. Its full block
+        // contains at most BLOCK rows, including for repeated input IDs.
+        let mut previous = None;
+        let (mut cost, mut pages, mut count) = (0, 0, 0);
+        for (_, Location(obj, _, span)) in remaining {
+            let Some(span) = span else {
+                break;
+            };
+            let group = (*obj, *span);
+            if previous != Some(group) {
+                cost += span.cost();
+                if count != 0 && (cost > PAGE_BYTES || pages == 64) {
+                    break;
+                }
+                pages += 1;
+                previous = Some(group);
+            }
+            count += 1;
+        }
+        let (window, tail) = remaining.split_at(count);
+        remaining = tail;
+        let rows = hydrate(reader, source, Some(index), window, Mode::Points).await?;
+        out.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
+    }
+    Ok(out)
+}
+
 type Slots = Vec<(usize, u32)>;
 
 struct Frame {
@@ -182,10 +236,14 @@ struct Window {
     rows: Vec<Document>,
     frames: BTreeMap<(u32, u64), Frame>,
     bytes: usize,
+    scanning: bool,
 }
 
 impl Window {
     fn charge(&mut self, bytes: usize) -> Result<()> {
+        if !self.scanning {
+            return Ok(());
+        }
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > DOCUMENT_BYTES {
             return Err(KallimaError::ResourceExhausted {
@@ -277,7 +335,7 @@ impl Window {
         // compressed KCOL block can expand again after KSEG decompression.
         // This hint may split a window early. Actual rows are still charged
         // below and a single candidate always gets its exact check.
-        if self.rows.len() > 1 {
+        if self.scanning && self.rows.len() > 1 {
             let estimated = self.frames.values().fold(self.bytes, |total, frame| {
                 let bytes = frame
                     .text
@@ -307,11 +365,23 @@ impl Window {
             reads.push((obj, range, vec![frame]));
         }
         // chunks() preallocates to its argument, including on empty input.
-        let wave = reader
-            .store
-            .io_config()
-            .max_parallel_ranges
-            .clamp(1, reads.len().max(1));
+        let io = reader.store.io_config();
+        let mut wave = io.max_parallel_ranges.clamp(1, reads.len().max(1));
+        if !self.scanning {
+            // Completed HTTP requests release their permits before the
+            // wave is decoded. Bound those retained bytes independently,
+            // including individual frames larger than the merge target.
+            let largest = reads
+                .iter()
+                .map(|(_, r, _)| r.end - r.start)
+                .max()
+                .unwrap_or(1);
+            let budget = match io.max_inflight_bytes {
+                0 => PAGE_BYTES as u64,
+                n => n.min(PAGE_BYTES as u64),
+            };
+            wave = wave.min((budget / largest).max(1) as usize);
+        }
         let tasks = stream::iter(reads)
             .map(|(obj, range, frames)| {
                 let key = reader
@@ -369,13 +439,18 @@ async fn hydrate(
     source: &Manifest,
     index: Option<&Index>,
     hits: &[(String, Location)],
-    projections: &Ahead,
-    text: &Ahead,
+    mode: Mode<'_>,
 ) -> Result<Vec<Document>> {
+    let exact = Ahead::new(0);
+    let (projections, text) = match mode {
+        Mode::Points => (&exact, &exact),
+        Mode::Scan(projections, text) => (projections, text),
+    };
     let mut result = Window {
         rows: vec![Document::default(); hits.len()],
         frames: BTreeMap::new(),
         bytes: 0,
+        scanning: matches!(mode, Mode::Scan(..)),
     };
     let mut projected = BTreeMap::<Span, (u32, Slots)>::new();
     let mut uncovered = BTreeMap::<u32, Slots>::new();
@@ -435,6 +510,9 @@ async fn hydrate(
         result
             .read_segment(reader, source, obj, hits, slots)
             .await?;
+    }
+    if result.frames.is_empty() {
+        return Ok(result.rows);
     }
     result.text(reader, source, text).await
 }

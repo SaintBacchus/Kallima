@@ -41,6 +41,45 @@ impl Span {
 }
 
 impl Index {
+    pub(super) async fn fences(&self, log: &RootLog) -> Result<Vec<Fence>> {
+        let dirs: Vec<Fence> = self.page(log, self.directory).await?;
+        if dirs.len() as u64 != self.count.div_ceil((LEAF * FANOUT) as u64) || !ordered(dirs.iter())
+        {
+            return Err(invalid());
+        }
+        Ok(dirs)
+    }
+
+    pub(super) fn check_branch(
+        &self,
+        dir: &Fence,
+        ordinal: usize,
+        leaves: &[Filtered],
+    ) -> Result<()> {
+        let left = self.count - (ordinal * LEAF * FANOUT) as u64;
+        if leaves.len() as u64 != left.div_ceil(LEAF as u64).min(FANOUT as u64)
+            || !ordered(leaves.iter().map(|b| &b.0))
+            || leaves.first().is_none_or(|f| (f.0).0 != dir.0)
+            || leaves.last().is_none_or(|f| (f.0).1 != dir.1)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_leaf(&self, fence: &Fence, ordinal: usize, page: &[u8]) -> Result<Leaf> {
+        let leaf: Leaf = fence.2.decode(page)?;
+        let left = self.count - (ordinal * LEAF) as u64;
+        if leaf.len() as u64 != left.min(LEAF as u64)
+            || leaf.first().is_none_or(|p| p.0 != fence.0)
+            || leaf.last().is_none_or(|p| p.0 != fence.1)
+            || leaf.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return Err(invalid());
+        }
+        Ok(leaf)
+    }
+
     pub(crate) async fn pages(&self, log: &RootLog, spans: &[Span]) -> Result<Vec<Bytes>> {
         check_current_interrupt_now()?;
         let ranges = spans
@@ -109,12 +148,7 @@ impl RootLog {
 
 impl LeafScan {
     pub(super) async fn open(index: Index, log: &RootLog, start: Option<&str>) -> Result<Self> {
-        let dirs: Vec<Fence> = index.page(log, index.directory).await?;
-        if dirs.len() as u64 != index.count.div_ceil((LEAF * FANOUT) as u64)
-            || !ordered(dirs.iter())
-        {
-            return Err(invalid());
-        }
+        let dirs = index.fences(log).await?;
         let next_dir = dirs.partition_point(|d| start.is_some_and(|k| d.1.as_str() < k));
         Ok(Self {
             index,
@@ -134,14 +168,7 @@ impl LeafScan {
                 return Ok(Vec::new());
             };
             let leaves: Vec<Filtered> = self.index.page(log, dir.2).await?;
-            let left = self.index.count - (self.next_dir * LEAF * FANOUT) as u64;
-            if leaves.len() as u64 != left.div_ceil(LEAF as u64).min(FANOUT as u64)
-                || !ordered(leaves.iter().map(|b| &b.0))
-                || leaves.first().is_none_or(|f| (f.0).0 != dir.0)
-                || leaves.last().is_none_or(|f| (f.0).1 != dir.1)
-            {
-                return Err(invalid());
-            }
+            self.index.check_branch(dir, self.next_dir, &leaves)?;
             self.next_dir += 1;
             self.next_leaf = leaves
                 .partition_point(|p| self.start.as_deref().is_some_and(|k| (p.0).1.as_str() < k));
@@ -165,15 +192,8 @@ impl LeafScan {
         for page in pages {
             check_current_interrupt_now()?;
             let fence = &self.leaves[self.next_leaf].0;
-            let leaf: Leaf = fence.2.decode(&page)?;
-            let offset = ((self.next_dir - 1) * FANOUT + self.next_leaf) * LEAF;
-            if leaf.len() as u64 != (self.index.count - offset as u64).min(LEAF as u64)
-                || leaf.first().is_none_or(|p| p.0 != fence.0)
-                || leaf.last().is_none_or(|p| p.0 != fence.1)
-                || leaf.windows(2).any(|w| w[0].0 >= w[1].0)
-            {
-                return Err(invalid());
-            }
+            let ordinal = (self.next_dir - 1) * FANOUT + self.next_leaf;
+            let leaf = self.index.decode_leaf(fence, ordinal, &page)?;
             let skip = self
                 .start
                 .take()

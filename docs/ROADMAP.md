@@ -117,6 +117,7 @@
 - [x] **Slice-55　减少全文查询的远程读取**。在[同一快照按内部词典读 FST 并复用未命中段的统计](COW_MANIFEST_DESIGN.md#sparse-body)。[千万条同根对照](../BENCHMARKS.md#slice-55)记录零命中和单命中的冷、热开销。
 - [x] **Slice-56　跨段词项裁剪与全局语料统计**。[在 KPI 内按词项组织分段过滤器](COW_MANIFEST_DESIGN.md#text-pruning)，复用符合快照可见性的精确统计。[同批千万条文本对照](../BENCHMARKS.md#slice-56)核验冷、热查询的物理访问段数和评分。
 - [x] **Slice-57　高频词与 Top-K 提前终止**。[按词频和正文长度分组](COW_MANIFEST_DESIGN.md#text-impacts)，按精确分数跳过低分组的 ID 页。[同批千万条高频词实测](../BENCHMARKS.md#slice-57)对照完整评分、冷查、热查和回填。
+- [x] **Slice-58　批量正文回填**。[主键页批读、相邻帧合并与跨段并行](COW_MANIFEST_DESIGN.md#batch-hydration)保留逐页校验和快照边界。[同根千万条实测](../BENCHMARKS.md#slice-58)分别记录检索、回填及合计开销。
 
 ---
 

@@ -33,6 +33,37 @@ async fn seeded(store: &Arc<StorageClient>) -> Result<()> {
 }
 
 #[tokio::test]
+async fn migrated_cut_reuses_only_the_current_tip_between_live_listings() -> Result<()> {
+    let store = client(&Arc::new(InMemory::new()));
+    seeded(&store).await?;
+    let root = Upgrade::begin(store.clone(), NS, OK)
+        .await?
+        .finish()
+        .await?;
+    let log = RootLog::bind(store.clone(), NS).await?;
+    let before = store.metrics();
+    assert_eq!(log.recheck_read_root(&root).await?, root);
+    let after = store.metrics();
+    assert_eq!(
+        (after.lists - before.lists, after.gets - before.gets),
+        (2, 2)
+    );
+
+    // Neither observation may come from the previous proof. Losing
+    // the tip on either GET invalidates this attempt, but not the next.
+    for skip in [0, 1] {
+        store.fault_injector().add_rule(
+            FaultRule::once(FailpointKind::ReadGet, FaultAction::NotFound)
+                .with_key_contains("/manifests/")
+                .with_skip_hits(skip),
+        );
+        assert!(log.recheck_read_root(&root).await.is_err());
+        assert_eq!(log.recheck_read_root(&root).await?, root);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn prepare_requires_both_fences_and_a_contiguous_history() -> Result<()> {
     let store = client(&Arc::new(InMemory::new()));
     seeded(&store).await?;

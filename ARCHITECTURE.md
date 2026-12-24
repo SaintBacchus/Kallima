@@ -983,6 +983,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [同词频、同正文长度的分组](docs/COW_MANIFEST_DESIGN.md#text-impacts)按完整文档频率评分。分支 K 不超过 16 时只读取可能进入结果的 ID 页，边界同分组全部参与比较。未收录的词、过滤、可见性变化和可见增量继续走原有查询。
     - 新页仅随 KPI 发布，要求 `text_impacts_v1`。旧根仍按原格式读取，普通重建不会自动提升旧根所需的读取版本。见[千万条全量评分对照](BENCHMARKS.md#slice-57)。
 
+  - **Slice 58（批量正文回填）**
+    - [批量主键读取](docs/COW_MANIFEST_DESIGN.md#batch-hydration)按树层分组定位，按物理顺序合并连续投影和正文帧，分段并行读取。合并后的每个页和帧均独立校验，保留输入顺序、重复和缺失位置。
+    - 同一次迁移根复核复用布局验证已读的根，保留两次独立的代际与头部检查。无需重建索引。见[同一根上的分阶段对照](BENCHMARKS.md#slice-58)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

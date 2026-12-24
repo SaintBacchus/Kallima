@@ -4,6 +4,7 @@
 mod impacts;
 pub(crate) use impacts::{Impact, Impacts, Sample, LEADERS};
 mod lengths;
+mod probe;
 mod terms;
 pub(crate) use terms::{BodyFilter, Pruning, Totals};
 mod scan;
@@ -44,7 +45,7 @@ pub(crate) struct Index {
     impacts: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Fence(String, String, Span);
 
 #[derive(Serialize, Deserialize)]
@@ -325,53 +326,6 @@ impl Index {
             .ok_or_else(invalid)?;
         span.decode(&bytes)
     }
-
-    // Sorted probes share one directory, one branch and one exact leaf at a
-    // time. No persistent per-reader cache or per-namespace ID hash table.
-    async fn locate(
-        &self,
-        log: &RootLog,
-        keys: &BTreeSet<&str>,
-    ) -> Result<BTreeMap<String, Location>> {
-        let mut hits = BTreeMap::new();
-        if keys.is_empty() {
-            return Ok(hits);
-        }
-        let dirs: Vec<Fence> = self.page(log, self.directory).await?;
-        if dirs.len() as u64 != self.count.div_ceil((LEAF * FANOUT) as u64) {
-            return Err(invalid());
-        }
-        let mut branch = None;
-        let mut leaves = Vec::<Filtered>::new();
-        let mut leaf = None;
-        let mut rows = Leaf::new();
-        for &key in keys {
-            let i = dirs.partition_point(|d| d.1.as_str() < key);
-            let Some(dir) = dirs.get(i).filter(|d| d.covers(key)) else {
-                continue;
-            };
-            if branch != Some(i) {
-                leaves = self.page(log, dir.2).await?;
-                branch = Some(i);
-                leaf = None;
-            }
-            let j = leaves.partition_point(|p| (p.0).1.as_str() < key);
-            let Some(Filtered(range, filter)) = leaves.get(j) else {
-                continue;
-            };
-            if !range.covers(key) || bits(key).iter().any(|&(i, mask)| filter[i] & mask == 0) {
-                continue;
-            }
-            if leaf != Some(j) {
-                rows = self.page(log, range.2).await?;
-                leaf = Some(j);
-            }
-            if let Ok(pos) = rows.binary_search_by(|p| p.0.as_str().cmp(key)) {
-                hits.insert(key.to_owned(), rows[pos].1);
-            }
-        }
-        Ok(hits)
-    }
 }
 
 impl RootLog {
@@ -449,7 +403,12 @@ mod tests {
         index.verify(&log).await?;
         let mut probes: BTreeSet<_> = ids.iter().map(String::as_str).collect();
         probes.extend([long.as_str(), "prefix-0000000a", "prefix-0000000\0"]);
+        let before = store.metrics().range_gets;
         let hits = index.locate(&log, &probes).await?;
+        // Two branches and 257 leaves. Sorted adjacent pages share
+        // physical reads, with a new window at least every 64 pages.
+        let reads = store.metrics().range_gets - before;
+        assert!((8..=12).contains(&reads), "{reads}");
         assert_eq!(hits.len(), ids.len() + 1);
         assert!(matches!(hits[&long], Location(1, 0, None)));
         assert!(matches!(hits[&ids[0]], Location(1, 1, None)));

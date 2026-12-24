@@ -283,6 +283,12 @@ impl RootLog {
     }
 
     async fn head(&self) -> Result<Option<u64>> {
+        Ok(self.head_with_tip().await?.0)
+    }
+
+    // Migrated namespaces already read and validate the tip to check
+    // the seal. Keep that proof local to a single head observation.
+    async fn head_with_tip(&self) -> Result<(Option<u64>, Option<Root>)> {
         let listing = self.store.inspect_namespace(&self.ns).await?;
         if listing.generation.as_deref() != self.generation() {
             return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
@@ -290,10 +296,12 @@ impl RootLog {
         if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
         }
-        if !listing.wal_seqs.is_empty() || listing.manifest_epochs.contains(&0) {
-            self.check_legacy_layout(&listing).await?;
-        }
-        Ok(listing.latest_manifest_epoch)
+        let tip = if !listing.wal_seqs.is_empty() || listing.manifest_epochs.contains(&0) {
+            Some(self.check_legacy_layout(&listing).await?)
+        } else {
+            None
+        };
+        Ok((listing.latest_manifest_epoch, tip))
     }
 
     fn check_scope(&self, root: &Root) -> Result<()> {
@@ -534,12 +542,22 @@ impl RootLog {
     /// checkpoint fence); a late PUT cannot revive a retired epoch.
     pub(crate) async fn recheck_read_root(&self, previous: &Root) -> Result<Root> {
         let epoch = previous.epoch();
-        if self.head().await? == Some(epoch) {
-            let physical = generation_ns(&self.ns, self.generation());
-            let path = self.store.manifest_epoch_key(&physical, epoch);
-            let tip = self.store.get_bytes(&path).await?;
-            if self.head().await? == Some(epoch) {
-                return self.decode(&tip.ok_or_else(|| corrupt("missing read root"))?);
+        let (first, tip) = self.head_with_tip().await?;
+        if first == Some(epoch) {
+            // In both layouts the tip GET is between two independent live
+            // listings. Re-check the layout and abandon the proof on advance.
+            if let Some(tip) = tip {
+                let (last, confirmed) = self.head_with_tip().await?;
+                if last == first && confirmed.as_ref() == Some(&tip) {
+                    return Ok(tip);
+                }
+            } else {
+                let physical = generation_ns(&self.ns, self.generation());
+                let path = self.store.manifest_epoch_key(&physical, epoch);
+                let bytes = self.store.get_bytes(&path).await?;
+                if self.head().await? == Some(epoch) {
+                    return self.decode(&bytes.ok_or_else(|| corrupt("missing read root"))?);
+                }
             }
         }
         self.select_read_root(Some(epoch)).await
