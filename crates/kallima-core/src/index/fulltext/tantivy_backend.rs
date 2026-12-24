@@ -150,6 +150,50 @@ fn attr_field_prefix(field: &str) -> String {
     out
 }
 
+// Keep one native indexing lane: Tantivy 0.22 requires >= 15,000,000
+// bytes per writer worker, and parallel writers can reorder equal hits.
+// Its queue overlaps indexing with preparation of the next ordered batch.
+const MIN_ARENA: usize = 15 << 20;
+const PREP_ROWS: usize = 2048;
+
+fn writer_layout(budget: BuildBudget) -> (usize, usize, usize) {
+    // Preserve the legacy floor even for a smaller explicit hint. Never
+    // multiply this floor by the number of preparation lanes.
+    let bytes = budget.writer_memory_bytes.max(MIN_ARENA);
+    let staging = (bytes - MIN_ARENA).min(bytes / 4).min(16 << 20);
+    let lanes = budget
+        .num_threads
+        .saturating_sub(1)
+        .min(staging / (256 << 10));
+    if lanes < 2 {
+        return (bytes, 1, 0);
+    }
+    (bytes - staging, lanes, staging)
+}
+
+// Bound the staged input and tokenized output by bytes *and* row count.
+// Attribute prefixes can repeat once per token. Oversized documents follow
+// the existing streaming path without retaining a batch alongside them.
+fn preparation_bytes(doc: &Document) -> usize {
+    let mut n = 1024 + doc.id.len() * 2 + doc.text.as_ref().map_or(0, |s| s.len() * 8);
+    n += doc.vector.as_ref().map_or(0, |v| v.len() * 4);
+    for (name, vector) in &doc.named_vectors {
+        n += name.len() + 64 + vector.len() * 4;
+    }
+    for (key, value) in &doc.attributes {
+        let width = (key.len() + 6).saturating_mul(3) + 16;
+        let len = match value {
+            AttrValue::String(s) => s.len(),
+            AttrValue::StringList(values) => values.iter().map(|s| s.len() + 32).sum(),
+            _ => 0,
+        };
+        n = n
+            .saturating_add(width.saturating_mul(len + 1))
+            .saturating_add(256);
+    }
+    n
+}
+
 fn build_tantivy_dir<D, I>(
     engine_id: &'static str,
     docs: I,
@@ -158,7 +202,7 @@ fn build_tantivy_dir<D, I>(
     tokenizer_id: &str,
 ) -> Result<usize>
 where
-    D: std::borrow::Borrow<Document>,
+    D: std::borrow::Borrow<Document> + Sync,
     I: IntoIterator<Item = Result<D>>,
 {
     fs::create_dir_all(work_dir)?;
@@ -171,19 +215,16 @@ where
         .tokenizers()
         .register(TOKENIZER_NAME, WhitespaceTokenizer::default());
 
-    // Strictly cap writer memory & thread count for 2C2G safety.
-    let writer_budget = budget.writer_memory_bytes.max(15 * 1024 * 1024);
+    crate::runtime::check_current_interrupt_now()?;
+    let (writer_budget, lanes, staging) = writer_layout(budget.per_build(1));
     let mut writer: IndexWriter = index
-        .writer_with_num_threads(budget.num_threads.max(1), writer_budget)
+        .writer_with_num_threads(1, writer_budget)
         .map_err(|e| KallimaError::Backend {
             engine: engine_id,
             message: e.to_string(),
         })?;
 
-    let mut doc_count = 0usize;
-    for item in docs {
-        let doc_holder = item?;
-        let doc = doc_holder.borrow();
+    let prepare = |doc: &Document| {
         let mut tdoc = TantivyDocument::new();
         tdoc.add_text(fields.doc_id, &doc.id);
         if let Some(ref text) = doc.text {
@@ -247,20 +288,71 @@ where
             }
             tdoc.add_object(fields.attrs, obj);
         }
+        tdoc
+    };
+    let submit = |doc| {
         writer
-            .add_document(tdoc)
+            .add_document(doc)
+            .map(|_| ())
             .map_err(|e| KallimaError::Backend {
                 engine: engine_id,
                 message: e.to_string(),
-            })?;
+            })
+    };
+    let flush = |batch: &mut Vec<D>| -> Result<()> {
+        let prepared = crate::runtime::parallel_map_chunks(batch, lanes, |chunk| {
+            chunk
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    crate::runtime::check_current_interrupt(i)?;
+                    Ok(prepare(row.borrow()))
+                })
+                .collect()
+        })?;
+        batch.clear();
+        for (i, row) in prepared.into_iter().enumerate() {
+            if i.is_multiple_of(64) {
+                crate::runtime::check_current_interrupt_now()?;
+            }
+            submit(row)?;
+        }
+        Ok(())
+    };
+
+    let mut doc_count = 0usize;
+    let mut batch = Vec::new();
+    let mut staged = 0usize;
+    for item in docs {
+        crate::runtime::check_current_interrupt(doc_count)?;
+        let row = item?;
+        if lanes == 1 {
+            submit(prepare(row.borrow()))?;
+        } else {
+            let bytes = preparation_bytes(row.borrow());
+            if !batch.is_empty() && (batch.len() == PREP_ROWS || bytes > staging - staged) {
+                flush(&mut batch)?;
+                staged = 0;
+            }
+            if bytes > staging {
+                submit(prepare(row.borrow()))?;
+            } else {
+                batch.push(row);
+                staged += bytes;
+            }
+        }
         doc_count += 1;
     }
-
+    if !batch.is_empty() {
+        flush(&mut batch)?;
+    }
+    crate::runtime::check_current_interrupt_now()?;
     writer.commit().map_err(|e| KallimaError::Backend {
         engine: engine_id,
         message: e.to_string(),
     })?;
 
+    crate::runtime::check_current_interrupt_now()?;
     // Merge into a single clean segment for minimal cold-start files and fastest read.
     let seg_ids = index
         .searchable_segment_ids()
@@ -319,7 +411,7 @@ impl TantivyBackend {
         tokenizer_id: &str,
     ) -> Result<IndexArtifact>
     where
-        D: std::borrow::Borrow<Document>,
+        D: std::borrow::Borrow<Document> + Sync,
         I: IntoIterator<Item = Result<D>>,
     {
         crate::types::validate_tokenizer_id(tokenizer_id)?;
@@ -331,14 +423,17 @@ impl TantivyBackend {
             fs::remove_dir_all(&tmp_dir)?;
         }
 
-        let doc_count =
-            match build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id) {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err(e);
-                }
-            };
+        // Packaging can fail after the index is committed. Keep the
+        // temporary directory guarded until the last packer has closed.
+        struct BuildDir<'a>(&'a Path);
+        impl Drop for BuildDir<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(self.0);
+            }
+        }
+        let _dir = BuildDir(&tmp_dir);
+        let doc_count = build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id)?;
+        crate::runtime::check_current_interrupt_now()?;
 
         match self.packaging {
             TantivyPackaging::TarZst => {
@@ -355,8 +450,6 @@ impl TantivyBackend {
                 )?;
             }
         }
-        let _ = fs::remove_dir_all(&tmp_dir);
-
         let size_bytes = fs::metadata(output_path)?.len();
         Ok(IndexArtifact {
             engine_id: self.engine_id().to_string(),
@@ -370,6 +463,10 @@ impl TantivyBackend {
 impl FullTextBackend for TantivyBackend {
     fn engine_id(&self) -> &'static str {
         self.packaging.engine_id()
+    }
+
+    fn min_writer_memory_bytes(&self) -> usize {
+        MIN_ARENA
     }
 
     fn build(
@@ -1828,6 +1925,115 @@ mod tests {
     use crate::runtime::context::SyncExecContextGuard;
     use crate::runtime::{ExecutionContext, QueryGuardrailTracker};
     use tantivy::columnar::{ColumnarReader, ColumnarWriter, StrColumn};
+
+    #[test]
+    fn ordered_preparation_respects_writer_floor_and_native_ties() -> Result<()> {
+        let mut budget = BuildBudget {
+            writer_memory_bytes: 1,
+            num_threads: 4,
+        };
+        assert_eq!(writer_layout(budget), (MIN_ARENA, 1, 0));
+        budget.writer_memory_bytes = 32 << 20;
+        let (arena, lanes, staging) = writer_layout(budget);
+        assert_eq!(arena + staging, budget.writer_memory_bytes);
+        assert_eq!(lanes, 3);
+        assert!(arena >= MIN_ARENA);
+        let dir = tempfile::tempdir()?;
+        let backend = TantivyBackend::new(TantivyPackaging::SingleFileSplitV2);
+        let build = |threads| -> Result<Vec<TextHit>> {
+            let path = dir.path().join(format!("index-{threads}"));
+            let mut docs = (0..PREP_ROWS + 64).map(|i| {
+                Ok(Document {
+                    id: format!("doc-{i:05}"),
+                    text: Some("alpha beta".into()),
+                    attributes: BTreeMap::from([(
+                        "title".into(),
+                        AttrValue::String("title".into()),
+                    )]),
+                    ..Default::default()
+                })
+            });
+            let built = backend.build_streaming_with_tokenizer(
+                PREP_ROWS + 64,
+                &mut docs,
+                &path,
+                &BuildBudget {
+                    num_threads: threads,
+                    ..budget
+                },
+                DEFAULT_TOKENIZER_ID,
+            )?;
+            assert_eq!(built.doc_count, PREP_ROWS + 64);
+            backend
+                .open(&path)?
+                .search_bm25("alpha", None, 0, PREP_ROWS + 64)
+        };
+        let serial = build(1)?;
+        assert_eq!(serial.len(), PREP_ROWS + 64);
+        assert_eq!(build(4)?, serial);
+
+        let failed = dir.path().join("failed.idx");
+        let tmp = failed.with_extension("tantivy_build_tmp");
+        let mut bad = std::iter::once(Err(KallimaError::Storage("injected stream failure".into())));
+        assert!(backend
+            .build_streaming_with_tokenizer(1, &mut bad, &failed, &budget, DEFAULT_TOKENIZER_ID)
+            .is_err());
+        assert!(!tmp.exists());
+        let ctx = ExecutionContext::new(Arc::new(ManualClock::new(0)));
+        ctx.cancel_token.cancel();
+        let _guard = SyncExecContextGuard::enter(Some(ctx));
+        assert!(matches!(
+            backend.build(&[], &failed, &budget),
+            Err(KallimaError::Cancelled(_))
+        ));
+        assert!(!tmp.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_stream_and_pack_failure_release_build_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("out.idx");
+        let scratch = output.with_extension("tantivy_build_tmp");
+        let backend = TantivyBackend::new(TantivyPackaging::SingleFileSplitV2);
+        let budget = BuildBudget {
+            writer_memory_bytes: 32 << 20,
+            num_threads: 4,
+        };
+        let doc = |i: usize| Document {
+            id: format!("d{i}"),
+            text: Some("alpha beta".into()),
+            ..Default::default()
+        };
+        {
+            let ctx = ExecutionContext::new(Arc::new(ManualClock::new(0)));
+            let _guard = SyncExecContextGuard::enter(Some(ctx.clone()));
+            let mut docs = (0..PREP_ROWS + 2).map(|i| {
+                if i == PREP_ROWS + 1 {
+                    ctx.cancel_token.cancel();
+                }
+                Ok(doc(i))
+            });
+            let result = backend.build_streaming_with_tokenizer(
+                PREP_ROWS + 2,
+                &mut docs,
+                &output,
+                &budget,
+                DEFAULT_TOKENIZER_ID,
+            );
+            assert!(matches!(result, Err(KallimaError::Cancelled(_))));
+            assert!(!scratch.exists() && !output.exists());
+        }
+        // Refuse the final file after the temporary Tantivy writer succeeded.
+        fs::create_dir(&output)?;
+        assert!(backend.build(&[doc(0)], &output, &budget).is_err());
+        assert!(!scratch.exists() && output.is_dir());
+        fs::remove_dir(&output)?;
+        let built = backend.build(&[doc(0)], &output, &budget)?;
+        assert_eq!(built.doc_count, 1);
+        assert!(!scratch.exists());
+        Ok(())
+    }
 
     #[test]
     fn resident_ids_preserve_rank_and_fall_back_as_a_unit() -> Result<()> {

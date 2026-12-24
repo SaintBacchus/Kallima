@@ -349,38 +349,133 @@ where
     R: Send,
     F: Fn(&[T]) -> Result<Vec<R>> + Sync,
 {
+    map_with_helpers(items, num_threads, worker_fn, || {
+        Some(std::thread::Builder::new())
+    })
+}
+
+fn map_with_helpers<T, R, F>(
+    items: &[T],
+    num_threads: usize,
+    worker_fn: F,
+    mut helper: impl FnMut() -> Option<std::thread::Builder>,
+) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&[T]) -> Result<Vec<R>> + Sync,
+{
+    crate::runtime::check_current_interrupt_now()?;
     let n = items.len();
     if n == 0 {
         return Ok(Vec::new());
     }
     let threads = num_threads.clamp(1, 32).min(n);
     if threads <= 1 || n < 32 {
-        return worker_fn(items);
+        let output = worker_fn(items)?;
+        crate::runtime::check_current_interrupt_now()?;
+        return Ok(output);
     }
 
     let chunk_size = n.div_ceil(threads);
-    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
+    let ctx = current_exec_context();
+    let panic = |_| KallimaError::Cancelled("scoped background worker panicked".into());
+    let inline = |chunk: &[T]| {
+        crate::runtime::check_current_interrupt_now()?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_fn(chunk)))
+            .map_err(panic)?
+    };
     let chunk_results: Vec<Result<Vec<R>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
+        let mut handles = Vec::with_capacity(threads - 1);
+        // The caller owns chunk zero. Stop spawning at the first unavailable
+        // helper, then process only the unassigned suffix on this thread.
+        for chunk in items[chunk_size..].chunks(chunk_size) {
+            let Some(builder) = helper() else { break };
             let f_ref = &worker_fn;
-            handles.push(s.spawn(move || f_ref(chunk)));
+            let ctx = ctx.clone();
+            let Ok(handle) = builder.spawn_scoped(s, move || {
+                let _guard = SyncExecContextGuard::enter(ctx);
+                crate::runtime::check_current_interrupt_now()?;
+                f_ref(chunk)
+            }) else {
+                break;
+            };
+            handles.push(handle);
         }
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            match h.join() {
-                Ok(res) => out.push(res),
-                Err(_) => out.push(Err(KallimaError::Cancelled(
-                    "scoped background worker panicked".into(),
-                ))),
-            }
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        out.push(inline(&items[..chunk_size]));
+        for handle in handles {
+            out.push(handle.join().map_err(panic).and_then(|r| r));
         }
         out
     });
-
+    let assigned = chunk_results.len();
     let mut merged = Vec::with_capacity(n);
     for res in chunk_results {
         merged.extend(res?);
     }
+    for chunk in items.chunks(chunk_size).skip(assigned) {
+        merged.extend(inline(chunk)?);
+    }
+    crate::runtime::check_current_interrupt_now()?;
     Ok(merged)
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::runtime::{MemoryManager, MemoryPoolKind};
+
+    #[test]
+    fn unavailable_helpers_fall_back_without_replaying_chunks() -> Result<()> {
+        let items: Vec<_> = (0..129).collect();
+        for slots in 0..4 {
+            let visits = AtomicUsize::new(0);
+            let mut available = (0..slots).map(|_| std::thread::Builder::new());
+            let out = map_with_helpers(
+                &items,
+                4,
+                |chunk| {
+                    visits.fetch_add(chunk.len(), Ordering::Relaxed);
+                    Ok(chunk.to_vec())
+                },
+                || available.next(),
+            )?;
+            assert_eq!(out, items);
+            assert_eq!(visits.load(Ordering::Relaxed), items.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_chunks_join_and_release_on_failure_and_cancellation() -> Result<()> {
+        let memory = MemoryManager::new(4096);
+        let ctx = ExecutionContext::new(Arc::new(ManualClock::new(0)));
+        let _guard = SyncExecContextGuard::enter(Some(ctx.clone()));
+        let items: Vec<_> = (0..129).collect();
+        let result = parallel_map_chunks(&items, 4, |chunk| {
+            let _held = memory.try_reserve(MemoryPoolKind::CompactionSpill, 1024)?;
+            assert!(current_exec_context().is_some_and(|c| Arc::ptr_eq(&c, &ctx)));
+            if chunk[0] == 33 {
+                return Err(KallimaError::Storage("injected worker error".into()));
+            }
+            Ok(chunk.to_vec())
+        });
+        assert!(matches!(result, Err(KallimaError::Storage(_))));
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(parallel_map_chunks(&items, 4, |c| Ok(c.to_vec()))?, items);
+        let result = parallel_map_chunks(&items, 4, |chunk| {
+            let _held = memory.try_reserve(MemoryPoolKind::CompactionSpill, 1024)?;
+            if chunk[0] == 33 {
+                ctx.cancel_token.cancel();
+            }
+            crate::runtime::check_current_interrupt_now()?;
+            Ok(chunk.to_vec())
+        });
+        assert!(matches!(result, Err(KallimaError::Cancelled(_))));
+        assert!(ctx.cancel_token.is_cancelled());
+        assert_eq!(memory.used_bytes(), 0);
+        Ok(())
+    }
 }

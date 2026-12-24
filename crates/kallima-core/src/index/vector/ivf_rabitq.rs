@@ -1948,6 +1948,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
         // Pass 1: Count exact `n` + deterministic reservoir sampling (<= 15 MiB, budget-invariant
         //         so tight out-of-core builds remain bit-identical to large-memory builds)
         // =====================================================================
+        crate::runtime::check_current_interrupt_now()?;
+        let budget = budget.per_build(1);
         let est_nlist = choose_nlist(total_hint.max(1));
         let cap_15mib = (15 * 1024 * 1024) / (dim.saturating_mul(4)).max(1);
         let sample_cap = (est_nlist * 40).min(cap_15mib).clamp(2048, 8192);
@@ -1959,6 +1961,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let mut total_id_bytes = 0u64;
 
         for item in stream_factory()? {
+            crate::runtime::check_current_interrupt(n)?;
             let rec = item?;
             if n == u32::MAX as usize {
                 return Err(KallimaError::InvalidArgument(
@@ -2021,6 +2024,14 @@ impl VectorBackend for IvfRabitqVectorBackend {
             });
         }
 
+        // The parallel assignment uses borrowed row slices and per-row
+        // winners (including the ordered merge buffer), never per-worker
+        // copies of the sample matrix or centroid accumulators.
+        let training_threads = if reservoir_len * 48 <= budget.writer_memory_bytes / 2 {
+            budget.num_threads
+        } else {
+            1
+        };
         let use_hierarchical = n > self.hierarchical_threshold && n >= 64;
         let (nlist, centroids, hier_plan): (usize, Vec<f32>, Option<HierarchicalPlan>) =
             if use_hierarchical {
@@ -2031,7 +2042,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
                     dim,
                     metric,
                     target_nlist,
-                );
+                    training_threads,
+                )?;
                 let actual_nlist: usize = groups.iter().map(|g| g.leaf_count).sum();
                 (
                     actual_nlist,
@@ -2043,7 +2055,15 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 )
             } else {
                 let nl = choose_nlist(n);
-                let c = train_kmeans_pp_samples(&reservoir, reservoir_len, dim, metric, nl, 10);
+                let c = train_kmeans_pp_samples(
+                    &reservoir,
+                    reservoir_len,
+                    dim,
+                    metric,
+                    nl,
+                    10,
+                    training_threads,
+                )?;
                 (nl, c, None)
             };
         drop(reservoir);
@@ -2101,7 +2121,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
             RabitqBits::Bits1 => padded_dim.div_ceil(64) * 8,
         };
         let spill_rec_bytes = 16 + spill_code_bytes;
-        let spill_mem_budget = budget.writer_memory_bytes.max(512 * 1024);
+        let (pass2_threads, batch_cap, spill_mem_budget) =
+            encoding_layout(budget, dim, padded_dim, spill_code_bytes);
 
         let mut spill_bufs: Vec<Vec<u8>> = (0..nlist).map(|_| Vec::new()).collect();
         let mut part_counts: Vec<u32> = vec![0u32; nlist];
@@ -2139,7 +2160,6 @@ impl VectorBackend for IvfRabitqVectorBackend {
             Ok(())
         };
 
-        let pass2_threads = budget.num_threads.max(1);
         let bits = self.bits;
         let hier_ref = hier_plan.as_ref();
         let centroids_ref = &centroids;
@@ -2181,6 +2201,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             let mut raw_code_buf = vec![0u8; spill_code_bytes];
 
             for item in stream_factory()? {
+                crate::runtime::check_current_interrupt(slot_idx)?;
                 let rec = item?;
                 if rec.vector.len() != dim {
                     return Err(KallimaError::DimensionMismatch {
@@ -2229,7 +2250,6 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 slot_idx += 1;
             }
         } else {
-            let batch_cap = (512 * pass2_threads).clamp(512, 4096);
             let mut batch: Vec<(usize, Vec<f32>)> = Vec::with_capacity(batch_cap);
 
             let commit_batch = |batch: &mut Vec<(usize, Vec<f32>)>,
@@ -2252,6 +2272,9 @@ impl VectorBackend for IvfRabitqVectorBackend {
                         let mut l_residual = vec![0.0f32; padded_dim];
                         let mut out = Vec::with_capacity(chunk.len());
                         for &(s_idx, ref vec_data) in chunk {
+                            if s_idx.is_multiple_of(64) {
+                                crate::runtime::check_current_interrupt_now()?;
+                            }
                             let mut code = vec![0u8; spill_code_bytes];
                             let (best_c, f_add, f_rescale, f_error) = quantize_single_vector_into(
                                 vec_data,
@@ -2296,6 +2319,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             };
 
             for item in stream_factory()? {
+                crate::runtime::check_current_interrupt(slot_idx)?;
                 let rec = item?;
                 if rec.vector.len() != dim {
                     return Err(KallimaError::DimensionMismatch {
@@ -2563,6 +2587,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         };
 
         for p in 0..nlist {
+            crate::runtime::check_current_interrupt_now()?;
             let cnt = part_counts[p] as usize;
             if cnt == 0 {
                 continue;
@@ -3337,6 +3362,32 @@ fn nearest_centroid(v: &[f32], centroids: &[f32], dim: usize, metric: DistanceMe
     best_idx
 }
 
+// Pass 2 reuses the writer allowance for input vectors, scratch, encoded
+// rows and spill buffers. No lane starts unless it can process a useful
+// chunk. Keep the original spill floor for tiny out-of-core budgets.
+fn encoding_layout(
+    budget: BuildBudget,
+    dim: usize,
+    padded: usize,
+    code: usize,
+) -> (usize, usize, usize) {
+    const SPILL_MIN: usize = 512 << 10;
+    let total = budget.writer_memory_bytes.max(SPILL_MIN);
+    let staging = (total - SPILL_MIN).min(total / 2);
+    // Includes input tuple and two copies of encoded row headers while
+    // merging ordered chunks. Vector data and codes are moved, never cloned.
+    let row = dim * 4 + code + 192;
+    let scratch = (dim + 2 * padded) * 4;
+    let lanes = budget.num_threads.min(staging / (scratch + 32 * row));
+    if lanes < 2 {
+        return (1, 0, total);
+    }
+    let batch = ((staging - lanes * scratch) / row)
+        .min(512 * lanes)
+        .min(4096);
+    (lanes, batch, total - (lanes * scratch + batch * row))
+}
+
 /// Deterministic SIMD K-Means++ over pre-prepared reservoir samples (`m * dim`).
 fn train_kmeans_pp_samples(
     samples: &[f32],
@@ -3345,9 +3396,10 @@ fn train_kmeans_pp_samples(
     metric: DistanceMetric,
     k: usize,
     iters: usize,
-) -> Vec<f32> {
+    threads: usize,
+) -> Result<Vec<f32>> {
     if m == 0 || k == 0 {
-        return vec![0.0; k * dim];
+        return Ok(vec![0.0; k * dim]);
     }
 
     let mut centroids = vec![0.0f32; k * dim];
@@ -3367,7 +3419,7 @@ fn train_kmeans_pp_samples(
                 }
             }
         }
-        return centroids;
+        return Ok(centroids);
     }
 
     let mut rng = DetRng::new(0x4B52_4251_4B4D_0001u64 ^ (m as u64) ^ ((dim as u64) << 16));
@@ -3376,6 +3428,7 @@ fn train_kmeans_pp_samples(
 
     let mut min_dist_sq = vec![f32::INFINITY; m];
     for c in 1..k {
+        crate::runtime::check_current_interrupt_now()?;
         let prev_cent = &centroids[(c - 1) * dim..c * dim];
         let mut total_weight = 0.0f64;
         for si in 0..m {
@@ -3410,14 +3463,39 @@ fn train_kmeans_pp_samples(
     let mut counts = vec![0usize; k];
     let mut assignments = vec![usize::MAX; m];
 
+    // Only the independent nearest-neighbour decisions run in parallel.
+    // Preserve the serial sample, seed, reduction and empty-cluster order.
+    let rows = (threads > 1 && m >= 64 && m.saturating_mul(k).saturating_mul(dim) >= 1 << 20)
+        .then(|| samples.chunks_exact(dim).collect::<Vec<_>>());
     for _ in 0..iters {
+        crate::runtime::check_current_interrupt_now()?;
+        let winners = rows
+            .as_ref()
+            .map(|rows| {
+                crate::runtime::parallel_map_chunks(rows, threads, |chunk| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            if i.is_multiple_of(64) {
+                                crate::runtime::check_current_interrupt_now()?;
+                            }
+                            Ok(nearest_centroid(v, &centroids, dim, metric))
+                        })
+                        .collect()
+                })
+            })
+            .transpose()?;
         sums.fill(0.0);
         counts.fill(0);
         let mut changed = 0usize;
 
         for si in 0..m {
             let v = &samples[si * dim..(si + 1) * dim];
-            let best = nearest_centroid(v, &centroids, dim, metric);
+            let best = match &winners {
+                Some(ids) => ids[si],
+                None => nearest_centroid(v, &centroids, dim, metric),
+            };
             if assignments[si] != best {
                 assignments[si] = best;
                 changed += 1;
@@ -3475,7 +3553,7 @@ fn train_kmeans_pp_samples(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 // ============================================================================
@@ -3540,13 +3618,14 @@ fn train_hierarchical_centroids(
     dim: usize,
     metric: DistanceMetric,
     target_nlist: usize,
-) -> (Vec<f32>, Vec<f32>, Vec<HierarchicalGroupPlan>) {
+    threads: usize,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<HierarchicalGroupPlan>)> {
     let eff_target = target_nlist.min(m.max(1)).clamp(4, MAX_HIERARCHICAL_NLIST);
     let n_l1 = ((eff_target as f64).sqrt().round() as usize)
         .clamp(4, MAX_L1_SUPER_CENTROIDS)
         .min(eff_target);
 
-    let l1_centroids = train_kmeans_pp_samples(samples, m, dim, metric, n_l1, 8);
+    let l1_centroids = train_kmeans_pp_samples(samples, m, dim, metric, n_l1, 8, threads)?;
 
     let mut group_samples: Vec<Vec<f32>> = (0..n_l1).map(|_| Vec::new()).collect();
     let mut group_counts: Vec<usize> = vec![0usize; n_l1];
@@ -3607,7 +3686,7 @@ fn train_hierarchical_centroids(
             });
             leaf_cursor += 1;
         } else {
-            let sub_cents = train_kmeans_pp_samples(gs, gm, dim, metric, lc, 8);
+            let sub_cents = train_kmeans_pp_samples(gs, gm, dim, metric, lc, 8, threads)?;
             l2_centroids.extend_from_slice(&sub_cents);
             groups.push(HierarchicalGroupPlan {
                 leaf_start: leaf_cursor,
@@ -3617,7 +3696,7 @@ fn train_hierarchical_centroids(
         }
     }
 
-    (l1_centroids, l2_centroids, groups)
+    Ok((l1_centroids, l2_centroids, groups))
 }
 
 /// Fast 2-level centroid assignment for Pass 2 when `KRBQ v2` is active:
@@ -3791,7 +3870,7 @@ pub fn rebalance_krbq_partitions(
                 for &vi in &members[p] {
                     sub_vecs.extend_from_slice(&vectors[vi * dim..(vi + 1) * dim]);
                 }
-                let two = train_kmeans_pp_samples(&sub_vecs, m, dim, metric, 2, 6);
+                let two = train_kmeans_pp_samples(&sub_vecs, m, dim, metric, 2, 6, 1)?;
                 let mut left_m = Vec::with_capacity(m / 2 + 1);
                 let mut right_m = Vec::with_capacity(m / 2 + 1);
                 for &vi in &members[p] {
@@ -3916,6 +3995,40 @@ pub fn rebalance_krbq_partitions(
 #[cfg(test)]
 mod krbq_ids {
     use super::*;
+
+    #[test]
+    fn bounded_assignments_match_sequential_reduction_bit_for_bit() -> Result<()> {
+        let mut budget = BuildBudget {
+            num_threads: 4,
+            writer_memory_bytes: 512 << 10,
+        };
+        assert_eq!(encoding_layout(budget, 1536, 2048, 1024), (1, 0, 512 << 10));
+        budget.writer_memory_bytes = 2 << 20;
+        let (lanes, batch, spill) = encoding_layout(budget, 1536, 2048, 1024);
+        assert!((2..=4).contains(&lanes));
+        assert!(batch >= 32 * lanes && spill >= 512 << 10);
+        assert!(
+            spill + lanes * (1536 + 2 * 2048) * 4 + batch * (1536 * 4 + 1024 + 192)
+                <= budget.writer_memory_bytes
+        );
+        let (m, dim) = (256, 256);
+        let samples: Vec<_> = (0..m * dim)
+            .map(|i| ((i * 97 + i / dim) % 257) as f32 / 256.0)
+            .collect();
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::Dot,
+            DistanceMetric::L2,
+        ] {
+            let one = train_kmeans_pp_samples(&samples, m, dim, metric, 16, 3, 1)?;
+            let many = train_kmeans_pp_samples(&samples, m, dim, metric, 16, 3, 4)?;
+            assert!(one
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(many.into_iter().map(f32::to_bits)));
+        }
+        Ok(())
+    }
 
     fn build(path: &Path, hierarchical: bool, wide: bool) -> Vec<VectorRecord> {
         let mut backend = IvfRabitqVectorBackend::new(

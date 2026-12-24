@@ -26,6 +26,27 @@ impl Default for BuildBudget {
     }
 }
 
+impl BuildBudget {
+    /// The configured background pool and the CPU quota are aggregate limits.
+    /// Reserve room for every permitted compaction, even if only one is active
+    /// when the first job starts. Backends never launch nested parallel stages.
+    pub(crate) fn per_build(self, concurrent: usize) -> Self {
+        if self.num_threads <= 1 {
+            return self.with_cpu_limit(1, concurrent);
+        }
+        let limits = crate::runtime::detect_container_limits();
+        let cpus = limits.cgroup_cpu_cores.map_or(limits.effective_cpus, |n| {
+            limits.effective_cpus.min(n.floor() as usize)
+        });
+        self.with_cpu_limit(cpus, concurrent)
+    }
+
+    fn with_cpu_limit(mut self, cpus: usize, concurrent: usize) -> Self {
+        self.num_threads = (self.num_threads.min(cpus) / concurrent.max(1)).clamp(1, 32);
+        self
+    }
+}
+
 /// Self-describing metadata returned after building an index artifact.
 #[derive(Debug, Clone)]
 pub struct IndexArtifact {
@@ -88,6 +109,12 @@ impl DocIdPredicate for HashSet<String> {
 /// write-time index buffers are NEVER kept resident for hot or dormant namespaces.
 pub trait FullTextBackend: Send + Sync {
     fn engine_id(&self) -> &'static str;
+
+    /// Account for a backend allocator floor even when the configured
+    /// single-writer hint is lower. Never scale it by the number of lanes.
+    fn min_writer_memory_bytes(&self) -> usize {
+        0
+    }
 
     fn build(
         &self,
@@ -405,5 +432,24 @@ impl EngineRegistry {
         let mut ids: Vec<&str> = self.vector.keys().map(String::as_str).collect();
         ids.sort_unstable();
         ids
+    }
+}
+
+#[cfg(test)]
+mod build_budget_tests {
+    use super::BuildBudget;
+
+    #[test]
+    fn compactions_share_the_smaller_cpu_limit() {
+        let b = BuildBudget {
+            num_threads: 16,
+            ..Default::default()
+        };
+        assert_eq!(b.with_cpu_limit(8, 1).num_threads, 8);
+        assert_eq!(b.with_cpu_limit(5, 2).num_threads, 2);
+        assert_eq!(b.with_cpu_limit(32, 4).num_threads, 4);
+        assert_eq!(b.with_cpu_limit(0, 0).num_threads, 1);
+        assert_eq!(b.with_cpu_limit(2, 4).num_threads, 1);
+        assert_eq!(BuildBudget::default().with_cpu_limit(32, 1).num_threads, 1);
     }
 }

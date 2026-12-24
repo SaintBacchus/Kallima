@@ -435,11 +435,13 @@ impl Compactor {
         explicit: Option<Limits>,
     ) -> Result<CompactionReport> {
         let limits = explicit.unwrap_or_default();
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| KallimaError::Storage("compactor semaphore closed".into()))?;
+        let permit = Arc::new(
+            self.semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| KallimaError::Storage("compactor semaphore closed".into()))?,
+        );
 
         let now_ms = self.clock.now_ms();
         let listing = self.storage.inspect_namespace(ns).await?;
@@ -503,8 +505,9 @@ impl Compactor {
         //    Vectors from WAL upserts (both primary and named spaces) spill immediately off-heap inside
         //    `scratch_dir` so ZERO `Vec<f32>` accumulates in heap RAM during large WAL compactions.
         let new_seg_id = Ulid::new().to_string();
-        let scratch_dir =
-            ScopedBuildDir::create(self.cache.tmp_build_dir(&format!("compact_{new_seg_id}")))?;
+        let scratch_dir = Arc::new(ScopedBuildDir::create(
+            self.cache.tmp_build_dir(&format!("compact_{new_seg_id}")),
+        )?);
         let mut wal_spill: Option<WalVectorSpill> = None;
         let mut wal_named_spills: BTreeMap<String, WalVectorSpill> = BTreeMap::new();
         let mut target_wal_seq = base_manifest.compacted_wal_seq;
@@ -1380,27 +1383,47 @@ impl Compactor {
         } else {
             let ft_backend = self.registry.get_fulltext(&self.ft_engine_id)?;
             let vec_backend = self.registry.get_vector(&self.vec_engine_id)?;
+            // Full text, primary vectors and named spaces run sequentially
+            // for each output, so the same per-build allowance can be reused.
             let budget = BuildBudget {
                 writer_memory_bytes: self.cfg.writer_memory_bytes,
-                num_threads: 1,
-            };
-            let vec_budget = BuildBudget {
-                writer_memory_bytes: self.cfg.writer_memory_bytes,
-                num_threads: self.executor.stats().bg_threads.max(1),
-            };
+                num_threads: self.executor.stats().bg_threads,
+            }
+            .per_build(self.cfg.concurrency);
             let ft_id = self.ft_engine_id.clone();
             let vec_id = self.vec_engine_id.clone();
             let tok_id = self.tokenizer_id.clone();
             let input_catalog = base_manifest.column_catalog.clone();
             let catalog_for_pack = next_catalog.clone();
-            let scratch_path = scratch_dir.path.clone();
+            let scratch = scratch_dir.clone();
+            let build_permit = permit.clone();
             let named_dims_for_pack = inferred_named_dims.clone();
-            let spill_est = (self.cfg.writer_memory_bytes as u64).max(1024);
-            let _spill_res = self
+            let writer_floor = if live_rows == 0 {
+                0
+            } else {
+                ft_backend.min_writer_memory_bytes()
+            };
+            let spill_est = budget.writer_memory_bytes.max(writer_floor).max(1024) as u64;
+            let spill_res = self
                 .memory
                 .try_reserve(MemoryPoolKind::CompactionSpill, spill_est)?;
 
-            self.executor.spawn_bg_cpu(move || -> Result<_> {
+            // Dropping an async waiter cannot detach the file, memory or
+            // concurrency guards from a still-running synchronous writer.
+            struct PendingBuild(Option<crate::runtime::CancellationToken>);
+            impl Drop for PendingBuild {
+                fn drop(&mut self) {
+                    if let Some(token) = self.0.take() {
+                        token.cancel();
+                    }
+                }
+            }
+            let mut pending_build = PendingBuild(
+                crate::runtime::current_exec_context().map(|ctx| ctx.cancel_token.clone()),
+            );
+            let built = self.executor.spawn_bg_cpu(move || -> Result<_> {
+                let _guards = (build_permit, spill_res);
+                let scratch_path = scratch.path.clone();
                 let mut outputs = Vec::new();
                 let source = chunks::Source {
                     segments: &working_segs,
@@ -1680,7 +1703,7 @@ impl Compactor {
                             dim,
                             metric,
                             &vec_out,
-                            &vec_budget,
+                            &budget,
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;
@@ -1729,7 +1752,7 @@ impl Compactor {
                             sp.dim,
                             metric,
                             &sp.vec_idx_path,
-                            &vec_budget,
+                            &budget,
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;
@@ -1820,7 +1843,9 @@ impl Compactor {
                 }
                 drop(entries);
                 Ok((outputs, working_segs))
-            }).await?
+            }).await;
+            pending_build.0 = None;
+            built?
         };
 
         struct WorkingSegPlan {
@@ -2051,8 +2076,13 @@ impl Compactor {
             for (sref, kseg_path) in &new_kseg_pairs {
                 let seg_dir = self.cache.seg_cache_dir(&physical, &sref.seg_id);
                 let kp = kseg_path.clone();
+                // The waiter can disappear after commit while the worker still needs the file.
+                let refresh_guards = (scratch_dir.clone(), permit.clone());
                 self.executor
-                    .spawn_bg_cpu(move || unpack_kseg_file_atomic(&kp, &seg_dir))
+                    .spawn_bg_cpu(move || {
+                        let _guards = refresh_guards;
+                        unpack_kseg_file_atomic(&kp, &seg_dir)
+                    })
                     .await?;
             }
             drop(scratch_dir);
