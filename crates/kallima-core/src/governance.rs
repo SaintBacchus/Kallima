@@ -21,7 +21,7 @@ use crate::engine::EngineMetrics;
 use crate::error::{KallimaError, Result};
 use crate::storage::del_bitmap::DeletionBitmap;
 use crate::storage::kseg::{parse_kseg_v2_footer, parse_kseg_v2_trailer, KSEG_V2_TRAILER_LEN};
-use crate::storage::manifest::Manifest;
+use crate::storage::manifest::{decode_manifest, Manifest};
 use crate::storage::wal::decode_for_generation;
 use crate::storage::StorageClient;
 
@@ -662,20 +662,9 @@ pub async fn verify_namespace_storage_at(
                 issues.push(VerifyIssue::MissingManifest);
                 None
             }
-            Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-                Ok(mut m) => {
-                    m.normalize();
-                    if m.epoch != latest_epoch {
-                        issues.push(VerifyIssue::CorruptManifest {
-                            epoch: latest_epoch,
-                            message: format!(
-                                "manifest epoch field {} != filename epoch {latest_epoch}",
-                                m.epoch
-                            ),
-                        });
-                    }
-                    Some(m)
-                }
+            Some(bytes) => match decode_manifest(&bytes, ns, latest_epoch) {
+                Ok(m) => Some(m),
+                Err(e @ KallimaError::UnsupportedManifest(_)) => return Err(e),
                 Err(e) => {
                     issues.push(VerifyIssue::CorruptManifest {
                         epoch: latest_epoch,
@@ -801,11 +790,9 @@ pub async fn verify_namespace_storage_at(
                     snap.name, snap.epoch
                 ),
             }),
-            Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-                Ok(mut pm) => {
-                    pm.normalize();
-                    segs_to_verify.extend(pm.segments);
-                }
+            Some(bytes) => match decode_manifest(&bytes, ns, snap.epoch) {
+                Ok(pm) => segs_to_verify.extend(pm.segments),
+                Err(e @ KallimaError::UnsupportedManifest(_)) => return Err(e),
                 Err(e) => issues.push(VerifyIssue::CorruptManifest {
                     epoch: snap.epoch,
                     message: format!("corrupt pinned snapshot '{}': {e}", snap.name),
@@ -821,13 +808,20 @@ pub async fn verify_namespace_storage_at(
         }
         let key = storage.manifest_epoch_key(&physical, ep);
         if let Some(bytes) = storage.get_bytes(&key).await? {
-            if let Ok(mut gm) = serde_json::from_slice::<Manifest>(&bytes) {
-                gm.normalize();
-                for s in &gm.segments {
-                    reachable.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
-                    if s.del_gen > 0 {
-                        reachable
-                            .insert(StorageClient::del_bitmap_rel_key(ns, &s.seg_id, s.del_gen));
+            match decode_manifest(&bytes, ns, ep) {
+                Err(e @ KallimaError::UnsupportedManifest(_)) => return Err(e),
+                Err(e) => issues.push(VerifyIssue::CorruptManifest {
+                    epoch: ep,
+                    message: e.to_string(),
+                }),
+                Ok(gm) => {
+                    for s in &gm.segments {
+                        reachable.insert(StorageClient::segment_rel_key(ns, &s.seg_id));
+                        if s.del_gen > 0 {
+                            reachable.insert(StorageClient::del_bitmap_rel_key(
+                                ns, &s.seg_id, s.del_gen,
+                            ));
+                        }
                     }
                 }
             }

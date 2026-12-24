@@ -108,7 +108,11 @@ flowchart TD
 
 ### 3.2 `manifests/{epoch:012}.json` 结构（v3，兼容 v1 / v2）
 
-当前[清单格式](crates/kallima-core/src/storage/manifest.rs)为 v3。单个 Namespace 的读视图由同一代际内的最新清单和已提交、尚未压实的单流 WAL 共同决定。`segments` 按由旧到新排列，读取 v1 时将 `active_segment` 归一化至 `segments`。代际由存储层绑定，不从清单正文解析物理前缀。以下为省略可选字段的示例。
+当前[清单格式](crates/kallima-core/src/storage/manifest.rs)为 v3。单个 Namespace 的读视图由同一代际内的最新清单和已提交、尚未压实的单流 WAL 共同决定。`segments` 按由旧到新排列，读取 v1 时将 `active_segment` 归一化至 `segments`。代际由存储层绑定，不从清单正文解析物理前缀。
+
+Slice-34 在同一份 GET 响应体上先检查格式，再解码正文并核对空间和编号。顶层 `required_features` 是可省略的字符串数组。v1 至 v3 没有额外必需能力，写出时省略该字段。未知版本、非空的必需能力列表返回不可重试的 `KLM-1007`，字段类型错误或重复按损坏处理（`KLM-5001`）。读取时忽略其他未知可选字段，重新发布时不保证保留这些字段。影响可见性或回收语义的扩展必须声明为必需能力。
+
+以下为省略可选字段的示例。
 
 ```json
 {
@@ -897,9 +901,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 单段至多 8 个候选命中时直接查词典。超过 8 个时按词典序号排列候选，顺序读取词典至最后一个所需序号，再把 ID 填回原排名，避免逐次解码同一前缀压缩块。临时排序空间计入查询内存预算。
     - 缺少完整列、排序预算不足或任一命中无法解码时，按原排名整体回退至 `.store` 批量读取。旧段中已完整缓存的小文件可直接受益，其他段可在新建或重新合并后获得完整缓存。正文仍按排名从 `docs.kcol` 按页回填。详见 [MinIO 实测](BENCHMARKS.md#32-slice-33-从快速字段读取命中文档-id)。
 
+  - **Slice 34（格式兼容与单流对照）**
+    - 存储读入、冲突胜者确认、恢复、清扫与完整性检查统一验证清单格式。压实回收前检查到期历史清单。发现不支持的受保护清单时停止相关操作，不回退到更早的版本。
+    - 常规单流引擎读写复用已验证的清单，不增加路由对象或请求。直接调用底层 WAL 追加、清单提交和空间删除接口时需校验现有头。具体测量见 [MinIO 对照](BENCHMARKS.md#slice-34)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)先验证兼容性、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在单流兼容性验证之后继续验证目录、根提交、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

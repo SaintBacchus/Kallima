@@ -12,6 +12,39 @@ use crate::types::DistanceMetric;
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
 
+fn check_schema_version(version: u32, ns: &str, epoch: u64) -> Result<()> {
+    if !(1..=MANIFEST_SCHEMA_VERSION).contains(&version) {
+        return Err(KallimaError::UnsupportedManifest(format!(
+            "{ns} epoch {epoch} has schema_version {version}, supported versions are 1..={MANIFEST_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+/// Inspect only the format contract before interpreting the body as a single WAL.
+/// Serde skips unrelated fields without constructing a JSON tree. A future layout
+/// need not even contain the fields required by today's Manifest.
+fn check_format(bytes: &[u8], ns: &str, epoch: u64) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Requirements {
+        schema_version: u32,
+        #[serde(default)]
+        required_features: Vec<String>,
+    }
+    let requirements: Requirements = serde_json::from_slice(bytes).map_err(|e| {
+        KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
+    })?;
+    check_schema_version(requirements.schema_version, ns, epoch)?;
+    // v1–v3 implement no opt-in layout features. Optional extension fields remain
+    // forward-readable, but a mandatory feature must never be silently stripped.
+    if let Some(feature) = requirements.required_features.first() {
+        return Err(KallimaError::UnsupportedManifest(format!(
+            "{ns} epoch {epoch} requires feature {feature:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Reference to an immutable `.kseg` bundle (and optional `.del` bitmap sidecar) in a namespace's LSM stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentRef {
@@ -221,17 +254,24 @@ pub(crate) async fn load_manifest_epoch_in(
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };
-    let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
+    let mut manifest = decode_manifest(&bytes, ns, epoch)?;
+    manifest.generation = generation.map(str::to_owned);
+    Ok(Some(manifest))
+}
+
+/// All consumers of stored manifests, including fsck, must use this boundary.
+pub(crate) fn decode_manifest(bytes: &[u8], ns: &str, epoch: u64) -> Result<Manifest> {
+    check_format(bytes, ns, epoch)?;
+    let mut manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| {
         KallimaError::CorruptArtifact(format!("corrupt manifest epoch {epoch} for {ns}: {e}"))
     })?;
     if manifest.namespace_id != ns || manifest.epoch != epoch {
         return Err(KallimaError::CorruptArtifact(format!(
-            "manifest identity mismatch at {key}"
+            "manifest identity mismatch for {ns} at epoch {epoch}"
         )));
     }
-    manifest.generation = generation.map(str::to_owned);
     manifest.normalize();
-    Ok(Some(manifest))
+    Ok(manifest)
 }
 
 /// Never fall back to an older epoch on a transient GET miss.
@@ -248,6 +288,16 @@ pub(crate) async fn load_listed_manifest(
     if listing.has_tombstone {
         return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
     }
+    load_listed_head(store, ns, listing).await
+}
+
+// Deletion may clean an interrupted, tombstoned branch. It must still verify
+// any published head before retiring the entire namespace generation.
+pub(crate) async fn load_listed_head(
+    store: &StorageClient,
+    ns: &str,
+    listing: &NamespaceRemoteListing,
+) -> Result<Option<Manifest>> {
     let Some(ep) = listing.latest_manifest_epoch else {
         return Ok(None);
     };
@@ -304,7 +354,7 @@ pub(crate) async fn publish_first_metadata(
     }
     manifest.generation = listing.generation.clone();
     manifest.epoch = 1;
-    commit_next_manifest(store, ns, &manifest, 0).await
+    commit_from_validated_base(store, ns, &manifest, 0).await
 }
 
 async fn create_initial_manifest_in(
@@ -313,6 +363,7 @@ async fn create_initial_manifest_in(
     manifest: &Manifest,
     listing: &NamespaceRemoteListing,
 ) -> Result<Manifest> {
+    check_schema_version(manifest.schema_version, ns, manifest.epoch)?;
     if manifest.epoch != 0 {
         return Err(KallimaError::InvalidArgument(
             "initial manifest must have epoch 0".into(),
@@ -337,15 +388,46 @@ async fn create_initial_manifest_in(
 }
 
 /// Atomically commits the next manifest epoch (`expected_prev_epoch + 1`) using `PutMode::Create`.
-/// A lost response may turn into AlreadyExists when the IO scheduler retries the PUT.
-/// Only report a CAS loss if a different commit is durably visible at this epoch.
+/// External callers can construct a Manifest without loading the current layout.
 pub async fn commit_next_manifest(
     store: &StorageClient,
     ns: &str,
     next_manifest: &Manifest,
     expected_prev_epoch: u64,
 ) -> Result<Manifest> {
-    let target_epoch = expected_prev_epoch + 1;
+    let listing = store.inspect_namespace(ns).await?;
+    load_listed_manifest(store, ns, &listing).await?;
+    if listing.generation != next_manifest.generation
+        || listing.latest_manifest_epoch.unwrap_or(0) != expected_prev_epoch
+    {
+        store
+            .conflicts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(KallimaError::PreconditionFailed(format!(
+            "manifest base changed for {ns} at epoch {expected_prev_epoch}"
+        )));
+    }
+    commit_from_validated_base(store, ns, next_manifest, expected_prev_epoch).await
+}
+
+/// Engine callers have already loaded a compatible base or verified an empty head.
+/// A lost response may turn into AlreadyExists when the IO scheduler retries the PUT.
+/// Only report a CAS loss if a different commit is durably visible at this epoch.
+pub(crate) async fn commit_from_validated_base(
+    store: &StorageClient,
+    ns: &str,
+    next_manifest: &Manifest,
+    expected_prev_epoch: u64,
+) -> Result<Manifest> {
+    check_schema_version(next_manifest.schema_version, ns, next_manifest.epoch)?;
+    let target_epoch = expected_prev_epoch.checked_add(1).ok_or_else(|| {
+        KallimaError::InvalidArgument(format!("manifest epoch overflow for {ns}"))
+    })?;
+    if next_manifest.namespace_id != ns {
+        return Err(KallimaError::InvalidArgument(format!(
+            "manifest namespace mismatch for {ns}"
+        )));
+    }
     if next_manifest.epoch != target_epoch {
         return Err(KallimaError::InvalidArgument(format!(
             "next manifest epoch must be {target_epoch}, got {}",
@@ -386,6 +468,7 @@ pub async fn commit_next_manifest(
                 confirm_publication(store, ns, next_manifest).await
             }
             Ok(Some(stored)) => {
+                check_format(&stored, ns, target_epoch)?;
                 let winner: Commit<Manifest> = serde_json::from_slice(&stored).map_err(|e| {
                     KallimaError::CorruptArtifact(format!("unreadable CAS winner {key}: {e}"))
                 })?;
@@ -409,6 +492,7 @@ pub async fn commit_next_manifest(
 
 pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Result<()> {
     let listing = store.inspect_namespace(ns).await?;
+    load_listed_head(store, ns, &listing).await?;
     let key = store.tombstone_key(&generation_ns(ns, listing.generation.as_deref()));
     let tomb = Tombstone {
         namespace_id: ns.to_string(),

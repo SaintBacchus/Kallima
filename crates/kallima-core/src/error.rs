@@ -19,6 +19,7 @@ impl ErrorCode {
     pub const NAMESPACE_NOT_FOUND: Self = Self("KLM-1004");
     pub const NAMESPACE_DELETED: Self = Self("KLM-1005");
     pub const SNAPSHOT_EXPIRED: Self = Self("KLM-1006");
+    pub const UNSUPPORTED_MANIFEST: Self = Self("KLM-1007");
     pub const ALREADY_EXISTS: Self = Self("KLM-2001");
     pub const PRECONDITION_FAILED: Self = Self("KLM-2002");
     pub const CONFLICT_EXHAUSTED: Self = Self("KLM-2003");
@@ -78,6 +79,9 @@ pub enum KallimaError {
 
     #[error("[KLM-1006] read snapshot expired: {0}")]
     SnapshotExpired(String),
+
+    #[error("[KLM-1007] unsupported manifest: {0}")]
+    UnsupportedManifest(String),
 
     #[error("[KLM-2001] already exists: {0}")]
     AlreadyExists(String),
@@ -159,6 +163,7 @@ impl KallimaError {
             KallimaError::NamespaceNotFound(_) => ErrorCode::NAMESPACE_NOT_FOUND,
             KallimaError::NamespaceDeleted(_) => ErrorCode::NAMESPACE_DELETED,
             KallimaError::SnapshotExpired(_) => ErrorCode::SNAPSHOT_EXPIRED,
+            KallimaError::UnsupportedManifest(_) => ErrorCode::UNSUPPORTED_MANIFEST,
             KallimaError::AlreadyExists(_) => ErrorCode::ALREADY_EXISTS,
             KallimaError::PreconditionFailed(_) => ErrorCode::PRECONDITION_FAILED,
             KallimaError::ConflictExhausted(_) => ErrorCode::CONFLICT_EXHAUSTED,

@@ -211,9 +211,7 @@ pub async fn append_wal_conditional(
     batch: &WalBatch,
 ) -> Result<(usize, u32)> {
     let listing = store.inspect_namespace(ns).await?;
-    if listing.has_tombstone {
-        return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
-    }
+    super::manifest::load_listed_manifest(store, ns, &listing).await?;
     append_for_generation(store, ns, batch, listing.generation.as_deref()).await
 }
 

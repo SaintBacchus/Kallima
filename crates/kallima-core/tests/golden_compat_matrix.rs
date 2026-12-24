@@ -1,6 +1,6 @@
 //! Permanent Golden Binary Compatibility Matrix (`tests/fixtures/golden/`).
 //!
-//! Verifies that EVERY historical Kallima on-disk format (`manifest_v1..v4`, `kseg_v1`,
+//! Verifies that EVERY historical Kallima on-disk format (`manifest_v1..v3`, `kseg_v1`,
 //! `kseg_v2_kcol_v1`, `kseg_v2_kcol_v2`, `krbq_v1`, `krbq_v2`, `kspl_v1`, `kspl_v2`, `kenc_v1`)
 //! committed under `tests/fixtures/golden/` can be:
 //! 1. Verified byte-level for authentic magic/header versions;
@@ -40,7 +40,7 @@ use kallima_core::storage::layout::tree::KCOL2_MAGIC;
 use kallima_core::storage::layout::{
     KcolV2Column, KcolV2WriteOptions, KcolV2Writer, KcolVersionedReader,
 };
-use kallima_core::storage::manifest::{Manifest, SegmentRef};
+use kallima_core::storage::manifest::{load_latest_manifest, Manifest, SegmentRef};
 use kallima_core::storage::StorageClient;
 use kallima_core::types::{
     AttrValue, DistanceMetric, Document, Filter, GraphDirection, GraphQueryOptions,
@@ -842,7 +842,7 @@ async fn test_golden_manifests_v1_to_v4_compat() {
     assert!(m3.pinned_snapshots.contains_key("release_v1"));
     assert!(m3.schema.is_some());
 
-    // v4 + unknown future fields ignored losslessly
+    // Raw serde can project known fields from v4. Storage admission rejects it (manifest_compatibility.rs).
     let raw_v4 = fs::read_to_string(root.join("manifest_v4_future.json")).unwrap();
     let m4: Manifest = serde_json::from_str(&raw_v4).unwrap();
     assert_eq!(m4.schema_version, 4);
@@ -851,6 +851,21 @@ async fn test_golden_manifests_v1_to_v4_compat() {
     assert_eq!(m4.column_catalog.next_column_id, 4);
     assert!(m4.column_catalog.dropped_columns.contains_key(&3));
     assert_eq!(m4.recent_idempotency_keys.len(), 1);
+
+    let store = StorageClient::new(Arc::new(object_store::memory::InMemory::new()), None);
+    for (raw, parsed) in [(raw_v1, m1), (raw_v2, m2), (raw_v3, m3), (raw_v4, m4)] {
+        let ns = &parsed.namespace_id;
+        let key = store.manifest_epoch_key(ns, parsed.epoch);
+        store.put_create(&key, raw.into()).await.unwrap();
+        let loaded = load_latest_manifest(&store, ns).await;
+        if parsed.schema_version == 4 {
+            assert!(matches!(loaded, Err(KallimaError::UnsupportedManifest(_))));
+        } else {
+            let actual = loaded.unwrap().unwrap();
+            assert_eq!(actual.schema_version, parsed.schema_version);
+            assert_eq!(actual.segments, parsed.segments);
+        }
+    }
 }
 
 #[tokio::test]

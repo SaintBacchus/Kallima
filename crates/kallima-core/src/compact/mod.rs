@@ -32,7 +32,7 @@ use crate::storage::kseg::{
     DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
 };
 use crate::storage::manifest::{
-    commit_next_manifest, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
+    commit_from_validated_base, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
     SegmentRef, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_IDEMPOTENCY_KEYS,
 };
 use crate::storage::wal::{read_for_generation, Setsum, WalOp};
@@ -1026,9 +1026,23 @@ impl Compactor {
         let mut next_pending_gc: Vec<PendingGcObject> = Vec::new();
         let mut pending_seen: HashSet<String> = HashSet::new();
 
+        let prefix = format!("ns/{ns}/");
         for item in &base_manifest.pending_gc {
             if item.delete_after_ms <= now_ms && !pinned_protected.contains(&item.rel_key) {
                 if due_gc_seen.insert(item.rel_key.clone()) {
+                    // A grace root can describe a layout unknown to this client. Check
+                    // before staging data or publishing a GC-only retirement barrier.
+                    if let Some(epoch) =
+                        item.rel_key.strip_prefix(&prefix).and_then(manifest_number)
+                    {
+                        load_protected_manifest(
+                            &self.storage,
+                            ns,
+                            epoch,
+                            listing.generation.as_deref(),
+                        )
+                        .await?;
+                    }
                     due_gc_keys.push(item.rel_key.clone());
                 }
             } else if pending_seen.insert(item.rel_key.clone()) {
@@ -1070,7 +1084,8 @@ impl Compactor {
                 ..base_manifest.clone()
             };
             if let Err(e) =
-                commit_next_manifest(&self.storage, ns, &next_manifest, base_manifest.epoch).await
+                commit_from_validated_base(&self.storage, ns, &next_manifest, base_manifest.epoch)
+                    .await
             {
                 if matches!(e, KallimaError::PreconditionFailed(_)) {
                     self.compaction_conflicts.fetch_add(1, Ordering::Relaxed);
@@ -2053,7 +2068,9 @@ impl Compactor {
         };
 
         // 9. Atomic CAS commit of `manifests/{new_epoch:012}.json`!
-        match commit_next_manifest(&self.storage, ns, &next_manifest, base_manifest.epoch).await {
+        match commit_from_validated_base(&self.storage, ns, &next_manifest, base_manifest.epoch)
+            .await
+        {
             Ok(_) => {}
             Err(KallimaError::PreconditionFailed(msg)) => {
                 self.compaction_conflicts.fetch_add(1, Ordering::Relaxed);
@@ -2324,7 +2341,7 @@ impl Compactor {
             }
             // A conflicting or ambiguous CAS must leave all candidate objects untouched.
             // Use the physical locations from the original generation even after a recreate.
-            commit_next_manifest(&self.storage, ns, &barrier, prev).await?;
+            commit_from_validated_base(&self.storage, ns, &barrier, prev).await?;
         }
         if !dry_run {
             for path in paths {

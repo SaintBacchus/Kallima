@@ -1,6 +1,6 @@
 # 不可变 Segment、写时复制 Manifest 与在线写入分片
 
-**P1 设计提案，尚未实现。** 当前存储协议见[架构第 3、4、6 节](../ARCHITECTURE.md)，实施顺序见[路线图](ROADMAP.md#cow-roadmap)，验收计划见[基准规范](../BENCHMARKS.md#cow-validation)。下文的 v4 布局和新增字段用于说明协议，尚未成为磁盘格式、配置项或 SDK 接口。
+**P1 设计提案。Slice-34 已实现单流格式检查，在线分片尚未启用。** 当前存储协议见[架构第 3、4、6 节](../ARCHITECTURE.md)，实施顺序见[路线图](ROADMAP.md#cow-roadmap)，验收计划见[基准规范](../BENCHMARKS.md#cow-validation)。下文的 v4 布局和新增字段用于说明协议，尚未成为磁盘格式、配置项或 SDK 接口。
 
 ## 1. 一次扩容改变什么
 
@@ -66,7 +66,9 @@
 
 ### 4.1 首次从 v3 升级
 
-当前[兼容性测试](../crates/kallima-core/tests/golden_compat_matrix.rs)允许忽略未知字段。仅填写 `schema_version = 4` 或增加可选字段无法阻止旧程序把一部分数据当成全量数据处理。
+Slice-34 在[清单加载入口](../crates/kallima-core/src/storage/manifest.rs)检查顶层 `schema_version` 和 `required_features`。v1 至 v3 接受缺省或空的必需能力数组，保留对未知可选字段的读取兼容性。当前未实现任何可声明的额外能力。遇到未知版本或必需能力时返回不可重试的 `KLM-1007`。[原始 JSON 投影](../crates/kallima-core/tests/golden_compat_matrix.rs)能读出未来格式的部分字段，不能据此授权访问存储。
+
+Slice-34 之前的程序仍可忽略这些字段。格式检查也无法拦住已在途的 WAL 追加。首次在线升级仍须完成以下隔离和封存步骤。
 
 1. 先部署识别必需能力、升级状态和封存记录的读写器及维护工具。未知布局必须拒绝读写、恢复和清扫。隔离仍可访问该前缀的旧进程。无法完成隔离时继续使用 v3。
 2. 排空或隔离在途的旧压实、清扫与删除操作。在当前代际竞争下一个 Manifest 槽，写入带操作 ID 的升级准备记录，冻结源目录及维护变更。停止接收新的旧格式写入，允许已经发出的追加竞争最后的位置。

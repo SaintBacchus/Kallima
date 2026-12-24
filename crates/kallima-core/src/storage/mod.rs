@@ -1685,6 +1685,7 @@ impl StorageClient {
     pub async fn purge_namespace_objects(&self, ns: &str) -> Result<usize> {
         validate_namespace_id(ns)?;
         let victim = self.inspect_namespace(ns).await?;
+        manifest::load_listed_head(self, ns, &victim).await?;
         self.retire_namespace(ns, victim.generation.as_deref())
             .await
     }

@@ -62,7 +62,7 @@ use crate::storage::kcol::KcolReader;
 use crate::storage::kseg::{DOCS_KCOL_FILE, DOCS_VEC_FILE};
 use crate::storage::layout::stats::TableStats;
 use crate::storage::manifest::{
-    commit_next_manifest, has_tombstone, load_latest_manifest, load_listed_manifest,
+    commit_from_validated_base, has_tombstone, load_latest_manifest, load_listed_manifest,
     load_manifest_epoch_in, publish_first_metadata, Manifest, PendingGcObject, SegmentRef,
     MANIFEST_SCHEMA_VERSION,
 };
@@ -1938,7 +1938,9 @@ impl KallimaEngine {
                         StorageClient::manifest_epoch_rel_key(ns, base.epoch),
                         del_after,
                     );
-                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                    match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch)
+                        .await
+                    {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2023,7 +2025,9 @@ impl KallimaEngine {
                         StorageClient::manifest_epoch_rel_key(ns, base.epoch),
                         del_after,
                     );
-                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                    match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch)
+                        .await
+                    {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2132,7 +2136,9 @@ impl KallimaEngine {
                         StorageClient::manifest_epoch_rel_key(ns, base.epoch),
                         del_after,
                     );
-                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                    match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch)
+                        .await
+                    {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2269,7 +2275,9 @@ impl KallimaEngine {
                         StorageClient::manifest_epoch_rel_key(ns, base.epoch),
                         del_after,
                     );
-                    match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+                    match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch)
+                        .await
+                    {
                         Ok(saved) => saved,
                         Err(
                             KallimaError::AlreadyExists(_) | KallimaError::PreconditionFailed(_),
@@ -2377,7 +2385,7 @@ impl KallimaEngine {
                 del_after,
             );
 
-            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+            match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
                     if let Some(ref handle) = hot_handle {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
@@ -2484,7 +2492,7 @@ impl KallimaEngine {
                 del_after,
             );
 
-            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+            match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
                     if let Some(ref handle) = hot_handle {
                         let mut st = handle.state.write().unwrap_or_else(|e| e.into_inner());
@@ -2649,7 +2657,7 @@ impl KallimaEngine {
                 del_after,
             );
 
-            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+            match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
                     self.install_hot_metadata(ns, &committed).await;
                     return Ok(pin);
@@ -2699,7 +2707,7 @@ impl KallimaEngine {
                 del_after,
             );
 
-            match commit_next_manifest(&self.inner.storage, ns, &next, base.epoch).await {
+            match commit_from_validated_base(&self.inner.storage, ns, &next, base.epoch).await {
                 Ok(committed) => {
                     self.install_hot_metadata(ns, &committed).await;
                     return Ok(true);
@@ -2903,7 +2911,8 @@ impl KallimaEngine {
                 updated_at_ms: now_ms,
             };
 
-            match commit_next_manifest(&self.inner.storage, ns, &next_manifest, latest.epoch).await
+            match commit_from_validated_base(&self.inner.storage, ns, &next_manifest, latest.epoch)
+                .await
             {
                 Ok(committed) => {
                     if let Some(ref handle) = hot_handle {
@@ -7597,7 +7606,7 @@ impl KallimaEngine {
                 ..src_manifest
             };
             put_in_flight = true;
-            commit_next_manifest(store, target_ns, &target_manifest, 0).await?;
+            commit_from_validated_base(store, target_ns, &target_manifest, 0).await?;
             Ok(BranchReport {
                 source_namespace: source_ns.to_string(),
                 target_namespace: target_ns.to_string(),
@@ -8026,6 +8035,7 @@ impl KallimaEngine {
         // Resolve the victim before waiting for a writer. A slow delete must
         // not advance the fence twice if another client already replaced it.
         let victim = self.inner.storage.inspect_namespace(ns).await?;
+        crate::storage::manifest::load_listed_head(&self.inner.storage, ns, &victim).await?;
         if let Some(handle) = &hot_handle {
             if handle.generation != victim.generation {
                 self.inner.cache.check_generation(handle, &victim)?;
@@ -8366,6 +8376,9 @@ fn fail_writes(requests: Vec<QueuedWrite>, err: KallimaError) {
                     available: *available,
                 },
                 KallimaError::PreconditionFailed(s) => KallimaError::PreconditionFailed(s.clone()),
+                KallimaError::UnsupportedManifest(s) => {
+                    KallimaError::UnsupportedManifest(s.clone())
+                }
                 _ => KallimaError::Storage(err.to_string()),
             };
             let _ = item.resp_tx.send(Err(copy));
