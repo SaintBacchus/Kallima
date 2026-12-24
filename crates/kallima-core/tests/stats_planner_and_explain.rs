@@ -406,6 +406,7 @@ fn test_three_stage_pipeline_binder_optimizer_and_cost_guided_planner() {
         vector_engine: "ivf-rabitq-v1".into(),
         fulltext_engine: "tantivy-split-v1".into(),
         vector_nlist: 128,
+        vector_nlist_known: true,
         has_lossless_vectors: true,
         is_cold: false,
         stats_source: "hot_kcol_footer".into(),

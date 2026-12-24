@@ -83,6 +83,10 @@ pub struct SegmentRef {
     /// KSG2 trailer. Only a read hint, never a substitute for the directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_tail_bytes: Option<u64>,
+    /// Actual primary IVF leaf count at build time. Zero records an absent
+    /// primary index. Older manifests may omit the statistic entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_nlist: Option<usize>,
     pub doc_count: usize,
     /// LSM tier level (`0` = freshly flushed WAL mini-segment, `1+` = merged tiers).
     #[serde(default)]

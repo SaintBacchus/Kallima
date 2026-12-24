@@ -2974,6 +2974,10 @@ impl IvfRabitqVectorReader {
 }
 
 impl VectorReader for IvfRabitqVectorReader {
+    fn partition_count(&self) -> Option<usize> {
+        Some(self.coarse.header.nlist)
+    }
+
     fn engine_id(&self) -> &'static str {
         self.coarse.header.bits.engine_id()
     }

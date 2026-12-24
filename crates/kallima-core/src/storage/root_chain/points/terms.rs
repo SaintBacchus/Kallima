@@ -499,6 +499,7 @@ mod tests {
                 tokenizer_id: TOKENIZER_BILINGUAL_BIGRAM.into(),
                 size_bytes: 1,
                 docs_tail_bytes: None,
+                vector_nlist: None,
                 doc_count: n,
                 level: 0,
                 del_gen: 0,

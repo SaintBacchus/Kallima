@@ -1025,6 +1025,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 准备阶段使用调用者的 MaintenancePool，登记读取沿用并发上限。登记和发布本身不会自动继承准备阶段的后台限速。只有输入与全部已验收输出逐项一致、且没有待处理 WAL 时才共享一次文件校验。共享文件损坏时需凭票据取消构建并从原始输入重建。
     - 在线 WAL 路径不变。该入口构建可供精确检索的 KRUN，未生成 Tantivy 或 ANN 索引。归一化期间仍需容纳批次与主键状态，单批规模受内存约束。见[同总预算和串行对照](BENCHMARKS.md#slice-67)。
 
+  - **Slice 68（RaBitQ 位宽与分区统计）**
+    - [向量分区数](docs/COW_MANIFEST_DESIGN.md#rabitq-observability)统计当前可见的主向量索引的最大叶分区数。没有主向量 IVF 索引时 `vector_nlist = 0`、`vector_nlist_known = true`。任一参与统计的段缺少可信计数时返回 0 和 false，避免用其余段的最大值低估分区数。命名向量独立于该统计。
+    - 新段从实际 KRBQ、KIVF 固定头读取计数，写入 `SegmentRef.vector_nlist`。旧清单的缺省字段反序列化为 `None`，本地已缓存的索引头或打开的 Reader 可补足信息。统计不为计数下载完整索引。Rust 完整结构体字面量需补新字段。Python 统计保留原整数并增加布尔项。见[同分区同探测下的位宽实测](BENCHMARKS.md#slice-68)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

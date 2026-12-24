@@ -201,6 +201,44 @@ impl VectorBackend for IvfSq8VectorBackend {
     }
 }
 
+/// Fixed-size metadata only. Opening an IVF reader would rebuild the ID map.
+pub(super) fn artifact_nlist(path: &Path) -> Result<usize> {
+    use crate::index::vector::flat::{le_u32, le_u64};
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut bytes = [0u8; HEADER_SIZE];
+    file.read_exact(&mut bytes)?;
+    let dim = le_u32(&bytes, 8);
+    let count = le_u32(&bytes, 12);
+    let k = le_u32(&bytes, 16);
+    let stride = le_u32(&bytes, 20);
+    let centroids = le_u64(&bytes, 24);
+    let clusters = le_u64(&bytes, 32);
+    let postings = le_u64(&bytes, 40);
+    let centroid_end = u64::from(k)
+        .checked_mul(u64::from(dim) * 4)
+        .and_then(|size| centroids.checked_add(size));
+    let slots_end = clusters.checked_add((u64::from(k) + 1) * 8 + u64::from(count) * 4);
+    let end = postings.checked_add(u64::from(count) * u64::from(stride));
+    if &bytes[..4] != MAGIC
+        || metric_from_tag(bytes[6]).is_err()
+        || centroids < HEADER_SIZE as u64 + (u64::from(count) + 1) * 4
+        || centroid_end != Some(clusters)
+        || slots_end != Some(postings)
+        || bytes[4..6] != VERSION.to_le_bytes()
+        || dim == 0
+        || k == 0
+        || k > count.max(1)
+        || u64::from(stride) < u64::from(dim) + 12
+        || end != Some(file.metadata()?.len())
+    {
+        return Err(KallimaError::CorruptArtifact(
+            "invalid KIVF statistics header".into(),
+        ));
+    }
+    Ok(k as usize)
+}
+
 pub struct IvfSq8VectorReader {
     mmap: Mmap,
     metric: DistanceMetric,
@@ -358,6 +396,10 @@ impl IvfSq8VectorReader {
 }
 
 impl VectorReader for IvfSq8VectorReader {
+    fn partition_count(&self) -> Option<usize> {
+        Some(self.k)
+    }
+
     fn engine_id(&self) -> &'static str {
         "ivf-sq8-v1"
     }

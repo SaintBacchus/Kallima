@@ -1,4 +1,5 @@
 mod bm25;
+mod vector_stats;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -6721,7 +6722,8 @@ impl KallimaEngine {
     /// Collects merged column statistics (`HLL NDV` + `Top-16 MCV` + `null_fraction` + `min/max`)
     /// and an optional local `KcolReader` Bitmap/ZoneMap oracle with **0 remote segment data IO**.
     ///
-    /// - **Hot** namespaces read directly from in-memory `OpenedSegment` + `DeltaOverlay` (**0 IO**).
+    /// - **Hot** namespaces use in-memory readers and the delta. Legacy segments without
+    ///   loaded vector readers can use local metadata or fixed-size index headers.
     /// - **Warm** namespaces read manifest metadata + local disk `docs.kcol` footers (**0 remote data GETs**).
     /// - **Cold** namespaces read only manifest metadata (`manifests/{epoch:012}.json`, **0 `.kseg` downloads**).
     async fn collect_table_stats_and_oracle(
@@ -6748,18 +6750,29 @@ impl KallimaEngine {
                     .map(|s| s.fulltext_engine.clone())
                     .unwrap_or_else(|| self.inner.cfg.default_fulltext_engine.clone()),
                 is_cold: false,
+                vector_nlist_known: true,
                 ..TableStats::default()
             };
 
+            for (idx, reference) in st.manifest.segments.iter().enumerate() {
+                let reader = st
+                    .segments
+                    .get(idx)
+                    .filter(|s| s.reader.seg_id == reference.seg_id)
+                    .map(|s| s.reader.as_ref());
+                vector_stats::merge(
+                    &mut stats,
+                    reference,
+                    reader,
+                    reader.map(|r| r.seg_dir.as_path()),
+                );
+            }
             let mut has_kcol_stats = false;
             let mut all_clean_kcol = st.delta.is_empty() && !st.segments.is_empty();
             let mut hot_arcs = Vec::with_capacity(st.segments.len());
             for seg in &st.segments {
                 if seg.reader.docs.has_lossless_vectors() {
                     stats.has_lossless_vectors = true;
-                }
-                if let Some(ref lazy) = seg.reader.lazy_rabitq {
-                    stats.vector_nlist = stats.vector_nlist.max(lazy.nlist());
                 }
                 if let Some(kcol) = seg.reader.docs.kcol() {
                     let seg_cols =
@@ -6845,6 +6858,7 @@ impl KallimaEngine {
                 fulltext_engine: self.inner.cfg.default_fulltext_engine.clone(),
                 is_cold: true,
                 stats_source: "empty_namespace".into(),
+                vector_nlist_known: true,
                 ..TableStats::default()
             };
             return Ok((stats, None, KcolSegmentOracle::None));
@@ -6865,6 +6879,7 @@ impl KallimaEngine {
                 .last()
                 .map(|s| s.fulltext_engine.clone())
                 .unwrap_or_else(|| self.inner.cfg.default_fulltext_engine.clone()),
+            vector_nlist_known: true,
             ..TableStats::default()
         };
 
@@ -6875,6 +6890,7 @@ impl KallimaEngine {
                 &generation_ns(ns, manifest.generation.as_deref()),
                 &seg_ref.seg_id,
             );
+            vector_stats::merge(&mut stats, seg_ref, None, Some(&seg_dir));
             if seg_dir.join(DOCS_VEC_FILE).exists() {
                 stats.has_lossless_vectors = true;
             }
@@ -6923,6 +6939,7 @@ impl KallimaEngine {
                 namespace: ns.to_string(),
                 total_rows: batch.num_rows() as u64,
                 stats_source: "sys_virtual_table".into(),
+                vector_nlist_known: true,
                 ..TableStats::default()
             });
         }
@@ -7057,6 +7074,7 @@ impl KallimaEngine {
             let stats = TableStats {
                 namespace: ns.to_string(),
                 stats_source: "sys_virtual_table".into(),
+                vector_nlist_known: true,
                 ..TableStats::default()
             };
             (table, stats, ctx, KcolSegmentOracle::None)

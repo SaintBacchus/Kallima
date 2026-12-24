@@ -106,7 +106,7 @@ pub fn choose_vector_strategy(
     let dim = stats.vector_dim.max(128);
     let nlist = if stats.vector_nlist > 0 {
         stats.vector_nlist
-    } else if stats.vector_engine.starts_with("ivf-") {
+    } else if !stats.vector_nlist_known && stats.vector_engine.starts_with("ivf-") {
         ((total as f64).sqrt().round() as usize).clamp(8, 1024)
     } else {
         1
@@ -1120,6 +1120,24 @@ mod tests {
     use crate::storage::layout::stats::ColumnStatsBuilder;
 
     #[test]
+    fn known_unpartitioned_stats_do_not_estimate_an_ivf_leaf_count() {
+        let mut stats = TableStats {
+            total_rows: 99_000,
+            vector_dim: 128,
+            vector_engine: "ivf-rabitq-v1".into(),
+            vector_nlist_known: true,
+            ..Default::default()
+        };
+        let known = choose_vector_strategy(&stats, true, 0.2, 10);
+        stats.vector_nlist_known = false;
+        let missing = choose_vector_strategy(&stats, true, 0.2, 10);
+        stats.vector_engine = "flat-sq8-v1".into();
+        let flat = choose_vector_strategy(&stats, true, 0.2, 10);
+        assert_eq!(known.pruned_scan_cost, flat.pruned_scan_cost);
+        assert_ne!(known.pruned_scan_cost, missing.pruned_scan_cost);
+    }
+
+    #[test]
     fn test_cost_guided_strategy_across_low_medium_high_selectivity_and_and_reorder() {
         let mut cat_b = ColumnStatsBuilder::new().with_index_flags(true, false);
         let mut score_b = ColumnStatsBuilder::new().with_index_flags(false, true);
@@ -1148,6 +1166,7 @@ mod tests {
             vector_engine: "ivf-rabitq-v1".into(),
             fulltext_engine: "tantivy-split-v1".into(),
             vector_nlist: 256,
+            vector_nlist_known: true,
             has_lossless_vectors: true,
             is_cold: true,
             stats_source: "kcol_footer_hll_mcv".into(),

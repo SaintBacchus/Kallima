@@ -249,6 +249,7 @@ mod tests {
                 tokenizer_id: String::new(),
                 size_bytes: 0,
                 docs_tail_bytes: None,
+                vector_nlist: None,
                 doc_count: ids.len(),
                 level: 0,
                 del_gen: 0,

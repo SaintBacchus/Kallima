@@ -362,6 +362,11 @@ pub trait VectorBackend: Send + Sync {
 
 /// Lightweight, thread-safe read-only handle for vector similarity search with pre-filtering.
 pub trait VectorReader: Send + Sync {
+    /// Exact number of leaf partitions, if exposed by this index.
+    fn partition_count(&self) -> Option<usize> {
+        None
+    }
+
     fn engine_id(&self) -> &'static str;
     fn dim(&self) -> usize;
     fn metric(&self) -> DistanceMetric;

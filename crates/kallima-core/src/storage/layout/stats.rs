@@ -692,8 +692,12 @@ pub struct TableStats {
     pub vector_dim: usize,
     pub vector_engine: String,
     pub fulltext_engine: String,
-    /// Number of IVF/RaBitQ partitions (when known, 0 for flat engines).
+    /// Maximum primary IVF leaf count over visible segments. Zero when
+    /// unpartitioned or unknown, for backwards-compatible planner fallback.
     pub vector_nlist: usize,
+    /// False when any visible IVF segment lacks trustworthy metadata.
+    #[serde(default)]
+    pub vector_nlist_known: bool,
     pub has_lossless_vectors: bool,
     pub is_cold: bool,
     pub stats_source: String,

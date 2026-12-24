@@ -1711,6 +1711,13 @@ impl Compactor {
                     } else {
                         None
                     };
+                    // Capture the trained leaf count before removing the staging
+                    // file. Hierarchical training need not keep its target count.
+                    let vector_nlist = match vec_path_opt {
+                        Some(path) => crate::index::vector::artifact_nlist(&vec_id, path)?,
+                        None if vec_id.starts_with("ivf-") => Some(0),
+                        None => None,
+                    };
                     drop(vec_slot_to_doc_idx);
 
                     let mut named_spaces_meta: BTreeMap<String, NamedVectorSpaceMeta> = BTreeMap::new();
@@ -1831,7 +1838,7 @@ impl Compactor {
                     }
                     maybe_trim_heap();
 
-                    outputs.push((seg_id_clone, kseg_out, packed, doc_count));
+                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist));
                     if final_output {
                         break;
                     }
@@ -1949,7 +1956,7 @@ impl Compactor {
             }
 
             let mut staged = Vec::with_capacity(build_results.len());
-            for (new_seg_id, kseg_path, packed, count) in build_results {
+            for (new_seg_id, kseg_path, packed, count, vector_nlist) in build_results {
                 let seg_key = self.storage.segment_key(&physical, &new_seg_id);
                 self.storage.put_create_file(&seg_key, &kseg_path).await?;
                 uploaded_keys.push(seg_key);
@@ -1962,6 +1969,7 @@ impl Compactor {
                     tokenizer_id: self.tokenizer_id.clone(),
                     size_bytes: packed.size_bytes,
                     docs_tail_bytes: packed.docs_tail_bytes,
+                    vector_nlist,
                     doc_count: count,
                     level: new_seg_level,
                     del_gen: 0,

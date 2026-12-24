@@ -1176,7 +1176,12 @@ class KallimaClient:
         )
 
     def table_stats(self, namespace: str) -> dict[str, Any]:
-        """Returns merged per-column HLL NDV, Top-16 MCV, null_fraction, and min/max stats (0 data IO)."""
+        """Returns merged column and primary vector statistics without remote segment reads.
+
+        `vector_nlist` is the maximum leaf count across visible primary IVF
+        indexes. Zero with `vector_nlist_known=True` means unpartitioned.
+        If any old segment lacks metadata, it is zero with the flag false.
+        """
         return self._native.table_stats(namespace)
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
