@@ -310,3 +310,4 @@ async fn clock_regression_and_revision_key_reuse_cannot_bypass_conditions() -> T
 
 mod oracle;
 mod reads;
+mod search;

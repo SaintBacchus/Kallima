@@ -398,6 +398,15 @@ impl ColumnBatch {
 
     /// Materializes a slice of [`Document`]s into a [`ColumnBatch`].
     pub fn from_documents(docs: &[Document], projection: Option<&[String]>) -> Result<Self> {
+        Self::from_rows(docs, projection)
+    }
+
+    // The routed reader has a selection of borrowed rows. Avoid cloning all
+    // vectors and text merely to aggregate a few projected attributes.
+    pub(crate) fn from_rows<D: std::borrow::Borrow<Document>>(
+        docs: &[D],
+        projection: Option<&[String]>,
+    ) -> Result<Self> {
         let mut col_names: Vec<String> = Vec::new();
         if let Some(proj) = projection {
             for c in proj {
@@ -412,7 +421,7 @@ impl ColumnBatch {
             col_names.push("_updated_at_ms".into());
             let mut attr_keys = BTreeSet::new();
             for d in docs {
-                for k in d.attributes.keys() {
+                for k in d.borrow().attributes.keys() {
                     attr_keys.insert(k.clone());
                 }
             }
@@ -422,8 +431,10 @@ impl ColumnBatch {
         let mut schema = Vec::with_capacity(col_names.len());
         let mut columns = Vec::with_capacity(col_names.len());
         for name in col_names {
-            let scalars: Vec<ScalarValue> =
-                docs.iter().map(|d| lookup_doc_field(d, &name)).collect();
+            let scalars: Vec<ScalarValue> = docs
+                .iter()
+                .map(|d| lookup_doc_field(d.borrow(), &name))
+                .collect();
             let dtype = infer_column_dtype(&name, &scalars);
             let vec = ColumnVector::from_scalars(&dtype, &scalars);
             schema.push((name, dtype));
@@ -721,11 +732,13 @@ impl ColumnBatch {
                 };
                 (mn, dt)
             };
-            let dt = vals
-                .iter()
-                .find(|v| !v.is_null())
-                .map(ScalarValue::dtype)
-                .unwrap_or(fallback_dt);
+            // Individual groups can overflow into F64 or produce different
+            // scalar types. Preserve every value, including exact I64 sums.
+            let mut types = vals.iter().filter(|v| !v.is_null()).map(ScalarValue::dtype);
+            let mut dt = types.next().unwrap_or(fallback_dt);
+            if types.any(|next| next != dt) {
+                dt = DType::Null; // Dynamic column
+            }
             out_cols.push(ColumnVector::from_scalars(&dt, &vals));
             out_schema.push((name, dt));
         }
@@ -794,7 +807,12 @@ fn infer_column_dtype(name: &str, scalars: &[ScalarValue]) -> DType {
         cur = match cur {
             None => Some(dt),
             Some(ref prev) if prev == &dt => Some(dt),
-            Some(ref prev) => crate::dtype::common_supertype(prev, &dt).or(Some(DType::Null)),
+            Some(ref prev) => match crate::dtype::common_supertype(prev, &dt) {
+                Some(wider) => Some(wider),
+                // Dynamic is final. A later row must not narrow an already
+                // heterogeneous column and silently turn old values into NULL.
+                None => return DType::Null,
+            },
         };
     }
     cur.unwrap_or(DType::Null)

@@ -547,7 +547,9 @@ impl Ord for HeapItem {
         other
             .score
             .total_cmp(&self.score)
-            .then_with(|| other.slot.cmp(&self.slot))
+            // The largest slot loses a tie. Compacted rows are in ID order,
+            // even when an allow-set visits those slots in arbitrary order.
+            .then_with(|| self.slot.cmp(&other.slot))
     }
 }
 impl PartialOrd for HeapItem {
@@ -561,9 +563,10 @@ pub(crate) fn push_top_k(heap: &mut BinaryHeap<HeapItem>, top_k: usize, score: f
     if heap.len() < top_k {
         heap.push(HeapItem { score, slot });
     } else if let Some(min_top) = heap.peek() {
-        if score > min_top.score {
+        let candidate = HeapItem { score, slot };
+        if candidate < *min_top {
             heap.pop();
-            heap.push(HeapItem { score, slot });
+            heap.push(candidate);
         }
     }
 }
@@ -585,4 +588,22 @@ pub(crate) fn finalize_heap<F: Fn(usize) -> String>(
             score: it.score,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tie_tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_keeps_the_smallest_slot_regardless_of_visit_order() {
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut heap = BinaryHeap::new();
+            for i in order {
+                push_top_k(&mut heap, 2, [0., 0., 1.][i], i);
+            }
+            let hits = finalize_heap(heap, |i| i.to_string());
+            assert_eq!(hits[0].doc_id, "2");
+            assert_eq!(hits[1].doc_id, "0");
+        }
+    }
 }

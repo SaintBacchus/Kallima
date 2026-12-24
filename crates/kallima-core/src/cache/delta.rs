@@ -648,7 +648,7 @@ impl DeltaOverlay {
     }
 }
 
-fn score_exact(q: &[f32], v: &[f32], metric: DistanceMetric) -> f32 {
+pub(crate) fn score_exact(q: &[f32], v: &[f32], metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => {
             let dot = crate::simd::dot_f32(q, v);

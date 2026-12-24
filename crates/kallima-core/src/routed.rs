@@ -15,8 +15,10 @@ use crate::storage::wal::{WalBatch, WalOp};
 use crate::storage::StorageClient;
 use crate::{Document, SupersedeResult};
 
+mod search;
 mod snapshot;
 mod validate;
+pub use search::{RoutedHits, RoutedPlan, RoutedQuery, SharedRange};
 pub use snapshot::{RoutedPage, RoutedSnapshot};
 
 #[derive(Clone, Debug)]

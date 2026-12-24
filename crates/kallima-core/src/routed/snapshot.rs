@@ -67,7 +67,8 @@ impl Cursor {
 pub struct RoutedSnapshot {
     root: Root,
     cut: Cut,
-    documents: BTreeMap<String, Document>,
+    pub(super) documents: BTreeMap<String, Document>,
+    pub(super) directory: Directory,
 }
 
 impl RoutedSnapshot {
@@ -209,6 +210,7 @@ impl RoutedWriter {
         Ok(RoutedSnapshot {
             root,
             cut,
+            directory,
             documents,
         })
     }
