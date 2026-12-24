@@ -97,14 +97,7 @@ impl RootLog {
         if root.identity() != *target {
             return Err(corrupt(format!("protected root {} replaced", target.epoch)));
         }
-        let dir = Directory::open(
-            self.store.clone(),
-            &self.ns,
-            self.generation(),
-            root.directory().clone(),
-        )
-        .await?;
-        self.replay_batches(&root, &dir, |_| {}).await?;
+        self.validate_view(&root).await?;
         Ok(root)
     }
 

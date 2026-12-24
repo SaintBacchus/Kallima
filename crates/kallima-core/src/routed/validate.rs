@@ -86,6 +86,29 @@ pub(super) fn normalize(
             if key.is_empty() {
                 return Err(InvalidArgument("empty idempotency key".into()));
             }
+            if let Some(id) = state.legacy_keys.get(key) {
+                // Compacted v3 receipts retain only (key, new_id). Require
+                // evidence of the same transition before recognizing a retry.
+                if id != &new_document.id
+                    || !docs.get(old_id).is_some_and(|d| {
+                        d.superseded_by.as_ref() == Some(id)
+                            && d.valid_until_ms == Some(*effective_at_ms)
+                    })
+                {
+                    return Err(PreconditionFailed(
+                        "cannot verify compacted revision".into(),
+                    ));
+                }
+                results.push(SupersedeResult {
+                    namespace: state.namespace.clone(),
+                    wal_seq: state.wal_seq,
+                    old_id: old_id.clone(),
+                    new_id: id.clone(),
+                    effective_at_ms: *effective_at_ms,
+                    deduplicated: true,
+                });
+                continue;
+            }
             if let Some(previous) = state.keys.get(key) {
                 if &previous.old_id != old_id
                     || previous.new_id != new_document.id

@@ -260,7 +260,9 @@ impl RootLog {
         let mut entries = BTreeMap::new();
         for item in inventory.objects {
             if let Some(key) = item.rel_key.strip_prefix(&prefix) {
-                if eligible(key, base.checkpoint_epoch()) {
+                // The immutable v3 chain and upgrade record are evidence for
+                // the sealed prefix, even after later v4 checkpoints advance.
+                if eligible(key, base.checkpoint_epoch()) && !base.legacy_manifest(key) {
                     entries.insert(key.to_string(), item);
                 }
             }

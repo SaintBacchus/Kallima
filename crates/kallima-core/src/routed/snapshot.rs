@@ -205,7 +205,7 @@ impl RoutedWriter {
         }) {
             return Err(expired());
         }
-        let (directory, mut documents) = match self.materialize(&root).await {
+        let (directory, mut documents, state) = match self.materialize(&root).await {
             Ok(rows) => rows,
             Err(error) => {
                 // A missing dependency is corruption while the original root
@@ -239,7 +239,7 @@ impl RoutedWriter {
         // Applying TTL before choosing the last replacement would resurrect
         // an older, longer-lived version of the same ID.
         documents.retain(|_, d| d.is_alive_and_valid(validity, eval_ts_ms));
-        if let Some(schema) = self.state(&root)?.schema {
+        if let Some(schema) = state.schema {
             for d in documents.values_mut() {
                 schema.apply_read_defaults(&mut d.attributes, None);
             }

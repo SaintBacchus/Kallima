@@ -15,11 +15,14 @@ use crate::error::{KallimaError, Result};
 mod gc;
 mod guards;
 mod streams;
+mod upgrade;
 pub use gc::GcPlan;
 use gc::Reclamation;
 use guards::Guards;
 pub use guards::Protection;
 use streams::Journal;
+use upgrade::Legacy;
+pub use upgrade::{InFlightAppend, Isolation, Upgrade};
 
 const VERSION: u32 = 4;
 const FEATURES: [&str; 2] = ["root_chain_v1", "routing_v1"];
@@ -54,6 +57,8 @@ struct View {
     directory: RoutingRoot,
     #[serde(default, skip_serializing_if = "Journal::is_empty")]
     journal: Journal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy: Option<Legacy>,
     #[serde(default, skip_serializing_if = "Guards::is_empty")]
     guards: Guards,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -71,7 +76,7 @@ pub struct Root {
 
 impl Root {
     pub fn wal_seq(&self) -> u64 {
-        self.view.journal.seq()
+        self.legacy_seq().saturating_add(self.view.journal.seq())
     }
     pub(crate) fn write_state(&self) -> &str {
         &self.view.journal.state
@@ -102,6 +107,7 @@ impl Root {
             && (self.view.checkpoint == parent.view.checkpoint
                 || self.view.checkpoint == self.view.parent)
             && self.directory().follows(parent.directory())
+            && self.view.legacy == parent.view.legacy
             && self.view.journal.follows(&parent.view.journal)
             && self
                 .view
@@ -134,6 +140,7 @@ impl Proposal {
     }
 }
 
+#[derive(Clone)]
 pub struct RootLog {
     store: Arc<StorageClient>,
     ns: String,
@@ -142,6 +149,9 @@ pub struct RootLog {
 
 fn features(view: &View) -> Vec<String> {
     let mut features = FEATURES.map(String::from).to_vec();
+    if view.legacy.is_some() {
+        features.push("sealed_v3_v1".into());
+    }
     if !view.journal.is_empty() {
         features.push("partition_wal_v1".into());
     }
@@ -156,7 +166,14 @@ impl RootLog {
     pub async fn bind(store: Arc<StorageClient>, ns: &str) -> Result<Self> {
         validate_namespace_id(ns)?;
         let listing = store.inspect_namespace(ns).await?;
-        Self::check_layout(ns, &listing)?;
+        if listing.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(ns.into()));
+        }
+        if listing.latest_manifest_epoch.is_none() && !listing.wal_seqs.is_empty() {
+            return Err(KallimaError::UnsupportedManifest(
+                "single-stream data requires migration".into(),
+            ));
+        }
         let generation = match listing.generation {
             Some(tag) => tag,
             None if listing.latest_manifest_epoch.is_none() => store.ensure_generation(ns).await?,
@@ -191,18 +208,6 @@ impl RootLog {
         })
     }
 
-    fn check_layout(ns: &str, listing: &NamespaceRemoteListing) -> Result<()> {
-        if listing.has_tombstone {
-            return Err(KallimaError::NamespaceDeleted(ns.into()));
-        }
-        if !listing.wal_seqs.is_empty() || listing.manifest_epochs.contains(&0) {
-            return Err(KallimaError::UnsupportedManifest(
-                "single-stream data requires migration".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn generation(&self) -> Option<&str> {
         Some(&self.generation)
     }
@@ -212,7 +217,12 @@ impl RootLog {
         if listing.generation.as_deref() != self.generation() {
             return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
         }
-        Self::check_layout(&self.ns, &listing)?;
+        if listing.has_tombstone {
+            return Err(KallimaError::NamespaceDeleted(self.ns.clone()));
+        }
+        if !listing.wal_seqs.is_empty() || listing.manifest_epochs.contains(&0) {
+            self.check_legacy_layout(&listing).await?;
+        }
         Ok(listing.latest_manifest_epoch)
     }
 
@@ -260,6 +270,7 @@ impl RootLog {
                 checkpoint: None,
                 directory: directory.root().clone(),
                 journal: Journal::default(),
+                legacy: None,
                 guards: Guards::default(),
                 attempts: BTreeMap::new(),
                 gc: Reclamation::default(),
@@ -344,6 +355,7 @@ impl RootLog {
     }
 
     async fn validate_view(&self, root: &Root) -> Result<()> {
+        self.legacy_input(root).await?;
         let directory = Directory::open(
             self.store.clone(),
             &self.ns,

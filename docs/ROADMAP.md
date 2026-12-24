@@ -85,7 +85,7 @@
 - [x] **Slice-38　跨流读快照与版本覆盖**。固定根、各流截点和读时间。[单流对照](../crates/kallima-core/src/routed/tests/oracle.rs)核对点查、分页、计数、Patch、删除与 TTL。[MinIO 验证](../BENCHMARKS.md#slice-38)覆盖冷续页与游标过期。
 - [x] **Slice-39　共享段查询与归并**。[双段对照](../crates/kallima-core/src/routed/tests/search.rs)验证每段只调度一次、截断前屏蔽旧版本、全文全局统计、RRF、聚合与过滤。[WikiSplit 与 MinIO 实验](../BENCHMARKS.md#slice-39)另测向量 Recall@10。
 - [x] **Slice-40　可达性 GC 与发布隔离**。[故障测试](../crates/kallima-core/src/storage/root_chain/tests/gc.rs)及[读者与代际验证](../crates/kallima-core/src/routed/tests/reads.rs)覆盖固定快照、保留窗口、恢复、未决任务和同名重建。[MinIO 实验](../BENCHMARKS.md#slice-40)验证保护集合零误删、清扫竞争与中断接管。
-- [ ] **Slice-41　v3 首次升级与故障接管**。先隔离旧客户端和维护任务，让封存帧与旧 WAL 追加竞争同一槽位。验证两种胜出顺序及封存响应丢失，接管后向前完成，已确认尾部不丢不重。
+- [x] **Slice-41　v3 首次升级与故障接管**。[故障测试](../crates/kallima-core/src/storage/root_chain/tests/upgrade.rs)和[真实压实段对照](../crates/kallima-core/src/routed/tests/upgrade.rs)覆盖写入与封存竞争、未知回执和冷接管。[MinIO 记录](../BENCHMARKS.md#slice-41)核对两种顺序下的用户序号和文档集合。
 - [ ] **Slice-42　手动在线拆分与归并**。只在显式请求下切换写入范围。用 MinIO 请求记录证明切换任务对历史段与位图的读写和复制字节均为零，记录最长写入停顿、P99 与根提交冲突率。
 
 #### C. 后台整理、并行构建与自适应扩容（设计第 6 节）

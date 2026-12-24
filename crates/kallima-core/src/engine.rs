@@ -8448,14 +8448,34 @@ async fn verify_wal_position(
         .latest_manifest_epoch
         .filter(|&e| Some(e) != previous)
     {
-        let head = load_manifest_epoch_in(&inner.storage, ns, epoch, listing.generation.as_deref())
-            .await?
-            .ok_or_else(|| {
-                KallimaError::PreconditionFailed(format!(
-                    "manifest {epoch} changed while confirming WAL {}",
-                    batch.seq
-                ))
-            })?;
+        let loaded =
+            load_manifest_epoch_in(&inner.storage, ns, epoch, listing.generation.as_deref()).await;
+        if matches!(&loaded, Err(KallimaError::UnsupportedManifest(_))) {
+            // The create already succeeded. A concurrent format transition
+            // must not turn this into a definitive rejection of a visible WAL.
+            #[cfg(any(test, feature = "experimental-routing"))]
+            if let Some(generation) = &handle.generation {
+                let log = crate::storage::root_chain::RootLog::for_cursor(
+                    inner.storage.clone(),
+                    ns,
+                    generation.clone(),
+                )?;
+                return log
+                    .confirm_append(batch.seq, crc)
+                    .await
+                    .map_err(|e| KallimaError::CommitUnknown(e.to_string()));
+            }
+            return Err(KallimaError::CommitUnknown(format!(
+                "format changed while confirming WAL {}",
+                batch.seq
+            )));
+        }
+        let head = loaded?.ok_or_else(|| {
+            KallimaError::PreconditionFailed(format!(
+                "manifest {epoch} changed while confirming WAL {}",
+                batch.seq
+            ))
+        })?;
         if head.compacted_wal_seq >= batch.seq {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
             let mut expected = st.manifest.compacted_setsum;

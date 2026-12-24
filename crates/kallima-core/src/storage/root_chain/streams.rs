@@ -225,7 +225,10 @@ impl RootLog {
         let mut sum = Setsum::default();
         let mut bytes = 0u64;
         for (index, group) in journal.batches.iter().enumerate() {
-            let seq = index as u64 + 1;
+            let seq = root
+                .legacy_seq()
+                .checked_add(index as u64 + 1)
+                .ok_or_else(|| corrupt("sequence overflow"))?;
             if group.is_empty() || group.windows(2).any(|p| p[0].partition >= p[1].partition) {
                 return Err(corrupt("invalid stream group"));
             }

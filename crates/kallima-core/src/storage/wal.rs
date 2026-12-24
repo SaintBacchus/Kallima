@@ -164,6 +164,13 @@ pub(crate) fn decode_for_generation(
 }
 
 fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
+    // Never classify a sealed slot as a retryable append collision. That
+    // would let a writer skip the fence and allocate a post-seal sequence.
+    if bytes.starts_with(b"KSL1") {
+        return Err(KallimaError::UnsupportedManifest(
+            "single-stream WAL is sealed".into(),
+        ));
+    }
     if bytes.len() < HEADER_LEN || &bytes[0..4] != WAL_MAGIC {
         return Err(KallimaError::CorruptArtifact(
             "invalid KWAL magic or size".into(),

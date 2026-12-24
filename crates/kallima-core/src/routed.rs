@@ -15,6 +15,7 @@ use crate::storage::wal::{WalBatch, WalOp};
 use crate::storage::StorageClient;
 use crate::{Document, SupersedeResult};
 
+mod legacy;
 mod search;
 mod snapshot;
 mod validate;
@@ -41,6 +42,8 @@ struct WriteState {
     vector_dim: Option<usize>,
     named_dims: BTreeMap<String, usize>,
     keys: BTreeMap<String, SupersedeResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    legacy_keys: BTreeMap<String, String>,
     wal_seq: u64,
 }
 
@@ -91,18 +94,21 @@ impl RoutedWriter {
         })
     }
 
-    async fn load(&self) -> Result<(Root, Directory, BTreeMap<String, Document>)> {
+    async fn load(&self) -> Result<(Root, Directory, BTreeMap<String, Document>, WriteState)> {
         let ns = &self.initial.namespace;
         let root = self
             .log
             .latest()
             .await?
             .ok_or_else(|| KallimaError::NamespaceNotFound(ns.clone()))?;
-        let (dir, docs) = self.materialize(&root).await?;
-        Ok((root, dir, docs))
+        let (dir, docs, state) = self.materialize(&root).await?;
+        Ok((root, dir, docs, state))
     }
 
-    async fn materialize(&self, root: &Root) -> Result<(Directory, BTreeMap<String, Document>)> {
+    async fn materialize(
+        &self,
+        root: &Root,
+    ) -> Result<(Directory, BTreeMap<String, Document>, WriteState)> {
         let ns = &self.initial.namespace;
         let dir = Directory::open(
             self.store.clone(),
@@ -111,7 +117,18 @@ impl RoutedWriter {
             root.directory().clone(),
         )
         .await?;
-        let mut docs = BTreeMap::new();
+        let (mut docs, state) = if let Some((source, batches)) = self.log.legacy_input(root).await?
+        {
+            let docs = legacy::replay(self.store.clone(), &source, &batches).await?;
+            let state = if root.write_state().is_empty() {
+                legacy::state(&source, &batches)?
+            } else {
+                self.state(root)?
+            };
+            (docs, state)
+        } else {
+            (BTreeMap::new(), self.state(root)?)
+        };
         self.log
             .replay_batches(root, &dir, |op| match op {
                 WalOp::Upsert { document } => {
@@ -123,12 +140,12 @@ impl RoutedWriter {
                 _ => unreachable!("validated replacement or delete"),
             })
             .await?;
-        Ok((dir, docs))
+        Ok((dir, docs, state))
     }
 
     /// Materialized reference replay, including unexpired and expired records.
     pub async fn replay(&self) -> Result<(Root, BTreeMap<String, Document>)> {
-        let (root, _, docs) = self.load().await?;
+        let (root, _, docs, _) = self.load().await?;
         Ok((root, docs))
     }
 
@@ -148,8 +165,7 @@ impl RoutedWriter {
     }
 
     pub async fn prepare(&self, changes: &[Change], now: i64) -> Result<PreparedBatch> {
-        let (base, dir, mut docs) = self.load().await?;
-        let mut state = self.state(&base)?;
+        let (base, dir, mut docs, mut state) = self.load().await?;
         let (ops, revisions) =
             validate::normalize(changes, base.epoch(), now, &mut docs, &mut state)?;
         let proposal = if ops.is_empty() {
@@ -159,9 +175,16 @@ impl RoutedWriter {
                 .wal_seq
                 .checked_add(1)
                 .ok_or_else(|| KallimaError::InvalidArgument("WAL sequence exhausted".into()))?;
+            let (wal, segments) = base.legacy_sizes();
             let limit = [
-                state.quota.max_wal_pending_bytes,
-                state.quota.max_storage_bytes,
+                state
+                    .quota
+                    .max_wal_pending_bytes
+                    .map(|n| n.saturating_sub(wal)),
+                state
+                    .quota
+                    .max_storage_bytes
+                    .map(|n| n.saturating_sub(wal).saturating_sub(segments)),
             ]
             .into_iter()
             .flatten()
