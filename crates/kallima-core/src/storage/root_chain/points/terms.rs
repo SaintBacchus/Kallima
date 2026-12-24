@@ -254,6 +254,14 @@ pub(crate) struct Pruning {
 }
 
 impl Pruning {
+    pub(crate) fn has_impacts_for(&self, tokens: &[String]) -> bool {
+        tokens.iter().all(|token| {
+            self.impacts
+                .binary_search_by(|entry| entry.0.cmp(token))
+                .is_ok()
+        })
+    }
+
     pub(crate) fn visible(&self, object: usize, now: i64, at: Option<i64>) -> Option<Totals> {
         let s = self.summaries.get(object)?;
         (s.expires.is_none_or(|t| now < t)
@@ -362,22 +370,22 @@ fn contains(page: &[u8], block: usize, hash: u64) -> Result<bool> {
 }
 
 impl Group {
-    async fn probe(
+    async fn probe<T>(
         &self,
         index: &Index,
         log: &RootLog,
         refs: &[SegmentRef],
         hashes: &[u64],
-        candidates: &mut [bool],
-        phrase: bool,
+        candidates: &mut [T],
+        record: impl Fn(&mut T, usize, bool) -> bool,
     ) -> Result<()> {
         let buckets = self.pages.len();
-        let mut probes = BTreeMap::<usize, Vec<u64>>::new();
-        for &hash in hashes {
+        let mut probes = BTreeMap::<usize, Vec<(usize, u64)>>::new();
+        for (term, &hash) in hashes.iter().enumerate() {
             probes
                 .entry(hash as usize % buckets)
                 .or_default()
-                .push(hash);
+                .push((term, hash));
         }
         // At most 64 distinct pages, each at most 64 KiB before compression.
         let spans: Vec<_> = probes.keys().map(|&i| self.pages[i]).collect();
@@ -388,11 +396,9 @@ impl Group {
             for (i, (r, candidate)) in refs.iter().zip(candidates.iter_mut()).enumerate() {
                 crate::runtime::check_current_interrupt(i)?;
                 let n = blocks(r.doc_count);
-                for &hash in keys {
+                for &(term, hash) in keys {
                     let block = base + (hash as usize % n) / buckets;
-                    // An OR survives any positive. A phrase needs every term.
-                    if contains(&page, block, hash)? != phrase {
-                        *candidate = !phrase;
+                    if record(candidate, term, contains(&page, block, hash)?) {
                         break;
                     }
                 }
@@ -441,8 +447,47 @@ impl TextStats {
         tokens: &[String],
         phrase: bool,
     ) -> Result<Vec<bool>> {
+        // An OR survives any positive. A phrase needs every term.
+        self.probe(log, source, plan, tokens, phrase, |candidate, _, found| {
+            if found != phrase {
+                *candidate = !phrase;
+                return true;
+            }
+            false
+        })
+        .await
+    }
+
+    /// Bit i denotes a possible match for query token i. Retain the
+    /// per-term evidence from the same grouped reads as an ordinary OR.
+    pub(crate) async fn term_masks(
+        &self,
+        log: &RootLog,
+        source: &Manifest,
+        plan: &mut Pruning,
+        tokens: &[String],
+    ) -> Result<Vec<u64>> {
+        if tokens.len() > u64::BITS as usize {
+            return Err(invalid());
+        }
+        self.probe(log, source, plan, tokens, 0u64, |mask, term, found| {
+            *mask |= u64::from(found) << term;
+            false
+        })
+        .await
+    }
+
+    async fn probe<T: Clone>(
+        &self,
+        log: &RootLog,
+        source: &Manifest,
+        plan: &mut Pruning,
+        tokens: &[String],
+        initial: T,
+        record: impl Fn(&mut T, usize, bool) -> bool,
+    ) -> Result<Vec<T>> {
         let hashes: Vec<_> = tokens.iter().map(|t| hash_id(t)).collect();
-        let mut candidates = vec![phrase; source.segments.len()];
+        let mut candidates = vec![initial; source.segments.len()];
         let (mut first, mut previous) = (0, 0);
         for group in &mut plan.groups {
             let range = first..group.end;
@@ -457,7 +502,7 @@ impl TextStats {
                     refs,
                     &hashes,
                     &mut candidates[range],
-                    phrase,
+                    &record,
                 )
                 .await?;
             first = group.end;
@@ -515,6 +560,31 @@ mod tests {
         let mut catalog: Catalog = index.page(&log, span).await?;
         assert_eq!(catalog.groups.len(), 2);
         assert!(catalog.groups[1].table.is_some());
+        let mut keys = vec!["first".to_string(); 64];
+        keys[1] = "last".into();
+        keys[63] = "shared".into();
+        let mut choice = stats
+            .pruning(&log, &source, &keys)
+            .await?
+            .ok_or_else(invalid)?;
+        let start = store.metrics().range_gets;
+        assert_eq!(
+            stats.term_masks(&log, &source, &mut choice, &keys).await?,
+            [u64::MAX - 2, 1 << 63, (1 << 63) | 2],
+        );
+        let grouped = store.metrics().range_gets - start;
+        let mut choice = stats
+            .pruning(&log, &source, &keys)
+            .await?
+            .ok_or_else(invalid)?;
+        let start = store.metrics().range_gets;
+        assert_eq!(
+            stats
+                .candidates(&log, &source, &mut choice, &keys, false)
+                .await?,
+            [true; 3]
+        );
+        assert_eq!(store.metrics().range_gets - start, grouped);
         for (text, phrase, expected) in [
             ("last", false, [false, false, true]),
             ("first second", false, [true, true, false]),

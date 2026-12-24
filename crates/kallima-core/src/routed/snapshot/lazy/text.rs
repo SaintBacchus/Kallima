@@ -3,8 +3,9 @@ use super::visible::Owners;
 use super::*;
 use crate::cache::{ActiveSegment, SegmentNeeds};
 use crate::runtime::{check_current_interrupt, check_current_interrupt_now as check};
+use crate::storage::manifest::Manifest;
 use crate::storage::root_chain::{
-    points::{Pruning, LEADERS},
+    points::{Pruning, TextStats, LEADERS},
     with_scratch_limit,
 };
 use crate::types::{tokenize_with, TextHit, TextMatchMode};
@@ -88,28 +89,46 @@ impl LazySnapshot {
     /// Score a body query on a single cut. Immutable KCOL layers require
     /// prepare_text_index. Use get_many to hydrate the final ranked IDs.
     pub async fn search_text(&self, q: &RoutedQuery) -> Result<RoutedHits> {
+        self.search_text_with_schedule(q, TextSchedule::Baseline)
+            .await
+            .map(|(hits, _)| hits)
+    }
+
+    /// Try the requested schedule, falling back to the ordinary scan
+    /// when visibility or term statistics cannot prove an upper bound.
+    pub async fn search_text_with_schedule(
+        &self,
+        q: &RoutedQuery,
+        schedule: TextSchedule,
+    ) -> Result<(RoutedHits, TextScheduleStats)> {
         check()?;
         Self::check_cut(&self.reader.log, &self.root).await?;
         let mut record = None;
-        let result = with_scratch_limit(2 << 30, Box::pin(self.search_body(q, &mut record)))
-            .await
-            .map(|mut hits| {
-                hits.fused = crate::query::rrf_fuse(&hits.text, &[], q.rrf, q.top_k);
-                hits
-            });
+        let mut report = TextScheduleStats::default();
+        let result = with_scratch_limit(
+            2 << 30,
+            Box::pin(self.search_body(q, &mut record, schedule, &mut report)),
+        )
+        .await
+        .map(|mut hits| {
+            hits.fused = crate::query::rrf_fuse(&hits.text, &[], q.rrf, q.top_k);
+            hits
+        });
         Self::check_cut(&self.reader.log, &self.root).await?;
         let hits = result?;
         check()?;
         if let Some(entry) = record {
             self.negatives.publish(entry);
         }
-        Ok(hits)
+        Ok((hits, report))
     }
 
     async fn search_body(
         &self,
         q: &RoutedQuery,
         record: &mut Option<negative::Evidence>,
+        schedule: TextSchedule,
+        report: &mut TextScheduleStats,
     ) -> Result<RoutedHits> {
         let tokenizer = self.root.body_tokenizer();
         let terms = Arc::new(Terms::new(q, tokenizer)?);
@@ -170,11 +189,50 @@ impl LazySnapshot {
                 .as_ref()
                 .filter(|p| (0..m.segments.len()).all(|i| reusable(p, i).is_some()))
                 .map(|p| p.totals);
-            if let (Some(totals), Some(index)) = (global, &pruning) {
+            let mut probed = None;
+            if let (Some(totals), Some(index)) = (global, &mut pruning) {
                 let counts = negative::Summary::try_from(totals)?;
                 corpus.merge(counts)?;
                 hits.indexed_rows += counts.rows;
                 let top = q.branch_k.unwrap_or(q.top_k);
+                if schedule != TextSchedule::Baseline
+                    && hits.exact_rows == 0
+                    && terms.slop.is_none()
+                    && terms.tokens.len() > 1
+                    && index.has_impacts_for(&terms.tokens)
+                {
+                    let masks = stats.term_masks(log, m, index, &terms.tokens).await?;
+                    // Equal nonempty masks imply identical upper bounds.
+                    // No strict cutoff can separate these segments, so
+                    // reuse the grouped Bloom reads and skip impact I/O.
+                    let mut nonempty = masks.iter().copied().filter(|&mask| mask != 0);
+                    if nonempty
+                        .next()
+                        .is_some_and(|first| nonempty.any(|mask| mask != first))
+                    {
+                        let mut scores =
+                            rank::Bounded::new(log, &stats, index, &terms, top).await?;
+                        let order = scores.order(&masks)?;
+                        report.bounded = order.len();
+                        hits.segment_searches = m.segments.len();
+                        for (obj, bound) in order {
+                            check()?;
+                            if schedule == TextSchedule::Prune && scores.below_cutoff(bound) {
+                                report.skipped = report.bounded - report.scanned;
+                                break;
+                            }
+                            let (local, seg, lengths) = self.body_segment(m, &stats, obj).await?;
+                            report.scanned += 1;
+                            postings(local, seg, terms.clone(), lengths, |id, len, tf| {
+                                scores.observe(id, len, tf, bound)
+                            })
+                            .await?;
+                        }
+                        scores.finish(&mut hits)?;
+                        return Ok(hits);
+                    }
+                    probed = Some(masks.into_iter().map(|mask| mask != 0).collect());
+                }
                 if top <= LEADERS
                     && hits.exact_rows == 0
                     && terms.slop.is_none()
@@ -192,14 +250,16 @@ impl LazySnapshot {
                     }
                 }
             }
-            let candidates = if let Some(p) = &mut pruning {
+            let candidates = if let Some(candidates) = probed {
+                candidates
+            } else if let Some(p) = &mut pruning {
                 stats
                     .candidates(log, m, p, &terms.tokens, terms.slop.is_some())
                     .await?
             } else {
                 Vec::new()
             };
-            for (obj, reference) in m.segments.iter().enumerate() {
+            for obj in 0..m.segments.len() {
                 check()?;
                 hits.segment_searches += 1;
                 if let Some(summary) = plan.absent(obj) {
@@ -224,19 +284,7 @@ impl LazySnapshot {
                         continue;
                     }
                 }
-                let local = self
-                    .cache
-                    .get_or_try_init(|| async { Local::new(self.reader.store.clone()) })
-                    .await?;
-                let needs = SegmentNeeds {
-                    lazy_ft_ok: true,
-                    lazy_docs_ok: true,
-                    ..SegmentNeeds::BM25
-                };
-                let (seg, mut lengths) = tokio::try_join!(
-                    local.open(m, reference, needs),
-                    stats.lengths(log, obj, &reference.seg_id, reference.doc_count)
-                )?;
+                let (local, seg, mut lengths) = self.body_segment(m, &stats, obj).await?;
                 let kcol = seg.reader.docs.kcol().ok_or_else(damaged)?;
                 let summary = if let Some(counts) = published {
                     // Deleted slots already have a zero in the length index.
@@ -286,8 +334,11 @@ impl LazySnapshot {
                     corpus.merge(summary)?;
                     summary
                 };
-                let matched =
-                    postings(local.clone(), seg, terms.clone(), lengths, &mut corpus).await?;
+                report.scanned += 1;
+                let matched = postings(local, seg, terms.clone(), lengths, |id, len, tf| {
+                    corpus.observe(&id, len, tf)
+                })
+                .await?;
                 if let Some(entry) = record.as_mut().filter(|_| !matched) {
                     entry.mark(obj, summary);
                 }
@@ -295,6 +346,34 @@ impl LazySnapshot {
         }
         corpus.finish(&terms, q.branch_k.unwrap_or(q.top_k), &mut hits)?;
         Ok(hits)
+    }
+
+    async fn body_segment(
+        &self,
+        m: &Manifest,
+        stats: &TextStats,
+        obj: usize,
+    ) -> Result<(Arc<Local>, ActiveSegment, Vec<u32>)> {
+        let reference = m.segments.get(obj).ok_or_else(damaged)?;
+        let local = self
+            .cache
+            .get_or_try_init(|| async { Local::new(self.reader.store.clone()) })
+            .await?;
+        let needs = SegmentNeeds {
+            lazy_ft_ok: true,
+            lazy_docs_ok: true,
+            ..SegmentNeeds::BM25
+        };
+        let (seg, lengths) = tokio::try_join!(
+            local.open(m, reference, needs),
+            stats.lengths(
+                &self.reader.log,
+                obj,
+                &reference.seg_id,
+                reference.doc_count
+            )
+        )?;
+        Ok((local.clone(), seg, lengths))
     }
 }
 
@@ -305,7 +384,7 @@ async fn postings(
     seg: ActiveSegment,
     terms: Arc<Terms>,
     lengths: Vec<u32>,
-    corpus: &mut Corpus,
+    mut observe: impl FnMut(String, u32, &[u32]) -> Result<()>,
 ) -> Result<bool> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(128);
     // Standalone routed readers have no KallimaEngine owner. Share one
@@ -332,7 +411,7 @@ async fn postings(
         let mut matched = false;
         while let Some((id, len, tf)) = rx.recv().await {
             check()?;
-            corpus.observe(&id, len, &tf)?;
+            observe(id, len, &tf)?;
             matched = true;
         }
         Ok(matched)

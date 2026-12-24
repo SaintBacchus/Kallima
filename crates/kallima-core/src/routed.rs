@@ -26,6 +26,25 @@ mod working_set;
 pub use search::{RoutedHits, RoutedPlan, RoutedQuery, SharedRange};
 pub use snapshot::{LazySnapshot, RoutedPage, RoutedSnapshot};
 
+/// Opt-in comparison for immutable, multi-term body search. Both
+/// experimental modes use the same exact, global BM25 statistics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextSchedule {
+    Baseline,
+    OrderOnly,
+    Prune,
+}
+
+#[derive(Default, Debug)]
+pub struct TextScheduleStats {
+    /// Segments with at least one possible term and a proven score bound.
+    pub bounded: usize,
+    /// Bounded segments strictly below the current branch cutoff.
+    pub skipped: usize,
+    /// Actual posting scans, excluding Bloom misses and score cutoffs.
+    pub scanned: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Change {
     pub op: WalOp,

@@ -80,6 +80,163 @@ async fn tracked(objects: &Arc<InMemory>, now: i64) -> Result<(LazySnapshot, Arc
 }
 
 #[tokio::test]
+async fn multi_term_cut_skips_only_strictly_worse_segments_and_respects_branch_k() -> TestResult {
+    let objects = Arc::new(InMemory::new());
+    let writer = Box::pin(indexed(&objects, 200, false)).await?;
+    let oracle = writer.snapshot(NOW, Current).await?;
+    let plan = oracle.search_plan(&[])?;
+    let (manifest, _) = writer
+        .log
+        .legacy_input(oracle.root())
+        .await?
+        .ok_or("no base")?;
+    // Only the larger segment contains filler. Both contain the
+    // strongest single-term cobalt rows, interleaved by document ID.
+    let key = format!("{}.kseg", manifest.segments[1].seg_id);
+    let mut q = query("cobalt filler cobalt");
+    q.options.field_boosts.insert("text".into(), 0.625);
+    let expected = plan.search(&q)?;
+    for mode in [
+        TextSchedule::Baseline,
+        TextSchedule::OrderOnly,
+        TextSchedule::Prune,
+    ] {
+        let store = client(&objects);
+        for point in [FailpointKind::ReadGet, FailpointKind::ReadRange] {
+            store.fault_injector().add_rule(
+                FaultRule::once(point, FaultAction::SlowTailMs(0)).with_key_contains(&key),
+            );
+        }
+        let view = LazySnapshot::open(store.clone(), NS, NOW, Current).await?;
+        let (hits, report) = view.search_text_with_schedule(&q, mode).await?;
+        assert_eq!(hits.text, expected.text);
+        assert_eq!(hits.fused, expected.fused);
+        assert_eq!(hits.indexed_rows, 210);
+        assert_eq!(
+            report.bounded,
+            if mode == TextSchedule::Baseline { 0 } else { 2 }
+        );
+        let prune = mode == TextSchedule::Prune;
+        assert_eq!(report.skipped, usize::from(prune));
+        assert_eq!(report.scanned, if prune { 1 } else { 2 });
+        assert_eq!(store.fault_injector().total_fired() == 0, prune);
+        assert_eq!(
+            hits.posting_candidates,
+            expected.posting_candidates - if prune { 16 } else { 0 }
+        );
+    }
+    q.branch_k = Some(80);
+    let view = writer.lazy_snapshot(NOW, Current).await?;
+    let (hits, report) = view
+        .search_text_with_schedule(&q, TextSchedule::Prune)
+        .await?;
+    assert_eq!((report.bounded, report.scanned, report.skipped), (2, 2, 0));
+    assert_eq!(hits.text, plan.search(&q)?.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_term_uniform_masks_bypass_impact_pages_and_reuse_bloom_reads() -> TestResult {
+    let objects = Arc::new(InMemory::new());
+    let writer = Box::pin(indexed(&objects, 200, false)).await?;
+    let oracle = writer.snapshot(NOW, Current).await?;
+    let plan = oracle.search_plan(&[])?;
+    for (text, uniform) in [("orchard cobalt", true), ("cobalt filler", false)] {
+        let q = query(text);
+        let expected = plan.search(&q)?;
+        let (view, store) = tracked(&objects, NOW).await?;
+        let before = store.metrics().range_gets;
+        assert_eq!(view.search_text(&q).await?.text, expected.text);
+        let default_reads = store.metrics().range_gets - before;
+        for mode in [
+            TextSchedule::Baseline,
+            TextSchedule::OrderOnly,
+            TextSchedule::Prune,
+        ] {
+            let (view, store) = tracked(&objects, NOW).await?;
+            let before = store.metrics().range_gets;
+            let (hits, report) = view.search_text_with_schedule(&q, mode).await?;
+            assert_eq!(hits.text, expected.text);
+            if uniform || mode == TextSchedule::Baseline {
+                assert_eq!((report.bounded, report.scanned, report.skipped), (0, 2, 0));
+                assert_eq!(store.metrics().range_gets - before, default_reads);
+            } else {
+                assert_eq!(report.bounded, 2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_term_unsafe_statistics_use_the_full_visible_corpus() -> TestResult {
+    let objects = Arc::new(InMemory::new());
+    let writer = Box::pin(indexed(&objects, 200, false)).await?;
+    let mut filter = query("cobalt filler");
+    filter.filter = Some(Filter::Eq {
+        field: "blue".into(),
+        value: AttrValue::Bool(true),
+    });
+    let mut phrase = query("cobalt filler");
+    phrase.options.mode = TextMatchMode::Phrase { slop: 1 };
+    for (now, q) in [
+        (NOW, query("cobalt scarce")),
+        (NOW, filter),
+        (NOW, phrase),
+        (2_001, query("cobalt filler")),
+    ] {
+        let expected = writer
+            .snapshot(now, Current)
+            .await?
+            .search_plan(&[])?
+            .search(&q)?;
+        let view = writer.lazy_snapshot(now, Current).await?;
+        let (hits, report) = view
+            .search_text_with_schedule(&q, TextSchedule::Prune)
+            .await?;
+        assert_eq!((report.bounded, report.skipped), (0, 0));
+        assert_eq!(hits.text, expected.text);
+        assert_eq!(hits.posting_candidates, expected.posting_candidates);
+    }
+    for op in [
+        WalOp::Upsert {
+            document: Document {
+                id: "fresh".into(),
+                text: Some("filler cobalt".into()),
+                ..Default::default()
+            },
+        },
+        WalOp::Delete {
+            id: "r-0050".into(),
+        },
+    ] {
+        writer
+            .write(
+                &[Change {
+                    op,
+                    condition: WriteCondition::None,
+                }],
+                1_800,
+            )
+            .await?;
+        let q = query("cobalt filler");
+        let expected = writer
+            .snapshot(1_801, Current)
+            .await?
+            .search_plan(&[])?
+            .search(&q)?;
+        let view = writer.lazy_snapshot(1_801, Current).await?;
+        let (hits, report) = view
+            .search_text_with_schedule(&q, TextSchedule::Prune)
+            .await?;
+        assert_eq!((report.bounded, report.skipped), (0, 0));
+        assert_eq!(hits.text, expected.text);
+        assert_eq!(hits.posting_candidates, expected.posting_candidates);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn frequent_terms_preserve_global_ties_scores_and_counters_without_kseg() -> TestResult {
     let objects = Arc::new(InMemory::new());
     let writer = Box::pin(indexed(&objects, 3_200, false)).await?;
