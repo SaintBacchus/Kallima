@@ -963,6 +963,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - v4 惰性快照提供 [scan、count、page 和冷续页](crates/kallima-core/src/routed/snapshot/lazy/scan.rs)。顺序遍历主键页，在每个窗口内按对象合并相邻 Range，恢复 ID 顺序。无索引的旧层外排行位置。与已排序的补丁、归并文件和分区 WAL 归并，最后判定可见性。
     - [单属性分组](crates/kallima-core/src/routed/snapshot/lazy/aggregate.rs)可逐组输出计数和可选求和。高基数超出驻留预算时按输入次序外排，组间再按计数和键排序。详见[资源界限](docs/COW_MANIFEST_DESIGN.md#lazy-scan)与[千万行实测](BENCHMARKS.md#slice-51)。
 
+  - **Slice 52（对象存储上的分区全文查询）**
+    - 通过 [主键文件中的精确正文词数](docs/COW_MANIFEST_DESIGN.md#routed-bm25)和可选的原始词频 SPI，在单根上聚合跨段文档频率和平均文长。先判定可见性与过滤，再统一排名。旧段和分区尾部使用相同的短语频率定义。
+    - `LazySnapshot::search_text` 支持正文标准查询与短语。调用方使用同根批量点读回填。未建倒排的增量和可见性元数据仍有扫描成本，[逐请求测量](BENCHMARKS.md#slice-52)区分正文帧、索引、元数据和候选。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

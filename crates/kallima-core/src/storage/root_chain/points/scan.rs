@@ -25,6 +25,10 @@ impl Span {
     }
 
     pub(crate) fn decode<T: serde::de::DeserializeOwned>(self, bytes: &[u8]) -> Result<T> {
+        serde_json::from_slice(&self.decompress(bytes)?).map_err(corrupt)
+    }
+
+    pub(super) fn decompress(self, bytes: &[u8]) -> Result<Vec<u8>> {
         if bytes.len() != self.1 as usize || crc32fast::hash(bytes) != self.3 {
             return Err(invalid());
         }
@@ -32,7 +36,7 @@ impl Span {
         if page.len() != self.2 as usize {
             return Err(invalid());
         }
-        serde_json::from_slice(&page).map_err(corrupt)
+        Ok(page)
     }
 }
 

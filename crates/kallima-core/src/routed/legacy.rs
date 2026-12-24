@@ -1,6 +1,7 @@
 //! Read an immutable v3 prefix without opening a writer or mutating its objects.
 use super::*;
 mod primary;
+pub(super) mod text;
 use crate::cache::{delta::DeltaOverlay, ActiveSegment, NamespaceCacheManager, SegmentNeeds};
 use crate::storage::{
     generation_ns,

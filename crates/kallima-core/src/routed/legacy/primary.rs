@@ -1,5 +1,6 @@
 //! Index the immutable v3 layer before applying any v3 WAL patches. Text
 //! remains in KSEG. Only seekable scalar pages carry a covering projection.
+mod lengths;
 pub(in crate::routed) mod scan;
 use super::*;
 use crate::storage::{
@@ -26,7 +27,18 @@ impl RoutedWriter {
     /// Stage immutable primary-key indexes. Publish with RootLog::commit.
     /// The proposal belongs to this exact root; after a conflict rebuild it.
     pub async fn prepare_primary_index(&self) -> Result<Proposal> {
+        self.prepare_index(false).await
+    }
+
+    /// Stage the primary index with exact per-row body token counts for
+    /// the sealed KCOL layer. Publish the proposal with RootLog::commit.
+    pub async fn prepare_text_index(&self) -> Result<Proposal> {
+        self.prepare_index(true).await
+    }
+
+    async fn prepare_index(&self, text: bool) -> Result<Proposal> {
         let root = self.log.select_read_root(None).await?;
+        let text = text || root.has_text_index();
         let mut index = None;
         let mut limit = self.initial.quota.max_storage_bytes;
         if let Some((source, batches)) = self.log.legacy_input(&root).await? {
@@ -53,10 +65,20 @@ impl RoutedWriter {
                     let seg = segments.first().ok_or_else(invalid)?;
                     check_segment(&source, reference, seg, &needs)?;
                     let object = u32::try_from(i).map_err(|_| invalid())?;
+                    if text {
+                        let lengths =
+                            lengths::collect(&self.store, &physical, reference, seg).await?;
+                        builder.add_lengths(i, &reference.seg_id, &lengths)?;
+                    }
                     add_segment(&mut builder, object, &source, reference, seg)?;
                 }
                 index = Some(builder.finish(&self.log, &root).await?);
             }
+        }
+        if text && index.is_none() {
+            return Err(KallimaError::PreconditionFailed(
+                "no sealed KCOL segments for text indexing".into(),
+            ));
         }
         if !root.write_state().is_empty() {
             limit = self.state(&root)?.quota.max_storage_bytes;

@@ -373,20 +373,23 @@ pub fn count_phrase_matches(tokens: &[String], phrase: &[String], slop: u32) -> 
         pos_by_term.entry(tok.as_str()).or_default().push(idx);
     }
 
-    let mut shifted_lists: Vec<Vec<(isize, usize)>> = Vec::with_capacity(m);
-    for (k, qt) in phrase.iter().enumerate() {
-        let Some(positions) = pos_by_term.get(qt.as_str()) else {
+    let mut positions = Vec::with_capacity(m);
+    for qt in phrase {
+        let Some(list) = pos_by_term.get(qt.as_str()) else {
             return 0;
         };
-        let k_isize = k as isize;
-        shifted_lists.push(
-            positions
-                .iter()
-                .map(|&p| (p as isize - k_isize, p))
-                .collect(),
-        );
+        positions.push(list.as_slice());
     }
+    count_positions(&positions, slop)
+}
 
+/// A query slot references its own sorted position list. Repeated tokens
+/// share the underlying positions but advance independent cursors.
+pub(super) fn count_positions(positions: &[&[usize]], slop: u32) -> usize {
+    let m = positions.len();
+    if m == 0 || positions.iter().any(|p| p.is_empty()) {
+        return 0;
+    }
     // Multi-pointer minimum-window sweep over sorted shifted positions.
     let mut ptrs = vec![0usize; m];
     let mut matches = 0usize;
@@ -397,7 +400,7 @@ pub fn count_phrase_matches(tokens: &[String], phrase: &[String], slop: u32) -> 
         let mut max_s = isize::MIN;
         let mut min_k = 0usize;
         for k in 0..m {
-            let (s, _) = shifted_lists[k][ptrs[k]];
+            let s = positions[k][ptrs[k]] as isize - k as isize;
             if s < min_s {
                 min_s = s;
                 min_k = k;
@@ -411,9 +414,9 @@ pub fn count_phrase_matches(tokens: &[String], phrase: &[String], slop: u32) -> 
             // Ensure distinct raw token positions (matters when a query repeats a word).
             let mut distinct = true;
             for i in 0..m {
-                let pi = shifted_lists[i][ptrs[i]].1;
+                let pi = positions[i][ptrs[i]];
                 for j in (i + 1)..m {
-                    if pi == shifted_lists[j][ptrs[j]].1 {
+                    if pi == positions[j][ptrs[j]] {
                         distinct = false;
                         break;
                     }
@@ -428,7 +431,7 @@ pub fn count_phrase_matches(tokens: &[String], phrase: &[String], slop: u32) -> 
         }
 
         ptrs[min_k] += 1;
-        if ptrs[min_k] >= shifted_lists[min_k].len() {
+        if ptrs[min_k] >= positions[min_k].len() {
             break;
         }
     }

@@ -3,6 +3,8 @@ use super::*;
 mod aggregate;
 mod pending;
 mod scan;
+mod text;
+mod visible;
 use std::collections::BTreeSet;
 
 /// A fixed snapshot identity with deferred payload checks. Opening never
@@ -13,6 +15,7 @@ pub struct LazySnapshot {
     root: Root,
     directory: Directory,
     cut: Cut,
+    cache: tokio::sync::OnceCell<Arc<legacy::text::Local>>,
 }
 
 impl RoutedWriter {
@@ -87,6 +90,7 @@ impl LazySnapshot {
             root,
             directory,
             cut,
+            cache: Default::default(),
         })
     }
 

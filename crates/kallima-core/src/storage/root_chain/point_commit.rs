@@ -35,6 +35,9 @@ impl View {
             index.check(self.legacy_binding()?)?;
         }
         if let Some(index) = &self.run_index {
+            if index.has_lengths() {
+                return Err(corrupt("unexpected text lengths on a run index"));
+            }
             index.check(self.run_binding()?)?;
         }
         Ok(())

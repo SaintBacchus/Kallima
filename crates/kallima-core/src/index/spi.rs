@@ -139,9 +139,28 @@ pub trait FullTextBackend: Send + Sync {
     }
 }
 
+/// A borrowed primary key and its unscored body term frequencies.
+pub type BodyPostingVisitor<'a> = dyn FnMut(&str, &[u32]) -> Result<()> + 'a;
+
 /// Lightweight, thread-safe read-only handle for BM25 and scalar/TTL filtering.
 pub trait FullTextReader: Send + Sync {
     fn engine_id(&self) -> &'static str;
+
+    /// Visit each matching physical document once, before visibility filtering.
+    /// The caller supplies tokenized terms. Standard OR frequencies follow the
+    /// caller's distinct token order, including zeroes. A phrase (with possible
+    /// repeated terms) returns a single frequency for the complete phrase.
+    fn body_postings(
+        &self,
+        _tokens: &[String],
+        _phrase_slop: Option<u32>,
+        _emit: &mut BodyPostingVisitor<'_>,
+    ) -> Result<()> {
+        Err(KallimaError::UnsupportedManifest(format!(
+            "{} does not expose body postings",
+            self.engine_id()
+        )))
+    }
 
     fn search_bm25(
         &self,

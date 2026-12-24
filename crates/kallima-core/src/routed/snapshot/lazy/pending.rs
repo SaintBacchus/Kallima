@@ -156,6 +156,16 @@ impl Pending {
         self.head.as_ref().map(|(id, _)| id.as_str())
     }
 
+    pub(super) fn needs_base(&self) -> Result<bool> {
+        let (id, data) = self.head.as_ref().ok_or_else(damaged)?;
+        let edit: Edit = serde_json::from_slice(data).map_err(|_| damaged())?;
+        Ok(match edit.op {
+            WalOp::Upsert { .. } | WalOp::Delete { .. } => false,
+            WalOp::Supersede { old_id, .. } => &old_id == id,
+            _ => true,
+        })
+    }
+
     pub(super) fn resolve(&mut self, mut row: Option<Document>) -> Result<Option<Document>> {
         let id = self.id().ok_or_else(damaged)?.to_owned();
         while self.id() == Some(&id) {

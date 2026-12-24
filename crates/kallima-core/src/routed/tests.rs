@@ -323,3 +323,57 @@ mod maintenance;
 mod topology;
 mod upgrade;
 mod workers;
+
+#[tokio::test]
+async fn text_search_over_compacted_edits_and_new_tombstones() -> TestResult {
+    let writer = start(&client(&Arc::new(InMemory::new()))).await?;
+    let set = |id: &str, body: &str| {
+        let mut op = put(id, WriteCondition::None);
+        if let WalOp::Upsert { document } = &mut op.op {
+            document.text = Some(body.into());
+        }
+        op
+    };
+    writer
+        .write(&[set(LEFT, "alpha beta"), set(RIGHT, "alpha")], 10)
+        .await?;
+    writer
+        .log
+        .commit(&writer.log.prepare_compaction(1, 1 << 20).await?)
+        .await?;
+    writer
+        .write(
+            &[
+                Change {
+                    op: WalOp::Delete { id: LEFT.into() },
+                    condition: WriteCondition::None,
+                },
+                set("x", "beta alpha"),
+            ],
+            20,
+        )
+        .await?;
+    let view = writer.lazy_snapshot(30, crate::ValidityScope::All).await?;
+    let oracle = writer.snapshot(30, crate::ValidityScope::All).await?;
+    let mut q = RoutedQuery {
+        text: Some("alpha beta".into()),
+        top_k: 10,
+        ..Default::default()
+    };
+    for mode in [
+        crate::TextMatchMode::Standard,
+        crate::TextMatchMode::Phrase { slop: 2 },
+    ] {
+        q.options.mode = mode;
+        let got = view.search_text(&q).await?;
+        assert_eq!(got.exact_rows, 2);
+        assert_eq!(got.segment_searches, 0);
+        assert_eq!(got.text, oracle.search_plan(&[])?.search(&q)?.text);
+    }
+    q.options.mode = crate::TextMatchMode::Prefix;
+    assert!(matches!(
+        view.search_text(&q).await,
+        Err(KallimaError::InvalidArgument(_))
+    ));
+    Ok(())
+}

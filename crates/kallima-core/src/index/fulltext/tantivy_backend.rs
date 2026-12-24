@@ -1,3 +1,4 @@
+mod postings;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -707,6 +708,15 @@ impl TantivyReader {
 impl FullTextReader for TantivyReader {
     fn engine_id(&self) -> &'static str {
         self.engine_id
+    }
+
+    fn body_postings(
+        &self,
+        tokens: &[String],
+        phrase_slop: Option<u32>,
+        emit: &mut crate::index::spi::BodyPostingVisitor<'_>,
+    ) -> Result<()> {
+        self.visit_body(tokens, phrase_slop, emit)
     }
 
     fn search_bm25(

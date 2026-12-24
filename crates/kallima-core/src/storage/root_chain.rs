@@ -22,6 +22,7 @@ mod gc;
 mod guards;
 mod point_commit;
 pub(crate) mod points;
+pub(crate) use points::TextStats;
 mod streams;
 mod topology;
 pub use topology::TopologyChange;
@@ -189,6 +190,13 @@ fn features(view: &View) -> Vec<String> {
     }
     if view.legacy_index.is_some() || view.run_index.is_some() {
         features.push("primary_index_v1".into());
+    }
+    if view
+        .legacy_index
+        .as_ref()
+        .is_some_and(points::Index::has_lengths)
+    {
+        features.push("text_lengths_v1".into());
     }
     if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {
         features.push("reachability_v1".into());

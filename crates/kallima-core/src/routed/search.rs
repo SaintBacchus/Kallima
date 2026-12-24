@@ -33,6 +33,8 @@ pub struct RoutedQuery {
 
 #[derive(Default, Debug)]
 pub struct RoutedHits {
+    /// Visible immutable and incremental candidates entering global BM25.
+    pub posting_candidates: usize,
     pub text: Vec<TextHit>,
     pub vector: Vec<VectorHit>,
     pub fused: Vec<FusedHit>,
