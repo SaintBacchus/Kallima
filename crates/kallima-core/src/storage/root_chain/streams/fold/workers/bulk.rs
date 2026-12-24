@@ -1,6 +1,8 @@
 //! Offline input is already a compacted journal. Build protects its files
 //! across the two private commits and the final, ordinary publish_build CAS.
 use super::*;
+mod streamed;
+pub use streamed::StreamImport;
 
 #[derive(Clone)]
 pub struct BulkImportOptions {
@@ -43,7 +45,7 @@ impl PreparedBulkImport {
     }
 }
 
-fn sort_range(ops: Vec<WalOp>, max_rows: usize, max_bytes: u64) -> Result<(Spool, Coverage)> {
+fn range_proof(ops: &[WalOp]) -> Result<Coverage> {
     // Independently determine the winning versions before external sort.
     // Only row indices and keys are needed to establish expected coverage.
     let mut latest = BTreeMap::new();
@@ -54,11 +56,35 @@ fn sort_range(ops: Vec<WalOp>, max_rows: usize, max_bytes: u64) -> Result<(Spool
     for i in latest.into_values() {
         coverage.add(&ops[i])?;
     }
+    Ok(coverage)
+}
+
+fn sort_range(ops: Vec<WalOp>, max_rows: usize, max_bytes: u64) -> Result<(Spool, Coverage)> {
+    let coverage = range_proof(&ops)?;
     let mut spool = Spool::new(max_rows, max_bytes)?;
     for op in ops {
         spool.push(op)?;
     }
     Ok((spool, coverage))
+}
+
+// The first logical group is born compacted. Its input checksum
+// binds the normalized caller order, including superseded versions.
+// Build::finish replaces this local empty frontier before any CAS.
+fn bulk_input(state: String, heads: BTreeMap<u64, u64>, sum: Setsum) -> Journal {
+    Journal {
+        state,
+        base: Some(Compacted {
+            through: 1,
+            heads: heads.clone(),
+            sum,
+            runs: Vec::new(),
+            output_sum: Setsum::default(),
+        }),
+        heads,
+        setsum: sum,
+        ..Default::default()
+    }
 }
 
 impl RootLog {
@@ -95,26 +121,10 @@ impl RootLog {
             input.add(&op)?;
             parts[cuts.partition_point(|cut| cut.as_str() <= id)].push(op);
         }
-        // The first logical group is born compacted. Its input checksum
-        // binds the normalized caller order, including superseded versions.
-        // Build::finish replaces this local empty frontier before any CAS.
-        let journal = Journal {
-            state,
-            base: Some(Compacted {
-                through: 1,
-                heads: heads.clone(),
-                sum: input.sum,
-                runs: Vec::new(),
-                output_sum: Setsum::default(),
-            }),
-            heads,
-            setsum: input.sum,
-            ..Default::default()
-        };
         let mut job = Build {
             ticket: ticket.clone(),
             offline: true,
-            input: journal,
+            input: bulk_input(state, heads, input.sum),
             expected: vec![Coverage::default(); cuts.len() + 1],
             accepted: BTreeMap::new(),
             cuts,
@@ -196,6 +206,16 @@ impl RootLog {
                 return Err(e);
             }
         }
+        self.seal_bulk(base, job, parallelism)
+    }
+
+    fn seal_bulk(
+        &self,
+        base: &Root,
+        mut job: Build,
+        parallelism: usize,
+    ) -> Result<PreparedBulkImport> {
+        let ticket = job.ticket.clone();
         job.input = job.finish(&base.view.journal)?;
         job.input.check_storage_quota(base)?;
         let outputs = std::mem::take(&mut job.accepted);

@@ -21,8 +21,10 @@ mod legacy;
 mod live;
 mod search;
 mod snapshot;
+mod stream;
 mod validate;
 mod working_set;
+pub use crate::storage::root_chain::StreamImport;
 pub use search::{RoutedHits, RoutedPlan, RoutedQuery, SharedRange};
 pub use snapshot::{LazySnapshot, RoutedPage, RoutedSnapshot};
 

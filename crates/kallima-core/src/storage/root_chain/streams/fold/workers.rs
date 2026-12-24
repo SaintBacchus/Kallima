@@ -2,7 +2,7 @@
 //! record and the fence. Workers need only a ticket and storage access.
 use super::*;
 mod bulk;
-pub use bulk::{BulkImportOptions, PreparedBulkImport};
+pub use bulk::{BulkImportOptions, PreparedBulkImport, StreamImport};
 
 fn stale() -> KallimaError {
     KallimaError::PreconditionFailed("missing or stale build attempt".into())
