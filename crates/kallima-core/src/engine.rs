@@ -1,4 +1,5 @@
 mod bm25;
+mod lazy_vectors;
 mod vector_stats;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1221,6 +1222,11 @@ impl KallimaEngine {
         let _ = registry.get_fulltext(&cfg.default_fulltext_engine)?;
         let _ = registry.get_vector(&cfg.default_vector_engine)?;
         validate_tokenizer_id(&cfg.default_tokenizer)?;
+        if !matches!(cfg.lazy_vector_concurrency, 1 | 2 | 4) {
+            return Err(KallimaError::InvalidArgument(
+                "lazy_vector_concurrency must be 1, 2 or 4".into(),
+            ));
+        }
 
         let memory = MemoryManager::new(cfg.runtime.memory_budget_bytes);
         let observability = ObservabilityHub::new(&cfg.observability, clock.clone());
@@ -4605,142 +4611,29 @@ impl KallimaEngine {
                 .cache
                 .supports_adaptive_probes(&segments[0].reader);
 
-        // Async Stage: Execute any partition-level HTTP Range `LazyRabitqHandle` vector searches
-        // (both primary vector and per-space named vectors) on the async IO runtime first!
-        let mut lazy_vec_hits: Vec<VectorHit> = Vec::new();
-        let mut lazy_named_vec_hits: Vec<Vec<VectorHit>> =
-            vec![Vec::new(); req.multi_vectors.len()];
+        // All vector spaces use the same immutable view, visibility clock and Range budget.
         let timer = crate::observability::lazy::LazyQueryTimer::new(Some(collector.clone()));
-        if let Some(ref q_vec) = req.vector {
-            let has_lazy = segments
-                .iter()
-                .any(|s| s.reader.vec_reader.is_none() && s.reader.lazy_rabitq.is_some());
-            if has_lazy {
-                let mut q_unit_buf = Vec::new();
-                let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
-                    let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
-                    if norm > 0.0 {
-                        let inv = 1.0 / norm;
-                        q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
-                        &q_unit_buf
-                    } else {
-                        q_vec
-                    }
-                } else {
-                    q_vec
-                };
-                for (idx, seg) in segments.iter().enumerate().rev() {
-                    if seg.reader.vec_reader.is_none() {
-                        if let Some(ref lazy) = seg.reader.lazy_rabitq {
-                            check_current_interrupt_now()?;
-                            let newer_segs = &segments[idx + 1..];
-                            let t_f = Instant::now();
-                            let pred = lazy_vector_predicate(
-                                seg,
-                                newer_segs,
-                                &delta,
-                                req.filter.as_ref(),
-                                now_ms,
-                                req.validity,
-                                Some(&catalog),
-                            )?;
-                            collector.add_filter_us(t_f.elapsed().as_micros() as u64);
-                            let (hits, wrote_cache) = lazy
-                                .search_impl(
-                                    q_vec,
-                                    q_prepared,
-                                    metric,
-                                    candidate_k,
-                                    req.top_k,
-                                    req.rerank_exact,
-                                    fusion
-                                        .then(|| self.inner.cache.fusion_nprobe(lazy))
-                                        .transpose()?,
-                                    adaptive,
-                                    &seg.reader.docs,
-                                    pred,
-                                    req.filter.as_ref(),
-                                    Some(&catalog),
-                                    schema.as_ref(),
-                                    None,
-                                    &timer,
-                                )
-                                .await?;
-                            if wrote_cache {
-                                self.inner.cache.record_disk_usage(ns);
-                            }
-                            lazy_vec_hits.extend(hits);
-                        }
-                    }
-                }
-            }
-        }
-        for (b_idx, nv) in req.multi_vectors.iter().enumerate() {
-            let has_lazy_sp = segments.iter().any(|s| {
-                !s.reader.named_vec_readers.contains_key(&nv.name)
-                    && s.reader.named_lazy_rabitq.contains_key(&nv.name)
-            });
-            if !has_lazy_sp {
-                continue;
-            }
-            let q_vec = &nv.vector;
-            let mut q_unit_buf = Vec::new();
-            let q_prepared: &[f32] = if metric == DistanceMetric::Cosine {
-                let norm = crate::simd::norm_sq_f32(q_vec).sqrt();
-                if norm > 0.0 {
-                    let inv = 1.0 / norm;
-                    q_unit_buf.extend(q_vec.iter().map(|&x| x * inv));
-                    &q_unit_buf
-                } else {
-                    q_vec
-                }
-            } else {
-                q_vec
-            };
-            for (idx, seg) in segments.iter().enumerate().rev() {
-                if !seg.reader.named_vec_readers.contains_key(&nv.name) {
-                    if let Some(lazy) = seg.reader.named_lazy_rabitq.get(&nv.name) {
-                        check_current_interrupt_now()?;
-                        let newer_segs = &segments[idx + 1..];
-                        let t_f = Instant::now();
-                        let pred = lazy_vector_predicate(
-                            seg,
-                            newer_segs,
-                            &delta,
-                            req.filter.as_ref(),
-                            now_ms,
-                            req.validity,
-                            Some(&catalog),
-                        )?;
-                        collector.add_filter_us(t_f.elapsed().as_micros() as u64);
-                        let (hits, wrote_cache) = lazy
-                            .search_impl(
-                                q_vec,
-                                q_prepared,
-                                metric,
-                                candidate_k,
-                                req.top_k,
-                                req.rerank_exact,
-                                fusion
-                                    .then(|| self.inner.cache.fusion_nprobe(lazy))
-                                    .transpose()?,
-                                false,
-                                &seg.reader.docs,
-                                pred,
-                                req.filter.as_ref(),
-                                Some(&catalog),
-                                schema.as_ref(),
-                                None,
-                                &timer,
-                            )
-                            .await?;
-                        if wrote_cache {
-                            self.inner.cache.record_disk_usage(ns);
-                        }
-                        lazy_named_vec_hits[b_idx].extend(hits);
-                    }
-                }
-            }
+        let search = lazy_vectors::LazyVectorQuery {
+            engine: self,
+            ns,
+            segments: &segments,
+            delta: &delta,
+            req: &req,
+            schema: schema.as_ref(),
+            catalog: &catalog,
+            metric,
+            now_ms,
+            candidate_k,
+            fusion,
+            timer: &timer,
+        };
+        let lazy_vec_hits = match &req.vector {
+            Some(q) => search.search(None, q, adaptive).await?,
+            None => Vec::new(),
+        };
+        let mut lazy_named_vec_hits = Vec::with_capacity(req.multi_vectors.len());
+        for nv in &req.multi_vectors {
+            lazy_named_vec_hits.push(search.search(Some(&nv.name), &nv.vector, false).await?);
         }
         let (lazy_query_us, lazy_fetch_us) = timer.phases();
         let docs_gap_limit = self.inner.storage.io_config().docs_range_overfetch_bytes;

@@ -778,6 +778,7 @@ def open(
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
+    lazy_vector_concurrency: int = 1,
     docs_range_overfetch_bytes: int = 393216,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 33554432,

@@ -31,6 +31,10 @@ pub struct EngineConfig {
     /// Off by default because a wider search can require additional Range reads.
     #[serde(default)]
     pub adaptive_ivf_probes: bool,
+    /// Maximum simultaneous lazy IVF segment searches (1, 2 or 4). All segments
+    /// share one query's Range slots, byte limits and CPU coordinator.
+    #[serde(default = "default_lazy_vector_concurrency")]
+    pub lazy_vector_concurrency: usize,
     #[serde(default = "crate::types::default_tokenizer_id")]
     pub default_tokenizer: String,
     /// Optional global fallback quota applied to namespaces without a per-namespace Manifest quota.
@@ -96,6 +100,10 @@ fn default_vector_engine() -> String {
     "flat-sq8-v1".to_string()
 }
 
+fn default_lazy_vector_concurrency() -> usize {
+    1
+}
+
 fn default_usage_max_tracked_namespaces() -> usize {
     4096
 }
@@ -115,6 +123,7 @@ impl Default for EngineConfig {
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             adaptive_ivf_probes: false,
+            lazy_vector_concurrency: default_lazy_vector_concurrency(),
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
             usage_max_tracked_namespaces: default_usage_max_tracked_namespaces(),
@@ -1042,6 +1051,21 @@ mod tests {
             prod.io.max_parallel_ranges,
             EngineConfig::default().io.max_parallel_ranges
         );
+    }
+
+    #[test]
+    fn lazy_vector_segments_are_serial_unless_enabled() {
+        let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.lazy_vector_concurrency, 1);
+        assert_eq!(
+            EngineConfig::production_defaults().lazy_vector_concurrency,
+            1
+        );
+        let cfg = EngineConfig::from_toml_str("lazy_vector_concurrency = 4").unwrap();
+        let restored: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored.lazy_vector_concurrency, 4);
+        assert!(!restored.adaptive_ivf_probes);
     }
 
     #[test]

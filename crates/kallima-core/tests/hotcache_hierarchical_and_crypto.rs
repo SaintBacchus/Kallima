@@ -51,6 +51,9 @@ use object_store::{
 use tempfile::tempdir;
 use tokio::sync::oneshot;
 
+#[path = "hotcache_hierarchical_and_crypto/lazy_vectors.rs"]
+mod lazy_vectors;
+
 #[derive(Debug, Clone)]
 struct RecordedRead {
     path: String,
@@ -81,6 +84,7 @@ struct FtProbe {
 struct RecordingObjectStore {
     inner: InMemory,
     reads: Arc<Mutex<Vec<RecordedRead>>>,
+    vectors: Mutex<lazy_vectors::Probe>,
     text_probe: Mutex<TextProbe>,
     #[cfg(feature = "ft-tantivy")]
     ft_probe: Mutex<FtProbe>,
@@ -92,6 +96,7 @@ impl RecordingObjectStore {
         Self {
             inner: InMemory::new(),
             reads: Arc::new(Mutex::new(Vec::new())),
+            vectors: Mutex::default(),
             text_probe: Mutex::default(),
             #[cfg(feature = "ft-tantivy")]
             ft_probe: Mutex::default(),
@@ -236,6 +241,7 @@ impl ObjectStore for RecordingObjectStore {
         Box::pin(async move {
             let res = self.inner.get_opts(location, options).await?;
             let range = res.range.clone();
+            self.observe_vector(&path_str, &range).await;
             #[cfg(feature = "ft-tantivy")]
             self.observe_ft_block(&path_str, &range).await?;
             // Only pause the exact winning KCOL pages, never FT or metadata.
