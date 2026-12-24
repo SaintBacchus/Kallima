@@ -16,6 +16,7 @@ pub struct LazySnapshot {
     root: Root,
     directory: Directory,
     cut: Cut,
+    negatives: text::Negatives,
     cache: tokio::sync::OnceCell<Arc<legacy::text::Local>>,
 }
 
@@ -91,6 +92,7 @@ impl LazySnapshot {
             root,
             directory,
             cut,
+            negatives: Default::default(),
             cache: Default::default(),
         })
     }

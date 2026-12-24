@@ -72,6 +72,32 @@ pub async fn ensure_ksp2_hotcache(
     hydrate_ksp2_hotcache(storage, seg_key, ft_entry, seg_dir, None).await
 }
 
+/// For consecutive KSEG opens on one cut, a large validated bundle is
+/// a hint about the next tail. Leave room for one complete preceding
+/// dictionary block, still subject to the joint metadata reservation.
+#[cfg(feature = "ft-tantivy")]
+#[derive(Default)]
+pub(super) struct TailHint(std::sync::atomic::AtomicU64);
+
+#[cfg(feature = "ft-tantivy")]
+impl TailHint {
+    pub(super) fn probe_bytes(&self) -> u64 {
+        let previous = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        if previous <= KSP2_INITIAL_TAIL_PROBE_BYTES {
+            return KSP2_INITIAL_TAIL_PROBE_BYTES;
+        }
+        let b = FT_RANGE_BLOCK_SIZE;
+        previous.min(5 * b).next_multiple_of(b) + b
+    }
+}
+
+#[cfg(feature = "ft-tantivy")]
+pub(super) struct JoinedProbe<'a> {
+    pub bytes: bytes::Bytes,
+    pub len: u64,
+    pub hint: Option<&'a TailHint>,
+}
+
 /// A neighbouring KCOL metadata read can supply the exact initial probe.
 /// In either path validate the bundle and admit complete blocks identically.
 #[cfg(feature = "ft-tantivy")]
@@ -80,7 +106,7 @@ pub(super) async fn hydrate_ksp2_hotcache(
     seg_key: &ObjPath,
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
-    prefetched: Option<bytes::Bytes>,
+    prefetched: Option<JoinedProbe<'_>>,
 ) -> Result<bool> {
     if ft_entry.encoding != EntryEncoding::Raw || ft_entry.compressed_len != ft_entry.raw_len {
         return Err(KallimaError::CorruptArtifact(
@@ -96,10 +122,15 @@ pub(super) async fn hydrate_ksp2_hotcache(
         .offset
         .checked_add(ft_entry.raw_len)
         .ok_or_else(|| KallimaError::CorruptArtifact("KSP2 ft.idx entry offset overflow".into()))?;
-    let probe_len = ft_entry.raw_len.min(KSP2_INITIAL_TAIL_PROBE_BYTES);
+    let probe_len = ft_entry.raw_len.min(
+        prefetched
+            .as_ref()
+            .map_or(KSP2_INITIAL_TAIL_PROBE_BYTES, |joined| joined.len),
+    );
+    let hint = prefetched.as_ref().and_then(|joined| joined.hint);
     let probe_start = ft_end.saturating_sub(probe_len);
     let probe = match prefetched {
-        Some(bytes) => bytes,
+        Some(joined) => joined.bytes,
         None => storage
             .get_range_with_priority(seg_key, probe_start..ft_end, current_io_priority())
             .await?
@@ -152,6 +183,10 @@ pub(super) async fn hydrate_ksp2_hotcache(
     // Validate trailer CRC32 + zstd Hotcache integrity before persisting to local disk.
     let _ = Ksp2HotcacheBundle::from_bundle_bytes(&bundle_bytes)?;
     write_file_atomic(storage, &hot_path, &bundle_bytes)?;
+    if let Some(hint) = hint {
+        hint.0
+            .store(bundle_len, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // The first probe block may be partial. Keep only complete entry-relative
     // blocks with data preceding the bundle, including a short final block.
@@ -555,6 +590,21 @@ mod tests {
     use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
     use crate::storage::IoPriority;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn consecutive_tail_hint_is_bounded_and_can_shrink() {
+        let hint = TailHint::default();
+        let b = FT_RANGE_BLOCK_SIZE;
+        for (size, expected) in [
+            (0, 2 * b),
+            (2 * b + 1, 4 * b),
+            (u64::MAX, 6 * b),
+            (17, 2 * b),
+        ] {
+            hint.0.store(size, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(hint.probe_bytes(), expected);
+        }
+    }
 
     fn test_fetcher(dir: &Path, cfg: IoConfig, len: u64) -> KsegFtBlockFetcher {
         let storage = Arc::new(StorageClient::new_with_io(

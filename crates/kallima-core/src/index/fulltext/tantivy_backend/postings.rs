@@ -46,6 +46,18 @@ impl TantivyReader {
         }
         let projected = match &self.range_fetcher {
             Some(fetcher) if self.large_terms => {
+                if shared.segment_readers().len() > 1
+                    && sparse_terms::eligible(fetcher.as_ref(), tokens)
+                {
+                    // Searcher-wide posting prefetch would reopen skipped dictionaries.
+                    return sparse_terms::walk_segments(
+                        &shared,
+                        self.fields.body,
+                        fetcher,
+                        tokens,
+                        |segment| self.walk_body(std::slice::from_ref(segment), tokens, slop, emit),
+                    );
+                }
                 sparse_terms::open(&shared, self.fields.body, fetcher, tokens, true)?
             }
             _ => Lookup::Full,
@@ -66,7 +78,7 @@ impl TantivyReader {
                 batch.postings(searcher, &*query)?;
             }
         }
-        let mut visit = || self.walk_body(searcher, tokens, slop, emit);
+        let mut visit = || self.walk_body(searcher.segment_readers(), tokens, slop, emit);
         let result = match batch {
             Some(batch) => batch.replay(visit),
             None => visit(),
@@ -77,7 +89,7 @@ impl TantivyReader {
 
     fn walk_body(
         &self,
-        searcher: &Searcher,
+        segments: &[tantivy::SegmentReader],
         tokens: &[String],
         slop: Option<u32>,
         emit: &mut BodyPostingVisitor<'_>,
@@ -103,7 +115,7 @@ impl TantivyReader {
             engine: self.engine_id,
             message: e.to_string(),
         };
-        for segment in searcher.segment_readers() {
+        for segment in segments {
             check_current_interrupt_now()?;
             let index = segment.inverted_index(self.fields.body).map_err(backend)?;
             let infos = terms
@@ -230,7 +242,7 @@ mod tests {
     };
 
     #[derive(Debug)]
-    struct Split(Vec<u8>);
+    pub(super) struct Split(pub(super) Vec<u8>);
 
     impl Ksp2BlockFetcher for Split {
         fn total_len(&self) -> u64 {
@@ -250,7 +262,7 @@ mod tests {
         }
     }
 
-    fn compare(
+    pub(super) fn compare(
         reader: &dyn FullTextReader,
         docs: &[Document],
         query: &str,
@@ -338,3 +350,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "postings/tests.rs"]
+mod multi_tests;

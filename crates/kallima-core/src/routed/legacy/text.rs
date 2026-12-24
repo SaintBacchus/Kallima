@@ -10,6 +10,8 @@ pub(in crate::routed) struct Local {
 impl Local {
     pub(in crate::routed) fn new(store: Arc<StorageClient>) -> Result<Arc<Self>> {
         let (dir, cache) = scratch_cache(store)?;
+        #[cfg(feature = "ft-tantivy")]
+        let cache = cache.with_sequential_ft_probes();
         Ok(Arc::new(Self { cache, _dir: dir }))
     }
 

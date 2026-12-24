@@ -1060,6 +1060,8 @@ pub struct NamespaceCacheManager {
     residency: Arc<CacheResidency>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     snapshot_inflight: SnapshotInflightMap,
+    #[cfg(feature = "ft-tantivy")]
+    ft_tail: Option<lazy_ft::TailHint>,
 
     hits_hot: AtomicU64,
     hits_warm: AtomicU64,
@@ -1107,6 +1109,8 @@ impl NamespaceCacheManager {
             block_cache,
             inflight: Mutex::new(HashMap::new()),
             snapshot_inflight: Mutex::new(HashMap::new()),
+            #[cfg(feature = "ft-tantivy")]
+            ft_tail: None,
             hits_hot: AtomicU64::new(0),
             hits_warm: AtomicU64::new(0),
             hits_cold: AtomicU64::new(0),
@@ -1114,6 +1118,12 @@ impl NamespaceCacheManager {
         };
         mgr.scan_existing_disk_cache();
         Ok(mgr)
+    }
+
+    #[cfg(all(feature = "ft-tantivy", any(test, feature = "experimental-routing")))]
+    pub(crate) fn with_sequential_ft_probes(mut self) -> Self {
+        self.ft_tail = Some(lazy_ft::TailHint::default());
+        self
     }
 
     /// Pins `ns` so it is exempt from Hot LRU, idle unload, memory-pressure eviction, and Disk LRU.
@@ -2445,8 +2455,10 @@ impl NamespaceCacheManager {
         let metadata = lazy_docs::MetadataRead::plan(seg_dir, lazy_docs, tail)?;
         #[cfg(feature = "ft-tantivy")]
         let probe_bytes = lazy_ft.map_or(0, |ft| {
-            ft.raw_len
-                .min(crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES)
+            ft.raw_len.min(self.ft_tail.as_ref().map_or(
+                crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES,
+                lazy_ft::TailHint::probe_bytes,
+            ))
         });
         #[cfg(not(feature = "ft-tantivy"))]
         let probe_bytes = 0;
@@ -2463,20 +2475,39 @@ impl NamespaceCacheManager {
             _ => None,
         };
         if let (Some(docs), Some((ft, len))) = (&metadata, adjacent) {
-            let joined = ft
-                .offset
-                .checked_add(ft.compressed_len)
-                .and_then(|end| docs.join_index(end.checked_sub(len)?..end))
-                .and_then(|span| {
-                    self.reserve_metadata_probe(span.end - span.start)
-                        .map(|guard| (span, guard))
-                });
-            if let Some((span, _reservation)) = joined {
+            let reserve = |size| {
+                let end = ft.offset.checked_add(ft.compressed_len)?;
+                let span = docs.join_index(end.checked_sub(size)?..end)?;
+                let guard = self.reserve_metadata_probe(span.end - span.start)?;
+                Some((span, guard, size))
+            };
+            let joined = reserve(len);
+            // A larger speculative tail must not displace a feasible
+            // ordinary joint read under a tight memory or I/O budget.
+            #[cfg(feature = "ft-tantivy")]
+            let joined = joined.or_else(|| {
+                let initial =
+                    crate::index::fulltext::tantivy_hotcache::KSP2_INITIAL_TAIL_PROBE_BYTES;
+                lazy_ft
+                    .filter(|_| len > initial)
+                    .and_then(|_| reserve(initial))
+            });
+            if let Some((span, _reservation, _probe_len)) = joined {
                 let bytes = docs.fetch(&self.storage, key, seg_dir, Some(span)).await?;
                 #[cfg(feature = "ft-tantivy")]
                 if lazy_ft.is_some() {
-                    lazy_ft::hydrate_ksp2_hotcache(&self.storage, key, ft, seg_dir, Some(bytes))
-                        .await?;
+                    lazy_ft::hydrate_ksp2_hotcache(
+                        &self.storage,
+                        key,
+                        ft,
+                        seg_dir,
+                        Some(lazy_ft::JoinedProbe {
+                            bytes,
+                            len: _probe_len,
+                            hint: self.ft_tail.as_ref(),
+                        }),
+                    )
+                    .await?;
                     return Ok(false);
                 }
                 self.storage.check_cache_rename(&seg_dir.join(&ft.name))?;

@@ -7,7 +7,9 @@ use crate::storage::root_chain::with_scratch_limit;
 use crate::types::{tokenize_with, TextHit, TextMatchMode, DEFAULT_TOKENIZER_ID};
 use legacy::text::Local;
 use rank::Corpus;
+mod negative;
 mod rank;
+pub(super) use negative::Negatives;
 
 fn damaged() -> KallimaError {
     KallimaError::CorruptArtifact("inconsistent body postings or lengths".into())
@@ -88,12 +90,22 @@ impl LazySnapshot {
     pub async fn search_text(&self, q: &RoutedQuery) -> Result<RoutedHits> {
         check()?;
         Self::check_cut(&self.reader.log, &self.root).await?;
-        let result = with_scratch_limit(2 << 30, Box::pin(self.search_body(q))).await;
+        let mut record = None;
+        let result = with_scratch_limit(2 << 30, Box::pin(self.search_body(q, &mut record))).await;
         Self::check_cut(&self.reader.log, &self.root).await?;
-        result
+        let hits = result?;
+        check()?;
+        if let Some(entry) = record {
+            self.negatives.publish(entry);
+        }
+        Ok(hits)
     }
 
-    async fn search_body(&self, q: &RoutedQuery) -> Result<RoutedHits> {
+    async fn search_body(
+        &self,
+        q: &RoutedQuery,
+        record: &mut Option<negative::Evidence>,
+    ) -> Result<RoutedHits> {
         let terms = Arc::new(Terms::new(q)?);
         let mut hits = RoutedHits::default();
         if q.top_k == 0 || terms.tokens.is_empty() || terms.boost == 0. {
@@ -132,8 +144,15 @@ impl LazySnapshot {
                 .cache
                 .get_or_try_init(|| async { Local::new(self.reader.store.clone()) })
                 .await?;
+            let plan = self.negatives.plan(&terms, q, m.segments.len(), record);
             for (obj, reference) in m.segments.iter().enumerate() {
                 check()?;
+                hits.segment_searches += 1;
+                if let Some(summary) = plan.absent(obj) {
+                    corpus.merge(summary)?;
+                    hits.indexed_rows += summary.rows;
+                    continue;
+                }
                 let needs = SegmentNeeds {
                     lazy_ft_ok: true,
                     lazy_docs_ok: true,
@@ -144,6 +163,7 @@ impl LazySnapshot {
                     stats.lengths(log, obj, &reference.seg_id, reference.doc_count)
                 )?;
                 let kcol = seg.reader.docs.kcol().ok_or_else(damaged)?;
+                let mut summary = negative::Summary::default();
                 for (i, len) in lengths.iter_mut().enumerate() {
                     check_current_interrupt(i)?;
                     let row = i as u32;
@@ -176,11 +196,20 @@ impl LazySnapshot {
                             continue;
                         }
                     }
-                    hits.indexed_rows += 1;
-                    corpus.include(*len)?;
+                    summary.rows += 1;
+                    if *len > 0 {
+                        summary.docs += 1;
+                        // A physical segment has at most u32::MAX rows.
+                        summary.length += u64::from(*len);
+                    }
                 }
-                hits.segment_searches += 1;
-                postings(local.clone(), seg, terms.clone(), lengths, &mut corpus).await?;
+                hits.indexed_rows += summary.rows;
+                corpus.merge(summary)?;
+                let matched =
+                    postings(local.clone(), seg, terms.clone(), lengths, &mut corpus).await?;
+                if let Some(entry) = record.as_mut().filter(|_| !matched) {
+                    entry.mark(obj, summary);
+                }
             }
         }
         corpus.finish(&terms, q.branch_k.unwrap_or(q.top_k), &mut hits)?;
@@ -197,7 +226,7 @@ async fn postings(
     terms: Arc<Terms>,
     lengths: Vec<u32>,
     corpus: &mut Corpus,
-) -> Result<()> {
+) -> Result<bool> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(128);
     // Standalone routed readers have no KallimaEngine owner. Share one
     // bounded pool across all their snapshots instead of one per namespace.
@@ -220,12 +249,14 @@ async fn postings(
         })
     });
     let collect = async {
+        let mut matched = false;
         while let Some((id, len, tf)) = rx.recv().await {
             check()?;
             corpus.observe(&id, len, &tf)?;
+            matched = true;
         }
-        Ok(())
+        Ok(matched)
     };
-    tokio::try_join!(task, collect)?;
-    Ok(())
+    let (_, matched) = tokio::try_join!(task, collect)?;
+    Ok(matched)
 }

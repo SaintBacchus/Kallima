@@ -61,6 +61,15 @@ impl Corpus {
         Ok(())
     }
 
+    pub(super) fn merge(&mut self, summary: negative::Summary) -> Result<()> {
+        self.docs = self.docs.checked_add(summary.docs).ok_or_else(damaged)?;
+        self.length = self
+            .length
+            .checked_add(summary.length)
+            .ok_or_else(damaged)?;
+        Ok(())
+    }
+
     pub(super) fn observe(&mut self, id: &str, length: u32, tf: &[u32]) -> Result<()> {
         if length == 0 || tf.len() != self.df.len() || tf.iter().all(|&t| t == 0) {
             return Err(damaged());

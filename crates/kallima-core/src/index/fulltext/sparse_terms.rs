@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use tantivy::directory::OwnedBytes;
 use tantivy::schema::Field;
-use tantivy::{ReloadPolicy, Searcher};
+use tantivy::{ReloadPolicy, Searcher, SegmentReader};
 use tantivy_fst::raw::Fst;
 
 use super::tantivy_hotcache::{Ksp2BlockFetcher, FT_RANGE_BLOCK_SIZE as BLOCK};
@@ -44,7 +44,6 @@ struct Probe {
     type_at: Option<u64>,
     info_range: Option<Range<u64>>,
     info: Option<(u64, OwnedBytes)>,
-    can_skip: bool,
     guard: Option<QueryMemoryGuard>,
 }
 
@@ -70,8 +69,22 @@ enum Stop {
     Full,
     #[error("no matching body terms")]
     Empty,
-    #[error("no matching body terms; evaluate other fields only")]
-    BodyEmpty,
+}
+
+fn backend(err: tantivy::TantivyError) -> KallimaError {
+    check_current_interrupt_now()
+        .err()
+        .unwrap_or_else(|| KallimaError::Backend {
+            engine: "tantivy-split-v2",
+            message: err.to_string(),
+        })
+}
+
+pub(super) fn eligible(fetcher: &dyn Ksp2BlockFetcher, tokens: &[String]) -> bool {
+    tokens.len() <= 64
+        && tokens.iter().map(String::len).sum::<usize>() <= 4096
+        && fetcher.prefetch_budget() >= 4 * BLOCK
+        && fits(MIN_FST as u64 + SCRATCH)
 }
 
 pub(super) fn open(
@@ -81,24 +94,11 @@ pub(super) fn open(
     tokens: &[String],
     can_skip: bool,
 ) -> Result<Lookup> {
-    if shared.segment_readers().len() != 1
-        || tokens.len() > 64
-        || tokens.iter().map(String::len).sum::<usize>() > 4096
-        || fetcher.prefetch_budget() < 4 * BLOCK
-        || !fits(MIN_FST as u64 + SCRATCH)
-    {
+    if shared.segment_readers().len() != 1 || !eligible(fetcher.as_ref(), tokens) {
         return Ok(Lookup::Full);
     }
     // SegmentReader caches each opened dictionary. A projection must never
     // enter a shared reader, even briefly or on a failed query.
-    let backend = |err: tantivy::TantivyError| {
-        check_current_interrupt_now()
-            .err()
-            .unwrap_or_else(|| KallimaError::Backend {
-                engine: "tantivy-split-v2",
-                message: err.to_string(),
-            })
-    };
     let reader = shared
         .index()
         .reader_builder()
@@ -106,6 +106,66 @@ pub(super) fn open(
         .try_into()
         .map_err(backend)?;
     let searcher = reader.searcher();
+    let [segment] = searcher.segment_readers() else {
+        return Ok(Lookup::Full);
+    };
+    Ok(match probe(segment, body, fetcher, tokens)? {
+        Projection::Full => Lookup::Full,
+        Projection::Empty if can_skip => Lookup::Empty,
+        Projection::Empty => Lookup::BodyEmpty,
+        Projection::Hit(guard) => Lookup::Projected {
+            searcher,
+            _guard: guard,
+        },
+    })
+}
+
+// Unlike a general Tantivy query, our explicit body walk can consume and
+// release one private reader at a time. A miss is local to its dictionary.
+pub(super) fn walk_segments(
+    shared: &Searcher,
+    body: Field,
+    fetcher: &Arc<dyn Ksp2BlockFetcher>,
+    tokens: &[String],
+    mut visit: impl FnMut(&SegmentReader) -> Result<()>,
+) -> Result<()> {
+    let segments = shared.index().searchable_segments().map_err(backend)?;
+    if !segments.iter().map(|s| s.id()).eq(shared
+        .segment_readers()
+        .iter()
+        .map(SegmentReader::segment_id))
+    {
+        return Err(KallimaError::CorruptArtifact(
+            "KSP2 segment list changed".into(),
+        ));
+    }
+    for segment in segments {
+        check_current_interrupt_now()?;
+        let reader = SegmentReader::open(&segment).map_err(backend)?;
+        let projection = probe(&reader, body, fetcher, tokens)?;
+        if !matches!(projection, Projection::Empty) {
+            // A small or unsupported dictionary is opened normally here.
+            visit(&reader)?;
+        }
+        drop(reader);
+        drop(projection);
+    }
+    check_current_interrupt_now()
+}
+
+enum Projection {
+    Full,
+    Empty,
+    Hit(QueryMemoryGuard),
+}
+
+fn probe(
+    segment: &SegmentReader,
+    body: Field,
+    fetcher: &Arc<dyn Ksp2BlockFetcher>,
+    tokens: &[String],
+) -> Result<Projection> {
+    check_current_interrupt_now()?;
     struct Restore(Option<Probe>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -118,32 +178,24 @@ pub(super) fn open(
         type_at: None,
         info_range: None,
         info: None,
-        can_skip,
         guard: None,
     })));
-    for segment in searcher.segment_readers() {
+    if let Err(error) = segment.inverted_index(body) {
         check_current_interrupt_now()?;
-        if let Err(error) = segment.inverted_index(body) {
-            check_current_interrupt_now()?;
-            if let tantivy::TantivyError::IoError(io) = &error {
-                if let Some(stop) = io.get_ref().and_then(|e| e.downcast_ref::<Stop>()) {
-                    return Ok(match stop {
-                        Stop::Full => Lookup::Full,
-                        Stop::Empty => Lookup::Empty,
-                        Stop::BodyEmpty => Lookup::BodyEmpty,
-                    });
-                }
+        if let tantivy::TantivyError::IoError(io) = &error {
+            if let Some(stop) = io.get_ref().and_then(|e| e.downcast_ref::<Stop>()) {
+                return Ok(match stop {
+                    Stop::Full => Projection::Full,
+                    Stop::Empty => Projection::Empty,
+                });
             }
-            return Err(backend(error));
         }
+        return Err(backend(error));
     }
-    Ok(match ACTIVE.take().and_then(|p| p.guard) {
-        Some(guard) => Lookup::Projected {
-            searcher,
-            _guard: guard,
-        },
-        None => Lookup::Full,
-    })
+    Ok(ACTIVE
+        .take()
+        .and_then(|p| p.guard)
+        .map_or(Projection::Full, Projection::Hit))
 }
 
 // Match only the field dictionary reads made by TermDictionary::open:
@@ -419,11 +471,7 @@ fn project(
         }
     }
     if body_empty {
-        return Err(io::Error::other(if probe.can_skip {
-            Stop::Empty
-        } else {
-            Stop::BodyEmpty
-        }));
+        return Err(io::Error::other(Stop::Empty));
     }
     // Never expose a map with missing pages. Emit a complete query-only FST
     // with original ordinals. Keep the FileSlice length by putting unused

@@ -253,3 +253,89 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn negative_segments_reuse_only_complete_unfiltered_evidence_on_one_cut() -> TestResult {
+    let objects = Arc::new(InMemory::new());
+    let writer = Box::pin(fixture(&objects)).await?;
+    let log = writer.root_log();
+    log.commit(&writer.prepare_text_index().await?).await?;
+    let oracle = writer.snapshot(1_799, Current).await?;
+    let store = client(&objects);
+    let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
+    // A failure after the first segment cannot publish partial evidence.
+    for _ in 0..2 {
+        store.fault_injector().add_rule(
+            FaultRule::once(
+                FailpointKind::ReadRange,
+                FaultAction::FlipBitRead {
+                    byte_offset: 0,
+                    bit_mask: 1,
+                },
+            )
+            .with_key_contains("/points/")
+            .with_skip_hits(2),
+        );
+        assert!(matches!(
+            view.search_text(&query("nohits")).await,
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+    }
+    let ranges = || store.metrics().range_gets;
+    let start = ranges();
+    compare(&view, &oracle, query("nohits")).await?;
+    let retry = ranges() - start;
+    let start = ranges();
+    compare(&view, &oracle, query("NOHITS")).await?;
+    let miss = ranges() - start;
+    assert!(retry >= miss + 2);
+    let ctx = crate::runtime::ExecutionContext::background(Arc::new(ManualClock::new(1_799)));
+    let start = ranges();
+    crate::runtime::with_exec_context(ctx, compare(&view, &oracle, query("nohits"))).await?;
+    assert!(ranges() - start >= miss + 2);
+
+    let mut filtered = query("uniqueterm");
+    filtered.filter = Some(Filter::Eq {
+        field: "blue".into(),
+        value: AttrValue::Bool(true),
+    });
+    assert!(compare(&view, &oracle, filtered).await?.text.is_empty());
+    // A matching segment stays live and gets rescored under a new boost.
+    assert_eq!(
+        compare(&view, &oracle, query("uniqueterm"))
+            .await?
+            .text
+            .len(),
+        1
+    );
+    let mut boosted = query("uniqueterm");
+    boosted.options.field_boosts.insert("text".into(), 1.75);
+    let start = ranges();
+    compare(&view, &oracle, boosted).await?;
+    assert_eq!(ranges() - start, miss + 1);
+    let start = ranges();
+    compare(&view, &oracle, query("nohits uniqueterm")).await?;
+    assert_eq!(ranges() - start, miss + 1);
+    let mut phrase = query("nohits uniqueterm");
+    phrase.options.mode = TextMatchMode::Phrase { slop: 1 };
+    let start = ranges();
+    compare(&view, &oracle, phrase).await?;
+    assert_eq!(ranges() - start, miss);
+
+    let mut filtered = query("nohits");
+    filtered.filter = Some(Filter::Eq {
+        field: "blue".into(),
+        value: AttrValue::Bool(false),
+    });
+    let start = ranges();
+    compare(&view, &oracle, filtered).await?;
+    assert_eq!(ranges() - start, miss + 2);
+
+    let checkpoint = log.prepare(Some(oracle.root()), &oracle.directory, true)?;
+    log.commit(&checkpoint).await?;
+    assert!(matches!(
+        view.search_text(&query("nohits")).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    Ok(())
+}
