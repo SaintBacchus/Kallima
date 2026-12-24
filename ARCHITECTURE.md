@@ -1011,6 +1011,9 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 顶层 `adaptive_ivf_probes = true` 或 Python `kallima.open(..., adaptive_ivf_probes=True)` 允许默认 4-bit IVF 后端对[符合条件的单段查询](docs/COW_MANIFEST_DESIGN.md#adaptive-ivf)扩大探测范围。mmap 和 Range 共用分区选择逻辑。该选项与 `io.adaptive_ranges` 独立，旧配置默认关闭。完整构造 Rust `EngineConfig` 时需补充该字段。
     - [DBpedia 冷查对照](BENCHMARKS.md#slice-63b)显示精排召回提高，但远程流量也明显增加。切换开关无需重建索引。
 
+  - **Slice 63C（低可见比例的分区读取）**
+    - [过滤查询](docs/COW_MANIFEST_DESIGN.md#sparse-ivf)可使用 KRBQ v1 末尾的反向位置表合并两轮分区预取，按真实槽号复核可见块。部分前缀独立缓存，完整分区和 ID 表格式不变。下载后的合并响应按物理顺序拆分和释放，结果仍按粗排顺序打分。见[冷、热查对照](BENCHMARKS.md#slice-63c)。
+
   - **Slice 64（Range 并发与串行依赖）**
     - [调度器](docs/COW_MANIFEST_DESIGN.md#range-scheduling)默认固定并发 4。设置 `io.adaptive_ranges = true` 后，按已观测启动延迟选择 4、8 或 16 路，始终受 `max_parallel_ranges`、全局优先级、内存和在途字节限制。Python 可用 `kallima.open(..., adaptive_ranges=True, max_parallel_ranges=16)`。旧配置文件沿用默认值。Rust 完整列出 `IoConfig` 字段时需补充新开关。
     - 同一查询的跨段、预取和竞速请求共享额度。限流后降低新增请求的并发，取消或超时释放占用。原生 S3 自适应 Range 复用凭据，交由调度器统一重试。超出字节上限的自适应 Range 按物理区间串读，核对文件长度和版本标识。其他对象操作仍按原有规则调度。

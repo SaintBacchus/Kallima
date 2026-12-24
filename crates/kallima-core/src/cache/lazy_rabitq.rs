@@ -13,6 +13,8 @@
 //! 5. Reuses cached exact `f32` rows and fetches missing survivors from `docs_vec.bin`
 //!    via coalesced bounded HTTP `Range` GETs. Scores are always query-specific.
 
+mod sparse;
+
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::ops::Range;
@@ -967,12 +969,32 @@ impl LazyRabitqHandle {
         let mut matched = 0usize;
         let mut scanned_docs = 0usize;
 
+        let prefetched = match &pred {
+            LazyPredicate::Visible(rows) if !fusion && !routed && slots_map.is_none() => {
+                let start = Instant::now();
+                let batches = self
+                    .sparse_batch(&ranked, rows, min_filtered_hits, &mut wrote_cache)
+                    .await?;
+                if let Some(ref p) = profile {
+                    p.add_vec_part_io_us(start.elapsed().as_micros() as u64);
+                }
+                batches
+            }
+            _ => None,
+        };
         while let Some(window) = waves.next(matched, scanned_docs) {
             check_current_interrupt_now()?;
             probed = window.end;
-            let wave = &ranked[window];
+            let wave = &ranked[window.clone()];
             let t_io = Instant::now();
-            let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+            let fetched;
+            let part_blobs =
+                if let Some(blobs) = prefetched.as_ref().and_then(|v| v.blocks.get(window)) {
+                    blobs
+                } else {
+                    fetched = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
+                    &fetched
+                };
             if let Some(ref p) = profile {
                 p.add_vec_part_io_us(t_io.elapsed().as_micros() as u64);
             }
@@ -983,7 +1005,7 @@ impl LazyRabitqHandle {
                 let count = item.dir.count as usize;
                 scanned_docs = scanned_docs.saturating_add(count);
                 let prior = candidates.len();
-                self.coarse.score_partition_bytes(
+                self.coarse.score_partition_prefix(
                     bytes,
                     count,
                     &pq,
@@ -1013,6 +1035,7 @@ impl LazyRabitqHandle {
             }
         }
 
+        drop(prefetched);
         if let Some(ref p) = profile {
             p.add_partitions_probed(probed as u64);
             p.add_partitions_pruned((bloom_pruned + ranked.len().saturating_sub(probed)) as u64);
@@ -1361,6 +1384,15 @@ impl LazyRabitqHandle {
         wave: &[RankedLeafPartition],
         wrote_cache: &mut bool,
     ) -> Result<Vec<Arc<[u8]>>> {
+        self.fetch_partition_prefixes(wave, None, wrote_cache).await
+    }
+
+    async fn fetch_partition_prefixes(
+        &self,
+        wave: &[RankedLeafPartition],
+        lengths: Option<&[usize]>,
+        wrote_cache: &mut bool,
+    ) -> Result<Vec<Arc<[u8]>>> {
         let parts_dir = self
             .seg_dir
             .join(partitions_cache_dir_for(self.space.as_deref()));
@@ -1402,8 +1434,28 @@ impl LazyRabitqHandle {
                     }
                 }
             }
+            let full = dir.byte_len as usize;
+            let mut need = lengths.map_or(full, |v| v[i]);
+            if need < full {
+                // At most one prefix per leaf. A wider second query promotes
+                // to a complete partition, never overwriting shared prefixes.
+                let key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}.prefix"));
+                let cached = self
+                    .block_cache
+                    .as_ref()
+                    .and_then(|bc| bc.get(&key, bypass));
+                let disk = p_path.with_extension("prefix");
+                if let Some(bytes) = cached.or_else(|| sparse::cached_prefix(&disk, 1, full - 1)) {
+                    if (need..full).contains(&bytes.len()) {
+                        results[i] = Some(bytes);
+                        cache_hits += 1;
+                        continue;
+                    }
+                    need = full;
+                }
+            }
             let start = self.vec_entry.offset.saturating_add(dir.offset);
-            let end = start.saturating_add(dir.byte_len as u64);
+            let end = start.saturating_add(need as u64);
             missing.push((i, pid, start..end));
         }
 
@@ -1419,10 +1471,18 @@ impl LazyRabitqHandle {
                 .storage
                 .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
                 .await?;
+            // Consume sorted spans once. Release each transport buffer as
+            // soon as all of its leaves are installed instead of retaining
+            // a second copy of the whole wave until the end of the batch.
+            missing.sort_unstable_by_key(|(_, _, r)| r.start);
+            let mut spans = spans.into_iter().peekable();
             for (slot_i, pid, range) in missing {
+                while spans.peek().is_some_and(|f| f.span.end <= range.start) {
+                    spans.next();
+                }
                 let span = spans
-                    .iter()
-                    .find(|f| range.start >= f.span.start && range.end <= f.span.end)
+                    .peek()
+                    .filter(|f| range.start >= f.span.start && range.end <= f.span.end)
                     .ok_or_else(|| {
                         KallimaError::CorruptArtifact(format!(
                             "missing coalesced range for KRBQ partition {pid} in {}",
@@ -1444,12 +1504,20 @@ impl LazyRabitqHandle {
                 }
                 let slice = &buf[s..e];
                 let p_path = partition_cache_path(&parts_dir, pid);
-                write_atomic_file(&self.storage, &p_path, slice)?;
-                *wrote_cache = true;
                 let shared: Arc<[u8]> = Arc::from(slice);
-                if let Some(ref bc) = self.block_cache {
-                    bc.insert(make_block_key(pid), shared.clone(), bypass);
+                if slice.len() == wave[slot_i].dir.byte_len as usize {
+                    write_atomic_file(&self.storage, &p_path, slice)?;
+                    if let Some(ref bc) = self.block_cache {
+                        bc.insert(make_block_key(pid), shared.clone(), bypass);
+                    }
+                } else {
+                    write_atomic_file(&self.storage, &p_path.with_extension("prefix"), slice)?;
+                    if let Some(bc) = &self.block_cache {
+                        let key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}.prefix"));
+                        bc.insert(key, shared.clone(), bypass);
+                    }
                 }
+                *wrote_cache = true;
                 results[slot_i] = Some(shared);
             }
         }

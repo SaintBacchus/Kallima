@@ -1619,6 +1619,35 @@ impl KrbqCoarseIndex {
             )));
         }
 
+        self.score_partition_prefix(part_bytes, count, pq, c_base, q_res_norm, allow_fn, out)
+    }
+
+    /// A Range reader can omit trailing 4-bit code blocks only if no
+    /// authoritative slot in those blocks passes the predicate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_partition_prefix(
+        &self,
+        part_bytes: &[u8],
+        count: usize,
+        pq: &RabitqPreparedQuery,
+        c_base: f32,
+        q_res_norm: f32,
+        allow_fn: impl Fn(u32) -> bool,
+        out: &mut Vec<RabitqCandidate>,
+    ) -> Result<()> {
+        let minimum = match self.header.bits {
+            RabitqBits::Bits4 => count
+                .checked_mul(16)
+                .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ prefix overflow".into()))?,
+            RabitqBits::Bits1 => {
+                partition_byte_len(self.header.bits, self.header.padded_dim, count)?
+            }
+        };
+        if part_bytes.len() < minimum {
+            return Err(KallimaError::CorruptArtifact(
+                "truncated KRBQ prefix".into(),
+            ));
+        }
         let factors_off = count * 4;
         let codes_off = factors_off + count * 12;
 
@@ -1656,6 +1685,11 @@ impl KrbqCoarseIndex {
                     }
 
                     let b_base = codes_off + b * block_bytes;
+                    if b_base + block_bytes > part_bytes.len() {
+                        return Err(KallimaError::CorruptArtifact(
+                            "missing visible KRBQ block".into(),
+                        ));
+                    }
                     rabitq4_lut_scan_block16(
                         &part_bytes[b_base..b_base + plane_bytes],
                         &pq.lut4,
@@ -2749,8 +2783,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
             }
         }
 
-        // 4. Append standalone tail (`id_offsets`, `id_bytes`, `slot_to_part`) — NEVER downloaded
-        //    on Layer 3 partition-level HTTP Range cold queries!
+        // 4. Append the standalone ID table and trailing slot_to_part. Selective
+        //    Range queries can address the latter without reading any IDs.
         {
             let mut r_off = BufReader::with_capacity(64 * 1024, File::open(&id_offsets_path)?);
             std::io::copy(&mut r_off, &mut w)?;

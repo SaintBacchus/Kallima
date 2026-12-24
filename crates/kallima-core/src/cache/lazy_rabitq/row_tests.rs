@@ -326,3 +326,132 @@ async fn repeated_dense_search_keeps_exact_order_without_range_reads() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn sparse_prefix_is_checked_and_never_served_as_a_full_leaf() -> Result<()> {
+    // One real 4-bit leaf. Use physical slots from its header so that the
+    // fixture makes no assumption about the builder's within-leaf ordering.
+    let f = Fixture::new(768)?;
+    let count = 96;
+    let records: Vec<_> = (0..count)
+        .map(|i| VectorRecord {
+            doc_id: i.to_string(),
+            vector: axis(f.dim, i, 1.),
+        })
+        .collect();
+    let file = f.dir.path().join(VEC_HEADER_CACHE_FILE);
+    IvfRabitqVectorBackend::new_4bit().build(
+        &records,
+        f.dim,
+        DistanceMetric::Cosine,
+        &file,
+        &BuildBudget::default(),
+    )?;
+    let index = fs::read(&file)?;
+    let entry = KsegEntrySpec {
+        name: VEC_ARTIFACT_FILE.to_owned(),
+        offset: 0,
+        encoding: EntryEncoding::Raw,
+        raw_len: index.len() as u64,
+        compressed_len: index.len() as u64,
+        crc32: 0,
+    };
+    let mut reader = LazyRabitqHandle::open_from_cached_header_with_cache(
+        f.dir.path().to_owned(),
+        f.store.segment_key("sparse", "leaf"),
+        f.store.clone(),
+        Some(f.cache.clone()),
+        entry,
+        None,
+        count,
+        count,
+        f.dim,
+    )?;
+    f.put(&reader.seg_key, &index).await?;
+    let dir = reader.coarse.directory[0];
+    let bytes = &index[dir.offset as usize..][..dir.byte_len as usize];
+    let leaf = [RankedLeafPartition {
+        leaf_id: 0,
+        dir,
+        c_base: 0.,
+        q_res_norm: 1.,
+    }];
+    let row = |i: usize| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]) as usize;
+    let mut visible = RowBitset::empty(count);
+    visible.set(row(15));
+    let mut wrote = false;
+    let cold = reader
+        .sparse_batch(&leaf, &visible, 48, &mut wrote)
+        .await?
+        .ok_or_else(|| KallimaError::CorruptArtifact("expected a selective batch".into()))?;
+    let prefix = &cold.blocks[0];
+    assert_eq!(
+        prefix.len(),
+        count * 16 + 8 * reader.coarse.header.padded_dim
+    );
+    assert_eq!(&**prefix, &bytes[..prefix.len()]);
+    let query = reader.coarse.prepare_query(&records[0].vector)?;
+    let score = |input: &[u8], wanted: usize| {
+        let mut out = Vec::new();
+        reader.coarse.score_partition_prefix(
+            input,
+            count,
+            &query,
+            0.,
+            1.,
+            |s| s as usize == wanted,
+            &mut out,
+        )?;
+        Ok::<_, KallimaError>(
+            out.into_iter()
+                .map(|c| (c.vec_slot, c.est_score.to_bits()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(score(prefix, row(15))?, score(bytes, row(15))?);
+    assert!(score(prefix, row(16)).is_err());
+
+    let gets = f.store.metrics().range_gets;
+    assert!(reader
+        .sparse_batch(&leaf, &visible, 48, &mut wrote)
+        .await?
+        .is_some());
+    assert!(with_exec_context(
+        ExecutionContext::background(Arc::new(SystemClock)),
+        reader.sparse_batch(&leaf, &visible, 48, &mut wrote),
+    )
+    .await?
+    .is_none());
+    reader.block_cache = None;
+    assert!(reader
+        .sparse_batch(&leaf, &visible, 48, &mut wrote)
+        .await?
+        .is_some());
+    assert_eq!(f.store.metrics().range_gets, gets);
+
+    // Make an otherwise in-range map claim the next block is unnecessary.
+    let slots = f
+        .dir
+        .path()
+        .join(PARTITIONS_CACHE_DIR)
+        .join("slot_locations.bin");
+    let map = fs::read(&slots)?;
+    fs::write(&slots, vec![0; map.len()])?;
+    visible.clear(row(15));
+    visible.set(row(16));
+    assert!(reader
+        .sparse_batch(&leaf, &visible, 48, &mut wrote)
+        .await?
+        .is_none());
+    fs::write(&slots, map)?;
+    let wider = reader
+        .sparse_batch(&leaf, &visible, 48, &mut wrote)
+        .await?
+        .ok_or_else(|| KallimaError::CorruptArtifact("expected a selective batch".into()))?;
+    assert_eq!(&*wider.blocks[0], bytes);
+    assert_eq!(f.store.metrics().range_gets, gets + 1);
+    let full = reader.fetch_partitions_batch(&leaf, &mut wrote).await?;
+    assert_eq!(&*full[0], bytes);
+    assert_eq!(f.store.metrics().range_gets, gets + 1);
+    Ok(())
+}
