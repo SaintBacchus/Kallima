@@ -20,7 +20,7 @@ struct Limits {
     bytes: u64,
 }
 
-pub(super) struct Spool {
+pub(in crate::storage::root_chain) struct Spool {
     limits: Limits,
     pending: BTreeMap<String, Vec<u8>>,
     used: u64,
@@ -28,7 +28,7 @@ pub(super) struct Spool {
 }
 
 impl Spool {
-    pub(super) fn new(rows: usize, bytes: u64) -> Result<Self> {
+    pub(in crate::storage::root_chain) fn new(rows: usize, bytes: u64) -> Result<Self> {
         if rows == 0 || bytes == 0 {
             return Err(KallimaError::InvalidArgument("zero spool limit".into()));
         }
@@ -44,7 +44,16 @@ impl Spool {
         let id = key(&op)?;
         let data =
             serde_json::to_vec(&op).map_err(|e| KallimaError::Serialization(e.to_string()))?;
-        let size = data.len() as u64;
+        self.insert_charged(id, data, 0)
+    }
+
+    pub(in crate::storage::root_chain) fn insert(&mut self, id: &str, data: Vec<u8>) -> Result<()> {
+        // Index payloads, unlike WAL operations, do not contain their key.
+        self.insert_charged(id, data, id.len() as u64)
+    }
+
+    fn insert_charged(&mut self, id: &str, data: Vec<u8>, key_bytes: u64) -> Result<()> {
+        let size = data.len() as u64 + key_bytes;
         if size > self.limits.bytes {
             return Err(KallimaError::ResourceExhausted {
                 pool: "run_row",
@@ -56,7 +65,7 @@ impl Spool {
             self.flush()?;
         }
         if let Some(replaced) = self.pending.insert(id.to_owned(), data) {
-            self.used -= replaced.len() as u64;
+            self.used -= replaced.len() as u64 + key_bytes;
         }
         self.used += size;
         Ok(())
@@ -87,15 +96,8 @@ impl Spool {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<impl Iterator<Item = Result<WalOp>> + Send> {
-        let rows: Box<dyn Iterator<Item = Result<Row>> + Send> = if self.runs.is_empty() {
-            Box::new(self.pending.into_iter().map(Ok))
-        } else {
-            self.flush()?;
-            self.reduce(true)?;
-            Box::new(Merge::new(self.runs)?)
-        };
-        Ok(rows.map(|row| {
+    pub(super) fn finish(self) -> Result<impl Iterator<Item = Result<WalOp>> + Send> {
+        Ok(self.sorted()?.map(|row| {
             let (id, data) = row?;
             let op = serde_json::from_slice(&data).map_err(|_| damaged())?;
             if key(&op)? != id {
@@ -103,6 +105,17 @@ impl Spool {
             }
             Ok(op)
         }))
+    }
+
+    pub(in crate::storage::root_chain) fn sorted(
+        mut self,
+    ) -> Result<Box<dyn Iterator<Item = Result<Row>> + Send>> {
+        if self.runs.is_empty() {
+            return Ok(Box::new(self.pending.into_iter().map(Ok)));
+        }
+        self.flush()?;
+        self.reduce(true)?;
+        Ok(Box::new(Merge::new(self.runs)?))
     }
 }
 
@@ -189,7 +202,7 @@ impl Run {
             for part in frame {
                 out.write_all(part)?;
             }
-            run.max_frame = run.max_frame.max(data.len());
+            run.max_frame = run.max_frame.max(data.len()).max(id.len());
             run.rows += 1;
             count += 1;
             bytes += size;

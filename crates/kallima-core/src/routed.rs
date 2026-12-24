@@ -200,6 +200,7 @@ impl RoutedWriter {
                     n.saturating_sub(wal)
                         .saturating_sub(segments)
                         .saturating_sub(base.run_bytes())
+                        .saturating_sub(base.primary_index_bytes())
                 }),
             ]
             .into_iter()

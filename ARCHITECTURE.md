@@ -947,6 +947,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [LazySnapshot](crates/kallima-core/src/routed/snapshot/lazy.rs) 冷开只读 v4 根链、目录及升级证据。点读前后证明原根仍有效，按 ID 保留胜出记录，旧段逐个探测，命中后按需回填正文。同步快照、写入和 GC 的校验语义保持不变。
     - [千万条对照](BENCHMARKS.md#slice-47)区分快照就绪、首次点读和全量校验。旧段定位、增量验证及扫描的边界见[后续规划](docs/COW_MANIFEST_DESIGN.md#lazy-roadmap)。
 
+  - **Slice 48（持久化主键索引）**
+    - [主键索引](crates/kallima-core/src/storage/root_chain/points.rs)将旧段和 KRUN 分层定位。旁路文件通过条件根提交发布，继承可达性保护与隔离回收。重写 KRUN 使对应索引失效，封存的旧段索引可继续复用。
+    - [单条和批量点查](docs/COW_MANIFEST_DESIGN.md#point-index)按需读取目录、过滤器、精确 ID 页及胜出行。可分帧的标量 KCOL 直接按正文块回填。[同参测量](BENCHMARKS.md#slice-48)分别统计冷开、命中、未命中和一次性构建。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

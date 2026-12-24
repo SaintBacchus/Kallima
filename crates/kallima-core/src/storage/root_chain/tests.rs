@@ -190,4 +190,5 @@ async fn legacy_clients_reject_v4_and_experimental_commits_never_upgrade_v3() ->
 }
 mod adaptive;
 mod gc;
+mod point_commit;
 mod topology;

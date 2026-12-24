@@ -1,6 +1,6 @@
 //! A physical fragment is never independently visible. Only the ordered
 //! groups in a verified root are replayed, never a prefix listing.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{stream, StreamExt};
 
@@ -8,7 +8,7 @@ use super::*;
 use crate::storage::wal::{decode_for_generation, encode_for_generation, Setsum, WalBatch, WalOp};
 
 pub(super) mod fold;
-mod spool;
+pub(super) mod spool;
 use fold::Compacted;
 
 const CONCURRENCY: usize = 4;
@@ -288,6 +288,29 @@ impl RootLog {
         &self,
         root: &Root,
         directory: &Directory,
+        apply: impl FnMut(WalOp),
+    ) -> Result<()> {
+        // Keep the nested read plan off the stack of commit and GC futures.
+        Box::pin(self.replay_selected(root, directory, None, apply)).await
+    }
+
+    /// Only compacted files can be pruned. Newer WAL groups still require
+    /// every sibling, route, sequence and original operation position.
+    pub(crate) async fn replay_points(
+        &self,
+        root: &Root,
+        directory: &Directory,
+        keys: &BTreeSet<&str>,
+        apply: impl FnMut(WalOp),
+    ) -> Result<()> {
+        Box::pin(self.replay_selected(root, directory, Some(keys), apply)).await
+    }
+
+    async fn replay_selected(
+        &self,
+        root: &Root,
+        directory: &Directory,
+        keys: Option<&BTreeSet<&str>>,
         mut apply: impl FnMut(WalOp),
     ) -> Result<()> {
         self.check_scope(root)?;
@@ -296,7 +319,21 @@ impl RootLog {
         }
         let journal = &root.view.journal;
         let (mut heads, mut sum) = if let Some(base) = &journal.base {
-            self.replay_runs(base, &mut apply, None).await?;
+            let hits = match keys {
+                Some(ids) => self.locate_runs(root, ids).await?,
+                None => None,
+            };
+            if let Some(hits) = hits {
+                self.replay_hits(base, hits, &mut apply).await?;
+            } else {
+                self.scan_runs(base, None, |_, _, op| {
+                    if selected(keys, &op)? {
+                        apply(op);
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
             (base.heads.clone(), base.sum)
         } else {
             (BTreeMap::new(), Setsum::default())
@@ -369,7 +406,9 @@ impl RootLog {
                 if position as usize != i {
                     return Err(corrupt("batch position gap or duplicate"));
                 }
-                apply(op);
+                if selected(keys, &op)? {
+                    apply(op);
+                }
             }
         }
         if closed.next().is_some()
@@ -380,5 +419,12 @@ impl RootLog {
             return Err(corrupt("stream frontier mismatch"));
         }
         Ok(())
+    }
+}
+
+fn selected(keys: Option<&BTreeSet<&str>>, op: &WalOp) -> Result<bool> {
+    match keys {
+        Some(ids) => Ok(ids.contains(key(op)?)),
+        None => Ok(true),
     }
 }

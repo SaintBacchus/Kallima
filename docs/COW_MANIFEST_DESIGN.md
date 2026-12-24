@@ -1,6 +1,6 @@
 # 不可变 Segment、写时复制 Manifest 与在线写入分片
 
-**P1 设计提案。Slice-34 已实现单流格式检查，Slice-35 至 44 在隔离前缀验证了路由目录、编号根、跨片批写、读快照、共享段查询、可达性回收、首次升级、手动在线拆合、整批归并与后台预算。Slice-45 已通过本地多容器模拟验收，Slice-46 增加了自动拆合，Slice-47 增加了只读惰性快照。真实跨机验证待补。** 当前存储协议见[架构第 3、4、6 节](../ARCHITECTURE.md)，实施顺序见[路线图](ROADMAP.md#cow-roadmap)，验收计划见[基准规范](../BENCHMARKS.md#cow-validation)。v4 仍是隔离实验格式。默认引擎和 SDK 不会写入该格式。
+**P1 设计提案。Slice-34 已实现单流格式检查，Slice-35 至 44 在隔离前缀验证了路由目录、编号根、跨片批写、读快照、共享段查询、可达性回收、首次升级、手动在线拆合、整批归并与后台预算。Slice-45 已通过本地多容器模拟验收，Slice-46 增加了自动拆合，Slice-47 增加了只读惰性快照，Slice-48 为其增加持久化主键索引。真实跨机验证待补。** 当前存储协议见[架构第 3、4、6 节](../ARCHITECTURE.md)，实施顺序见[路线图](ROADMAP.md#cow-roadmap)，验收计划见[基准规范](../BENCHMARKS.md#cow-validation)。v4 仍是隔离实验格式。默认引擎和 SDK 不会写入该格式。
 
 ## 1. 一次扩容改变什么
 
@@ -280,15 +280,39 @@ let row = view.get(id).await?;
 
 打开时核对当前代际、检查点以上的根链与路由页。已升级空间还要核对准备记录、源清单及精确的封存标记。读取前后均对照活动链上的同一个根，失去保留或代际变化报 `KLM-1006`。读过程中原根仍有效时，向调用方返回依赖读取或校验错误。惰性句柄不产生远程写入，不会延长根的保留期。
 
-[点读](../crates/kallima-core/src/routed/legacy.rs)仍需验证全部已提交 KRUN、分片 WAL 和旧 WAL 尾部。v4 仅保留目标 ID 的胜出操作，删除或已过期的新版本遮蔽历史行。v3 尾部先做原始序列与集合校验，再按 ID 投影，保留批次时刻和顺序。需要基行时按从新到旧的顺序每次打开一个段，释放其临时目录、位图和 ID 表后才读下一个段。命中时按需补齐向量与正文。支持分帧的 KCOL 复用异步 Range 读取，其余格式可能需要完整列文件。原始向量仍按命中段加载所需的旁路文件。
+未建索引时，[点读](../crates/kallima-core/src/routed/legacy.rs)仍需验证全部已提交 KRUN、分片 WAL 和旧 WAL 尾部。v4 仅保留目标 ID 的胜出操作，删除或已过期的新版本遮蔽历史行。v3 尾部先做原始序列与集合校验，再按 ID 投影，保留批次时刻和顺序。需要基行时按从新到旧的顺序每次打开一个段，释放其临时目录、位图和 ID 表后才读下一个段。命中时按需补齐向量与正文。支持分帧的 KCOL 复用异步 Range 读取，其余格式可能需要完整列文件。原始向量仍按命中段加载所需的旁路文件。
 
-`view.materialize().await?` 显式构建与原 `RoutedWriter::snapshot` 等价的同步快照，仍需全库内存。已有写入、分页、检索和 GC 接口保持原路径。当前点读代价仍取决于历史段数、单段大小和未压实增量，旧 WAL 尾部会在校验时暂存。见[千万条对照](../BENCHMARKS.md#slice-47)。
+`view.materialize().await?` 显式构建与原 `RoutedWriter::snapshot` 等价的同步快照，仍需全库内存。已有写入、分页、检索和 GC 接口保持原路径。未建索引时，点读代价取决于历史段数、单段大小和未压实增量，旧 WAL 尾部会在校验时暂存。见[千万条对照](../BENCHMARKS.md#slice-47)。
+
+<a id="point-index"></a>
 
 ### 8.2 Slice-48　持久化主键索引与点读
 
 为不可变段与有序归并文件建立分页 ID 定位结构，按需访问稀疏索引、过滤器和精确 ID。写分区只定位新流，共享旧层仍要按原根查找。索引包含对象身份、覆盖范围和校验信息。已有段可旁路构建，用条件提交发布并加入 GC 保护。
 
 **准入**　已建立索引的路径不遍历全段，不构造全量 ID 哈希表。命中、未命中、批量、冲突 ID、边界键与删除覆盖逐条对照原快照，过滤器零假阴性。未覆盖的旧格式走安全回退，损坏的必需信息报错。固定缓存上限，比较扩大段数前后的探测页、Range、下载字节和 RSS。
+
+**使用**　为已有 v4 空间显式构建。下面的 `store` 为 `Arc<StorageClient>`，`ns` 为命名空间，`now_ms` 是查询时刻。读者在发布后重新打开，已打开的句柄继续使用原根。
+
+```rust
+use kallima_core::{routed::{LazySnapshot, RoutedWriter}, storage::root_chain::RootLog, ValidityScope};
+
+let log = RootLog::bind(store.clone(), ns).await?;
+let writer = RoutedWriter::open(store.clone(), ns).await?;
+let proposal = writer.prepare_primary_index().await?;
+// 需要跨进程恢复时，在提交前保存 proposal.bytes()。
+let root = log.commit(&proposal).await?;
+let view = LazySnapshot::open(store, ns, now_ms, ValidityScope::All).await?;
+let rows = view.get_many(&["a", "b", "a"]).await?;
+```
+
+**构建与发布**　[构建器](../crates/kallima-core/src/storage/root_chain/points.rs)按清单顺序读取旧段的 ID 和删除位图，每次只打开一个段。外部排序按完整 UTF-8 键合并，较新的未遮罩行胜出，保留已过期版本。KRUN 使用独立索引，记录全局文件序号和文件内行号，包含墓碑。每层只上传一个 `points/<ULID>.kpi`，不改写已有段。文件由独立压缩页组成，父页给出子页的明文偏移、压缩长度、解压长度及 CRC32。
+
+[根提交](../crates/kallima-core/src/storage/root_chain/point_commit.rs)通过 `primary_index_v1` 声明必需能力，旧读者应拒绝未知布局。描述符绑定命名空间、代际和已封存的源清单或完整 KRUN 集合。新文件在提交前分块读回校验，计入活动存储配额。根槽发生冲突时重新选根构建。回执不明时用保存的字节调用 `RootLog::recover`。活动链、保留根和命名快照保护其引用，GC 隔离与发布竞争同一个根槽。路由拆合和追加继承原索引。替换 KRUN 时只撤销该层索引，重新构建前使用原校验路径。
+
+**点读**　同一批请求按 ID 去重，按原序返回并保留重复项与未命中位置。稀疏目录每项覆盖至多 256 个叶页，每叶至多 512 个精确 ID。范围与 Bloom 过滤器只排除确定的未命中，阳性还需核对完整键。每批只保留当前分支和当前叶页，不跨请求缓存索引。两次代际及头部检查之间若仍是已验证的相同根，可复用打开时的祖先证明。头部推进时重新核实原根的可达性。点读仍完整校验未压实的分区 WAL、旧 WAL 尾部和归并文件清单。已索引 KRUN 仅解码包含命中行的文件。损坏、短读或缺失的依赖均返回错误。
+
+[历史段读取](../crates/kallima-core/src/routed/legacy/primary.rs)沿用共享旧层的原始顺序。可分帧的标量 KCOL 将行元数据按正文块写入索引，命中后直接读取 KSEG 中对应的正文帧，同批同帧合并。删除遮罩在构建时处理。浮点属性、原始向量、超预算投影和不可分帧格式仍按精确位置打开命中段，可能构建该段的 ID 表和加载其旁路文件。未覆盖旧段的根仍可逐段探测。见[同参点查与段数对照](../BENCHMARKS.md#slice-48)。
 
 ### 8.3 Slice-49　增量写入与条件判断
 

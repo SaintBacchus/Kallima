@@ -256,6 +256,11 @@ impl LazyDocs {
         })
     }
 
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(super) fn text_frame(&self, page: usize) -> Option<DocsFrame> {
+        self.frames.get(page + 1).cloned()
+    }
+
     pub(super) fn open_metadata(&self, dir: &Path) -> Result<KcolReader> {
         let lengths: Vec<_> = self.frames.iter().map(|f| f.raw_len).collect();
         let reader = KcolReader::open_metadata(&dir.join(META_FILE), &lengths)?;

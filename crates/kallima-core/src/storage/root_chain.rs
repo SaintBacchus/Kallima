@@ -20,6 +20,8 @@ pub(super) mod budget;
 pub use budget::{MaintenanceBudget, MaintenanceOutcome, MaintenancePool, MaintenanceReport};
 mod gc;
 mod guards;
+mod point_commit;
+pub(crate) mod points;
 mod streams;
 mod topology;
 pub use topology::TopologyChange;
@@ -73,6 +75,10 @@ struct View {
     last_build: Option<BuildTicket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy: Option<Legacy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_index: Option<points::Index>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_index: Option<points::Index>,
     #[serde(default, skip_serializing_if = "Guards::is_empty")]
     guards: Guards,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -177,6 +183,9 @@ fn features(view: &View) -> Vec<String> {
     }
     if view.journal.has_history() {
         features.push("routing_history_v1".into());
+    }
+    if view.legacy_index.is_some() || view.run_index.is_some() {
+        features.push("primary_index_v1".into());
     }
     if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {
         features.push("reachability_v1".into());
@@ -296,6 +305,8 @@ impl RootLog {
                 build: None,
                 last_build: None,
                 legacy: None,
+                legacy_index: None,
+                run_index: None,
                 guards: Guards::default(),
                 attempts: BTreeMap::new(),
                 gc: Reclamation::default(),
@@ -454,7 +465,7 @@ impl RootLog {
                     return Err(corrupt("checkpoint identity mismatch"));
                 }
                 if validate_latest {
-                    self.validate_view(latest).await?;
+                    Box::pin(self.validate_view(latest)).await?;
                 }
                 return Ok((latest.clone(), candidate));
             }
@@ -477,6 +488,23 @@ impl RootLog {
             None => Ok(tip),
             Some(_) => self.decode(&candidate.ok_or_else(missing)?),
         }
+    }
+
+    /// A fixed snapshot has already verified its complete ancestry. Reuse
+    /// that proof only for the identical tip between two live head checks.
+    /// Once the tip changes, prove the cut on the new chain (including the
+    /// checkpoint fence); a late PUT cannot revive a retired epoch.
+    pub(crate) async fn recheck_read_root(&self, previous: &Root) -> Result<Root> {
+        let epoch = previous.epoch();
+        if self.head().await? == Some(epoch) {
+            let physical = generation_ns(&self.ns, self.generation());
+            let path = self.store.manifest_epoch_key(&physical, epoch);
+            let tip = self.store.get_bytes(&path).await?;
+            if self.head().await? == Some(epoch) {
+                return self.decode(&tip.ok_or_else(|| corrupt("missing read root"))?);
+            }
+        }
+        self.select_read_root(Some(epoch)).await
     }
 
     pub async fn latest(&self) -> Result<Option<Root>> {
@@ -534,6 +562,7 @@ impl RootLog {
             return Err(KallimaError::PreconditionFailed("base changed".into()));
         }
         self.validate_view(root).await?;
+        self.verify_staged_indexes(root, latest.as_ref()).await?;
         let key = self
             .store
             .manifest_epoch_key(&generation_ns(&self.ns, self.generation()), root.epoch());

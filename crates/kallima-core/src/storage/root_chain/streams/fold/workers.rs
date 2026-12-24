@@ -439,6 +439,7 @@ impl RootLog {
             let job = base.view.job(ticket)?;
             let mut view = self.edit(&base)?;
             view.journal = job.finish(&view.journal)?;
+            view.run_index = None;
             self.validate_build(&base).await?;
             view.journal.check_storage_quota(&base)?;
             view.build = None;
@@ -504,23 +505,13 @@ impl RootLog {
         }
         let mut proof = Coverage::default();
         if !out.runs.is_empty() {
-            let mut status = Ok(());
-            self.replay_runs(
-                out,
-                &mut |op| {
-                    if status.is_ok() {
-                        status = key(&op).and_then(|id| {
-                            if job.index(id) != i {
-                                return Err(corrupt("worker key outside assigned bounds"));
-                            }
-                            proof.add(&op)
-                        });
-                    }
-                },
-                Some(job.max_bytes),
-            )
+            self.scan_runs(out, Some(job.max_bytes), |_, _, op| {
+                if job.index(key(&op)?) != i {
+                    return Err(corrupt("worker key outside assigned bounds"));
+                }
+                proof.add(&op)
+            })
             .await?;
-            status?;
         }
         if proof != job.expected[i] {
             return Err(corrupt("partial or conflicting range"));

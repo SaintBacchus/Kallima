@@ -26,7 +26,7 @@ pub struct DocsRanges(Vec<(u64, u64, u32)>);
 
 /// One independently verifiable frame. `range` uses absolute offsets in the
 /// plaintext KSG2 object, before the storage client's encryption translation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocsFrame {
     pub range: Range<u64>,
     pub raw_len: u64,

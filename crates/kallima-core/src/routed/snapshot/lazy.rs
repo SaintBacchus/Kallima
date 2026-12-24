@@ -1,5 +1,6 @@
 //! Read-only, unpinned metadata cuts. A handle cannot publish or authorize GC.
 use super::*;
+use std::collections::BTreeSet;
 
 /// A fixed snapshot identity with deferred payload checks. Opening never
 /// creates a namespace, reads historical data files, or registers a pin.
@@ -92,45 +93,63 @@ impl LazySnapshot {
     // Prove reachability through the *current* chain. A late PUT can recreate
     // a retired epoch, so a direct GET at that epoch is insufficient.
     async fn check_cut(log: &RootLog, root: &Root) -> Result<()> {
-        match log.select_read_root(Some(root.epoch())).await {
+        match log.recheck_read_root(root).await {
             Ok(current) if &current == root => Ok(()),
             Ok(_) | Err(KallimaError::NamespaceDeleted(_)) => Err(expired()),
             Err(error) => Err(error),
         }
     }
 
-    /// Read only the requested document. Until runs have a persistent key
-    /// index this verifies all committed fragments, keeping one winning row.
+    /// Read a single ID at this fixed view.
     pub async fn get(&self, id: &str) -> Result<Option<Document>> {
-        Self::check_cut(&self.reader.log, &self.root).await?;
-        let result = self.read_one(id).await;
-        // Also recheck after errors: racing GC may have retired this root.
-        Self::check_cut(&self.reader.log, &self.root).await?;
-        result
+        Ok(self.get_many(&[id]).await?.pop().flatten())
     }
 
-    async fn read_one(&self, id: &str) -> Result<Option<Document>> {
+    /// Results preserve input order, duplicates and missing slots. The batch
+    /// shares one proof, one WAL verification, and each selected index page.
+    pub async fn get_many(&self, ids: &[&str]) -> Result<Vec<Option<Document>>> {
+        Self::check_cut(&self.reader.log, &self.root).await?;
+        let result = self.read_keys(&ids.iter().copied().collect()).await;
+        // Also recheck after errors: racing GC may have retired this root.
+        Self::check_cut(&self.reader.log, &self.root).await?;
+        let (mut rows, state) = result?;
+        rows.retain(|_, d| d.is_alive_and_valid(self.validity(), self.eval_ts_ms()));
+        if let Some(schema) = state.schema {
+            for row in rows.values_mut() {
+                schema.apply_read_defaults(&mut row.attributes, None);
+            }
+        }
+        Ok(ids.iter().map(|id| rows.get(*id).cloned()).collect())
+    }
+
+    async fn read_keys(
+        &self,
+        keys: &BTreeSet<&str>,
+    ) -> Result<(BTreeMap<String, Document>, WriteState)> {
         let reader = &self.reader;
-        let mut replacement = None;
+        let mut needed = keys.clone();
+        let mut rows = BTreeMap::new();
         reader
             .log
-            .replay_batches(&self.root, &self.directory, |op| match op {
-                WalOp::Upsert { document } if document.id == id => {
-                    replacement = Some(Some(document))
+            .replay_points(&self.root, &self.directory, keys, |op| match op {
+                WalOp::Upsert { document } => {
+                    needed.remove(document.id.as_str());
+                    rows.insert(document.id.clone(), document);
                 }
-                WalOp::Delete { id: key } if key == id => replacement = Some(None),
-                _ => {}
+                WalOp::Delete { id } => {
+                    needed.remove(id.as_str());
+                    rows.remove(&id);
+                }
+                _ => unreachable!("validated replacement or delete"),
             })
             .await?;
-
-        // A routed tombstone or an expired replacement must mask every
-        // older row. Only a missing routed operation can consult the base.
-        let needs_base = replacement.is_none();
-        let mut row = replacement.flatten();
+        // Both routed tombstones and expired replacements mask older rows.
         let state = if let Some((source, batches)) = reader.log.legacy_input(&self.root).await? {
             let legacy_state = legacy::state(&source, &batches)?;
-            if needs_base {
-                row = legacy::lookup(reader.store.clone(), &source, batches, id).await?;
+            if !needed.is_empty() {
+                rows.extend(
+                    legacy::lookup_many(reader, &self.root, &source, batches, &needed).await?,
+                );
             }
             if self.root.write_state().is_empty() {
                 legacy_state
@@ -140,11 +159,7 @@ impl LazySnapshot {
         } else {
             reader.state(&self.root)?
         };
-        let mut visible = row.filter(|d| d.is_alive_and_valid(self.validity(), self.eval_ts_ms()));
-        if let (Some(doc), Some(schema)) = (&mut visible, state.schema) {
-            schema.apply_read_defaults(&mut doc.attributes, None);
-        }
-        Ok(visible)
+        Ok((rows, state))
     }
 
     /// Explicitly pay the cost of building the complete synchronous reference

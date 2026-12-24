@@ -98,6 +98,11 @@ fn eligible(key: &str, checkpoint: u64) -> bool {
         .and_then(|v| v.strip_suffix(".krun"))
     {
         ulid(id)
+    } else if let Some(id) = key
+        .strip_prefix("points/")
+        .and_then(|v| v.strip_suffix(".kpi"))
+    {
+        ulid(id)
     } else if let Some((part, id)) = key
         .strip_prefix("streams/")
         .and_then(|s| s.strip_suffix(".wal"))
@@ -123,9 +128,16 @@ impl View {
             .objects()
             .chain(self.journal.objects())
             .chain(self.build.iter().flat_map(Build::objects))
+            .chain(
+                self.legacy_index
+                    .iter()
+                    .chain(&self.run_index)
+                    .map(points::Index::key),
+            )
     }
 
     pub(super) fn check_references(&self) -> Result<()> {
+        self.check_indexes()?;
         if self.attempts.iter().any(|(name, dir)| {
             self.guards.task(name).is_none()
                 || !dir.belongs_to(&self.namespace_id, Some(&self.generation))
@@ -280,14 +292,25 @@ impl RootLog {
     }
 
     async fn fingerprint(&self, item: &crate::storage::RemoteObjectMeta) -> Result<Fingerprint> {
-        let bytes = self
-            .store
-            .get_bytes(&item.location)
-            .await?
-            .ok_or_else(|| corrupt("GC candidate disappeared"))?;
+        let missing = || corrupt("GC candidate disappeared");
+        let crc32 = if item.rel_key.ends_with(".kpi") {
+            let size = self
+                .store
+                .head_size(&item.location)
+                .await?
+                .ok_or_else(missing)?;
+            points::checksum(self, &item.location, size).await?
+        } else {
+            let bytes = self
+                .store
+                .get_bytes(&item.location)
+                .await?
+                .ok_or_else(missing)?;
+            crc32fast::hash(&bytes)
+        };
         Ok(Fingerprint {
             size: item.size_bytes,
-            crc32: crc32fast::hash(&bytes),
+            crc32,
             modified: item.last_modified_ms,
         })
     }

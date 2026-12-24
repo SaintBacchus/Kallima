@@ -3026,6 +3026,13 @@ impl KcolReader {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) fn text_compression(&self, page: usize) -> Option<bool> {
+        (self.footer.block_size as usize == KCOL_BLOCK_SIZE)
+            .then(|| self.footer.text_chunks.get(page).map(|s| s.compressed))
+            .flatten()
+    }
+
     /// Decode one fetched page once, even when several winners share it.
     pub(crate) fn text_rows(
         &self,
@@ -3040,8 +3047,18 @@ impl KcolReader {
             .get(page)
             .filter(|s| s.len as usize == raw.len())
             .ok_or_else(|| KallimaError::CorruptArtifact("unexpected KCOL text frame".into()))?;
-        let buf = Self::decode_payload(raw, span.compressed)?;
         let count = (self.num_docs - page * KCOL_BLOCK_SIZE).min(KCOL_BLOCK_SIZE);
+        Self::decode_text_rows(raw, span.compressed, count, rows, out)
+    }
+
+    pub(crate) fn decode_text_rows(
+        raw: &[u8],
+        compressed: bool,
+        count: usize,
+        rows: &[(usize, u32)],
+        out: &mut [Option<String>],
+    ) -> Result<()> {
+        let buf = Self::decode_payload(raw, compressed)?;
         for &(slot, idx) in rows {
             out[slot] = Self::text_at(&buf, count, idx as usize % KCOL_BLOCK_SIZE)?;
         }

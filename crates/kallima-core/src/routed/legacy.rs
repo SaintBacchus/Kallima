@@ -1,11 +1,13 @@
 //! Read an immutable v3 prefix without opening a writer or mutating its objects.
 use super::*;
+mod primary;
 use crate::cache::{delta::DeltaOverlay, ActiveSegment, NamespaceCacheManager, SegmentNeeds};
 use crate::storage::{
     generation_ns,
     manifest::{Manifest, SegmentRef},
     validate_namespace_id,
 };
+pub(super) use primary::lookup_many;
 use std::path::PathBuf;
 
 /// A replay must not reuse files from another incarnation, even across processes.
@@ -335,52 +337,4 @@ async fn base_row(
         return Ok(Some(doc));
     }
     Ok(None)
-}
-
-/// Project *after* checking the original seal, sequence, checksums and schema.
-/// Only upserts from this private overlay are used, never its accounting.
-pub(super) async fn lookup(
-    store: Arc<StorageClient>,
-    source: &Manifest,
-    mut batches: Vec<(WalBatch, usize, u32)>,
-    id: &str,
-) -> Result<Option<Document>> {
-    check_manifest(source)?;
-    let mut needs_base = true;
-    for (batch, _, _) in &mut batches {
-        batch.ops.retain_mut(|op| match op {
-            WalOp::Upsert { document } => {
-                needs_base &= document.id != id;
-                document.id == id
-            }
-            WalOp::Delete { id: key } => {
-                needs_base &= key != id;
-                key == id
-            }
-            WalOp::Patch { patch } => patch.id == id,
-            WalOp::Supersede {
-                old_id,
-                new_document,
-                ..
-            } => {
-                needs_base &= new_document.id != id;
-                old_id == id || new_document.id == id
-            }
-            WalOp::RecordAccess { entries } => {
-                entries.retain(|(key, _, _)| key == id);
-                !entries.is_empty()
-            }
-            WalOp::UpsertEdges { .. } | WalOp::DeleteEdges { .. } => false,
-        });
-    }
-    let mut delta = DeltaOverlay::new(source.compacted_wal_seq);
-    if needs_base {
-        if let Some(row) = base_row(store, source, id).await? {
-            delta.upserts.insert(row.id.clone(), row);
-        }
-    }
-    for (batch, len, crc) in batches {
-        delta.apply_wal_batch_with_catalog(&batch, len, crc, &[], Some(&source.column_catalog));
-    }
-    Ok(delta.upserts.remove(id))
 }

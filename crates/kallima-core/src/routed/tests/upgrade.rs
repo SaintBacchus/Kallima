@@ -416,6 +416,20 @@ async fn lazy_v3_points_match_full_replay_across_text_pages_and_ordered_tail() -
     assert_eq!(view.materialize().await?.documents, eager.documents);
     let expired = LazySnapshot::open(client(&objects), NS, 2_500, ValidityScope::All).await?;
     assert!(expired.get("d0256").await?.is_none());
+    writer
+        .log
+        .commit(&writer.prepare_primary_index().await?)
+        .await?;
+    let indexed = writer.lazy_snapshot(2_499, ValidityScope::All).await?;
+    let ids = [
+        "d1023", "d0255", "d0256", "d0512", "d0768", RIGHT, "missing", "d0000", "d0256",
+    ];
+    assert_eq!(
+        indexed.get_many(&ids).await?,
+        ids.map(|id| eager.get(id).cloned())
+    );
+    let indexed_expired = writer.lazy_snapshot(2_500, ValidityScope::All).await?;
+    assert!(indexed_expired.get("d0256").await?.is_none());
     Ok(())
 }
 
@@ -526,5 +540,82 @@ async fn lazy_routed_tombstone_and_expired_replacement_mask_unread_legacy_rows()
         before.get(RIGHT).await?.ok_or("old cut")?.text.as_deref(),
         Some("original")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_projection() -> TestResult
+{
+    use FailpointKind::ReadRange;
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let engine = legacy(client(&objects), clock, temp.path().to_owned())?;
+    let mut state = 7u32;
+    let data = (0..1027)
+        .map(|i| {
+            let mut row = seed(&format!("key-{i:04}"));
+            row.vector = None;
+            row.attributes
+                .insert("rank".into(), crate::AttrValue::I64(i));
+            row.text = Some(
+                (0..600)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        char::from(b' ' + (state >> 26) as u8)
+                    })
+                    .collect(),
+            );
+            row
+        })
+        .collect();
+    engine.upsert(NS, data).await?;
+    engine.compact(NS).await?;
+    engine.delete(NS, vec!["key-0002".into()]).await?;
+    engine.compact(NS).await?;
+    engine.shutdown().await;
+    Upgrade::begin(client(&objects), NS, ISOLATED)
+        .await?
+        .finish()
+        .await?;
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    let oracle = writer.snapshot(1100, ValidityScope::All).await?;
+    writer
+        .log
+        .commit(&writer.prepare_primary_index().await?)
+        .await?;
+    let store = client(&objects);
+    let view = LazySnapshot::open(store.clone(), NS, 1100, ValidityScope::All).await?;
+    let ids = ["key-0000", "key-0002", "key-0001", "key-0000"];
+    let before = store.metrics().range_gets;
+    assert_eq!(
+        view.get_many(&ids).await?,
+        ids.map(|id| oracle.get(id).cloned())
+    );
+    // Directory, one branch, one exact leaf, scalar projection and one KCOL page.
+    assert_eq!(store.metrics().range_gets - before, 5);
+    let all = (0..1028).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
+    let all = all.iter().map(String::as_str).collect::<Vec<_>>();
+    let results = view.get_many(&all).await?;
+    for (id, result) in all.into_iter().zip(results) {
+        assert_eq!(result.as_ref(), oracle.get(id), "{id}");
+    }
+    for (pattern, skip) in [("/points/", 3), ("/segments/", 0)] {
+        store.fault_injector().add_rule(
+            FaultRule::once(
+                ReadRange,
+                FaultAction::FlipBitRead {
+                    byte_offset: 0,
+                    bit_mask: 4,
+                },
+            )
+            .with_key_contains(pattern)
+            .with_skip_hits(skip),
+        );
+        assert!(matches!(
+            view.get("key-1026").await,
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+    }
     Ok(())
 }

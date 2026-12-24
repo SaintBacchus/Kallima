@@ -269,6 +269,11 @@ impl MmapDocStore {
     }
 
     #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) fn text_frame(&self, page: usize) -> Option<crate::storage::kseg::DocsFrame> {
+        self.remote.as_ref()?.text_frame(page)
+    }
+
+    #[cfg(any(test, feature = "experimental-routing"))]
     pub(crate) async fn load_remote_text(&self, idx: u32) -> Result<Option<String>> {
         let (Some(source), Some(reader)) = (&self.remote, self.kcol()) else {
             return Err(KallimaError::InvalidArgument(

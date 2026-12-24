@@ -1,10 +1,13 @@
 //! A compacted frontier is a replacement for *all* routed groups through a
 //! pinned root. New runs remain unreachable until that same root wins CAS.
 //! Legacy KSEG and WAL objects remain immutable underneath the overlay.
+use super::super::points::Builder;
 use super::spool::Spool;
 use super::*;
 pub(in crate::storage::root_chain) mod workers;
 use workers::Origin;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,9 +39,48 @@ impl Compacted {
     pub(super) fn objects(&self) -> impl Iterator<Item = String> + '_ {
         self.runs.iter().map(Run::key)
     }
+
+    // Check the full ordered frontier even when a point lookup needs no
+    // payload. Worker-local sequence numbers never enter the global sum.
+    fn check_manifest(&self) -> Result<()> {
+        if self.through == 0
+            || self.heads.is_empty()
+            || self.runs.is_empty()
+            || self
+                .heads
+                .iter()
+                .any(|(p, n)| *p == 0 || *n == 0 || *n > self.through)
+        {
+            return Err(corrupt("invalid compacted frontier"));
+        }
+        let mut sum = Setsum::default();
+        for (index, run) in self.runs.iter().enumerate() {
+            if run.count == 0
+                || !run
+                    .id
+                    .parse::<Ulid>()
+                    .is_ok_and(|u| u.to_string() == run.id)
+            {
+                return Err(corrupt("invalid run reference"));
+            }
+            sum.insert(Setsum::from_wal(
+                index as u64 + 1,
+                run.count as usize,
+                run.crc32,
+            ));
+        }
+        if sum != self.output_sum {
+            return Err(corrupt("run set mismatch"));
+        }
+        Ok(())
+    }
 }
 
 impl Journal {
+    pub(in crate::storage::root_chain) fn run_binding_crc(&self) -> Result<u32> {
+        Ok(crc32fast::hash(&encode(&self.base)?))
+    }
+
     // Check the candidate, not the frozen input. Splitting a WAL into many
     // small runs can increase its footprint, and foreground appends still count.
     // Project only the persisted policy from the writer's state.
@@ -52,12 +94,14 @@ impl Journal {
             return Ok(());
         };
         let (wal, segments) = base.legacy_sizes();
+        // Replacing the run set drops its index. The legacy index survives.
+        let legacy_index = base.view.legacy_index.as_ref().map_or(0, |idx| idx.size());
         let current = self
             .base
             .iter()
             .flat_map(|b| &b.runs)
             .map(|r| r.size)
-            .chain([wal, segments, self.bytes])
+            .chain([wal, segments, self.bytes, legacy_index])
             .try_fold(0u64, u64::checked_add)
             .ok_or_else(|| corrupt("active storage size overflow"))?;
         if current > limit {
@@ -159,61 +203,107 @@ impl RootLog {
         Ok(())
     }
 
-    pub(super) async fn replay_runs(
+    async fn read_run(&self, base: &Compacted, index: usize) -> Result<Vec<WalOp>> {
+        let run = base
+            .runs
+            .get(index)
+            .ok_or_else(|| corrupt("run index out of bounds"))?;
+        let path = self.store.key(&format!(
+            "ns/{}/{}",
+            generation_ns(&self.ns, self.generation()),
+            run.key()
+        ));
+        let payload = self
+            .store
+            .get_bytes(&path)
+            .await?
+            .ok_or_else(|| corrupt("missing compacted run"))?;
+        let (batch, crc) = decode_for_generation(
+            &payload,
+            Some(&self.run_binding(base.through, &run.id, run.origin.as_ref())),
+        )?;
+        if batch.seq
+            != run
+                .origin
+                .as_ref()
+                .map_or(index as u64 + 1, Origin::sequence)
+            || batch.ops.len() != run.count as usize
+            || payload.len() as u64 != run.size
+            || crc != run.crc32
+        {
+            return Err(corrupt("invalid run coverage"));
+        }
+        Ok(batch.ops)
+    }
+
+    /// Runs are globally key ordered; hits in ID order must visit strictly
+    /// increasing coordinates. Decode each addressed KWAL frame just once.
+    pub(super) async fn replay_hits(
         &self,
         base: &Compacted,
+        hits: BTreeMap<String, (u32, u32)>,
         apply: &mut impl FnMut(WalOp),
-        byte_limit: Option<u64>,
     ) -> Result<()> {
-        if base.through == 0
-            || base.heads.is_empty()
-            || base.runs.is_empty()
-            || base
-                .heads
-                .iter()
-                .any(|(p, n)| *p == 0 || *n == 0 || *n > base.through)
-        {
-            return Err(corrupt("invalid compacted frontier"));
+        base.check_manifest()?;
+        let mut entries = hits.into_iter().peekable();
+        let mut previous = None;
+        while let Some((_, (obj, _))) = entries.peek() {
+            let index = *obj;
+            if previous.is_some_and(|p| p >= index) {
+                return Err(corrupt("unordered run index"));
+            }
+            previous = Some(index);
+            let mut rows = self.read_run(base, index as usize).await?.into_iter();
+            let mut start = 0;
+            while let Some((id, (_, row))) = entries.next_if(|(_, (i, _))| *i == index) {
+                let op = (row as usize)
+                    .checked_sub(start)
+                    .and_then(|skip| rows.nth(skip))
+                    .ok_or_else(|| corrupt("invalid indexed run row"))?;
+                if key(&op)? != id {
+                    return Err(corrupt("indexed run key mismatch"));
+                }
+                start = row as usize + 1;
+                apply(op);
+            }
         }
+        Ok(())
+    }
+
+    pub(in crate::storage::root_chain) async fn index_runs(
+        &self,
+        root: &Root,
+        index: &mut Builder,
+    ) -> Result<()> {
+        self.check_scope(root)?;
+        let base = root
+            .view
+            .journal
+            .base
+            .as_ref()
+            .ok_or_else(|| corrupt("missing run frontier"))?;
+        self.scan_runs(base, None, |i, row, op| {
+            index.push(
+                key(&op)?,
+                u32::try_from(i).map_err(corrupt)?,
+                u32::try_from(row).map_err(corrupt)?,
+            )
+        })
+        .await
+    }
+
+    pub(super) async fn scan_runs(
+        &self,
+        base: &Compacted,
+        byte_limit: Option<u64>,
+        mut visit: impl FnMut(usize, usize, WalOp) -> Result<()>,
+    ) -> Result<()> {
+        base.check_manifest()?;
         let mut prior: Option<String> = None;
-        let mut sum = Setsum::default();
-        for (index, run) in base.runs.iter().enumerate() {
-            if run.count == 0
-                || !run
-                    .id
-                    .parse::<Ulid>()
-                    .is_ok_and(|u| u.to_string() == run.id)
-            {
-                return Err(corrupt("invalid run reference"));
-            }
-            let path = self.store.key(&format!(
-                "ns/{}/{}",
-                generation_ns(&self.ns, self.generation()),
-                run.key()
-            ));
-            let payload = self
-                .store
-                .get_bytes(&path)
-                .await?
-                .ok_or_else(|| corrupt("missing compacted run"))?;
-            let (batch, crc) = decode_for_generation(
-                &payload,
-                Some(&self.run_binding(base.through, &run.id, run.origin.as_ref())),
-            )?;
-            if batch.seq
-                != run
-                    .origin
-                    .as_ref()
-                    .map_or(index as u64 + 1, Origin::sequence)
-                || batch.ops.len() != run.count as usize
-                || payload.len() as u64 != run.size
-                || crc != run.crc32
-            {
-                return Err(corrupt("invalid run coverage"));
-            }
-            sum.insert(Setsum::from_wal(index as u64 + 1, batch.ops.len(), crc));
+        for index in 0..base.runs.len() {
+            let ops = self.read_run(base, index).await?;
             let mut remaining = byte_limit;
-            for op in batch.ops {
+            for (row, op) in ops.into_iter().enumerate() {
                 if let Some(available) = remaining {
                     remaining = Some(
                         available
@@ -226,11 +316,8 @@ impl RootLog {
                     return Err(corrupt("unsorted or duplicate compacted row"));
                 }
                 prior = Some(id.to_owned());
-                apply(op);
+                visit(index, row, op)?;
             }
-        }
-        if sum != base.output_sum {
-            return Err(corrupt("run set mismatch"));
         }
         Ok(())
     }
@@ -288,6 +375,7 @@ impl RootLog {
             .await?;
         let mut view = self.edit(&base)?;
         view.journal.base = Some(next);
+        view.run_index = None;
         view.journal.batches.clear();
         view.journal.closed.clear();
         view.journal.bytes = 0;
