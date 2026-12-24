@@ -1,4 +1,5 @@
 mod compaction;
+mod incremental;
 mod lazy;
 mod primary;
 use super::*;

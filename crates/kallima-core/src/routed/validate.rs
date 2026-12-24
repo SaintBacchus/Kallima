@@ -73,7 +73,17 @@ pub(super) fn normalize(
     let mut ops = Vec::with_capacity(changes.len());
     let mut results = Vec::new();
     let mut batch_ts = now;
+    // Remove the complete touched set once. Normalize repeated keys in caller
+    // order, then put only their final versions back into the expiry summary.
     let mut live = docs.values().filter(|d| d.is_alive(now)).count() as u64;
+    if let Some(summary) = &mut state.live {
+        for doc in docs.values() {
+            summary.remove(doc.expires_at_ms)?;
+        }
+        live = live
+            .checked_add(summary.count())
+            .ok_or_else(|| KallimaError::CorruptArtifact("live count overflow".into()))?;
+    }
     for Change { op, condition } in changes {
         // An acknowledged revision can invalidate its own precondition.
         if let WalOp::Supersede {
@@ -283,6 +293,16 @@ pub(super) fn normalize(
             });
         }
         ops.push(WalOp::Upsert { document });
+    }
+    if let Some(summary) = &mut state.live {
+        for doc in docs.values() {
+            summary.add(doc.expires_at_ms)?;
+        }
+        if summary.count() != live {
+            return Err(KallimaError::CorruptArtifact(
+                "inconsistent live count".into(),
+            ));
+        }
     }
     Ok((ops, results))
 }

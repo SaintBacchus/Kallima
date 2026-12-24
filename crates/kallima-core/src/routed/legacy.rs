@@ -55,6 +55,7 @@ pub(super) fn state(source: &Manifest, batches: &[(WalBatch, usize, u32)]) -> Re
     let mut state = WriteState {
         namespace: source.namespace_id.clone(),
         quota: source.quota.clone().unwrap_or_default(),
+        live: None,
         schema: source.schema.clone(),
         vector_dim: source.vector_dim,
         named_dims: source.named_vector_dims.clone(),
@@ -337,4 +338,66 @@ async fn base_row(
         return Ok(Some(doc));
     }
     Ok(None)
+}
+
+/// Older roots with a max_docs quota have no expiry summary. Reconcile
+/// duplicate IDs by manifest order and seed only the rows whose v3 patches
+/// need an old TTL. Superseding a row changes its validity, not its TTL.
+pub(super) async fn collect_expiries(
+    store: Arc<StorageClient>,
+    source: &Manifest,
+    batches: &[(WalBatch, usize, u32)],
+    rows: &mut crate::storage::root_chain::ExpiryRows,
+) -> Result<()> {
+    check_manifest(source)?;
+    let patched: std::collections::BTreeSet<_> = batches
+        .iter()
+        .flat_map(|(b, _, _)| &b.ops)
+        .filter_map(|op| match op {
+            WalOp::Patch { patch } => Some(patch.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut delta = DeltaOverlay::new(source.compacted_wal_seq);
+    let ns = generation_ns(&source.namespace_id, source.generation.as_deref());
+    let needs = SegmentNeeds {
+        lazy_docs_ok: true,
+        ..SegmentNeeds::DOCS_ONLY
+    };
+    for reference in &source.segments {
+        let (_scratch, cache) = scratch_cache(store.clone())?;
+        let (segments, _) = cache
+            .open_manifest_segments_with(&ns, std::slice::from_ref(reference), &[], needs.clone())
+            .await?;
+        let segment = segments
+            .first()
+            .ok_or_else(|| KallimaError::CorruptArtifact("missing quota input".into()))?;
+        check_segment(source, reference, segment, &needs)?;
+        for (id, meta) in segment.reader.docs.iter_meta() {
+            if segment.is_idx_deleted(meta.doc_idx) {
+                continue;
+            }
+            rows.put(id, meta.expires_at_ms)?;
+            if patched.contains(id) {
+                delta.upserts.insert(
+                    id.into(),
+                    Document {
+                        id: id.into(),
+                        expires_at_ms: meta.expires_at_ms,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    for (batch, size, crc) in batches {
+        delta.apply_wal_batch_with_catalog(batch, *size, *crc, &[], Some(&source.column_catalog));
+    }
+    for id in &delta.deleted_ids {
+        rows.delete(id)?;
+    }
+    for (id, row) in &delta.upserts {
+        rows.put(id, row.expires_at_ms)?;
+    }
+    Ok(())
 }

@@ -108,7 +108,7 @@
 
 - [x] **Slice-47　轻量恢复与惰性快照**。[只读快照测试](../crates/kallima-core/src/routed/tests/lazy.rs)和[升级测试](../crates/kallima-core/src/routed/tests/upgrade.rs)覆盖根退役、不可见旧版本与依赖损坏。[千万条同参对照](../BENCHMARKS.md#slice-47)分开记录快照可用、首读和完整物化成本。
 - [x] **Slice-48　持久化主键索引与点读**。[根提交与分页定位](COW_MANIFEST_DESIGN.md#point-index)覆盖旧段和已归并文件，支持按输入顺序批量读取。[千万条点查和段数对照](../BENCHMARKS.md#slice-48)记录首条、末条、未命中及构建成本。
-- [ ] **Slice-49　增量写入与条件判断**。按批读取涉及的 ID，维护可验证的配额统计。
+- [x] **Slice-49　增量写入与条件判断**。[按批读取](../crates/kallima-core/src/routed/working_set.rs)关联 ID，维护精确的存活配额统计。[同根对照](../BENCHMARKS.md#slice-49)分开验证条件写的准备和提交。
 - [ ] **Slice-50　增量验证 WAL 与 KRUN**。复用检查点证明，消除重复历史下载。
 - [ ] **Slice-51　流式扫描、分页与聚合**。固定快照，有界归并与溢写。
 - [ ] **Slice-52　分区全文检索**。按需访问倒排并统一全局评分。

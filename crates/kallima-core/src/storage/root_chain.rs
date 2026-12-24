@@ -32,6 +32,7 @@ use guards::Guards;
 pub use guards::Protection;
 use streams::fold::workers::Build;
 pub use streams::fold::workers::{BuildTicket, PartOutput};
+pub(crate) use streams::spool::ExpiryRows;
 use streams::Journal;
 use upgrade::Legacy;
 pub use upgrade::{InFlightAppend, Isolation, Upgrade};

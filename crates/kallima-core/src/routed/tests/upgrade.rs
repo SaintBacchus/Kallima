@@ -619,3 +619,87 @@ async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_project
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn first_capped_write_bootstraps_metadata_then_updates_only_touched_ids() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let clock = Arc::new(ManualClock::new(1000));
+    let engine = legacy(client(&objects), clock.clone(), temp.path().join("quota"))?;
+    engine
+        .upsert(NS, vec![seed(LEFT), seed(RIGHT), seed("anchor")])
+        .await?;
+    engine.compact(NS).await?;
+    engine
+        .set_namespace_quota(
+            NS,
+            Some(NamespaceQuota {
+                max_docs: Some(3),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    clock.set_ms(1500);
+    engine
+        .patch(
+            NS,
+            vec![PatchDoc {
+                id: LEFT.into(),
+                ttl: PatchTtl::SetSecs(1),
+                ..Default::default()
+            }],
+        )
+        .await?;
+    engine.delete(NS, vec![RIGHT.into()]).await?;
+    engine.shutdown().await;
+    Upgrade::begin(client(&objects), NS, ISOLATED)
+        .await?
+        .finish()
+        .await?;
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    writer
+        .log
+        .commit(&writer.prepare_primary_index().await?)
+        .await?;
+    let change = |id: &str| put(id, WriteCondition::None);
+    let tail = writer.snapshot(2499, ValidityScope::All).await?;
+    assert_eq!(tail.count(), 2);
+    let first = writer.write(&[change("new")], 2499).await?;
+    assert_eq!(first.wal_seq, tail.root().wal_seq() + 1);
+    let store = client(&objects);
+    let cold = RoutedWriter::open(store.clone(), NS).await?;
+    store.fault_injector().add_rule(
+        FaultRule::once(FailpointKind::ReadRange, FaultAction::NotFound)
+            .with_key_contains("/segments/"),
+    );
+    let before = store.metrics().puts;
+    assert!(matches!(
+        cold.write(&[change("another")], 2499).await,
+        Err(KallimaError::QuotaExceeded {
+            resource: "max_docs",
+            current: 4,
+            ..
+        })
+    ));
+    assert_eq!(store.metrics().puts, before);
+    let next = cold.write(&[change("another")], 2500).await?;
+    assert_eq!(next.wal_seq, first.wal_seq + 1);
+    assert_eq!(
+        store.fault_injector().fired_count(FailpointKind::ReadRange),
+        0
+    );
+    store.fault_injector().clear();
+    let visible = cold.snapshot(2500, ValidityScope::All).await?;
+    assert_eq!(visible.count(), 3);
+    assert!(visible.get(LEFT).is_none() && visible.get("anchor").is_some());
+    // Clock reversal requires a metadata rebuild including the old tail and both new rows.
+    assert!(matches!(
+        cold.write(&[change("third")], 2499).await,
+        Err(KallimaError::QuotaExceeded {
+            resource: "max_docs",
+            current: 5,
+            ..
+        })
+    ));
+    Ok(())
+}

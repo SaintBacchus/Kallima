@@ -119,6 +119,35 @@ impl Spool {
     }
 }
 
+/// A compact external merge for rebuilding only TTL accounting. An empty
+/// payload is a deletion; JSON null is a present row without expiry.
+pub(crate) struct ExpiryRows(Spool);
+
+impl ExpiryRows {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self(Spool::new(131072, 8 << 20)?))
+    }
+
+    pub(crate) fn put(&mut self, id: &str, expiry: Option<i64>) -> Result<()> {
+        self.0
+            .insert(id, serde_json::to_vec(&expiry).map_err(|_| damaged())?)
+    }
+
+    pub(crate) fn delete(&mut self, id: &str) -> Result<()> {
+        self.0.insert(id, Vec::new())
+    }
+
+    pub(crate) fn visit(self, mut apply: impl FnMut(Option<i64>) -> Result<()>) -> Result<()> {
+        for entry in self.0.sorted()? {
+            let (_, bytes) = entry?;
+            if !bytes.is_empty() {
+                apply(serde_json::from_slice(&bytes).map_err(|_| damaged())?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn damaged() -> KallimaError {
     KallimaError::CorruptArtifact("invalid temporary merge frame".into())
 }

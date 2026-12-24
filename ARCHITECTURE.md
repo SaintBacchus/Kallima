@@ -951,6 +951,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [主键索引](crates/kallima-core/src/storage/root_chain/points.rs)将旧段和 KRUN 分层定位。旁路文件通过条件根提交发布，继承可达性保护与隔离回收。重写 KRUN 使对应索引失效，封存的旧段索引可继续复用。
     - [单条和批量点查](docs/COW_MANIFEST_DESIGN.md#point-index)按需读取目录、过滤器、精确 ID 页及胜出行。可分帧的标量 KCOL 直接按正文块回填。[同参测量](BENCHMARKS.md#slice-48)分别统计冷开、命中、未命中和一次性构建。
 
+  - **Slice 49（增量写入）**
+    - [条件写](crates/kallima-core/src/routed/working_set.rs)读取同一根中数据变更及条件检查引用的原始版本，按用户顺序维护局部状态。跨片替换同时处理新旧 ID。已发布的索引允许跳过无关历史段。
+    - 设置 `max_docs` 时随 WAL 水位提交[精确存活计数与近期到期时间](crates/kallima-core/src/routed/live.rs)。超过已知范围时按元数据和有序增量重算。[千万条对照](BENCHMARKS.md#slice-49)分开记录准备、提交和冷开销。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

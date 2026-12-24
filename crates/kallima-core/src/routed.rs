@@ -1,5 +1,6 @@
-//! Experimental group commits. The reference path replays the
-//! bound root to check conditions. It does not auto-upgrade a live v3 writer.
+//! Experimental group commits. Conditions see raw versions selected from
+//! one fixed root, including earlier changes in the same request. Upgrading
+//! a live v3 writer always requires an explicit migration.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -16,9 +17,11 @@ use crate::storage::StorageClient;
 use crate::{Document, SupersedeResult};
 
 mod legacy;
+mod live;
 mod search;
 mod snapshot;
 mod validate;
+mod working_set;
 pub use search::{RoutedHits, RoutedPlan, RoutedQuery, SharedRange};
 pub use snapshot::{LazySnapshot, RoutedPage, RoutedSnapshot};
 
@@ -41,6 +44,8 @@ struct WriteState {
     schema: Option<NamespaceSchema>,
     vector_dim: Option<usize>,
     named_dims: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<live::Live>,
     keys: BTreeMap<String, SupersedeResult>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     legacy_keys: BTreeMap<String, String>,
@@ -175,7 +180,7 @@ impl RoutedWriter {
         now: i64,
         offline: bool,
     ) -> Result<PreparedBatch> {
-        let (base, dir, mut docs, mut state) = self.load().await?;
+        let (base, dir, mut docs, mut state) = Box::pin(self.working_set(changes, now)).await?;
         if offline && !base.can_import() {
             return Err(KallimaError::PreconditionFailed(
                 "import requires an empty routed namespace".into(),

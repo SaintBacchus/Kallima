@@ -82,6 +82,10 @@ impl LazySnapshot {
         &self.root
     }
 
+    pub(in crate::routed) fn into_parts(self) -> (Root, Directory) {
+        (self.root, self.directory)
+    }
+
     pub fn eval_ts_ms(&self) -> i64 {
         self.cut.eval_ts_ms
     }
@@ -92,7 +96,7 @@ impl LazySnapshot {
 
     // Prove reachability through the *current* chain. A late PUT can recreate
     // a retired epoch, so a direct GET at that epoch is insufficient.
-    async fn check_cut(log: &RootLog, root: &Root) -> Result<()> {
+    pub(in crate::routed) async fn check_cut(log: &RootLog, root: &Root) -> Result<()> {
         match log.recheck_read_root(root).await {
             Ok(current) if &current == root => Ok(()),
             Ok(_) | Err(KallimaError::NamespaceDeleted(_)) => Err(expired()),
@@ -122,7 +126,7 @@ impl LazySnapshot {
         Ok(ids.iter().map(|id| rows.get(*id).cloned()).collect())
     }
 
-    async fn read_keys(
+    pub(in crate::routed) async fn read_keys(
         &self,
         keys: &BTreeSet<&str>,
     ) -> Result<(BTreeMap<String, Document>, WriteState)> {
