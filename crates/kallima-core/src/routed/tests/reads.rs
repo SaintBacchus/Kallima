@@ -167,3 +167,142 @@ async fn cursor_rejects_corruption_and_same_name_in_a_new_generation() -> TestRe
     assert_eq!(other_store.metrics().gets, before.gets);
     Ok(())
 }
+
+#[tokio::test]
+async fn named_cursor_keeps_its_clock_after_checkpoint_until_the_pin_is_released() -> TestResult {
+    use crate::storage::root_chain::Protection;
+    let objects = Arc::new(InMemory::new());
+    let store = client(&objects);
+    let writer = seeded(&store).await?;
+    writer.write(&[expire(RIGHT, 1)], 110).await?;
+    let old = writer.snapshot(1109, Current).await?;
+    let expected = old.get(RIGHT).ok_or("missing second row")?.clone();
+    assert_eq!(expected.expires_at_ms, Some(1110));
+    let ordinary = old.page(1)?.next.ok_or("missing ordinary cursor")?;
+    writer.pin_snapshot("saved", &old).await?;
+    let pinned = writer.pinned_snapshot("saved", Current).await?;
+    let token = pinned.page(1)?.next.ok_or("missing named cursor")?;
+    assert_ne!(ordinary, token);
+
+    writer
+        .write(&[put("new", WriteCondition::None)], 1110)
+        .await?;
+    let current = writer.snapshot(1110, Current).await?;
+    assert!(current.get(RIGHT).is_none() && current.get("new").is_some());
+    let dir = Directory::open(
+        store.clone(),
+        NS,
+        writer.log.generation(),
+        current.root().directory().clone(),
+    )
+    .await?;
+    let checkpoint = writer.log.prepare(Some(current.root()), &dir, true)?;
+    let tip = writer.log.commit(&checkpoint).await?;
+    assert!(tip.checkpoint_epoch() > old.root().epoch());
+
+    let key = format!("manifests/{:012}.json", old.root().epoch());
+    let plan = writer.log.plan_gc(i64::MAX, 0).await?;
+    assert!(plan.candidates().count() > 0);
+    assert!(!plan.candidates().any(|path| path == key));
+    writer.log.quarantine(&plan).await?;
+    assert_eq!(writer.log.sweep().await?, plan.candidates().count());
+
+    // Identical root and clock, but an ordinary continuation does not acquire
+    // authority just because someone else retained its physical dependencies.
+    let cold = RoutedWriter::open(client(&objects), NS).await?;
+    assert!(matches!(
+        cold.resume(&ordinary, 1).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    let restored = cold.pinned_snapshot("saved", Current).await?;
+    assert_eq!(restored.eval_ts_ms(), 1109);
+    assert_eq!(restored.root(), old.root());
+    assert_eq!(restored.page(10)?.documents, old.page(10)?.documents);
+    let end = RoutedWriter::resume_in(client(&objects), NS, &token, 1).await?;
+    assert_eq!(end.documents, [expected]);
+    assert!(end.next.is_none());
+
+    cold.unpin_snapshot("saved").await?;
+    let path = store.manifest_epoch_key(NS, old.root().epoch());
+    assert!(store.exists(&path).await?);
+    assert!(matches!(
+        cold.resume(&token, 1).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    assert!(matches!(
+        cold.log
+            .protect("late", old.root().epoch(), Protection::Restore)
+            .await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    let free = cold.log.plan_gc(i64::MAX, 0).await?;
+    assert!(free.candidates().any(|path| path == key));
+    cold.log.quarantine(&free).await?;
+    assert_eq!(cold.log.sweep().await?, free.candidates().count());
+    assert!(!store.exists(&path).await?);
+    assert!(matches!(
+        cold.pin_snapshot("again", &old).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    assert!(matches!(
+        RoutedWriter::resume_in(client(&objects), NS, &token, 1).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_gc_plans_and_pending_deletes_are_fenced_by_namespace_recreation() -> TestResult {
+    for quarantined in [false, true] {
+        let objects = Arc::new(InMemory::new());
+        let store = client(&objects);
+        let old = seeded(&store).await?;
+        let view = old.snapshot(100, Current).await?;
+        let dir = Directory::open(
+            store.clone(),
+            NS,
+            old.log.generation(),
+            view.root().directory().clone(),
+        )
+        .await?;
+        let proposal = old.log.prepare(Some(view.root()), &dir, true)?;
+        old.log.commit(&proposal).await?;
+        let plan = old.log.plan_gc(i64::MAX, 0).await?;
+        assert!(plan
+            .candidates()
+            .any(|p| p == "manifests/000000000001.json"));
+        if quarantined {
+            old.log.quarantine(&plan).await?;
+        }
+
+        // The v3 entry point must still reject an unknown v4 layout. Exercise
+        // its generation-fenced retirement primitive after v4 verification.
+        assert!(matches!(
+            store.purge_namespace_objects(NS).await,
+            Err(KallimaError::UnsupportedManifest(_))
+        ));
+        assert!(store.retire_namespace(NS, old.log.generation()).await? > 0);
+        let fresh_store = client(&objects);
+        let fresh = seeded(&fresh_store).await?;
+        assert_ne!(fresh.log.generation(), old.log.generation());
+        fresh
+            .write(&[put("fresh", WriteCondition::None)], 200)
+            .await?;
+        let before = fresh.replay().await?;
+        let metrics = store.metrics();
+        let new_metrics = fresh_store.metrics();
+        assert!(old.log.plan_gc(i64::MAX, 0).await.is_err());
+        assert!(old.log.quarantine(&plan).await.is_err());
+        assert!(fresh.log.quarantine(&plan).await.is_err());
+        assert!(old.log.sweep().await.is_err());
+        for (a, b) in [
+            (metrics, store.metrics()),
+            (new_metrics, fresh_store.metrics()),
+        ] {
+            assert_eq!((a.puts, a.deletes), (b.puts, b.deletes));
+        }
+        let cold = RoutedWriter::open(client(&objects), NS).await?;
+        assert_eq!(cold.replay().await?, before);
+    }
+    Ok(())
+}

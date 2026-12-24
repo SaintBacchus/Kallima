@@ -50,6 +50,12 @@ impl Root {
 }
 
 impl Journal {
+    pub(super) fn objects(&self) -> impl Iterator<Item = String> + '_ {
+        self.batches
+            .iter()
+            .flatten()
+            .map(|p| format!("streams/{}/{}.wal", p.partition, p.id))
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.batches.is_empty()
     }
@@ -84,7 +90,7 @@ impl RootLog {
         {
             return Err(corrupt("batch sequence or directory mismatch"));
         }
-        let mut view = self.prepare(Some(base), directory, false)?.root.view;
+        let mut view = self.edit(base)?;
         let mut grouped = BTreeMap::<u64, Vec<(u32, WalOp)>>::new();
         for (i, op) in batch.ops.into_iter().enumerate() {
             let index = u32::try_from(i).map_err(corrupt)?;

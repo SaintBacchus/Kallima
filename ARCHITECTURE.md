@@ -911,7 +911,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
   - **Slice 36（编号根提交与检查点）**
     - [实验根日志](crates/kallima-core/src/storage/root_chain.rs)用编号条件创建发布完整路由视图。有效链从当前头验证至检查点。提交结果依据活动槽内的原始字节判定，头推进后丢弃旧证明重查。
-    - 证据不足时返回不可自动重试的 `KLM-4005`，持原提案可在重启后查证。根协议本身不删除任何对象。详见 [MinIO 故障验证](BENCHMARKS.md#slice-36)。
+    - 证据不足时返回不可自动重试的 `KLM-4005`，持原提案可在重启后查证。物理删除由 Slice 40 的独立清扫流程执行。详见 [MinIO 故障验证](BENCHMARKS.md#slice-36)。
 
   - **Slice 37（固定路由的多 WAL 合批）**
     - [实验写入端](crates/kallima-core/src/routed.rs)在同一固定根上检查条件与幂等键，将分区载荷并行上传后统一提交。读者按已验证的清单重放，校验 CRC、集合校验和、各流水位和批内位置。[MinIO 实测](BENCHMARKS.md#slice-37)覆盖部分上传、重试和跨片生效。
@@ -922,10 +922,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 39（共享段查询与归并）**
     - [实验查询计划](crates/kallima-core/src/routed/search.rs)合并相同 KSEG 与位图的引用。已打开的段提供索引加速，读快照仍由完整 WAL 重放确定。仅复用与快照行完全相同的版本，其余可见行走精确路径。
     - 在可见行上统一计算 BM25。余弦向量按段前置过滤，候选以原始 f32 重算，分支全局排序后融合。聚合直接投影快照行。[实测](BENCHMARKS.md#slice-39)区分建计划、热查询与远端读取。
+  - **Slice 40（可达性 GC 与发布隔离）**
+    - [保护登记](crates/kallima-core/src/storage/root_chain/guards.rs)记录原提交身份、保留窗口和任务尝试。命名读快照同时保存读时刻。普通游标不登记保护。
+    - [清扫](crates/kallima-core/src/storage/root_chain/gc.rs)先按代际标记，使用与写者相同的下一根槽隔离候选，再次检查保护并集和对象身份后才执行删除。可在部分删除后冷启动接管。[MinIO 故障实验](BENCHMARKS.md#slice-40)覆盖提交竞争、宽限期和回收。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在共享段查询验证之后继续验证 GC 和旧空间升级，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)在回收验证之后继续验证旧空间升级，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

@@ -92,6 +92,10 @@ impl RoutingRoot {
         crc.finalize()
     }
 
+    pub(super) fn objects(&self) -> impl Iterator<Item = String> + '_ {
+        self.pages.iter().map(|p| format!("routing/{}.json", p.id))
+    }
+
     fn page_key(&self, id: &str) -> String {
         let physical = generation_ns(&self.namespace, self.generation.as_deref());
         format!("ns/{physical}/routing/{id}.json")
@@ -137,6 +141,9 @@ pub struct Directory {
     store: Arc<StorageClient>,
     root: RoutingRoot,
     pages: Vec<Arc<[Route]>>,
+    // Only an actual edit can create a publication capability. Reopening
+    // bytes from storage does not confer a new right to publish old pages.
+    publication: Option<std::sync::OnceLock<String>>,
 }
 
 impl Directory {
@@ -170,6 +177,7 @@ impl Directory {
             store,
             root,
             pages: vec![Arc::from(rows)],
+            publication: Some(Default::default()),
         })
     }
 
@@ -246,7 +254,26 @@ impl Directory {
         {
             return Err(corrupt("inconsistent epoch or partition allocator"));
         }
-        Ok(Self { store, root, pages })
+        Ok(Self {
+            store,
+            root,
+            pages,
+            publication: None,
+        })
+    }
+
+    pub(super) fn claim(&self, owner: String) -> Result<()> {
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(|claim| claim.get_or_init(|| owner.clone()) == &owner)
+        {
+            Ok(())
+        } else {
+            Err(KallimaError::PreconditionFailed(
+                "directory was not staged for this publication".into(),
+            ))
+        }
     }
 
     pub fn root(&self) -> &RoutingRoot {
@@ -373,6 +400,7 @@ impl Directory {
             store: self.store.clone(),
             root,
             pages,
+            publication: Some(Default::default()),
         })
     }
 }

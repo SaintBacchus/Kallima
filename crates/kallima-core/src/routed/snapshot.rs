@@ -21,6 +21,8 @@ struct Cut {
     wal_seq: u64,
     heads: BTreeMap<u64, u64>,
     eval_ts_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<String>,
     validity: ValidityScope,
 }
 
@@ -117,7 +119,25 @@ impl RoutedSnapshot {
 
 impl RoutedWriter {
     pub async fn snapshot(&self, now_ms: i64, validity: ValidityScope) -> Result<RoutedSnapshot> {
-        self.read_cut(None, now_ms, validity).await
+        self.read_cut(None, None, now_ms, validity).await
+    }
+
+    /// Persist a verified root and evaluation instant. The original cursor
+    /// remains ordinary; open the named view for a retained continuation.
+    pub async fn pin_snapshot(&self, name: &str, view: &RoutedSnapshot) -> Result<Root> {
+        self.log.pin(name, view.root(), view.eval_ts_ms()).await
+    }
+
+    pub async fn pinned_snapshot(
+        &self,
+        name: &str,
+        validity: ValidityScope,
+    ) -> Result<RoutedSnapshot> {
+        self.read_cut(None, Some(name), 0, validity).await
+    }
+
+    pub async fn unpin_snapshot(&self, name: &str) -> Result<Root> {
+        self.log.remove_hold(name, true).await
     }
 
     /// Resume on a fresh client without initializing a missing namespace or
@@ -153,7 +173,9 @@ impl RoutedWriter {
         {
             return Err(expired());
         }
-        let result = self.read_cut(Some(cut), cut.eval_ts_ms, cut.validity).await;
+        let result = self
+            .read_cut(Some(cut), cut.pin.as_deref(), cut.eval_ts_ms, cut.validity)
+            .await;
         match result {
             Err(KallimaError::NamespaceDeleted(_)) => Err(expired()),
             other => other?.page_after(Some(&cursor.after), limit),
@@ -163,10 +185,19 @@ impl RoutedWriter {
     async fn read_cut(
         &self,
         wanted: Option<&Cut>,
+        pin: Option<&str>,
         eval_ts_ms: i64,
         validity: ValidityScope,
     ) -> Result<RoutedSnapshot> {
-        let root = self.log.select_read_root(wanted.map(|c| c.epoch)).await?;
+        let (root, eval_ts_ms) = if let Some(name) = pin {
+            let (root, time) = self.log.held_at(name).await?;
+            (root, time.ok_or_else(expired)?)
+        } else {
+            (
+                self.log.select_read_root(wanted.map(|c| c.epoch)).await?,
+                eval_ts_ms,
+            )
+        };
         if wanted.is_some_and(|c| {
             c.commit_id != root.commit_id()
                 || c.wal_seq != root.wal_seq()
@@ -179,7 +210,12 @@ impl RoutedWriter {
             Err(error) => {
                 // A missing dependency is corruption while the original root
                 // is still protected. A checkpoint racing replay can retire it.
-                if wanted.is_some() {
+                if let Some(name) = pin {
+                    let (held, _) = self.log.held_at(name).await?;
+                    if held != root {
+                        return Err(expired());
+                    }
+                } else if wanted.is_some() {
                     self.log.select_read_root(Some(root.epoch())).await?;
                 }
                 return Err(error);
@@ -194,6 +230,7 @@ impl RoutedWriter {
             wal_seq: root.wal_seq(),
             heads: root.stream_heads().clone(),
             eval_ts_ms,
+            pin: pin.map(str::to_owned),
             validity,
         };
         if wanted.is_some_and(|c| c != &cut) {

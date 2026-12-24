@@ -1,6 +1,7 @@
 //! Experimental numbered roots for isolated prefixes. A complete root selects
 //! an immutable directory. A successful page upload alone grants no visibility.
-//! No operation in this module deletes a staged or retired object.
+//! Only a verified, committed quarantine permits deleting unreachable objects.
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,7 +12,13 @@ use super::routing::{Directory, RoutingRoot};
 use super::{generation_ns, validate_namespace_id, NamespaceRemoteListing, StorageClient};
 use crate::error::{KallimaError, Result};
 
+mod gc;
+mod guards;
 mod streams;
+pub use gc::GcPlan;
+use gc::Reclamation;
+use guards::Guards;
+pub use guards::Protection;
 use streams::Journal;
 
 const VERSION: u32 = 4;
@@ -47,6 +54,12 @@ struct View {
     directory: RoutingRoot,
     #[serde(default, skip_serializing_if = "Journal::is_empty")]
     journal: Journal,
+    #[serde(default, skip_serializing_if = "Guards::is_empty")]
+    guards: Guards,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attempts: BTreeMap<String, RoutingRoot>,
+    #[serde(default, skip_serializing_if = "Reclamation::is_empty")]
+    gc: Reclamation,
 }
 
 /// Complete snapshot. Only a verified chain can return one to callers.
@@ -90,6 +103,11 @@ impl Root {
                 || self.view.checkpoint == self.view.parent)
             && self.directory().follows(parent.directory())
             && self.view.journal.follows(&parent.view.journal)
+            && self
+                .view
+                .guards
+                .follows(&parent.view.guards, &parent.identity())
+            && self.view.gc.follows(&parent.view.gc)
     }
 }
 
@@ -126,6 +144,9 @@ fn features(view: &View) -> Vec<String> {
     let mut features = FEATURES.map(String::from).to_vec();
     if !view.journal.is_empty() {
         features.push("partition_wal_v1".into());
+    }
+    if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {
+        features.push("reachability_v1".into());
     }
     features
 }
@@ -228,31 +249,60 @@ impl RootLog {
                 "first root has no checkpoint".into(),
             ));
         }
-        let epoch = base
-            .map_or(0, Root::epoch)
-            .checked_add(1)
-            .filter(|&n| n <= 999_999_999_999)
-            .ok_or_else(|| corrupt("epoch exhausted"))?;
-        let parent = base.map(Root::identity);
-        let checkpoint = if advance_checkpoint {
-            parent.clone()
-        } else {
-            base.and_then(|r| r.view.checkpoint.clone())
+        let mut view = match base {
+            Some(parent) => self.edit(parent)?,
+            None => View {
+                namespace_id: self.ns.clone(),
+                generation: self.generation.clone(),
+                epoch: 1,
+                commit_id: Ulid::new().to_string(),
+                parent: None,
+                checkpoint: None,
+                directory: directory.root().clone(),
+                journal: Journal::default(),
+                guards: Guards::default(),
+                attempts: BTreeMap::new(),
+                gc: Reclamation::default(),
+            },
         };
-        let view = View {
-            namespace_id: self.ns.clone(),
-            generation: self.generation.clone(),
-            epoch,
-            commit_id: Ulid::new().to_string(),
-            parent,
-            checkpoint,
-            directory: directory.root().clone(),
-            journal: base.map(|r| r.view.journal.clone()).unwrap_or_default(),
-        };
+        if let Some(parent) = base.filter(|p| p.directory() != directory.root()) {
+            let owner = parent
+                .view
+                .attempts
+                .iter()
+                .find(|(_, root)| *root == directory.root())
+                .map(|(name, _)| format!("task/{name}"))
+                .unwrap_or_else(|| format!("root/{}", parent.commit_id()));
+            directory.claim(owner)?;
+        }
+        view.directory = directory.root().clone();
+        if advance_checkpoint {
+            if view.gc.pending() {
+                return Err(KallimaError::PreconditionFailed(
+                    "complete pending sweep before checkpointing".into(),
+                ));
+            }
+            view.checkpoint = view.parent.clone();
+        }
         self.proposal(view)
     }
 
-    fn proposal(&self, view: View) -> Result<Proposal> {
+    fn edit(&self, base: &Root) -> Result<View> {
+        self.check_scope(base)?;
+        let mut view = base.view.clone();
+        view.epoch = base
+            .epoch()
+            .checked_add(1)
+            .filter(|&n| n <= 999_999_999_999)
+            .ok_or_else(|| corrupt("epoch exhausted"))?;
+        view.commit_id = Ulid::new().to_string();
+        view.parent = Some(base.identity());
+        Ok(view)
+    }
+
+    fn proposal(&self, mut view: View) -> Result<Proposal> {
+        view.guards.advance(view.parent.as_ref());
+        view.check_references()?;
         let crc32 = crc32fast::hash(&encode(&view)?);
         let root = Root { view, crc32 };
         self.check_scope(&root)?;
@@ -289,6 +339,7 @@ impl RootLog {
         {
             return Err(corrupt("header or checksum mismatch"));
         }
+        root.view.check_references()?;
         Ok(root)
     }
 
