@@ -1,4 +1,4 @@
-//! Fixed-topology experimental group commits. The reference path replays the
+//! Experimental group commits. The reference path replays the
 //! bound root to check conditions. It does not auto-upgrade a live v3 writer.
 use std::collections::BTreeMap;
 use std::sync::Arc;

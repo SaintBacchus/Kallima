@@ -928,10 +928,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 41（受隔离的 v3 首次升级）**
     - [升级协议](crates/kallima-core/src/storage/root_chain/upgrade.rs)以准备记录冻结旧目录，用同一 WAL 槽上的条件创建排序在途写入与封存。控制帧不占用户序号。新根保留源清单、段、位图和未压实尾部。
     - [回放](crates/kallima-core/src/routed/legacy.rs)从压实基线恢复文档、向量和写条件，再重放旧尾部与分区流。[MinIO 验证](BENCHMARKS.md#slice-41)包含丢失回执与重启。默认 SDK 不启动升级。
+  - **Slice 42（手动在线拆分与归并）**
+    - [手动切换](crates/kallima-core/src/storage/root_chain/topology.rs)通过一次根提交同时保存原路由的最后完整批次和新目录。新分区使用新编号，未变更范围保留原流及本地水位。旧快照和封存批次继续保护其路由页。
+    - [MinIO 验证](BENCHMARKS.md#slice-42)按角色区分前台读写、路由切换和一次性准备。实验仍重放历史 WAL，尚未启用自动切换。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)继续验证写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)继续验证有界整理、后台预算与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

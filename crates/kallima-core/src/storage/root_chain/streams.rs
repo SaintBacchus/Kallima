@@ -33,17 +33,31 @@ impl Part {
     }
 }
 
+/// Inclusive group count in the routed journal (excludes the legacy
+/// prefix). Only epochs which actually accepted data need an old directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Span {
+    through: u64,
+    directory: RoutingRoot,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     pub(super) state: String,
     batches: Vec<Vec<Part>>,
     heads: BTreeMap<u64, u64>,
     bytes: u64,
     setsum: Setsum,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closed: Vec<Span>,
 }
 
 impl Root {
-    /// Inclusive local sequence numbers. Streams absent from this map are empty.
+    /// Inclusive local sequence numbers, including retired streams. The
+    /// current directory alone decides which streams accept new writes.
+    /// Streams absent from this map are empty.
     pub fn stream_heads(&self) -> &BTreeMap<u64, u64> {
         &self.view.journal.heads
     }
@@ -55,6 +69,7 @@ impl Journal {
             .iter()
             .flatten()
             .map(|p| format!("streams/{}/{}.wal", p.partition, p.id))
+            .chain(self.closed.iter().flat_map(|span| span.directory.objects()))
     }
     pub(super) fn is_empty(&self) -> bool {
         self.batches.is_empty()
@@ -62,8 +77,42 @@ impl Journal {
     pub(super) fn seq(&self) -> u64 {
         self.batches.len() as u64
     }
-    pub(super) fn follows(&self, old: &Self) -> bool {
-        self == old || (self.seq() == old.seq() + 1 && self.batches.starts_with(&old.batches))
+    pub(super) fn has_history(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    fn current_start(&self) -> u64 {
+        self.closed.last().map_or(0, |s| s.through)
+    }
+
+    pub(super) fn close(&mut self, directory: &RoutingRoot) {
+        if self.seq() > self.current_start() {
+            self.closed.push(Span {
+                through: self.seq(),
+                directory: directory.clone(),
+            });
+        }
+    }
+
+    pub(super) fn follows(&self, old: &Self, retired: Option<&RoutingRoot>) -> bool {
+        let Some(directory) = retired else {
+            return self == old
+                || (self.seq() == old.seq() + 1
+                    && self.closed == old.closed
+                    && self.batches.starts_with(&old.batches));
+        };
+        // A switch publishes no user operations. It cannot modify any
+        // prior frontier or slip a new group in under an old route.
+        if old.current_start() == old.seq() {
+            return self == old;
+        }
+        self.closed.split_last().is_some_and(|(last, prefix)| {
+            last.directory == *directory && last.through == old.seq() && prefix == old.closed
+        }) && self.state == old.state
+            && self.batches == old.batches
+            && self.heads == old.heads
+            && self.bytes == old.bytes
+            && self.setsum == old.setsum
     }
 }
 
@@ -224,7 +273,35 @@ impl RootLog {
         let mut heads = BTreeMap::<u64, u64>::new();
         let mut sum = Setsum::default();
         let mut bytes = 0u64;
+        let mut previous = 0;
+        let mut previous_epoch = None;
+        let mut closed = journal.closed.iter();
+        let mut historical = None;
         for (index, group) in journal.batches.iter().enumerate() {
+            if index as u64 == previous {
+                if let Some(span) = closed.next() {
+                    let old = Directory::open(
+                        self.store.clone(),
+                        &self.ns,
+                        self.generation(),
+                        span.directory.clone(),
+                    )
+                    .await?;
+                    if span.through <= previous
+                        || span.through > journal.seq()
+                        || previous_epoch.is_some_and(|epoch| old.epoch() <= epoch)
+                        || old.epoch() >= directory.epoch()
+                    {
+                        return Err(corrupt("invalid closed routing span"));
+                    }
+                    previous = span.through;
+                    previous_epoch = Some(old.epoch());
+                    historical = Some(old);
+                } else {
+                    historical = None;
+                }
+            }
+            let directory = historical.as_ref().unwrap_or(directory);
             let seq = root
                 .legacy_seq()
                 .checked_add(index as u64 + 1)
@@ -261,7 +338,11 @@ impl RootLog {
                 apply(op);
             }
         }
-        if heads != journal.heads || sum != journal.setsum || bytes != journal.bytes {
+        if closed.next().is_some()
+            || heads != journal.heads
+            || sum != journal.setsum
+            || bytes != journal.bytes
+        {
             return Err(corrupt("stream frontier mismatch"));
         }
         Ok(())

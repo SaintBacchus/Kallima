@@ -15,6 +15,8 @@ use crate::error::{KallimaError, Result};
 mod gc;
 mod guards;
 mod streams;
+mod topology;
+pub use topology::TopologyChange;
 mod upgrade;
 pub use gc::GcPlan;
 use gc::Reclamation;
@@ -108,7 +110,10 @@ impl Root {
                 || self.view.checkpoint == self.view.parent)
             && self.directory().follows(parent.directory())
             && self.view.legacy == parent.view.legacy
-            && self.view.journal.follows(&parent.view.journal)
+            && self.view.journal.follows(
+                &parent.view.journal,
+                (self.directory() != parent.directory()).then_some(parent.directory()),
+            )
             && self
                 .view
                 .guards
@@ -154,6 +159,9 @@ fn features(view: &View) -> Vec<String> {
     }
     if !view.journal.is_empty() {
         features.push("partition_wal_v1".into());
+    }
+    if view.journal.has_history() {
+        features.push("routing_history_v1".into());
     }
     if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {
         features.push("reachability_v1".into());
@@ -244,11 +252,6 @@ impl RootLog {
     ) -> Result<Proposal> {
         if let Some(previous) = base {
             self.check_scope(previous)?;
-            if !previous.view.journal.is_empty() && previous.directory() != directory.root() {
-                return Err(KallimaError::InvalidArgument(
-                    "partition WAL requires fixed routing".into(),
-                ));
-            }
             if !directory.root().follows(previous.directory()) {
                 return Err(KallimaError::PreconditionFailed(
                     "unrelated routing directory".into(),
@@ -285,6 +288,7 @@ impl RootLog {
                 .map(|(name, _)| format!("task/{name}"))
                 .unwrap_or_else(|| format!("root/{}", parent.commit_id()));
             directory.claim(owner)?;
+            view.journal.close(parent.directory());
         }
         view.directory = directory.root().clone();
         if advance_checkpoint {
