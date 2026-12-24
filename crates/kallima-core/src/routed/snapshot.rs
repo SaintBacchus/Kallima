@@ -1,5 +1,8 @@
 //! Frozen, materialized read reference for fixed-route roots. A cursor names a
 //! view, it does not retain it or authorize a historical read.
+mod lazy;
+pub use lazy::LazySnapshot;
+
 use super::*;
 use crate::ValidityScope;
 use std::ops::Bound::{Excluded, Unbounded};
@@ -150,15 +153,20 @@ impl RoutedWriter {
     ) -> Result<RoutedPage> {
         let cursor = Cursor::decode(token)?;
         let generation = cursor.cut.generation.clone().ok_or_else(invalid)?;
-        let reader = Self {
+        Self::at_generation(store, ns, generation)?
+            .continue_page(cursor, limit)
+            .await
+    }
+
+    fn at_generation(store: Arc<StorageClient>, ns: &str, generation: String) -> Result<Self> {
+        Ok(Self {
             log: RootLog::for_cursor(store.clone(), ns, generation)?,
             store,
             initial: WriteState {
                 namespace: ns.into(),
                 ..Default::default()
             },
-        };
-        reader.continue_page(cursor, limit).await
+        })
     }
 
     /// A cursor can be resumed after a cold open, but never on a newer root.
@@ -179,6 +187,28 @@ impl RoutedWriter {
         match result {
             Err(KallimaError::NamespaceDeleted(_)) => Err(expired()),
             other => other?.page_after(Some(&cursor.after), limit),
+        }
+    }
+
+    fn cut(
+        &self,
+        root: &Root,
+        directory: &Directory,
+        eval_ts_ms: i64,
+        validity: ValidityScope,
+        pin: Option<&str>,
+    ) -> Cut {
+        Cut {
+            namespace: self.initial.namespace.clone(),
+            generation: self.log.generation().map(str::to_owned),
+            epoch: root.epoch(),
+            commit_id: root.commit_id().into(),
+            routing_epoch: directory.epoch(),
+            wal_seq: root.wal_seq(),
+            heads: root.stream_heads().clone(),
+            eval_ts_ms,
+            pin: pin.map(str::to_owned),
+            validity,
         }
     }
 
@@ -221,18 +251,7 @@ impl RoutedWriter {
                 return Err(error);
             }
         };
-        let cut = Cut {
-            namespace: self.initial.namespace.clone(),
-            generation: self.log.generation().map(str::to_owned),
-            epoch: root.epoch(),
-            commit_id: root.commit_id().into(),
-            routing_epoch: directory.epoch(),
-            wal_seq: root.wal_seq(),
-            heads: root.stream_heads().clone(),
-            eval_ts_ms,
-            pin: pin.map(str::to_owned),
-            validity,
-        };
+        let cut = self.cut(&root, &directory, eval_ts_ms, validity, pin);
         if wanted.is_some_and(|c| c != &cut) {
             return Err(expired());
         }

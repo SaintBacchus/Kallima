@@ -1,7 +1,11 @@
 //! Read an immutable v3 prefix without opening a writer or mutating its objects.
 use super::*;
-use crate::cache::{delta::DeltaOverlay, NamespaceCacheManager, SegmentNeeds};
-use crate::storage::{generation_ns, manifest::Manifest, validate_namespace_id};
+use crate::cache::{delta::DeltaOverlay, ActiveSegment, NamespaceCacheManager, SegmentNeeds};
+use crate::storage::{
+    generation_ns,
+    manifest::{Manifest, SegmentRef},
+    validate_namespace_id,
+};
 use std::path::PathBuf;
 
 /// A replay must not reuse files from another incarnation, even across processes.
@@ -110,11 +114,7 @@ pub(super) fn state(source: &Manifest, batches: &[(WalBatch, usize, u32)]) -> Re
     Ok(state)
 }
 
-async fn materialize(
-    store: Arc<StorageClient>,
-    source: &Manifest,
-    delta: &mut DeltaOverlay,
-) -> Result<()> {
+fn check_manifest(source: &Manifest) -> Result<()> {
     validate_namespace_id(&source.namespace_id)?;
     let mut seen = std::collections::BTreeSet::new();
     for reference in &source.segments {
@@ -123,6 +123,10 @@ async fn materialize(
             return Err(KallimaError::CorruptArtifact("duplicate v3 segment".into()));
         }
     }
+    Ok(())
+}
+
+fn scratch_cache(store: Arc<StorageClient>) -> Result<(Scratch, NamespaceCacheManager)> {
     let scratch = Scratch::create()?;
     let cache = NamespaceCacheManager::new(
         crate::config::CacheConfig {
@@ -134,6 +138,66 @@ async fn materialize(
         Arc::new(crate::index::default_registry()),
         Arc::new(crate::clock::SystemClock),
     )?;
+    Ok((scratch, cache))
+}
+
+fn check_segment(
+    source: &Manifest,
+    reference: &SegmentRef,
+    seg: &ActiveSegment,
+    needs: &SegmentNeeds,
+) -> Result<()> {
+    let reader = &seg.reader;
+    if let Some(kcol) = reader.docs.kcol() {
+        kcol.check_replay_layout()?;
+    }
+    if reader.has_remote_edges {
+        return Err(graph_unsupported());
+    }
+    // A KCOL row cannot carry inline vectors. Index bytes alone cannot
+    // reconstruct the original f32 payload of a quantized vector.
+    if needs.lossless_vec
+        && reader.docs.kcol().is_some()
+        && ((reader.has_remote_vec && !reader.has_remote_lossless_vec)
+            || !reader
+                .remote_named_vec_spaces
+                .is_subset(&reader.remote_named_lossless_spaces)
+            || reader
+                .docs
+                .vector_dim()
+                .is_some_and(|dim| Some(dim) != source.vector_dim)
+            || reader.remote_named_lossless_spaces.iter().any(|space| {
+                reader.docs.named_vector_dim(space) != source.named_vector_dims.get(space).copied()
+            }))
+    {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "missing or inconsistent v3 lossless vectors in {}",
+            reference.seg_id
+        )));
+    }
+    if reader.docs.len() != reference.doc_count
+        || seg.del_bitmap.len() != reference.deleted_count
+        || seg
+            .del_bitmap
+            .iter()
+            .any(|i| i as usize >= reference.doc_count)
+        || !reader.satisfies(needs)
+    {
+        return Err(KallimaError::CorruptArtifact(format!(
+            "incomplete v3 segment {}",
+            reference.seg_id
+        )));
+    }
+    Ok(())
+}
+
+async fn materialize(
+    store: Arc<StorageClient>,
+    source: &Manifest,
+    delta: &mut DeltaOverlay,
+) -> Result<()> {
+    check_manifest(source)?;
+    let (_scratch, cache) = scratch_cache(store)?;
     let physical = generation_ns(&source.namespace_id, source.generation.as_deref());
     let (segments, _) = cache
         .open_manifest_segments_with(
@@ -146,44 +210,8 @@ async fn materialize(
     // Newer unmasked rows shadow older rows even if the newer row has expired.
     // Hydrate eagerly so a corrupt base read can never turn into a skipped patch.
     for (seg, reference) in segments.iter().zip(&source.segments).rev() {
+        check_segment(source, reference, seg, &SegmentNeeds::DOCS_AND_LOSSLESS_VEC)?;
         let reader = &seg.reader;
-        if reader.has_remote_edges {
-            return Err(graph_unsupported());
-        }
-        // A KCOL row cannot carry inline vectors. Index bytes alone cannot
-        // reconstruct the original f32 payload of a quantized vector.
-        if reader.docs.kcol().is_some()
-            && ((reader.has_remote_vec && !reader.has_remote_lossless_vec)
-                || !reader
-                    .remote_named_vec_spaces
-                    .is_subset(&reader.remote_named_lossless_spaces)
-                || reader
-                    .docs
-                    .vector_dim()
-                    .is_some_and(|dim| Some(dim) != source.vector_dim)
-                || reader.remote_named_lossless_spaces.iter().any(|space| {
-                    reader.docs.named_vector_dim(space)
-                        != source.named_vector_dims.get(space).copied()
-                }))
-        {
-            return Err(KallimaError::CorruptArtifact(format!(
-                "missing or inconsistent v3 lossless vectors in {}",
-                reference.seg_id
-            )));
-        }
-        if reader.docs.len() != reference.doc_count
-            || seg.del_bitmap.len() != reference.deleted_count
-            || seg
-                .del_bitmap
-                .iter()
-                .any(|i| i as usize >= reference.doc_count)
-            || !reader.satisfies(&SegmentNeeds::DOCS_AND_LOSSLESS_VEC)
-        {
-            return Err(KallimaError::CorruptArtifact(format!(
-                "incomplete v3 segment {}",
-                reference.seg_id
-            )));
-        }
         if let Some(kcol) = reader.docs.kcol() {
             // iter_meta uses a hash index. Replaying in that order would decode
             // a complete compressed text block for every individual document.
@@ -250,4 +278,109 @@ impl crate::storage::root_chain::Upgrade {
         let (store, (source, batches)) = self.pending().await?;
         replay(store, &source, &batches).await
     }
+}
+
+/// Legacy references have no persistent primary-key index. Probe newest
+/// first and drop each segment's local files and ID table before the next.
+async fn base_row(
+    store: Arc<StorageClient>,
+    source: &Manifest,
+    id: &str,
+) -> Result<Option<Document>> {
+    let physical = generation_ns(&source.namespace_id, source.generation.as_deref());
+    let metadata = SegmentNeeds {
+        lazy_docs_ok: true,
+        ..SegmentNeeds::DOCS_ONLY
+    };
+    let complete = SegmentNeeds {
+        lazy_docs_ok: true,
+        ..SegmentNeeds::DOCS_AND_LOSSLESS_VEC
+    };
+    for reference in source.segments.iter().rev() {
+        let (_scratch, cache) = scratch_cache(store.clone())?;
+        let refs = std::slice::from_ref(reference);
+        let (segments, _) = cache
+            .open_manifest_segments_with(&physical, refs, &[], metadata.clone())
+            .await?;
+        let incomplete = || KallimaError::CorruptArtifact("missing legacy reader".into());
+        let segment = segments.first().ok_or_else(incomplete)?;
+        check_segment(source, reference, segment, &metadata)?;
+        let Some(meta) = segment.reader.docs.get_meta(id) else {
+            continue;
+        };
+        if segment.is_idx_deleted(meta.doc_idx) {
+            continue;
+        }
+        // Hydrate lossless vector sidecars only for the winning segment.
+        let (loaded, _) = cache
+            .open_manifest_segments_with(&physical, refs, &segments, complete.clone())
+            .await?;
+        let hit = loaded.first().ok_or_else(incomplete)?;
+        check_segment(source, reference, hit, &complete)?;
+        let docs = &hit.reader.docs;
+        let mut doc = docs
+            .load_doc_projected_with_catalog(
+                id,
+                !docs.is_lazy(),
+                true,
+                true,
+                None,
+                Some(&source.column_catalog),
+            )?
+            .filter(|d| d.id == id)
+            .ok_or_else(incomplete)?;
+        if docs.is_lazy() {
+            doc.text = docs.load_remote_text(meta.doc_idx).await?;
+        }
+        return Ok(Some(doc));
+    }
+    Ok(None)
+}
+
+/// Project *after* checking the original seal, sequence, checksums and schema.
+/// Only upserts from this private overlay are used, never its accounting.
+pub(super) async fn lookup(
+    store: Arc<StorageClient>,
+    source: &Manifest,
+    mut batches: Vec<(WalBatch, usize, u32)>,
+    id: &str,
+) -> Result<Option<Document>> {
+    check_manifest(source)?;
+    let mut needs_base = true;
+    for (batch, _, _) in &mut batches {
+        batch.ops.retain_mut(|op| match op {
+            WalOp::Upsert { document } => {
+                needs_base &= document.id != id;
+                document.id == id
+            }
+            WalOp::Delete { id: key } => {
+                needs_base &= key != id;
+                key == id
+            }
+            WalOp::Patch { patch } => patch.id == id,
+            WalOp::Supersede {
+                old_id,
+                new_document,
+                ..
+            } => {
+                needs_base &= new_document.id != id;
+                old_id == id || new_document.id == id
+            }
+            WalOp::RecordAccess { entries } => {
+                entries.retain(|(key, _, _)| key == id);
+                !entries.is_empty()
+            }
+            WalOp::UpsertEdges { .. } | WalOp::DeleteEdges { .. } => false,
+        });
+    }
+    let mut delta = DeltaOverlay::new(source.compacted_wal_seq);
+    if needs_base {
+        if let Some(row) = base_row(store, source, id).await? {
+            delta.upserts.insert(row.id.clone(), row);
+        }
+    }
+    for (batch, len, crc) in batches {
+        delta.apply_wal_batch_with_catalog(&batch, len, crc, &[], Some(&source.column_catalog));
+    }
+    Ok(delta.upserts.remove(id))
 }

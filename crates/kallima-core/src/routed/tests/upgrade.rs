@@ -311,3 +311,220 @@ async fn replay_physical_pages_preserves_optional_text_vectors_attributes_and_ma
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn lazy_v3_points_match_full_replay_across_text_pages_and_ordered_tail() -> TestResult {
+    use crate::storage::kseg::{parse_kseg_v2_footer, parse_kseg_v2_trailer, DOCS_KCOL_FILE};
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let store = client(&objects);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let engine = legacy(client(&objects), clock, temp.path().to_owned())?;
+    // As in the KSG2 range tests, keep four text frames above the compression threshold.
+    let mut state = 13u32;
+    let rows = (0..4 * crate::storage::kcol::KCOL_BLOCK_SIZE)
+        .map(|i| {
+            let mut row = seed(&format!("d{i:04}"));
+            row.text = Some(
+                (0..512)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        char::from(b' ' + (state >> 26) as u8)
+                    })
+                    .collect(),
+            );
+            row.named_vectors.insert("alt".into(), vec![i as f32, 1.0]);
+            row
+        })
+        .collect();
+    engine.upsert(NS, rows).await?;
+    engine.compact(NS).await?;
+    engine.delete(NS, vec!["d0255".into()]).await?;
+    engine.compact(NS).await?;
+    engine.shutdown().await;
+    let source = load_latest_manifest(&store, NS).await?.ok_or("no source")?;
+    let seg = &source.segments[0];
+    assert_eq!(seg.deleted_count, 1);
+    let key = store.segment_key(NS, &seg.seg_id);
+    let raw = store.get_bytes(&key).await?.ok_or("no KSEG")?;
+    let (pos, len, crc) = parse_kseg_v2_trailer(&raw).ok_or("no trailer")?;
+    let footer = parse_kseg_v2_footer(&raw[pos as usize..][..len as usize], crc)?;
+    assert!(footer.docs_ranges.is_some());
+    let whole = footer
+        .entry(DOCS_KCOL_FILE)
+        .ok_or("no docs")?
+        .compressed_len;
+    let batch = WalBatch {
+        seq: source.compacted_wal_seq + 1,
+        written_at_ms: 1_500,
+        ops: vec![
+            WalOp::RecordAccess {
+                entries: vec![("d0256".into(), 2, 1_300), ("d0512".into(), 1, 1_350)],
+            },
+            WalOp::Patch {
+                patch: PatchDoc {
+                    id: "d0256".into(),
+                    text: Some("changed".into()),
+                    ttl: PatchTtl::SetSecs(1),
+                    ..Default::default()
+                },
+            },
+            WalOp::RecordAccess {
+                entries: vec![("d0256".into(), 3, 1_450)],
+            },
+            WalOp::Supersede {
+                old_id: "d0512".into(),
+                new_document: Document {
+                    id: RIGHT.into(),
+                    created_at_ms: 1_500,
+                    updated_at_ms: 1_500,
+                    valid_from_ms: Some(1_600),
+                    ..Default::default()
+                },
+                effective_at_ms: 1_600,
+                idempotency_key: Some("revision".into()),
+            },
+            WalOp::Delete { id: "d0768".into() },
+        ],
+    };
+    crate::storage::wal::append_wal_conditional(&store, NS, &batch).await?;
+    let root = Upgrade::begin(store, NS, ISOLATED).await?.finish().await?;
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    let eager = writer.snapshot(2_499, ValidityScope::All).await?;
+    let cold = client(&objects);
+    let view = LazySnapshot::open(cold.clone(), NS, 2_499, ValidityScope::All).await?;
+    assert_eq!(view.root(), &root);
+    let before = cold.metrics().bytes_downloaded;
+    assert_eq!(view.get("d0000").await?.as_ref(), eager.get("d0000"));
+    assert!(cold.metrics().bytes_downloaded - before < whole);
+    for id in [
+        "d0255", "d0256", "d0512", "d0768", "d1023", RIGHT, "missing",
+    ] {
+        assert_eq!(view.get(id).await?.as_ref(), eager.get(id), "{id}");
+    }
+    assert!(cold.metrics().range_gets > 0);
+    assert!(eager.get("d0255").is_none() && eager.get("d0768").is_none());
+    let patched = eager.get("d0256").ok_or("patch lost")?;
+    assert_eq!(patched.access_count, 5);
+    assert_eq!(patched.last_accessed_at_ms, Some(1_450));
+    assert_eq!(patched.text.as_deref(), Some("changed"));
+    assert_eq!(patched.vector.as_deref(), Some(&[0.25, 0.75][..]));
+    assert_eq!(patched.named_vectors["alt"], [256.0, 1.0]);
+    let old = eager.get("d0512").ok_or("missing superseded row")?;
+    assert_eq!(old.superseded_by.as_deref(), Some(RIGHT));
+    assert!(eager.get(RIGHT).is_some());
+    assert_eq!(view.materialize().await?.documents, eager.documents);
+    let expired = LazySnapshot::open(client(&objects), NS, 2_500, ValidityScope::All).await?;
+    assert!(expired.get("d0256").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lazy_v3_validates_seal_and_propagates_deferred_io_errors() -> TestResult {
+    use FailpointKind::{ReadGet, ReadRange};
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let engine = legacy(client(&objects), clock, temp.path().to_owned())?;
+    let rows = (0..16).map(|i| seed(&format!("d{i}"))).collect();
+    engine.upsert(NS, rows).await?;
+    engine.compact(NS).await?;
+    engine.delete(NS, vec!["d0".into()]).await?;
+    engine.compact(NS).await?;
+    let patch = PatchDoc {
+        id: "d1".into(),
+        text: Some("delta".into()),
+        ..Default::default()
+    };
+    let tail = engine.patch(NS, vec![patch]).await?.wal_seq;
+    engine.shutdown().await;
+    let plan = Upgrade::begin(client(&objects), NS, ISOLATED).await?;
+    let seal = plan.seal().await?;
+    let root = plan.finish().await?;
+    assert_eq!(root.wal_seq(), tail);
+
+    let user_wal = format!("/wal/{tail:012}.wal");
+    for dependency in [".kseg", ".del", user_wal.as_str()] {
+        let cold = client(&objects);
+        let faults = cold.fault_injector();
+        for point in [ReadGet, ReadRange] {
+            faults.add_rule(
+                FaultRule::repeat(point, u64::MAX, FaultAction::StorageError("read".into()))
+                    .with_key_contains(dependency),
+            );
+        }
+        let view = LazySnapshot::open(cold.clone(), NS, 2_000, ValidityScope::All).await?;
+        assert_eq!(faults.total_fired(), 0, "eager read of {dependency}");
+        assert!(view.get("d1").await.is_err(), "swallowed {dependency}");
+        assert!(faults.total_fired() > 0, "unused {dependency}");
+        assert_eq!((cold.metrics().puts, cold.metrics().deletes), (0, 0));
+    }
+    let cold = client(&objects);
+    let damage = FaultAction::FlipBitRead {
+        byte_offset: 4,
+        bit_mask: 1,
+    };
+    let rule = FaultRule::once(ReadGet, damage).with_key_contains(format!("/wal/{seal:012}.wal"));
+    cold.fault_injector().add_rule(rule);
+    let rejected = LazySnapshot::open(cold.clone(), NS, 2_000, ValidityScope::All).await;
+    assert!(matches!(rejected, Err(KallimaError::CorruptArtifact(_))));
+    assert_eq!(cold.fault_injector().fired_count(ReadGet), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lazy_routed_tombstone_and_expired_replacement_mask_unread_legacy_rows() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let engine = legacy(
+        client(&objects),
+        Arc::new(ManualClock::new(1_000)),
+        temp.path().to_owned(),
+    )?;
+    engine.upsert(NS, vec![seed(LEFT), seed(RIGHT)]).await?;
+    engine.compact(NS).await?;
+    engine.shutdown().await;
+    Upgrade::begin(client(&objects), NS, ISOLATED)
+        .await?
+        .finish()
+        .await?;
+    let writer = RoutedWriter::open(client(&objects), NS).await?;
+    let before = writer.lazy_snapshot(4_000, ValidityScope::All).await?;
+    let changes = [
+        Change {
+            condition: WriteCondition::None,
+            op: WalOp::Delete { id: LEFT.into() },
+        },
+        Change {
+            condition: WriteCondition::None,
+            op: WalOp::Patch {
+                patch: PatchDoc {
+                    id: RIGHT.into(),
+                    text: Some("replacement".into()),
+                    ttl: PatchTtl::SetSecs(1),
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    writer.write(&changes, 3_000).await?;
+    assert_eq!(writer.snapshot(4_000, ValidityScope::All).await?.count(), 0);
+    let store = client(&objects);
+    for point in [FailpointKind::ReadGet, FailpointKind::ReadRange] {
+        store.fault_injector().add_rule(
+            FaultRule::repeat(point, u64::MAX, FaultAction::NotFound).with_key_contains(".kseg"),
+        );
+    }
+    let after = LazySnapshot::open(store.clone(), NS, 4_000, ValidityScope::All).await?;
+    assert!(after.get(LEFT).await?.is_none());
+    assert!(after.get(RIGHT).await?.is_none());
+    let earlier = LazySnapshot::open(store.clone(), NS, 3_999, ValidityScope::All).await?;
+    let row = earlier.get(RIGHT).await?.ok_or("missing replacement")?;
+    assert_eq!(row.text.as_deref(), Some("replacement"));
+    assert_eq!(store.fault_injector().total_fired(), 0);
+    assert_eq!(
+        before.get(RIGHT).await?.ok_or("old cut")?.text.as_deref(),
+        Some("original")
+    );
+    Ok(())
+}

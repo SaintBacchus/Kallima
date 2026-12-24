@@ -106,7 +106,7 @@
 
 [设计与逐项准入标准](COW_MANIFEST_DESIGN.md#lazy-roadmap)。保留现有物化模型作为对照，单列冷开、首读与完整扫描成本。
 
-- [ ] **Slice-47　轻量恢复与惰性快照**。冻结视图，按需访问，千万条同参复测。
+- [x] **Slice-47　轻量恢复与惰性快照**。[只读快照测试](../crates/kallima-core/src/routed/tests/lazy.rs)和[升级测试](../crates/kallima-core/src/routed/tests/upgrade.rs)覆盖根退役、不可见旧版本与依赖损坏。[千万条同参对照](../BENCHMARKS.md#slice-47)分开记录快照可用、首读和完整物化成本。
 - [ ] **Slice-48　持久化主键索引与点读**。分页定位，消除全段探测和全量 ID 表。
 - [ ] **Slice-49　增量写入与条件判断**。按批读取涉及的 ID，维护可验证的配额统计。
 - [ ] **Slice-50　增量验证 WAL 与 KRUN**。复用检查点证明，消除重复历史下载。

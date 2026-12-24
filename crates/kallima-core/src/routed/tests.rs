@@ -1,4 +1,5 @@
 mod compaction;
+mod lazy;
 use super::*;
 use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
 use object_store::memory::InMemory;

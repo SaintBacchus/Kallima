@@ -359,17 +359,37 @@ impl RootLog {
         Ok(())
     }
 
-    pub(crate) async fn legacy_input(&self, root: &Root) -> Result<Option<LegacyData>> {
-        let Some(legacy) = &root.view.legacy else {
-            return Ok(None);
-        };
+    async fn anchored_source(&self, root: &Root, legacy: &Legacy) -> Result<Manifest> {
         let p = &legacy.prepare;
         if root.checkpoint_epoch() < p.epoch
             || (root.checkpoint_epoch() == p.epoch && root.view.checkpoint != Some(p.identity()?))
         {
             return Err(corrupt("unanchored upgrade"));
         }
-        let source = self.checked_prepare(p).await?;
+        self.checked_prepare(p).await
+    }
+
+    /// A read-only cut checks the anchor and exact seal, without fetching any
+    /// data frames. This is never a substitute for legacy_input before use.
+    pub(crate) async fn check_legacy_seal(&self, root: &Root) -> Result<()> {
+        if let Some(legacy) = &root.view.legacy {
+            let source = self.anchored_source(root, legacy).await?;
+            let path = self.store.wal_key(&self.physical(), legacy.next()?);
+            if source.compacted_wal_seq > legacy.last
+                || self.store.get_bytes(&path).await? != Some(legacy.seal()?)
+            {
+                return Err(corrupt("missing or inconsistent upgrade seal"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn legacy_input(&self, root: &Root) -> Result<Option<LegacyData>> {
+        let Some(legacy) = &root.view.legacy else {
+            return Ok(None);
+        };
+        let p = &legacy.prepare;
+        let source = self.anchored_source(root, legacy).await?;
         let (verified, data, sealed) = self.scan(p, source, &self.inventory().await?).await?;
         if !sealed || &verified != legacy {
             return Err(corrupt("sealed prefix mismatch"));

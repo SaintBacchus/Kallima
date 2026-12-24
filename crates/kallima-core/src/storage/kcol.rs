@@ -2979,14 +2979,10 @@ impl KcolReader {
         Self::text_at(&buf, rows_in_chunk, local)
     }
 
-    /// Physical-order legacy replay. Keep only one decompressed text block
-    /// live, using the same checked row decoder as point and Range reads.
+    /// Point reads and full replay must agree on the row identity and page
+    /// layout, including when this reader holds only KCOL metadata.
     #[cfg(any(test, feature = "experimental-routing"))]
-    pub(crate) fn scan_text(
-        &self,
-        mut visit: impl FnMut(u32, &str, Option<String>) -> Result<()>,
-    ) -> Result<()> {
-        self.require_text()?;
+    pub(crate) fn check_replay_layout(&self) -> Result<()> {
         let block = self.footer.block_size as usize;
         if block == 0
             || self.footer.text_chunks.len() != self.num_docs.div_ceil(block)
@@ -2996,6 +2992,19 @@ impl KcolReader {
                 "invalid KCOL replay layout".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Physical-order legacy replay. Keep only one decompressed text block
+    /// live, using the same checked row decoder as point and Range reads.
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) fn scan_text(
+        &self,
+        mut visit: impl FnMut(u32, &str, Option<String>) -> Result<()>,
+    ) -> Result<()> {
+        self.require_text()?;
+        self.check_replay_layout()?;
+        let block = self.footer.block_size as usize;
         for (page, &span) in self.footer.text_chunks.iter().enumerate() {
             let start = page * block;
             let count = (self.num_docs - start).min(block);
@@ -4097,6 +4106,10 @@ mod tests {
         let path = dir.path().join("docs.kcol");
         write_kcol(&sample_docs(2), &path)?;
         let mut reader = KcolReader::open(&path)?;
+        let block = reader.footer.block_size;
+        reader.footer.block_size = 0;
+        assert!(reader.check_replay_layout().is_err());
+        reader.footer.block_size = block;
         reader.footer.text_chunks[0].offset = u64::MAX;
         assert!(matches!(
             reader.scan_text(|_, _, _| Ok(())),

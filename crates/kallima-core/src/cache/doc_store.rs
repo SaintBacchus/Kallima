@@ -268,6 +268,20 @@ impl MmapDocStore {
             .map_or(0, |docs| docs.max_text_frame_bytes)
     }
 
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) async fn load_remote_text(&self, idx: u32) -> Result<Option<String>> {
+        let (Some(source), Some(reader)) = (&self.remote, self.kcol()) else {
+            return Err(KallimaError::InvalidArgument(
+                "missing lazy KCOL reader".into(),
+            ));
+        };
+        let mut out = [None];
+        let mut reads = Vec::new();
+        source.plan_text_reads(reader, vec![(0, idx)], &mut out, &mut 0, &mut reads)?;
+        super::lazy_docs::fetch_text_reads_async(&mut reads, &mut out).await?;
+        Ok(out[0].take())
+    }
+
     pub(crate) fn load_text_batches<'a>(
         batches: impl IntoIterator<Item = (&'a Self, Vec<(usize, u32)>)>,
         out: &mut [Option<String>],

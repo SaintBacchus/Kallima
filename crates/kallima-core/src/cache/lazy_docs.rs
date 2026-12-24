@@ -435,6 +435,18 @@ pub(super) fn fetch_text_reads(
     reads: &mut [TextRead<'_>],
     out: &mut [Option<String>],
 ) -> Result<()> {
+    let Some(first) = reads.first() else {
+        return Ok(());
+    };
+    let runtime = first.source.runtime.clone();
+    runtime.block_on(fetch_text_reads_async(reads, out))
+}
+
+/// Async point readers must not nest a runtime inside the caller's executor.
+pub(super) async fn fetch_text_reads_async(
+    reads: &mut [TextRead<'_>],
+    out: &mut [Option<String>],
+) -> Result<()> {
     // Offer each segment one turn before a second span of any segment.
     // Stable sorting preserves segment order within each round.
     reads.sort_by_key(|read| read.ordinal);
@@ -463,7 +475,7 @@ pub(super) fn fetch_text_reads(
         }
         let _reservation = reserve_current_query_memory(bytes)?;
         let (batch, rest) = reads.split_at(count);
-        first.source.runtime.block_on(async {
+        {
             let mut pending = futures::stream::iter(batch.iter().map(|read| async move {
                 check_current_interrupt_now()?;
                 let span = read.span.clone();
@@ -478,8 +490,7 @@ pub(super) fn fetch_text_reads(
             while let Some((read, response)) = pending.try_next().await? {
                 read.decode(response, out)?;
             }
-            Ok::<_, KallimaError>(())
-        })?;
+        }
         reads = rest;
     }
     Ok(())

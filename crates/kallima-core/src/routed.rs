@@ -20,7 +20,7 @@ mod search;
 mod snapshot;
 mod validate;
 pub use search::{RoutedHits, RoutedPlan, RoutedQuery, SharedRange};
-pub use snapshot::{RoutedPage, RoutedSnapshot};
+pub use snapshot::{LazySnapshot, RoutedPage, RoutedSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -62,6 +62,7 @@ impl PreparedBatch {
     }
 }
 
+#[derive(Clone)]
 pub struct RoutedWriter {
     store: Arc<StorageClient>,
     log: RootLog,

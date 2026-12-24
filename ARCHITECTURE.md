@@ -943,6 +943,9 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 46（自动拆合，本机验证）**
     - [实验控制器](crates/kallima-core/src/storage/root_chain/adaptive.rs)只为活跃 v4 空间统计已提交的写入次数和字节数。宿主负责合并各写者的完整窗口并报告资源压力。拆分要求连续可用的同一切点，合并要求相邻合计负载持续较低。冷却、热点偏斜、根饱和与积压都会抑制切换。
     - 自动切换复用后台配额、不可变目录页与根条件提交。默认引擎和 SDK 保持原样。[千万条对照](BENCHMARKS.md#slice-46)单独核算路由、v3 升级与完整重放的成本。
+  - **Slice 47（只读惰性快照）**
+    - [LazySnapshot](crates/kallima-core/src/routed/snapshot/lazy.rs) 冷开只读 v4 根链、目录及升级证据。点读前后证明原根仍有效，按 ID 保留胜出记录，旧段逐个探测，命中后按需回填正文。同步快照、写入和 GC 的校验语义保持不变。
+    - [千万条对照](BENCHMARKS.md#slice-47)区分快照就绪、首次点读和全量校验。旧段定位、增量验证及扫描的边界见[后续规划](docs/COW_MANIFEST_DESIGN.md#lazy-roadmap)。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
