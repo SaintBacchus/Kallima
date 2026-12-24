@@ -102,7 +102,7 @@
 
 <a id="lazy-roadmap"></a>
 
-### 按需恢复与有界读取（Slices 47–55）
+### 按需恢复与有界读取（Slices 47–56）
 
 [设计与逐项准入标准](COW_MANIFEST_DESIGN.md#lazy-roadmap)。保留现有物化模型作为对照，单列冷开、首读与完整扫描成本。
 
@@ -115,6 +115,7 @@
 - [x] **Slice-53　分区向量检索**。[按候选读取向量、跨段精排与混合排名](COW_MANIFEST_DESIGN.md#routed-vector)。[六组真实语料对照](../BENCHMARKS.md#slice-53)逐组核对召回与精确回退。
 - [ ] **Slice-54　固定资源的规模验收**。千万、亿和十亿级分别实测，核对积压与长尾。
 - [x] **Slice-55　减少全文查询的远程读取**。在[同一快照按内部词典读 FST 并复用未命中段的统计](COW_MANIFEST_DESIGN.md#sparse-body)。[千万条同根对照](../BENCHMARKS.md#slice-55)记录零命中和单命中的冷、热开销。
+- [x] **Slice-56　跨段词项裁剪与全局语料统计**。[在 KPI 内按词项组织分段过滤器](COW_MANIFEST_DESIGN.md#text-pruning)，复用符合快照可见性的精确统计。[同批千万条文本对照](../BENCHMARKS.md#slice-56)核验冷、热查询的物理访问段数和评分。
 
 ---
 

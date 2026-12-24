@@ -15,6 +15,13 @@ fn damaged() -> KallimaError {
 }
 
 impl TantivyReader {
+    pub(super) fn has_body_postings_schema(&self, schema: &Schema) -> bool {
+        let id = schema.get_field_entry(self.fields.doc_id).field_type();
+        let body = schema.get_field_entry(self.fields.body).field_type();
+        matches!(id, tantivy::schema::FieldType::Str(opts) if opts.is_fast() && opts.get_fast_field_tokenizer_name().is_none())
+            && body.get_index_record_option() == Some(IndexRecordOption::WithFreqsAndPositions)
+    }
+
     pub(super) fn visit_body(
         &self,
         tokens: &[String],
@@ -34,12 +41,7 @@ impl TantivyReader {
             ));
         }
         let shared = self.reader.searcher();
-        let schema = shared.schema();
-        let id = schema.get_field_entry(self.fields.doc_id).field_type();
-        let body = schema.get_field_entry(self.fields.body).field_type();
-        if !matches!(id, tantivy::schema::FieldType::Str(opts) if opts.is_fast() && opts.get_fast_field_tokenizer_name().is_none())
-            || body.get_index_record_option() != Some(IndexRecordOption::WithFreqsAndPositions)
-        {
+        if !self.has_body_postings_schema(shared.schema()) {
             return Err(KallimaError::UnsupportedManifest(
                 "body frequencies, positions and raw FAST IDs required".into(),
             ));
@@ -240,6 +242,7 @@ mod tests {
     use crate::index::fulltext::tantivy_hotcache::{
         open_lazy_tantivy_split_v2, Ksp2HotcacheBundle, FT_RANGE_BLOCK_SIZE,
     };
+    use crate::types::TOKENIZER_EN_STEM;
 
     #[derive(Debug)]
     pub(super) struct Split(pub(super) Vec<u8>);
@@ -296,6 +299,81 @@ mod tests {
     }
 
     #[test]
+    fn summary_requires_matching_embedded_tokenizer_and_split_v2() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ft.idx");
+        let backend = TantivyBackend::new(TantivyPackaging::SingleFileSplitV2);
+        backend.build_with_tokenizer(
+            &[Document {
+                id: "one".into(),
+                text: Some("running tests".into()),
+                ..Default::default()
+            }],
+            &path,
+            &BuildBudget::default(),
+            TOKENIZER_EN_STEM,
+        )?;
+        let split = Arc::new(Split(fs::read(&path)?));
+        let mut bundle = Ksp2HotcacheBundle::from_bundle_bytes(&split.0)?;
+        let lazy = open_lazy_tantivy_split_v2(bundle.clone(), split.clone(), DEFAULT_TOKENIZER_ID)?;
+        for reader in [backend.open(&path)?, lazy] {
+            assert!(reader.supports_body_summary(TOKENIZER_EN_STEM));
+            assert!(!reader.supports_body_summary(DEFAULT_TOKENIZER_ID));
+        }
+        let v1 = TantivyBackend::new(TantivyPackaging::SingleFileSplit).open(&path)?;
+        assert!(!v1.supports_body_summary(TOKENIZER_EN_STEM));
+
+        bundle.footer.tokenizer_id.clear();
+        let fallback =
+            open_lazy_tantivy_split_v2(bundle.clone(), split.clone(), DEFAULT_TOKENIZER_ID)?;
+        assert!(!fallback.supports_body_summary(DEFAULT_TOKENIZER_ID));
+        bundle.footer.tokenizer_id = DEFAULT_TOKENIZER_ID.into();
+        let conflict = open_lazy_tantivy_split_v2(bundle, split, DEFAULT_TOKENIZER_ID)?;
+        assert!(!conflict.supports_body_summary(DEFAULT_TOKENIZER_ID));
+        Ok(())
+    }
+
+    #[test]
+    fn summary_requires_raw_fast_ids_and_pretokenized_body_with_positions() -> Result<()> {
+        use IndexRecordOption::{WithFreqs, WithFreqsAndPositions};
+        for (fast, tokenizer, record) in [
+            (false, TOKENIZER_NAME, WithFreqsAndPositions),
+            (true, TOKENIZER_NAME, WithFreqs),
+            (true, "raw", WithFreqsAndPositions),
+        ] {
+            let mut schema = Schema::builder();
+            if fast {
+                schema.add_text_field("doc_id", STRING | STORED | FAST);
+            } else {
+                schema.add_text_field("doc_id", STRING | STORED);
+            }
+            let indexing = TextFieldIndexing::default()
+                .set_tokenizer(tokenizer)
+                .set_index_option(record);
+            schema.add_text_field(
+                "body",
+                TextOptions::default().set_indexing_options(indexing),
+            );
+            schema.add_i64_field("expires_at_ms", INDEXED | FAST);
+            schema.add_json_field("attrs", JsonObjectOptions::default());
+            let reader = TantivyReader::from_opened_index(
+                "tantivy-split-v2",
+                Index::create_in_ram(schema.build()),
+                DEFAULT_TOKENIZER_ID.into(),
+                true,
+                None,
+                None,
+            )?;
+            assert!(!reader.supports_body_summary(DEFAULT_TOKENIZER_ID));
+            if tokenizer == TOKENIZER_NAME {
+                let result = reader.body_postings(&["one".into()], None, &mut |_, _| Ok(()));
+                assert!(matches!(result, Err(KallimaError::UnsupportedManifest(_))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn immutable_body_postings_match_tokens_and_phrase_counts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ft.idx");
@@ -320,6 +398,7 @@ mod tests {
         let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&data)?;
         let lazy = open_lazy_tantivy_split_v2(bundle, Arc::new(Split(data)), DEFAULT_TOKENIZER_ID)?;
         for reader in [backend.open(&path)?, lazy] {
+            assert!(reader.supports_body_summary(DEFAULT_TOKENIZER_ID));
             for query in [
                 "",
                 "absent",

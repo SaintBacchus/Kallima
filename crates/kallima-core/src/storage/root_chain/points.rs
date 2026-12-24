@@ -2,6 +2,8 @@
 //! sparse directory, then each parent checks the exact Range of its children.
 //! A negative is authoritative only within a committed, matching layer.
 mod lengths;
+mod terms;
+pub(crate) use terms::{BodyFilter, Totals};
 mod scan;
 use super::*;
 pub(crate) use lengths::TextStats;
@@ -34,6 +36,8 @@ pub(crate) struct Index {
     directory: Span,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lengths: Option<Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terms: Option<Span>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +121,7 @@ pub(crate) struct Builder {
     sort: Spool,
     file: Packed,
     lengths: Vec<lengths::Segment>,
+    terms: terms::Writer,
 }
 
 impl Builder {
@@ -124,6 +129,7 @@ impl Builder {
         Ok(Self {
             sort: Spool::new(131072, LIMIT as u64)?,
             lengths: Vec::new(),
+            terms: Default::default(),
             file: Packed {
                 out: BufWriter::new(NamedTempFile::new()?),
                 scratch: budget::Scratch::default(),
@@ -158,7 +164,9 @@ impl Builder {
             sort,
             mut file,
             lengths,
+            terms,
         } = self;
+        let terms = terms.finish(&mut file, lengths.len())?;
         let lengths = if lengths.is_empty() {
             None
         } else {
@@ -189,6 +197,7 @@ impl Builder {
             count,
             directory,
             lengths,
+            terms,
             size: file.size,
             crc: file.crc.finalize(),
         };
@@ -258,6 +267,11 @@ impl Index {
 
     pub(super) fn check(&self, binding: u32) -> Result<()> {
         let Span(start, n, _, _) = self.directory;
+        if let Some(terms) = self.terms {
+            if terms.range(self)?.end != self.lengths.ok_or_else(invalid)?.0 {
+                return Err(invalid());
+            }
+        }
         if let Some(span) = self.lengths {
             if span.range(self)?.end > start {
                 return Err(invalid());

@@ -146,6 +146,13 @@ pub type BodyPostingVisitor<'a> = dyn FnMut(&str, &[u32]) -> Result<()> + 'a;
 pub trait FullTextReader: Send + Sync {
     fn engine_id(&self) -> &'static str;
 
+    /// Whether a body term summary built with this tokenizer can safely rule
+    /// out a postings lookup. A caller-supplied fallback is not proof of the
+    /// tokenizer used to build the index.
+    fn supports_body_summary(&self, _tokenizer_id: &str) -> bool {
+        false
+    }
+
     /// Visit each matching physical document once, before visibility filtering.
     /// The caller supplies tokenized terms. Standard OR frequencies follow the
     /// caller's distinct token order, including zeroes. A phrase (with possible

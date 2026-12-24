@@ -14,6 +14,18 @@ pub(super) struct Summary {
     pub length: u64,
 }
 
+impl TryFrom<crate::storage::root_chain::points::Totals> for Summary {
+    type Error = KallimaError;
+
+    fn try_from(totals: crate::storage::root_chain::points::Totals) -> Result<Self> {
+        Ok(Self {
+            rows: usize::try_from(totals.rows).map_err(|_| damaged())?,
+            docs: totals.docs,
+            length: totals.length,
+        })
+    }
+}
+
 pub(super) struct Evidence {
     token: String,
     segments: Vec<Option<Summary>>,
@@ -54,7 +66,13 @@ impl Negatives {
                 });
             }
         }
-        if terms.slop.is_none() && known.len() != terms.tokens.len() {
+        // Partial phrase evidence can eliminate every segment, but
+        // must not suppress a persistent probe for an unknown term.
+        if known.len() != terms.tokens.len()
+            && (terms.slop.is_none()
+                || known.is_empty()
+                || !(0..count).all(|i| known.iter().any(|entry| entry.segments[i].is_some())))
+        {
             return Plan::default();
         }
         Plan {
@@ -85,6 +103,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn has_evidence(&self) -> bool {
+        !self.known.is_empty()
+    }
+
     pub(super) fn absent(&self, object: usize) -> Option<Summary> {
         // OR requires all terms absent. A phrase needs every token, so
         // any absent token suffices, regardless of order or slop.

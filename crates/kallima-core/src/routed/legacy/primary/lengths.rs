@@ -7,15 +7,15 @@ use crate::types::{tokenize_with, DEFAULT_TOKENIZER_ID};
 const MAX_TERM_BYTES: usize = u16::MAX as usize - 5;
 const MERGE_BYTES: u64 = 4 << 20;
 
-fn token_count(text: Option<&str>) -> Result<u32> {
-    let Some(text) = text else { return Ok(0) };
-    let tokens = tokenize_with(DEFAULT_TOKENIZER_ID, text);
+fn body_tokens(text: Option<&str>) -> Result<Vec<String>> {
+    let tokens = tokenize_with(DEFAULT_TOKENIZER_ID, text.unwrap_or_default());
     if tokens.iter().any(|term| term.len() > MAX_TERM_BYTES) {
         return Err(KallimaError::UnsupportedManifest(
             "body term exceeds the split-v2 posting limit".into(),
         ));
     }
-    u32::try_from(tokens.len()).map_err(|_| invalid())
+    u32::try_from(tokens.len()).map_err(|_| invalid())?;
+    Ok(tokens)
 }
 
 pub(super) async fn collect(
@@ -23,6 +23,7 @@ pub(super) async fn collect(
     physical: &str,
     reference: &SegmentRef,
     seg: &ActiveSegment,
+    mut filter: Option<&mut BodyFilter>,
 ) -> Result<Vec<u32>> {
     if reference.tokenizer_id != DEFAULT_TOKENIZER_ID {
         return Err(KallimaError::UnsupportedManifest(
@@ -42,7 +43,12 @@ pub(super) async fn collect(
         result.push(if seg.is_idx_deleted(row) {
             0
         } else {
-            token_count(value.as_deref())?
+            let tokens = body_tokens(value.as_deref())?;
+            if let Some(filter) = &mut filter {
+                let (from, until, _) = kcol.bitemporal(row);
+                filter.row(&tokens, kcol.timestamps(row).2, from, until);
+            }
+            tokens.len() as u32
         });
         Ok(())
     };
@@ -94,6 +100,10 @@ pub(super) async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn token_count(text: Option<&str>) -> Result<usize> {
+        body_tokens(text).map(|tokens| tokens.len())
+    }
 
     #[test]
     fn length_uses_body_tokens_and_rejects_dropped_terms() -> Result<()> {

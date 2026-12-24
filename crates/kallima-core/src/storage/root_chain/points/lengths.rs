@@ -15,7 +15,7 @@ pub(super) struct Segment {
 pub(crate) struct TextStats {
     namespace: String,
     generation: String,
-    index: Index,
+    pub(super) index: Index,
     segments: Vec<Segment>,
 }
 
@@ -43,7 +43,7 @@ impl Index {
         self.lengths.is_some()
     }
 
-    async fn read_lengths(&self, log: &RootLog, directory: Span) -> Result<TextStats> {
+    pub(super) async fn read_lengths(&self, log: &RootLog, directory: Span) -> Result<TextStats> {
         let segments: Vec<Segment> = self.page(log, directory).await?;
         let mut seen = BTreeSet::new();
         let mut end = 0;
@@ -62,7 +62,7 @@ impl Index {
             for (i, &page) in segment.pages.iter().enumerate() {
                 let range = page.range(self)?;
                 if range.start < end
-                    || range.end > directory.0
+                    || range.end > self.terms.unwrap_or(directory).0
                     || page.2 as usize != (rows - i * PER_PAGE).min(PER_PAGE) * 4
                 {
                     return Err(invalid());
@@ -109,6 +109,27 @@ impl RootLog {
 }
 
 impl TextStats {
+    pub(super) fn check_segments(
+        &self,
+        log: &RootLog,
+        source: &crate::storage::manifest::Manifest,
+    ) -> Result<()> {
+        if self.namespace != log.ns
+            || self.generation != log.generation
+            || self.segments.len() != source.segments.len()
+            || self
+                .segments
+                .iter()
+                .zip(&source.segments)
+                .any(|(entry, reference)| {
+                    entry.id != reference.seg_id || entry.count as usize != reference.doc_count
+                })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Distinct unmasked IDs after manifest-order merge. A zero-length body
     /// still contributes a key. Duplicate physical versions share one key.
     pub(crate) fn key_count(&self) -> u64 {

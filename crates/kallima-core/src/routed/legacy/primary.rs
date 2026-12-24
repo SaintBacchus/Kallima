@@ -6,7 +6,7 @@ use super::*;
 use crate::storage::{
     kcol::{KcolReader, KCOL_BLOCK_SIZE as BLOCK},
     kseg::DocsFrame,
-    root_chain::points::{Builder, Index, Location, Span},
+    root_chain::points::{BodyFilter, Builder, Index, Location, Span},
 };
 use std::collections::BTreeSet;
 
@@ -27,16 +27,23 @@ impl RoutedWriter {
     /// Stage immutable primary-key indexes. Publish with RootLog::commit.
     /// The proposal belongs to this exact root; after a conflict rebuild it.
     pub async fn prepare_primary_index(&self) -> Result<Proposal> {
-        self.prepare_index(false).await
+        self.prepare_index(false, false).await
     }
 
-    /// Stage the primary index with exact per-row body token counts for
-    /// the sealed KCOL layer. Publish the proposal with RootLog::commit.
+    /// Stage exact body lengths for the sealed KCOL layer. Compatible KSP2
+    /// sources also publish a cross-segment index (text_pruning_v1).
+    /// Upgrade all routed readers before committing this feature.
     pub async fn prepare_text_index(&self) -> Result<Proposal> {
-        self.prepare_index(true).await
+        self.prepare_index(true, true).await
     }
 
-    async fn prepare_index(&self, text: bool) -> Result<Proposal> {
+    /// Request the lengths-only format for older readers or splits without
+    /// verifiable tokenizer metadata. Never downgrade a published feature.
+    pub async fn prepare_text_lengths(&self) -> Result<Proposal> {
+        self.prepare_index(true, false).await
+    }
+
+    async fn prepare_index(&self, text: bool, prune: bool) -> Result<Proposal> {
         let root = self.log.select_read_root(None).await?;
         let text = text || root.has_text_index();
         let mut index = None;
@@ -45,6 +52,13 @@ impl RoutedWriter {
             limit = state(&source, &batches)?.quota.max_storage_bytes;
             check_manifest(&source)?;
             if !source.segments.is_empty() {
+                let prune = root.has_text_pruning()
+                    || (prune
+                        && cfg!(feature = "ft-tantivy")
+                        && source
+                            .segments
+                            .iter()
+                            .all(|r| r.fulltext_engine == "tantivy-split-v2"));
                 let mut builder = Builder::new()?;
                 let physical = generation_ns(&source.namespace_id, source.generation.as_deref());
                 for (i, reference) in source.segments.iter().enumerate() {
@@ -52,6 +66,8 @@ impl RoutedWriter {
                     let (_temp, cache) = scratch_cache(self.store.clone())?;
                     let needs = SegmentNeeds {
                         lazy_docs_ok: true,
+                        fulltext: prune,
+                        lazy_ft_ok: prune,
                         ..SegmentNeeds::DOCS_ONLY
                     };
                     let (segments, _) = cache
@@ -66,9 +82,30 @@ impl RoutedWriter {
                     check_segment(&source, reference, seg, &needs)?;
                     let object = u32::try_from(i).map_err(|_| invalid())?;
                     if text {
-                        let lengths =
-                            lengths::collect(&self.store, &physical, reference, seg).await?;
+                        if prune
+                            && !seg.reader.ft_reader.as_ref().is_some_and(|reader| {
+                                reader.supports_body_summary(&reference.tokenizer_id)
+                            })
+                        {
+                            return Err(KallimaError::UnsupportedManifest(
+                                "body summary requires matching KSP2 tokenizer and raw FAST IDs"
+                                    .into(),
+                            ));
+                        }
+                        let mut filter =
+                            prune.then(|| BodyFilter::new(reference.doc_count, reference.del_gen));
+                        let lengths = lengths::collect(
+                            &self.store,
+                            &physical,
+                            reference,
+                            seg,
+                            filter.as_mut(),
+                        )
+                        .await?;
                         builder.add_lengths(i, &reference.seg_id, &lengths)?;
+                        if let Some(filter) = filter {
+                            builder.add_body_filter(i, filter)?;
+                        }
                     }
                     add_segment(&mut builder, object, &source, reference, seg)?;
                 }

@@ -13,8 +13,15 @@ fn row(id: &str, body: &str, blue: bool) -> UpsertDoc {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fixture {
+    Masked,
+    Range,
+}
+
 async fn fixture(
     objects: &Arc<InMemory>,
+    kind: Fixture,
 ) -> std::result::Result<RoutedWriter, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let clock = Arc::new(ManualClock::new(1_000));
@@ -42,8 +49,34 @@ async fn fixture(
         row("ttl", "deadline common", true),
         row("valid", "window common", true),
     ];
-    rows[9].ttl_secs = Some(1);
-    rows[10].valid_until_ms = Some(1_800);
+    let mut updates = vec![
+        row("tie-a", "isolated pair", true),
+        row("replaced", "freshterm common", true),
+        row("rare", "uniqueterm 搜索 引擎", false),
+        row("other", "common rare engine", false),
+    ];
+    match kind {
+        Fixture::Masked => {
+            rows[9].ttl_secs = Some(1);
+            rows[10].valid_until_ms = Some(1_800);
+        }
+        Fixture::Range => {
+            // No time masks or overlapping IDs. Keep both KSEG files above the
+            // whole-GET threshold without changing the body vocabulary.
+            use std::fmt::Write;
+            rows[4].id = "original".into();
+            let mut padding = String::new();
+            let mut seed = 17u64;
+            for _ in 0..12_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                write!(padding, "{seed:016x} ")?;
+            }
+            for doc in [&mut rows[0], &mut updates[0]] {
+                doc.attributes
+                    .insert("padding".into(), AttrValue::String(padding.clone()));
+            }
+        }
+    }
     // At 40 and 41 terms the native field-norm byte is identical. Exact
     // lengths must rank the shorter text first despite reverse ID order.
     for (id, n) in [("length-b", 39), ("length-a", 40)] {
@@ -59,25 +92,24 @@ async fn fixture(
     engine.upsert(NS, rows).await?;
     engine.compact(NS).await?;
     clock.set_ms(1_100);
-    engine.delete(NS, vec!["gone".into()]).await?;
-    engine
-        .upsert(
-            NS,
-            vec![
-                row("tie-a", "isolated pair", true),
-                row("replaced", "freshterm common", true),
-                row("rare", "uniqueterm 搜索 引擎", false),
-                row("other", "common rare engine", false),
-            ],
-        )
-        .await?;
+    if kind == Fixture::Masked {
+        engine.delete(NS, vec!["gone".into()]).await?;
+    }
+    engine.upsert(NS, updates).await?;
     engine.compact(NS).await?;
     engine.shutdown().await;
     let manifest = load_latest_manifest(&store, NS)
         .await?
         .ok_or("missing segments")?;
     assert_eq!(manifest.segments.len(), 2);
-    assert_eq!(manifest.segments[0].deleted_count, 2);
+    if kind == Fixture::Masked {
+        assert_eq!(manifest.segments[0].deleted_count, 2);
+    } else {
+        assert!(manifest
+            .segments
+            .iter()
+            .all(|s| s.size_bytes > 64 << 10 && s.deleted_count == 0));
+    }
     assert!(manifest
         .segments
         .iter()
@@ -129,11 +161,11 @@ async fn compare(
 #[tokio::test]
 async fn global_body_statistics_survive_masks_repartition_and_routed_replacements() -> TestResult {
     let objects = Arc::new(InMemory::new());
-    let writer = Box::pin(fixture(&objects)).await?;
+    let writer = Box::pin(fixture(&objects, Fixture::Masked)).await?;
     let log = writer.root_log();
     let before = writer.lazy_snapshot(1_799, Current).await?;
     let proposal = writer.prepare_text_index().await?;
-    log.commit(&proposal).await?;
+    assert!(log.commit(&proposal).await?.has_text_pruning());
     // The older root cannot borrow the new length index.
     assert!(matches!(
         before.search_text(&query("common")).await,
@@ -146,25 +178,7 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
     .await?;
     let snapshot = writer.snapshot(1_799, Current).await?;
     assert_eq!(snapshot.routes().count(), 2);
-    let store = client(&objects);
-    let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
-    for skip in [0, 1] {
-        store.fault_injector().add_rule(
-            FaultRule::once(
-                FailpointKind::ReadRange,
-                FaultAction::FlipBitRead {
-                    byte_offset: 0,
-                    bit_mask: 2,
-                },
-            )
-            .with_key_contains("/points/")
-            .with_skip_hits(skip),
-        );
-        assert!(matches!(
-            view.search_text(&query("nohits")).await,
-            Err(KallimaError::CorruptArtifact(_))
-        ));
-    }
+    let view = LazySnapshot::open(client(&objects), NS, 1_799, Current).await?;
     for text in [
         "",
         "nohits",
@@ -207,6 +221,24 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
         q
     };
     compare(&view, &snapshot, filtered()).await?;
+    let mut rare = filtered();
+    rare.text = Some("uniqueterm".into());
+    assert!(compare(&view, &snapshot, rare).await?.text.is_empty());
+
+    // When only the second segment matches, the first segment's validity
+    // and TTL boundaries still affect the exact global BM25 score.
+    for (now, scope, visible) in [
+        (1_800, Current, 1),
+        (2_000, Current, 0),
+        (2_000, ValidityScope::AtMs(1_799), 1),
+        (2_000, ValidityScope::All, 1),
+    ] {
+        let timed = LazySnapshot::open(client(&objects), NS, now, scope).await?;
+        let oracle = writer.snapshot(now, scope).await?;
+        compare(&timed, &oracle, query("uniqueterm")).await?;
+        let hits = compare(&timed, &oracle, query("deadline window")).await?;
+        assert_eq!(hits.text.len(), visible);
+    }
 
     // The two IDs route to opposite partitions. Both edits shadow indexed
     // rows, including for queries where their replacements do not match.
@@ -231,7 +263,7 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
             1_800,
         )
         .await?;
-    for now in [1_999, 2_000] {
+    for now in [1_800, 1_999, 2_000] {
         let cold = LazySnapshot::open(client(&objects), NS, now, Current).await?;
         let oracle = writer.snapshot(now, Current).await?;
         let hidden = compare(&cold, &oracle, query("oldleft oldright window")).await?;
@@ -239,6 +271,10 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
         let hits = compare(&cold, &oracle, query("deadline newleft")).await?;
         assert_eq!(hits.exact_rows, 1);
         assert_eq!(hits.posting_candidates, if now < 2_000 { 2 } else { 1 });
+        // A negative on both sealed segments must not hide the WAL.
+        let delta = compare(&cold, &oracle, query("newleft")).await?;
+        assert_eq!(delta.text[0].doc_id, LEFT);
+        compare(&cold, &oracle, query("uniqueterm")).await?;
         compare(&cold, &oracle, filtered()).await?;
         let mut phrase = query("搜索 引擎");
         phrase.options.mode = TextMatchMode::Phrase { slop: 0 };
@@ -257,12 +293,13 @@ async fn global_body_statistics_survive_masks_repartition_and_routed_replacement
 #[tokio::test]
 async fn negative_segments_reuse_only_complete_unfiltered_evidence_on_one_cut() -> TestResult {
     let objects = Arc::new(InMemory::new());
-    let writer = Box::pin(fixture(&objects)).await?;
+    let writer = Box::pin(fixture(&objects, Fixture::Masked)).await?;
     let log = writer.root_log();
-    log.commit(&writer.prepare_text_index().await?).await?;
+    log.commit(&writer.prepare_text_lengths().await?).await?;
     let oracle = writer.snapshot(1_799, Current).await?;
     let store = client(&objects);
     let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
+    assert!(!view.root().has_text_pruning());
     // A failure after the first segment cannot publish partial evidence.
     for _ in 0..2 {
         store.fault_injector().add_rule(
@@ -337,5 +374,84 @@ async fn negative_segments_reuse_only_complete_unfiltered_evidence_on_one_cut() 
         view.search_text(&query("nohits")).await,
         Err(KallimaError::SnapshotExpired(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_pruning_preserves_old_cuts_and_skips_proven_absences() -> TestResult {
+    let objects = Arc::new(InMemory::new());
+    let writer = Box::pin(fixture(&objects, Fixture::Range)).await?;
+    let log = writer.root_log();
+    let old_root = log.commit(&writer.prepare_text_lengths().await?).await?;
+    assert!(!old_root.has_text_pruning());
+    let old_oracle = writer.snapshot(1_799, Current).await?;
+    // Both readers are cold when they first query their old cut, *after*
+    // publishing the new KPI. One snapshot per term prevents warm reuse.
+    let mut readers = Vec::new();
+    for text in ["nohits", "uniqueterm"] {
+        let store = client(&objects);
+        let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
+        readers.push((text, store, view));
+    }
+    let root = log.commit(&writer.prepare_text_index().await?).await?;
+    assert!(root.has_text_pruning());
+    assert_eq!(root.wal_seq(), old_root.wal_seq());
+    let oracle = writer.snapshot(1_799, Current).await?;
+    for (text, old_store, old_view) in readers {
+        let before = old_store.metrics().range_gets;
+        let prior = compare(&old_view, &old_oracle, query(text)).await?;
+        let original = old_store.metrics().range_gets - before;
+        let store = client(&objects);
+        let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
+        let before = store.metrics().range_gets;
+        let hits = compare(&view, &oracle, query(text)).await?;
+        let pruned = store.metrics().range_gets - before;
+        assert_eq!(hits.text, prior.text);
+        assert!(pruned < original, "{text}: {pruned} vs {original}");
+        // This fixed miss needs only the two directories and one bucket.
+        // A potential hit must still reach the original postings.
+        if text == "nohits" {
+            assert!(hits.text.is_empty());
+            assert_eq!(pruned, 3);
+        } else {
+            assert_eq!(hits.text.len(), 1);
+            assert_eq!(hits.text[0].doc_id, "rare");
+            assert!(pruned > 3);
+            // The first term is known absent only in the first segment.
+            // The second one rules out both, including the previous hit.
+            let mut phrase = query("uniqueterm nohits");
+            phrase.options.mode = TextMatchMode::Phrase { slop: 2 };
+            let before = store.metrics().range_gets;
+            assert!(compare(&view, &oracle, phrase).await?.text.is_empty());
+            assert_eq!(store.metrics().range_gets - before, 3);
+        }
+    }
+    let store = client(&objects);
+    let view = LazySnapshot::open(store.clone(), NS, 1_799, Current).await?;
+    // Directory of physical lengths, term summary directory, then bucket.
+    for skip in 0..3 {
+        store.fault_injector().add_rule(
+            FaultRule::once(
+                FailpointKind::ReadRange,
+                FaultAction::FlipBitRead {
+                    byte_offset: 0,
+                    bit_mask: 2,
+                },
+            )
+            .with_key_contains("/points/")
+            .with_skip_hits(skip),
+        );
+        assert!(matches!(
+            view.search_text(&query("nohits")).await,
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+    }
+    let rebuilt = log.commit(&writer.prepare_primary_index().await?).await?;
+    assert!(rebuilt.has_text_pruning());
+    let view = LazySnapshot::open(client(&objects), NS, 1_799, Current).await?;
+    let oracle = writer.snapshot(1_799, Current).await?;
+    let mut phrase = query("uniqueterm 搜索");
+    phrase.options.mode = TextMatchMode::Phrase { slop: 0 };
+    assert_eq!(compare(&view, &oracle, phrase).await?.text.len(), 1);
     Ok(())
 }

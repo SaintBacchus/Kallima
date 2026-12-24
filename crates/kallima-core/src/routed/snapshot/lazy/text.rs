@@ -140,11 +140,34 @@ impl LazySnapshot {
         )
         .await?;
         if let (Some(m), Some(stats)) = (base, stats) {
-            let local = self
-                .cache
-                .get_or_try_init(|| async { Local::new(self.reader.store.clone()) })
-                .await?;
             let plan = self.negatives.plan(&terms, q, m.segments.len(), record);
+            // Do not refetch probabilistic evidence after a complete exact
+            // walk. A predicate changes both eligible rows and corpus totals.
+            let pruning = if q.filter.is_none() && !plan.has_evidence() {
+                stats
+                    .pruning(log, m, &terms.tokens, terms.slop.is_some())
+                    .await?
+            } else {
+                None
+            };
+            let now = self.eval_ts_ms();
+            let at = self.validity().eval_at_ms(now);
+            let reusable = |object: usize| {
+                pruning
+                    .as_ref()?
+                    .visible(object, now, at)
+                    .filter(|_| owners.unchanged(object as u32))
+            };
+            // Include the exact global corpus once when every segment still
+            // has its published visibility, even if all terms are absent.
+            let global = pruning
+                .as_ref()
+                .filter(|_| (0..m.segments.len()).all(|i| reusable(i).is_some()));
+            if let Some(index) = global {
+                let counts = negative::Summary::try_from(index.totals)?;
+                corpus.merge(counts)?;
+                hits.indexed_rows += counts.rows;
+            }
             for (obj, reference) in m.segments.iter().enumerate() {
                 check()?;
                 hits.segment_searches += 1;
@@ -153,6 +176,23 @@ impl LazySnapshot {
                     hits.indexed_rows += summary.rows;
                     continue;
                 }
+                let published = reusable(obj).map(negative::Summary::try_from).transpose()?;
+                if let Some(summary) = published {
+                    if global.is_none() {
+                        corpus.merge(summary)?;
+                        hits.indexed_rows += summary.rows;
+                    }
+                    if pruning.as_ref().is_some_and(|p| !p.candidates[obj]) {
+                        if let Some(entry) = record.as_mut() {
+                            entry.mark(obj, summary);
+                        }
+                        continue;
+                    }
+                }
+                let local = self
+                    .cache
+                    .get_or_try_init(|| async { Local::new(self.reader.store.clone()) })
+                    .await?;
                 let needs = SegmentNeeds {
                     lazy_ft_ok: true,
                     lazy_docs_ok: true,
@@ -163,48 +203,54 @@ impl LazySnapshot {
                     stats.lengths(log, obj, &reference.seg_id, reference.doc_count)
                 )?;
                 let kcol = seg.reader.docs.kcol().ok_or_else(damaged)?;
-                let mut summary = negative::Summary::default();
-                for (i, len) in lengths.iter_mut().enumerate() {
-                    check_current_interrupt(i)?;
-                    let row = i as u32;
-                    let hidden = seg.is_idx_deleted(row)
-                        || !owners.visible(obj as u32, row)
-                        || kcol
-                            .timestamps(row)
-                            .2
-                            .is_some_and(|t| t <= self.eval_ts_ms())
-                        || !kcol.is_valid_at(row, self.validity(), self.eval_ts_ms());
-                    if hidden {
-                        *len = 0;
-                        continue;
-                    }
-                    if let Some(filter) = &q.filter {
-                        let mut doc = kcol
-                            .load_doc_projected_with_catalog(
-                                row,
-                                false,
-                                true,
-                                None,
-                                Some(&m.column_catalog),
-                            )?
-                            .ok_or_else(damaged)?;
-                        if let Some(schema) = &state.schema {
-                            schema.apply_read_defaults(&mut doc.attributes, None);
-                        }
-                        if !filter.matches_attrs(&doc.attributes) {
+                let summary = if let Some(counts) = published {
+                    // Deleted slots already have a zero in the length index.
+                    counts
+                } else {
+                    let mut summary = negative::Summary::default();
+                    for (i, len) in lengths.iter_mut().enumerate() {
+                        check_current_interrupt(i)?;
+                        let row = i as u32;
+                        let hidden = seg.is_idx_deleted(row)
+                            || !owners.visible(obj as u32, row)
+                            || kcol
+                                .timestamps(row)
+                                .2
+                                .is_some_and(|t| t <= self.eval_ts_ms())
+                            || !kcol.is_valid_at(row, self.validity(), self.eval_ts_ms());
+                        if hidden {
                             *len = 0;
                             continue;
                         }
+                        if let Some(filter) = &q.filter {
+                            let mut doc = kcol
+                                .load_doc_projected_with_catalog(
+                                    row,
+                                    false,
+                                    true,
+                                    None,
+                                    Some(&m.column_catalog),
+                                )?
+                                .ok_or_else(damaged)?;
+                            if let Some(schema) = &state.schema {
+                                schema.apply_read_defaults(&mut doc.attributes, None);
+                            }
+                            if !filter.matches_attrs(&doc.attributes) {
+                                *len = 0;
+                                continue;
+                            }
+                        }
+                        summary.rows += 1;
+                        if *len > 0 {
+                            summary.docs += 1;
+                            // A physical segment has at most u32::MAX rows.
+                            summary.length += u64::from(*len);
+                        }
                     }
-                    summary.rows += 1;
-                    if *len > 0 {
-                        summary.docs += 1;
-                        // A physical segment has at most u32::MAX rows.
-                        summary.length += u64::from(*len);
-                    }
-                }
-                hits.indexed_rows += summary.rows;
-                corpus.merge(summary)?;
+                    hits.indexed_rows += summary.rows;
+                    corpus.merge(summary)?;
+                    summary
+                };
                 let matched =
                     postings(local.clone(), seg, terms.clone(), lengths, &mut corpus).await?;
                 if let Some(entry) = record.as_mut().filter(|_| !matched) {

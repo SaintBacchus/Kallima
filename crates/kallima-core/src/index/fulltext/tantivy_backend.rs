@@ -411,7 +411,7 @@ impl FullTextBackend for TantivyBackend {
         tokenizer_id: &str,
     ) -> Result<Box<dyn FullTextReader>> {
         let engine_id = self.engine_id();
-        let (index, unpacked_dir, stored_tokenizer) = match self.packaging {
+        let (index, unpacked_dir, stored_tokenizer, verified_tokenizer) = match self.packaging {
             TantivyPackaging::TarZst => {
                 // Simulate real cold open: extract tar.zst to a sibling directory and open.
                 let extract_dir = artifact_path.with_extension("unpacked");
@@ -427,26 +427,40 @@ impl FullTextBackend for TantivyBackend {
                     engine: engine_id,
                     message: e.to_string(),
                 })?;
-                (idx, Some(extract_dir), stored_tok)
+                (idx, Some(extract_dir), stored_tok, false)
             }
             TantivyPackaging::SingleFileSplit | TantivyPackaging::SingleFileSplitV2 => {
                 let split_dir = SplitDirectory::open(artifact_path)?;
-                let stored_tok = split_dir
-                    .atomic_read(Path::new(TOKENIZER_META_FILE))
-                    .ok()
+                let marker = split_dir.atomic_read(Path::new(TOKENIZER_META_FILE)).ok();
+                let verified = split_dir.ksp2_tokenizer.as_ref().is_some_and(|id| {
+                    !split_dir.entries.contains_key(TOKENIZER_META_FILE)
+                        || marker.as_deref() == Some(id.as_bytes())
+                });
+                let stored_tok = marker
                     .and_then(|b| String::from_utf8(b).ok())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                // SplitDirectory accepts both KSPL and KSP2 regardless of
+                // the requested engine. Require a real KSP2 footer and never
+                // trust a fallback or conflicting tokenizer metadata.
+                let stored_tok = stored_tok.or_else(|| split_dir.ksp2_tokenizer.clone());
                 let idx = Index::open(split_dir).map_err(|e| KallimaError::Backend {
                     engine: engine_id,
                     message: e.to_string(),
                 })?;
-                (idx, None, stored_tok)
+                (idx, None, stored_tok, verified)
             }
         };
 
         let resolved_tokenizer = stored_tokenizer.unwrap_or_else(|| tokenizer_id.to_string());
-        TantivyReader::from_opened_index(engine_id, index, resolved_tokenizer, unpacked_dir, None)
+        TantivyReader::from_opened_index(
+            engine_id,
+            index,
+            resolved_tokenizer,
+            verified_tokenizer,
+            unpacked_dir,
+            None,
+        )
     }
 }
 
@@ -455,6 +469,7 @@ pub struct TantivyReader {
     reader: IndexReader,
     fields: Fields,
     tokenizer_id: String,
+    verified_tokenizer: bool,
     _unpacked_dir: Option<PathBuf>,
     range_fetcher: Option<Arc<dyn Ksp2BlockFetcher>>,
     large_terms: bool,
@@ -466,6 +481,7 @@ impl TantivyReader {
         engine_id: &'static str,
         index: Index,
         tokenizer_id: String,
+        verified_tokenizer: bool,
         unpacked_dir: Option<PathBuf>,
         lazy: Option<RangeCachedDirectory>,
     ) -> Result<Box<dyn FullTextReader>> {
@@ -504,6 +520,7 @@ impl TantivyReader {
             reader,
             fields,
             tokenizer_id,
+            verified_tokenizer,
             _unpacked_dir: unpacked_dir,
             large_terms: lazy.as_ref().is_some_and(RangeCachedDirectory::large_terms),
             range_fetcher: lazy.map(|dir| dir.fetcher),
@@ -708,6 +725,22 @@ impl TantivyReader {
 impl FullTextReader for TantivyReader {
     fn engine_id(&self) -> &'static str {
         self.engine_id
+    }
+
+    fn supports_body_summary(&self, tokenizer_id: &str) -> bool {
+        if self.engine_id != TantivyPackaging::SingleFileSplitV2.engine_id()
+            || !self.verified_tokenizer
+            || self.tokenizer_id != tokenizer_id
+        {
+            return false;
+        }
+        let searcher = self.reader.searcher();
+        let schema = searcher.schema();
+        // Kallima pre-tokenizes body text. Tantivy must preserve those tokens.
+        self.has_body_postings_schema(schema)
+            && matches!(schema.get_field_entry(self.fields.body).field_type(),
+                tantivy::schema::FieldType::Str(opts)
+                    if opts.get_indexing_options().is_some_and(|i| i.tokenizer() == TOKENIZER_NAME))
     }
 
     fn body_postings(
@@ -1592,6 +1625,7 @@ fn pack_dir_split_file(src_dir: &Path, dst_file: &Path) -> Result<()> {
 struct SplitDirectory {
     mmap: Arc<Mmap>,
     entries: Arc<HashMap<String, (usize, usize)>>,
+    ksp2_tokenizer: Option<String>,
 }
 
 impl SplitDirectory {
@@ -1599,12 +1633,14 @@ impl SplitDirectory {
         let file = File::open(path)?;
         // SAFETY: Split files are immutable once created.
         let mmap = unsafe { Mmap::map(&file)? };
-        let (raw_entries, footer_start) = if mmap.len() >= super::tantivy_hotcache::KSP2_TRAILER_LEN
+        let (raw_entries, footer_start, ksp2_tokenizer) = if mmap.len()
+            >= super::tantivy_hotcache::KSP2_TRAILER_LEN
             && &mmap[mmap.len() - 4..] == super::tantivy_hotcache::KSP2_MAGIC
         {
             let (footer, fstart) =
                 super::tantivy_hotcache::parse_ksp2_footer_from_file_bytes(&mmap)?;
-            (footer.entries, fstart)
+            let tokenizer = (!footer.tokenizer_id.is_empty()).then_some(footer.tokenizer_id);
+            (footer.entries, fstart, tokenizer)
         } else if mmap.len() >= 12 && &mmap[mmap.len() - 4..] == SPLIT_MAGIC {
             let fl_off = mmap.len() - 12;
             let footer_len = u64::from_le_bytes([
@@ -1626,7 +1662,7 @@ impl SplitDirectory {
             let footer: SplitFooter =
                 serde_json::from_slice(&mmap[footer_start..footer_start + footer_len])
                     .map_err(|e| KallimaError::CorruptArtifact(e.to_string()))?;
-            (footer.entries, footer_start)
+            (footer.entries, footer_start, None)
         } else {
             return Err(KallimaError::CorruptArtifact(
                 "invalid KSPL/KSP2 split file".into(),
@@ -1646,6 +1682,7 @@ impl SplitDirectory {
         Ok(Self {
             mmap: Arc::new(mmap),
             entries: Arc::new(entries),
+            ksp2_tokenizer,
         })
     }
 

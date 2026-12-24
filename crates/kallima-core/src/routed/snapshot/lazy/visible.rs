@@ -17,6 +17,12 @@ fn corrupt() -> KallimaError {
 }
 
 impl Owners {
+    // Physical live totals are unsafe if the primary index selected
+    // winners across segments or a routed edit shadowed any row here.
+    pub(super) fn unchanged(&self, object: u32) -> bool {
+        self.winners.is_none() && !self.replaced.contains_key(&object)
+    }
+
     pub(super) fn visible(&self, object: u32, row: u32) -> bool {
         self.winners
             .as_ref()

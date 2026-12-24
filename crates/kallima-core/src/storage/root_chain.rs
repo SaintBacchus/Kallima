@@ -197,6 +197,13 @@ fn features(view: &View) -> Vec<String> {
         .is_some_and(points::Index::has_lengths)
     {
         features.push("text_lengths_v1".into());
+        if view
+            .legacy_index
+            .as_ref()
+            .is_some_and(points::Index::has_terms)
+        {
+            features.push("text_pruning_v1".into());
+        }
     }
     if !view.guards.is_empty() || !view.attempts.is_empty() || !view.gc.is_empty() {
         features.push("reachability_v1".into());

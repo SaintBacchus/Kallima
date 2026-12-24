@@ -1145,6 +1145,12 @@ pub fn open_lazy_tantivy_split_v2(
     } else {
         fallback_tokenizer_id.to_string()
     };
+    // A legacy fallback cannot certify summary compatibility. Check the
+    // redundant marker, when present, from the hotcache without a Range GET.
+    let verified_tokenizer = !bundle.footer.tokenizer_id.is_empty()
+        && (!bundle.footer.entries.contains_key(TOKENIZER_META_FILE)
+            || matches!(bundle.hot_slices.get(TOKENIZER_META_FILE).map(Vec::as_slice),
+                Some([(0, bytes)]) if bytes.as_ref() == resolved_tokenizer.as_bytes()));
     let dir = RangeCachedDirectory {
         entries: Arc::new(bundle.footer.entries),
         hot_slices: bundle.hot_slices,
@@ -1158,6 +1164,7 @@ pub fn open_lazy_tantivy_split_v2(
         "tantivy-split-v2",
         index,
         resolved_tokenizer,
+        verified_tokenizer,
         None,
         Some(dir),
     )
