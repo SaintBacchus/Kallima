@@ -102,7 +102,7 @@
 
 <a id="lazy-roadmap"></a>
 
-### 按需恢复与有界读取（Slices 47–56）
+### 按需恢复与有界读取（Slices 47–58）
 
 [设计与逐项准入标准](COW_MANIFEST_DESIGN.md#lazy-roadmap)。保留现有物化模型作为对照，单列冷开、首读与完整扫描成本。
 
@@ -118,6 +118,23 @@
 - [x] **Slice-56　跨段词项裁剪与全局语料统计**。[在 KPI 内按词项组织分段过滤器](COW_MANIFEST_DESIGN.md#text-pruning)，复用符合快照可见性的精确统计。[同批千万条文本对照](../BENCHMARKS.md#slice-56)核验冷、热查询的物理访问段数和评分。
 - [x] **Slice-57　高频词与 Top-K 提前终止**。[按词频和正文长度分组](COW_MANIFEST_DESIGN.md#text-impacts)，按精确分数跳过低分组的 ID 页。[同批千万条高频词实测](../BENCHMARKS.md#slice-57)对照完整评分、冷查、热查和回填。
 - [x] **Slice-58　批量正文回填**。[主键页批读、相邻帧合并与跨段并行](COW_MANIFEST_DESIGN.md#batch-hydration)保留逐页校验和快照边界。[同根千万条实测](../BENCHMARKS.md#slice-58)分别记录检索、回填及合计开销。
+
+<a id="build-search-roadmap"></a>
+
+### 构建、召回与对象存储成本（Slices 59–68）
+
+[设计和准入标准](COW_MANIFEST_DESIGN.md#build-search)按常规引擎、Python SDK 和实验路由分别验证。[Issue #2](https://github.com/SaintBacchus/Kallima/issues/2) 提供复测线索。每项使用当时的主线重新跑对照，逐项验收。Slice-54 和真实跨机验证仍独立保留。
+
+- [ ] **Slice-59　KCOL 顺序解压与压实**。[逐块供给全文构建，统计旧段时跳过正文](COW_MANIFEST_DESIGN.md#kcol-build)。
+- [ ] **Slice-60　中英文分词版本升级**。[保留构词字和否定词，验证 Python 的 Jieba 选项与旧段迁移](COW_MANIFEST_DESIGN.md#tokenizer-upgrade)。
+- [ ] **Slice-61　精排向量行缓存**。[常规查询复用不可变段的精确行](COW_MANIFEST_DESIGN.md#rerank-cache)。
+- [ ] **Slice-62　向量扫描与候选选择**。[按行号检查可见性，减少热查全排序](COW_MANIFEST_DESIGN.md#vector-cpu)。
+- [ ] **Slice-63　高维向量与过滤探测**。[以精确召回约束分区数和早停](COW_MANIFEST_DESIGN.md#probe-recall)。
+- [ ] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。
+- [ ] **Slice-65　大词典和内部多段**。[按页读取词项信息，减少普通全文查询回退](COW_MANIFEST_DESIGN.md#large-term-info)。
+- [ ] **Slice-66　受预算约束的并行建索引**。[分别验证全文和向量的扩展效率](COW_MANIFEST_DESIGN.md#parallel-index-build)。
+- [ ] **Slice-67　离线批量导入**。[并行生成不可变段，整批原子发布](COW_MANIFEST_DESIGN.md#bulk-import)。
+- [ ] **Slice-68　RaBitQ 位宽与分区统计**。[对照 1-bit 和 4-bit，补齐不同加载状态的统计](COW_MANIFEST_DESIGN.md#rabitq-observability)。
 
 ---
 
