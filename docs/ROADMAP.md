@@ -133,7 +133,7 @@
 - [x] **Slice-64　Range 并发与串行依赖**。[按延迟、独立请求数和资源预算调度](COW_MANIFEST_DESIGN.md#range-scheduling)。[直连与延迟对照](../BENCHMARKS.md#slice-64)保留固定 4 默认值。
 - [x] **Slice-65　大词典和内部多段**。[按页读取词项信息，减少普通全文查询回退](COW_MANIFEST_DESIGN.md#large-term-info)。[逐词典实测](../BENCHMARKS.md#slice-65)记录下载下降和额外请求的代价。
 - [x] **Slice-66　受预算约束的并行建索引**。[分别验证全文和向量的扩展效率](COW_MANIFEST_DESIGN.md#parallel-index-build)。[单线程、四线程和同档版本实测](../BENCHMARKS.md#slice-66)含资源与加载状态差异。
-- [ ] **Slice-67　离线批量导入**。[并行生成不可变段，整批原子发布](COW_MANIFEST_DESIGN.md#bulk-import)。
+- [x] **Slice-67　离线批量导入**。[并行生成不可变段，整批原子发布](COW_MANIFEST_DESIGN.md#bulk-import)。[两组导入实测](../BENCHMARKS.md#slice-67)限定实验路由的空 v4 根。
 - [ ] **Slice-68　RaBitQ 位宽与分区统计**。[对照 1-bit 和 4-bit，补齐不同加载状态的统计](COW_MANIFEST_DESIGN.md#rabitq-observability)。
 
 ---

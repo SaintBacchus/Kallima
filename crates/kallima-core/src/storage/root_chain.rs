@@ -33,7 +33,7 @@ use gc::Reclamation;
 use guards::Guards;
 pub use guards::Protection;
 use streams::fold::workers::Build;
-pub use streams::fold::workers::{BuildTicket, PartOutput};
+pub use streams::fold::workers::{BuildTicket, BulkImportOptions, PartOutput, PreparedBulkImport};
 pub(crate) use streams::spool::{ExpiryRows, Spool};
 use streams::Journal;
 use upgrade::Legacy;

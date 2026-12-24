@@ -1,4 +1,5 @@
 //! Exercise independent workers using only serializable tickets and receipts.
+mod bulk;
 use super::*;
 use crate::storage::root_chain::TopologyChange;
 use crate::{PatchDoc, ValidityScope::Current};

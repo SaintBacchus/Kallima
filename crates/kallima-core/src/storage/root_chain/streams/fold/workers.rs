@@ -1,6 +1,8 @@
 //! Shared-nothing range workers. The active root is both the durable job
 //! record and the fence. Workers need only a ticket and storage access.
 use super::*;
+mod bulk;
+pub use bulk::{BulkImportOptions, PreparedBulkImport};
 
 fn stale() -> KallimaError {
     KallimaError::PreconditionFailed("missing or stale build attempt".into())
@@ -58,14 +60,16 @@ struct Coverage {
 
 impl Coverage {
     fn add(&mut self, op: &WalOp) -> Result<()> {
-        let bytes = encode(op)?;
+        self.add_encoded(&encode(op)?);
+        Ok(())
+    }
+    fn add_encoded(&mut self, bytes: &[u8]) {
         self.rows += 1;
         self.sum.insert(Setsum::from_wal(
             self.rows,
             bytes.len(),
-            crc32fast::hash(&bytes),
+            crc32fast::hash(bytes),
         ));
-        Ok(())
     }
 }
 
@@ -383,7 +387,11 @@ impl RootLog {
                 spool,
                 job.max_rows,
                 job.max_bytes,
-                Some((ticket, index)),
+                Some(RunWorker {
+                    ticket,
+                    index,
+                    gate: None,
+                }),
             )
             .await?;
         Ok(PartOutput {
@@ -476,7 +484,28 @@ impl RootLog {
                 root.directory().clone(),
             )
             .await?;
-            self.replay_batches(&input, &dir, |_| {}).await?;
+            // A direct import binds the same physical runs as both input
+            // and output. Equality with finish checks the through value,
+            // heads, Setsum, ordered run identities and global output sum.
+            // The per-range validation below then reads *every* run, checks
+            // its binding, ordering and coverage. Strictly ordered disjoint
+            // cuts imply strict global ordering across those ranges.
+            let shared = job.input.batches.is_empty()
+                && job.input.closed.is_empty()
+                && job.input.bytes == 0
+                && job.finish(&root.view.journal).is_ok_and(|j| j == job.input);
+            if shared {
+                self.check_scope(&input)?;
+                job.input
+                    .base
+                    .as_ref()
+                    .ok_or_else(|| corrupt("missing bulk runs"))?
+                    .check_manifest()?;
+            } else {
+                // Partial jobs, rebuilt outputs and WAL imports have distinct
+                // inputs. GC and publication must still verify those objects.
+                self.replay_batches(&input, &dir, |_| {}).await?;
+            }
         }
         for (&i, part) in &job.accepted {
             self.validate_part(job, i, part).await?;
@@ -496,6 +525,7 @@ impl RootLog {
             || out.through != job.input.seq()
             || out.heads != job.input.heads
             || out.sum != job.input.setsum
+            || (out.runs.is_empty() && out.output_sum != Setsum::default())
             || out.runs.iter().enumerate().any(|(n, r)| {
                 r.origin != Some(Origin::new(&part.ticket, i, n as u64 + 1))
                     || r.count as usize > job.max_rows
@@ -505,11 +535,22 @@ impl RootLog {
         }
         let mut proof = Coverage::default();
         if !out.runs.is_empty() {
-            self.scan_runs(out, Some(job.max_bytes), |_, _, op| {
+            let mut remaining = 0;
+            self.scan_runs(out, |_, row, op| {
                 if job.index(key(&op)?) != i {
                     return Err(corrupt("worker key outside assigned bounds"));
                 }
-                proof.add(&op)
+                // One canonical encoding supplies both the per-run byte cap
+                // and the ordered coverage checksum.
+                if row == 0 {
+                    remaining = job.max_bytes;
+                }
+                let encoded = encode(&op)?;
+                remaining = remaining
+                    .checked_sub(encoded.len() as u64)
+                    .ok_or_else(|| corrupt("worker run exceeds input byte limit"))?;
+                proof.add_encoded(&encoded);
+                Ok(())
             })
             .await?;
         }

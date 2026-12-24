@@ -4,12 +4,54 @@
 use super::super::points::Builder;
 use super::spool::Spool;
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 mod proof;
 pub(super) use self::proof::RunProof;
 pub(in crate::storage::root_chain) mod workers;
 use workers::Origin;
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy)]
+struct RunWorker<'a> {
+    ticket: &'a BuildTicket,
+    index: usize,
+    gate: Option<&'a UploadGate>,
+}
+
+// One per empty-namespace bulk import. All ranges charge the same
+// encoded candidate bytes, including any uploads still in flight.
+struct UploadGate {
+    limit: Option<u64>,
+    bytes: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl UploadGate {
+    fn reserve(&self, namespace: &str, bytes: u64) -> Result<()> {
+        if self.stopped.load(Relaxed) {
+            return Err(KallimaError::PreconditionFailed(
+                "bulk import stopped".into(),
+            ));
+        }
+        if let Some(limit) = self.limit {
+            let prior = self
+                .bytes
+                .try_update(Relaxed, Relaxed, |n| n.checked_add(bytes))
+                .map_err(|_| corrupt("bulk storage size overflow"))?;
+            let current = prior + bytes;
+            if current > limit {
+                return Err(KallimaError::QuotaExceeded {
+                    namespace: namespace.into(),
+                    resource: "max_storage_bytes",
+                    current,
+                    limit,
+                });
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,16 +133,20 @@ impl Journal {
         Ok(crc32fast::hash(&encode(&self.base)?))
     }
 
-    // Check the candidate, not the frozen input. Splitting a WAL into many
-    // small runs can increase its footprint, and foreground appends still count.
     // Project only the persisted policy from the writer's state.
-    fn check_storage_quota(&self, base: &Root) -> Result<()> {
+    fn storage_limit(&self) -> Result<Option<u64>> {
         #[derive(Deserialize)]
         struct Policy {
             quota: crate::config::NamespaceQuota,
         }
         let policy: Policy = serde_json::from_str(&self.state).map_err(corrupt)?;
-        let Some(limit) = policy.quota.max_storage_bytes else {
+        Ok(policy.quota.max_storage_bytes)
+    }
+
+    // Check the candidate, not the frozen input. Splitting a WAL into many
+    // small runs can increase its footprint, and foreground appends still count.
+    fn check_storage_quota(&self, base: &Root) -> Result<()> {
+        let Some(limit) = self.storage_limit()? else {
             return Ok(());
         };
         let (wal, segments) = base.legacy_sizes();
@@ -178,12 +224,12 @@ impl RootLog {
         &self,
         frontier: &mut Compacted,
         ops: Vec<WalOp>,
-        worker: Option<(&BuildTicket, usize)>,
+        worker: Option<RunWorker<'_>>,
     ) -> Result<()> {
         let id = Ulid::new().to_string();
         let count = u32::try_from(ops.len()).map_err(corrupt)?;
         let seq = frontier.runs.len() as u64 + 1;
-        let origin = worker.map(|(ticket, part)| Origin::new(ticket, part, seq));
+        let origin = worker.map(|w| Origin::new(w.ticket, w.index, seq));
         let packet = WalBatch {
             seq,
             written_at_ms: 0,
@@ -200,6 +246,9 @@ impl RootLog {
             size: payload.len() as u64,
             crc32,
         };
+        if let Some(gate) = worker.and_then(|w| w.gate) {
+            gate.reserve(&self.ns, run.size)?;
+        }
         self.store.put_create(&run.path(self), payload).await?;
         frontier
             .output_sum
@@ -292,7 +341,7 @@ impl RootLog {
             .base
             .as_ref()
             .ok_or_else(|| corrupt("missing run frontier"))?;
-        self.scan_runs(base, None, |i, row, op| {
+        self.scan_runs(base, |i, row, op| {
             index.push(
                 key(&op)?,
                 u32::try_from(i).map_err(corrupt)?,
@@ -305,22 +354,13 @@ impl RootLog {
     pub(super) async fn scan_runs(
         &self,
         base: &Compacted,
-        byte_limit: Option<u64>,
         mut visit: impl FnMut(usize, usize, WalOp) -> Result<()>,
     ) -> Result<()> {
         base.check_manifest()?;
         let mut prior: Option<String> = None;
         for index in 0..base.runs.len() {
             let ops = self.read_run(base, index).await?;
-            let mut remaining = byte_limit;
             for (row, op) in ops.into_iter().enumerate() {
-                if let Some(available) = remaining {
-                    remaining = Some(
-                        available
-                            .checked_sub(encode(&op)?.len() as u64)
-                            .ok_or_else(|| corrupt("worker run exceeds input byte limit"))?,
-                    );
-                }
                 let id = key(&op)?;
                 if prior.as_deref().is_some_and(|p| p >= id) {
                     return Err(corrupt("unsorted or duplicate compacted row"));
@@ -399,7 +439,7 @@ impl RootLog {
         spool: Spool,
         max_rows: usize,
         max_bytes: u64,
-        worker: Option<(&BuildTicket, usize)>,
+        worker: Option<RunWorker<'_>>,
     ) -> Result<Compacted> {
         let mut next = Compacted {
             through: journal.seq(),

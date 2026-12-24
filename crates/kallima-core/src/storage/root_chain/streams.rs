@@ -351,7 +351,7 @@ impl RootLog {
                     .await?;
                 p.keep_runs(proof);
             } else {
-                self.scan_runs(base, None, |_, _, op| {
+                self.scan_runs(base, |_, _, op| {
                     if selected(keys, &op)? {
                         apply(op);
                     }

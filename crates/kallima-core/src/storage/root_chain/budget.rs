@@ -101,7 +101,7 @@ impl MaintenancePool {
         (cap.active.len(), cap.disk)
     }
 
-    pub(super) async fn background<T>(
+    pub(crate) async fn background<T>(
         &self,
         namespace: &str,
         operation: impl std::future::Future<Output = Result<T>>,
@@ -174,6 +174,21 @@ pub(in crate::storage) async fn transfer(bytes: u64, upload: bool) {
     job.throttle
         .fetch_add((deadline - now).as_micros() as u64, Relaxed);
     tokio::time::sleep_until(deadline).await;
+}
+
+// A bulk worker performs only local sorting and spilling here. Keep its
+// admission and scratch reservations live even if the parent future is
+// cancelled before the worker returns. Remote uploads stay on the parent.
+pub(super) async fn blocking_range<T: Send + 'static>(
+    executor: &crate::runtime::RuntimeExecutor,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let job = CURRENT
+        .try_with(Arc::clone)
+        .map_err(|_| corrupt("bulk range lacks maintenance admission"))?;
+    executor
+        .spawn_bg_cpu(move || CURRENT.sync_scope(job, work))
+        .await
 }
 
 // Foreground scans have a separate disk cap. Preserve any enclosing

@@ -16,6 +16,7 @@ use crate::storage::wal::{WalBatch, WalOp};
 use crate::storage::StorageClient;
 use crate::{Document, SupersedeResult};
 
+mod bulk;
 mod legacy;
 mod live;
 mod search;
