@@ -101,6 +101,17 @@ impl MaintenancePool {
         (cap.active.len(), cap.disk)
     }
 
+    pub(super) async fn background<T>(
+        &self,
+        namespace: &str,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let job = self.admit(namespace)?;
+        CURRENT
+            .scope(job, with_io_priority(IoPriority::Background, operation))
+            .await
+    }
+
     fn admit(&self, namespace: &str) -> Result<Arc<Job>> {
         let mut cap = self.lock();
         if cap.active.len() >= cap.limits.jobs || !cap.active.insert(namespace.to_owned()) {

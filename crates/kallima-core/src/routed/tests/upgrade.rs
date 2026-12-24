@@ -258,3 +258,56 @@ async fn late_append_cannot_claim_a_collected_v3_slot_after_sealing() -> TestRes
     assert!(docs.contains_key(LEFT) && docs.contains_key(RIGHT));
     Ok(())
 }
+
+#[tokio::test]
+async fn replay_physical_pages_preserves_optional_text_vectors_attributes_and_masks() -> TestResult
+{
+    let temp = tempfile::tempdir()?;
+    let objects = Arc::new(InMemory::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let engine = legacy(client(&objects), clock, temp.path().join("pages"))?;
+    let n = crate::storage::kcol::KCOL_BLOCK_SIZE * 2 + 3;
+    let rows = (0..n)
+        .rev()
+        .map(|i| {
+            let mut row = seed(&format!("doc-{i:04}"));
+            row.text = match i % 3 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("第 {i} 行 🦋")),
+            };
+            row.attributes
+                .insert("rank".into(), crate::AttrValue::I64(i as i64));
+            row
+        })
+        .collect();
+    engine.upsert(NS, rows).await?;
+    engine.compact(NS).await?;
+    let deleted = vec!["doc-0001".to_owned(), "doc-0256".to_owned()];
+    engine.delete(NS, deleted.clone()).await?;
+    engine.compact(NS).await?;
+    let rows = engine
+        .scan(
+            NS,
+            ScanRequest {
+                limit: n,
+                include_vectors: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .documents;
+    assert_eq!(rows.len(), n - deleted.len());
+    engine.shutdown().await;
+    Upgrade::begin(client(&objects), NS, ISOLATED)
+        .await?
+        .finish()
+        .await?;
+    let cold = RoutedWriter::open(client(&objects), NS).await?;
+    let (_, docs) = cold.replay().await?;
+    assert_eq!(docs.len(), rows.len());
+    for row in rows {
+        assert_eq!(docs.get(&row.id), Some(&row));
+    }
+    Ok(())
+}

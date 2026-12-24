@@ -2939,14 +2939,11 @@ impl KcolReader {
     }
 
     fn decode_chunk_bytes(&self, span: ChunkSpan) -> Result<Vec<u8>> {
-        let s = span.offset as usize;
-        let e = s + span.len as usize;
-        if e > self.mmap.len() {
-            return Err(KallimaError::CorruptArtifact(
-                "docs.kcol chunk out of bounds".into(),
-            ));
-        }
-        Self::decode_payload(&self.mmap[s..e], span.compressed)
+        let bounds = || KallimaError::CorruptArtifact("docs.kcol chunk out of bounds".into());
+        let start = usize::try_from(span.offset).map_err(|_| bounds())?;
+        let end = start.checked_add(span.len as usize).ok_or_else(bounds)?;
+        let bytes = self.mmap.get(start..end).ok_or_else(bounds)?;
+        Self::decode_payload(bytes, span.compressed)
     }
 
     fn decode_payload(raw: &[u8], compressed: bool) -> Result<Vec<u8>> {
@@ -2980,6 +2977,35 @@ impl KcolReader {
         self.require_text()?;
         let buf = self.decode_chunk_bytes(span)?;
         Self::text_at(&buf, rows_in_chunk, local)
+    }
+
+    /// Physical-order legacy replay. Keep only one decompressed text block
+    /// live, using the same checked row decoder as point and Range reads.
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) fn scan_text(
+        &self,
+        mut visit: impl FnMut(u32, &str, Option<String>) -> Result<()>,
+    ) -> Result<()> {
+        self.require_text()?;
+        let block = self.footer.block_size as usize;
+        if block == 0
+            || self.footer.text_chunks.len() != self.num_docs.div_ceil(block)
+            || self.id_to_idx.len() != self.num_docs
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KCOL replay layout".into(),
+            ));
+        }
+        for (page, &span) in self.footer.text_chunks.iter().enumerate() {
+            let start = page * block;
+            let count = (self.num_docs - start).min(block);
+            let buf = self.decode_chunk_bytes(span)?;
+            for local in 0..count {
+                let idx = (start + local) as u32;
+                visit(idx, self.doc_id(idx), Self::text_at(&buf, count, local)?)?;
+            }
+        }
+        Ok(())
     }
 
     fn require_text(&self) -> Result<()> {
@@ -4062,6 +4088,25 @@ mod tests {
         compact[KCOL_HEADER_LEN] ^= 1;
         fs::write(&meta, compact)?;
         assert!(KcolReader::open_metadata(&meta, &lengths).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_overflowing_or_missing_text_pages() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("docs.kcol");
+        write_kcol(&sample_docs(2), &path)?;
+        let mut reader = KcolReader::open(&path)?;
+        reader.footer.text_chunks[0].offset = u64::MAX;
+        assert!(matches!(
+            reader.scan_text(|_, _, _| Ok(())),
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+        reader.footer.text_chunks.clear();
+        assert!(matches!(
+            reader.scan_text(|_, _, _| Ok(())),
+            Err(KallimaError::CorruptArtifact(_))
+        ));
         Ok(())
     }
 

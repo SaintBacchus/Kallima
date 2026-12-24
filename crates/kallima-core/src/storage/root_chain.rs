@@ -12,6 +12,10 @@ use super::routing::{Directory, RoutingRoot};
 use super::{generation_ns, validate_namespace_id, NamespaceRemoteListing, StorageClient};
 use crate::error::{KallimaError, Result};
 
+mod adaptive;
+pub use adaptive::{
+    AdaptiveRouting, RoutingDecision, RoutingHold, RoutingPolicy, RoutingPressure, WindowLoad,
+};
 pub(super) mod budget;
 pub use budget::{MaintenanceBudget, MaintenanceOutcome, MaintenancePool, MaintenanceReport};
 mod gc;

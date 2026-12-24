@@ -188,5 +188,6 @@ async fn legacy_clients_reject_v4_and_experimental_commits_never_upgrade_v3() ->
     assert_eq!(store.metrics().deletes, before.deletes);
     Ok(())
 }
+mod adaptive;
 mod gc;
 mod topology;

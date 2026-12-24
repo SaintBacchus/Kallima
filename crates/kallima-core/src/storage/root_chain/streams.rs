@@ -61,6 +61,16 @@ pub(super) struct Journal {
 }
 
 impl Root {
+    /// Routed WAL bytes above the compacted frontier, excluding sealed v3 data.
+    pub fn pending_bytes(&self) -> u64 {
+        self.view.journal.bytes
+    }
+
+    /// Number of earlier routing directories still needed for WAL replay.
+    pub fn routing_history(&self) -> usize {
+        self.view.journal.closed.len()
+    }
+
     /// Inclusive local sequence numbers, including retired streams. The
     /// current directory alone decides which streams accept new writes.
     /// Streams absent from this map are empty.

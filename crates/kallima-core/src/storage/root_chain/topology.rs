@@ -18,6 +18,15 @@ impl RootLog {
     }
 
     async fn stage_switch(&self, base: &Root, change: TopologyChange) -> Result<Proposal> {
+        let next = self.changed_directory(base, change).await?;
+        self.prepare(Some(base), &next, false)
+    }
+
+    pub(super) async fn changed_directory(
+        &self,
+        base: &Root,
+        change: TopologyChange,
+    ) -> Result<Directory> {
         let old = Directory::open(
             self.store.clone(),
             &self.ns,
@@ -25,11 +34,10 @@ impl RootLog {
             base.directory().clone(),
         )
         .await?;
-        let next = match change {
-            TopologyChange::Split { parent, at } => old.split(parent, at).await?,
-            TopologyChange::Merge { left, right } => old.merge(left, right).await?,
-        };
-        self.prepare(Some(base), &next, false)
+        match change {
+            TopologyChange::Split { parent, at } => old.split(parent, at).await,
+            TopologyChange::Merge { left, right } => old.merge(left, right).await,
+        }
     }
 
     /// Rebuild on a proven competing publication only. A lost reply is

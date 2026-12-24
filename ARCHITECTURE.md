@@ -940,10 +940,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 45（并行范围任务，本机验证）**
     - [构建协议](crates/kallima-core/src/storage/root_chain/streams/fold/workers.rs)将输入、ID 范围、接管令牌和验收结果绑定到根。离线导入一次发布。已有分区日志可在前台继续追加时整理，通过保留截点之后的完整批次接回新根。
     - [MinIO 故障验证](BENCHMARKS.md#slice-45)覆盖同一台机器上的独立进程和隔离容器。本次按本地多容器模拟验收，真实跨机压实留作后续验证。
+  - **Slice 46（自动拆合，本机验证）**
+    - [实验控制器](crates/kallima-core/src/storage/root_chain/adaptive.rs)只为活跃 v4 空间统计已提交的写入次数和字节数。宿主负责合并各写者的完整窗口并报告资源压力。拆分要求连续可用的同一切点，合并要求相邻合计负载持续较低。冷却、热点偏斜、根饱和与积压都会抑制切换。
+    - 自动切换复用后台配额、不可变目录页与根条件提交。默认引擎和 SDK 保持原样。[千万条对照](BENCHMARKS.md#slice-46)单独核算路由、v3 升级与完整重放的成本。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
-- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)继续验证并行构建、故障接管与自动拆合。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

@@ -184,16 +184,41 @@ async fn materialize(
                 reference.seg_id
             )));
         }
-        for (id, meta) in reader.docs.iter_meta() {
-            if seg.is_idx_deleted(meta.doc_idx) || delta.upserts.contains_key(id) {
-                continue;
+        if let Some(kcol) = reader.docs.kcol() {
+            // iter_meta uses a hash index. Replaying in that order would decode
+            // a complete compressed text block for every individual document.
+            kcol.scan_text(|idx, id, text| {
+                if seg.is_idx_deleted(idx) || delta.upserts.contains_key(id) {
+                    return Ok(());
+                }
+                let mut doc = reader
+                    .docs
+                    .load_doc_projected_with_catalog(
+                        id,
+                        false,
+                        true,
+                        true,
+                        None,
+                        Some(&source.column_catalog),
+                    )?
+                    .filter(|doc| doc.id == id)
+                    .ok_or_else(|| KallimaError::CorruptArtifact("invalid v3 document".into()))?;
+                doc.text = text;
+                delta.upserts.insert(id.to_owned(), doc);
+                Ok(())
+            })?;
+        } else {
+            for (id, meta) in reader.docs.iter_meta() {
+                if seg.is_idx_deleted(meta.doc_idx) || delta.upserts.contains_key(id) {
+                    continue;
+                }
+                let doc = reader
+                    .docs
+                    .load_doc_with_vector_and_catalog(id, true, Some(&source.column_catalog))?
+                    .filter(|doc| doc.id == id)
+                    .ok_or_else(|| KallimaError::CorruptArtifact("invalid v3 document".into()))?;
+                delta.upserts.insert(id.to_owned(), doc);
             }
-            let doc = reader
-                .docs
-                .load_doc_with_vector_and_catalog(id, true, Some(&source.column_catalog))?
-                .filter(|doc| doc.id == id)
-                .ok_or_else(|| KallimaError::CorruptArtifact("invalid v3 document".into()))?;
-            delta.upserts.insert(id.to_owned(), doc);
         }
     }
     delta.estimated_heap_bytes = delta.recompute_heap_bytes();
