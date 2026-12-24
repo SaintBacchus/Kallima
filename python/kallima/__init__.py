@@ -1941,6 +1941,7 @@ def open(
     hedged_read_delay_ms: int = 0,
     memory_budget_bytes: int = 512 * 1024 * 1024,
     block_cache_bytes: int = 64 * 1024 * 1024,
+    rerank_disk_cache: str = "off",
     slow_query_threshold_ms: int = 250,
     guardrails: Mapping[str, Any] | None = None,
     encryption_master_key_hex: str | None = None,
@@ -1961,6 +1962,10 @@ def open(
     measured request latency and available memory. `max_parallel_ranges` remains
     the upper bound (default 4). Use a larger bound for high-latency stores.
 
+    `rerank_disk_cache` optionally admits exact vector rows to the shared disk
+    cache on first use ("always") or a memory hit ("repeated"). Disabled by
+    default and for encrypted stores. Cache files may contain raw vector data.
+
     `docs_range_overfetch_bytes` caps the total extra compressed bytes read
     across gaps between `docs.kcol` text ranges in one ranked query (384 KiB
     by default). Only the native S3 backend uses measured latency to bridge
@@ -1977,6 +1982,8 @@ def open(
         native = _NativeEngine.open_from_toml(os.fspath(config_path), worker_threads)
         return KallimaClient(native, embedder=embedder)
 
+    if rerank_disk_cache not in ("off", "always", "repeated"):
+        raise ValueError("rerank_disk_cache must be off, always or repeated")
     if type(lazy_vector_concurrency) is not int or lazy_vector_concurrency not in (1, 2, 4):
         raise ValueError("lazy_vector_concurrency must be 1, 2 or 4")
 
@@ -2100,6 +2107,7 @@ def open(
         "observability": {
             "slow_query_threshold_ms": int(slow_query_threshold_ms),
         },
+        "rerank_disk_cache": rerank_disk_cache,
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),

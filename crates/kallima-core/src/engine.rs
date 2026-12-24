@@ -1178,6 +1178,7 @@ impl KallimaEngine {
                 crate::config::IoConfig::default(),
             )?),
             Some(dir),
+            false,
         )
     }
 
@@ -1197,7 +1198,7 @@ impl KallimaEngine {
         let storage = Arc::new(storage);
         let registry = default_registry();
         let clock = Arc::new(SystemClock);
-        Self::open_with(cfg, registry, clock, storage)
+        Self::open_internal(cfg, registry, clock, storage, None, true)
     }
 
     /// Opens an embedded `KallimaEngine` with custom `EngineRegistry`, `Clock`, and `StorageClient`
@@ -1208,7 +1209,7 @@ impl KallimaEngine {
         clock: Arc<dyn Clock>,
         storage: Arc<StorageClient>,
     ) -> Result<Self> {
-        Self::open_internal(cfg, registry, clock, storage, None)
+        Self::open_internal(cfg, registry, clock, storage, None, false)
     }
 
     fn open_internal(
@@ -1217,6 +1218,7 @@ impl KallimaEngine {
         clock: Arc<dyn Clock>,
         storage: Arc<StorageClient>,
         ephemeral_cache_dir: Option<PathBuf>,
+        configured_store: bool,
     ) -> Result<Self> {
         // Fail fast if configured default engine IDs or tokenizer are not registered.
         let _ = registry.get_fulltext(&cfg.default_fulltext_engine)?;
@@ -1230,7 +1232,13 @@ impl KallimaEngine {
 
         let memory = MemoryManager::new(cfg.runtime.memory_budget_bytes);
         let observability = ObservabilityHub::new(&cfg.observability, clock.clone());
-        let block_cache = SegmentedBlockCache::new(cfg.runtime.block_cache_bytes, memory.clone());
+        let block_cache = SegmentedBlockCache::with_row_policy(
+            cfg.runtime.block_cache_bytes,
+            memory.clone(),
+            configured_store
+                .then(|| crate::cache::lazy_rabitq::disk_rows::Policy::for_store(&cfg))
+                .flatten(),
+        );
         let executor = Arc::new(RuntimeExecutor::new(
             &cfg.runtime,
             Some(observability.clone()),

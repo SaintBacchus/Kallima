@@ -3542,6 +3542,7 @@ fn classify_disk_block(path: &Path) -> (DiskBlockTier, bool) {
             dir_name == crate::cache::lazy_rabitq::PARTITIONS_CACHE_DIR
                 || dir_name.starts_with("partitions_")
                 || dir_name == FT_BLOCKS_CACHE_DIR
+                || dir_name == lazy_rabitq::disk_rows::DIR
                 || dir_name == lazy_docs::BLOCKS_DIR
         });
     if in_evictable_blocks_dir {

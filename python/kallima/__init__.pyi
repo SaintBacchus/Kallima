@@ -785,6 +785,7 @@ def open(
     hedged_read_delay_ms: int = 0,
     memory_budget_bytes: int = 536870912,
     block_cache_bytes: int = 67108864,
+    rerank_disk_cache: str = "off",
     slow_query_threshold_ms: int = 250,
     guardrails: Mapping[str, Any] | None = None,
     encryption_master_key_hex: str | None = None,

@@ -2,6 +2,16 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Optional disk admission policy for immutable raw vector rows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RerankDiskCache {
+    #[default]
+    Off,
+    Always,
+    Repeated,
+}
+
 /// Top-level Kallima configuration (defaults tuned for 2C2G low-resource safety).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -9,6 +19,9 @@ pub struct EngineConfig {
     pub storage: StorageConfig,
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Reuse exact vector rows under the existing disk cap. Off by default.
+    #[serde(default)]
+    pub rerank_disk_cache: RerankDiskCache,
     #[serde(default)]
     pub compaction: CompactionConfig,
     #[serde(default)]
@@ -113,6 +126,7 @@ impl Default for EngineConfig {
         Self {
             storage: StorageConfig::default(),
             cache: CacheConfig::default(),
+            rerank_disk_cache: RerankDiskCache::Off,
             compaction: CompactionConfig::default(),
             write: WriteConfig::default(),
             io: IoConfig::default(),

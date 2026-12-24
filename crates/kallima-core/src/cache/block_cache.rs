@@ -104,6 +104,7 @@ pub struct BlockCacheStats {
 
 /// Scan-resistant Segmented LRU (25% Probation / 75% Protected) memory cache for index blocks.
 pub struct SegmentedBlockCache {
+    pub(super) row_policy: Option<super::lazy_rabitq::disk_rows::Policy>,
     capacity_bytes: u64,
     probation_cap: u64,
     protected_cap: u64,
@@ -118,10 +119,19 @@ pub struct SegmentedBlockCache {
 
 impl SegmentedBlockCache {
     pub fn new(capacity_bytes: u64, memory: Arc<MemoryManager>) -> Arc<Self> {
+        Self::with_row_policy(capacity_bytes, memory, None)
+    }
+
+    pub(crate) fn with_row_policy(
+        capacity_bytes: u64,
+        memory: Arc<MemoryManager>,
+        row_policy: Option<super::lazy_rabitq::disk_rows::Policy>,
+    ) -> Arc<Self> {
         let probation_cap = (capacity_bytes / 4).max(1);
         let protected_cap = capacity_bytes.saturating_sub(probation_cap);
         Arc::new(Self {
             capacity_bytes,
+            row_policy,
             probation_cap,
             protected_cap,
             memory,

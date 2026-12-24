@@ -21,16 +21,16 @@ fn axis(dim: usize, axis: usize, value: f32) -> Vec<f32> {
     v
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: TempDir,
     store: Arc<StorageClient>,
     dim: usize,
     cache: Arc<SegmentedBlockCache>,
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
 }
 
 impl Fixture {
-    fn new(dim: usize) -> Result<Self> {
+    pub(super) fn new(dim: usize) -> Result<Self> {
         Ok(Self {
             dir: tempfile::tempdir()?,
             store: Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?),
@@ -41,7 +41,7 @@ impl Fixture {
     }
 
     // Pack real KRBQ and KDVC entries in a single object, including an unaligned row start.
-    fn add_space(&mut self, space: Option<&str>, sign: f32) -> Result<LazyRabitqHandle> {
+    pub(super) fn add_space(&mut self, space: Option<&str>, sign: f32) -> Result<LazyRabitqHandle> {
         let records: Vec<_> = (0..N)
             .map(|i| VectorRecord {
                 doc_id: i.to_string(),
@@ -104,7 +104,7 @@ impl Fixture {
         )
     }
 
-    async fn put(&self, key: &ObjPath, bytes: &[u8]) -> Result<()> {
+    pub(super) async fn put(&self, key: &ObjPath, bytes: &[u8]) -> Result<()> {
         self.store.put_overwrite(key, bytes.to_vec().into()).await?;
         Ok(())
     }

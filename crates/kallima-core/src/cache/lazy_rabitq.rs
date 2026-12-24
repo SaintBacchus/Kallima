@@ -13,6 +13,7 @@
 //! 5. Reuses cached exact `f32` rows and fetches missing survivors from `docs_vec.bin`
 //!    via coalesced bounded HTTP `Range` GETs. Scores are always query-specific.
 
+pub(crate) mod disk_rows;
 mod sparse;
 
 use std::collections::{BinaryHeap, HashSet};
@@ -875,35 +876,36 @@ impl LazyRabitqHandle {
             )
             .min(self.vector_count)
         });
-        let exact_rows = async |rows: Vec<(String, usize)>| -> Result<Vec<VectorHit>> {
-            let mut scored = if local_lossless {
-                let cpu = timer.start(Rerank::Cpu);
-                let mut out = Vec::with_capacity(rows.len());
-                for (i, (id, _)) in rows.into_iter().enumerate() {
-                    check_current_interrupt(i)?;
-                    if let Some(s) = score_local(&id) {
-                        out.push(VectorHit {
-                            doc_id: id,
-                            score: s,
-                        });
+        let exact_rows =
+            async |rows: Vec<(String, usize)>, dirty: &mut bool| -> Result<Vec<VectorHit>> {
+                let mut scored = if local_lossless {
+                    let cpu = timer.start(Rerank::Cpu);
+                    let mut out = Vec::with_capacity(rows.len());
+                    for (i, (id, _)) in rows.into_iter().enumerate() {
+                        check_current_interrupt(i)?;
+                        if let Some(s) = score_local(&id) {
+                            out.push(VectorHit {
+                                doc_id: id,
+                                score: s,
+                            });
+                        }
                     }
-                }
-                drop(cpu);
-                if let Some(ref p) = profile {
-                    p.add_reranked_exact(out.len() as u64);
-                }
-                out
-            } else {
-                self.score_rows_timed(&rows, q_prepared, metric, routed, timer)
-                    .await?
+                    drop(cpu);
+                    if let Some(ref p) = profile {
+                        p.add_reranked_exact(out.len() as u64);
+                    }
+                    out
+                } else {
+                    self.score_rows_timed(&rows, q_prepared, metric, routed, timer, Some(dirty))
+                        .await?
+                };
+                scored.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.doc_id.cmp(&b.doc_id))
+                });
+                Ok(scored)
             };
-            scored.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            Ok(scored)
-        };
 
         // =====================================================================
         // Step 1: Cost-guided ultra-selective filter fast-path -> skip ALL partitions,
@@ -960,7 +962,7 @@ impl LazyRabitqHandle {
                         p.add_candidates_stage1(rows.len() as u64);
                     }
                 }
-                let mut scored = exact_rows(rows).await?;
+                let mut scored = exact_rows(rows, &mut wrote_cache).await?;
                 if let Some(count) = direct_rows.take() {
                     *count = scored.len();
                 }
@@ -1149,7 +1151,7 @@ impl LazyRabitqHandle {
                 .into_iter()
                 .map(|c| (slot_to_doc_id(c.vec_slot).to_owned(), c.vec_slot as usize))
                 .collect();
-            let mut scored = exact_rows(rows).await?;
+            let mut scored = exact_rows(rows, &mut wrote_cache).await?;
             scored.truncate(candidate_k);
             return Ok((scored, wrote_cache));
         }
@@ -1215,7 +1217,14 @@ impl LazyRabitqHandle {
             }
 
             let mut exact_hits = self
-                .score_rows_timed(&survivors, q_prepared, metric, routed, timer)
+                .score_rows_timed(
+                    &survivors,
+                    q_prepared,
+                    metric,
+                    routed,
+                    timer,
+                    Some(&mut wrote_cache),
+                )
                 .await?;
             exact_hits.sort_by(|a, b| {
                 b.score
@@ -1640,6 +1649,7 @@ impl LazyRabitqHandle {
             metric,
             routed,
             &LazyQueryTimer::new(current_profile()),
+            None,
         )
         .await
     }
@@ -1651,6 +1661,7 @@ impl LazyRabitqHandle {
         metric: DistanceMetric,
         routed: bool,
         timer: &LazyQueryTimer,
+        mut dirty: Option<&mut bool>,
     ) -> Result<Vec<VectorHit>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -1681,6 +1692,15 @@ impl LazyRabitqHandle {
             .as_deref()
             .filter(|bc| self.vector_dim >= 64 && bc.can_hold(row_bytes as u64));
         let bypass = current_bypass_cache();
+        // Never create a directory full of one-use files for broad exact scans.
+        let disk = cache.and_then(|bc| bc.row_policy.as_ref()).filter(|_| {
+            !bypass
+                && !routed
+                && dirty.is_some()
+                && rows.len() <= 256
+                && self.storage.key_provider().is_none()
+        });
+        let mut promote = Vec::new();
         let mut plan = Vec::with_capacity(rows.len());
         let mut missing = Vec::new();
         let mut seen = HashSet::with_capacity(rows.len());
@@ -1704,8 +1724,19 @@ impl LazyRabitqHandle {
                             "invalid cached vector row length".into(),
                         ));
                     }
+                    if disk.is_some_and(|d| d.repeated) {
+                        promote.push((key, bytes.clone()));
+                    }
                     plan.push(Row::Hit(bytes));
                     continue;
+                }
+                if let Some(disk) = disk {
+                    let _io = timer.start(Rerank::Io);
+                    if let Some(raw) = disk.load(self, &key, row_bytes) {
+                        bc.insert_row(key, &raw, false);
+                        plan.push(Row::Hit(raw.into()));
+                        continue;
+                    }
                 }
                 Some(key)
             } else {
@@ -1785,12 +1816,24 @@ impl LazyRabitqHandle {
             });
         }
         // Do not publish a partial fill if another row in the response was corrupt.
+        drop(cpu);
+        if let (Some(disk), Some(wrote)) = (disk, dirty.take()) {
+            let _io = timer.start(Rerank::Io);
+            if disk.repeated {
+                for (key, row) in promote {
+                    *wrote |= disk.save(self, &key, &row);
+                }
+            } else {
+                for (key, row) in &fills {
+                    *wrote |= disk.save(self, key, row);
+                }
+            }
+        }
         if let Some(bc) = cache {
             for (key, raw) in fills {
                 bc.insert_row(key, raw, bypass);
             }
         }
-        drop(cpu);
         if let Some(ref p) = timer.profile {
             p.add_reranked_exact(hits.len() as u64);
         }
