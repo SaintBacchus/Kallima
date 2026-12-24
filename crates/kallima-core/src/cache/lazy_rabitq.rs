@@ -130,6 +130,24 @@ fn kth_lower_bound(rows: &[RabitqCandidate], top_k: usize) -> f32 {
     *bounds.select_nth_unstable_by(idx, |a, b| b.total_cmp(a)).1
 }
 
+/// Keep the guaranteed prefix and every other row whose upper bound can
+/// reach the cutoff computed on the whole scan. The budget applies *after*
+/// this union: even a low estimated score can have a qualifying upper bound.
+fn select_remote_rerank(rows: &mut Vec<RabitqCandidate>, floor: usize, limit: usize, cutoff: f32) {
+    if floor < limit && floor < rows.len() {
+        // The left side contains exactly the first `floor` rows under the
+        // same score/slot ordering as a full sort. Its order is immaterial.
+        rows.select_nth_unstable_by(floor, compare_candidates);
+        let mut index = 0;
+        rows.retain(|row| {
+            let keep = index < floor || row.upper_bound >= cutoff;
+            index += 1;
+            keep
+        });
+    }
+    order_candidates(rows, Some(limit));
+}
+
 pub const VEC_HEADER_CACHE_FILE: &str = "vec_header.bin";
 pub const DOCS_VEC_SLOTS_CACHE_FILE: &str = "docs_vec_slots.bin";
 pub const PARTITIONS_CACHE_DIR: &str = "partitions";
@@ -1047,10 +1065,21 @@ impl LazyRabitqHandle {
             return Ok((Vec::new(), wrote_cache));
         }
 
-        order_candidates(
-            &mut candidates,
-            fusion_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
-        );
+        // Only the ordinary primary remote reranker can defer sorting until
+        // the cutoff is known. Keep all other branch budgets and orders.
+        let partial_rerank = rerank_exact
+            && !local_lossless
+            && self.docs_vec_entry.is_some()
+            && self.space.is_none()
+            && !fusion
+            && !routed
+            && !matches!(pred, LazyPredicate::Ids(_));
+        if !partial_rerank {
+            order_candidates(
+                &mut candidates,
+                fusion_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
+            );
+        }
         let slot_to_doc_id = |vec_slot: u32| {
             let doc_idx = match slots_map {
                 None => vec_slot,
@@ -1129,12 +1158,16 @@ impl LazyRabitqHandle {
                 .min(rerank_cap)
                 .min(candidates.len());
 
-            let mut survivors: Vec<(String, usize)> = Vec::with_capacity(max_rerank);
+            if partial_rerank {
+                select_remote_rerank(&mut candidates, min_rerank, max_rerank, kth_lower);
+            }
+            let mut survivors: Vec<(String, usize)> =
+                Vec::with_capacity(max_rerank.min(candidates.len()));
             for (idx, cand) in candidates.iter().enumerate() {
                 if survivors.len() >= max_rerank {
                     break;
                 }
-                if idx < min_rerank || cand.upper_bound >= kth_lower {
+                if partial_rerank || idx < min_rerank || cand.upper_bound >= kth_lower {
                     survivors.push((
                         slot_to_doc_id(cand.vec_slot).to_owned(),
                         cand.vec_slot as usize,
@@ -1840,6 +1873,82 @@ mod krbq_ids {
             .iter()
             .skip(64)
             .any(|c| c.vec_slot == 3 && c.upper_bound >= cutoff));
+    }
+
+    #[test]
+    fn remote_rerank_matches_sorted_scan_before_applying_the_cap() {
+        // Ties cross both the floor and the cap. At K=10 the two lowest
+        // estimates qualify by equality and by strict inequality respectively.
+        let samples: Vec<_> = (0..513u32)
+            .rev()
+            .map(|slot| {
+                let est = match slot {
+                    0..=9 => 2.0,
+                    10..=159 => 1.0,
+                    511.. => -1.0,
+                    v if v.is_multiple_of(2) => 0.0,
+                    _ => -0.0,
+                };
+                RabitqCandidate {
+                    vec_slot: slot,
+                    est_score: est,
+                    lower_bound: match slot {
+                        511 => -4.0,
+                        512 => -5.0,
+                        10..=159 => est - (slot % 7) as f32 / 8.0,
+                        _ => est,
+                    },
+                    upper_bound: match slot {
+                        511 => 2.0,
+                        512 => 3.0,
+                        10..=159 => est + (slot % 7) as f32 / 8.0,
+                        _ => est,
+                    },
+                }
+            })
+            .collect();
+        for len in [1usize, 23, 24, 30, 31, 63, 64, 65, 513] {
+            let input = &samples[samples.len() - len..];
+            let mut sorted = input.to_vec();
+            sorted.sort_by(|a, b| {
+                b.est_score
+                    .total_cmp(&a.est_score)
+                    .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+            });
+            let mut lower: Vec<_> = input.iter().map(|row| row.lower_bound).collect();
+            lower.sort_by(|a, b| b.total_cmp(a));
+            for k in [1usize, 10, 11, 64, 200, 1024] {
+                let kth = lower[k.min(len) - 1];
+                for (floor, cap) in [
+                    (30usize, 64usize),
+                    (24, 12),
+                    (24, 24),
+                    (24, 96),
+                    (0, 200),
+                    (72, 512),
+                ] {
+                    // Reference: scan in full order until enough rows survive.
+                    let mut want = Vec::new();
+                    for (index, row) in sorted.iter().enumerate() {
+                        if want.len() == cap {
+                            break;
+                        }
+                        if index < floor || row.upper_bound >= kth {
+                            want.push(row.vec_slot);
+                        }
+                    }
+                    let mut got = input.to_vec();
+                    let cutoff = kth_lower_bound(&got, k);
+                    assert_eq!(cutoff.to_bits(), kth.to_bits());
+                    select_remote_rerank(&mut got, floor.min(len), cap.min(len), cutoff);
+                    let slots: Vec<_> = got.iter().map(|row| row.vec_slot).collect();
+                    assert_eq!(slots, want, "n={len}, k={k}, floor={floor}, cap={cap}");
+                    if len == 513 && k == 10 && floor == 30 {
+                        assert_eq!(slots[30..], [511, 512]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
