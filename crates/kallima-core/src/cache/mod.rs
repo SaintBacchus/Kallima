@@ -23,7 +23,7 @@ use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 use crate::cache::lazy_ft::{ensure_ksp2_hotcache, open_tracked_lazy_ft};
 use crate::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
 use crate::cache::lazy_rabitq::{
-    ensure_krbq_coarse_header_for, vec_header_cache_file_for, LazyRabitqHandle,
+    ensure_header_with_probe, primary_probe, vec_header_cache_file_for, LazyRabitqHandle,
     VEC_HEADER_CACHE_FILE,
 };
 use crate::clock::Clock;
@@ -2102,8 +2102,16 @@ impl NamespaceCacheManager {
     // Budget retained responses separately from the scheduler's transfer
     // buffer. Both reservations survive subsequent awaits and release on cancel.
     fn reserve_metadata_probe(&self, bytes: u64) -> Option<(QueryMemoryGuard, MemoryReservation)> {
+        self.reserve_probe(bytes, MAX_METADATA_PROBE_BYTES)
+    }
+
+    fn reserve_probe(
+        &self,
+        bytes: u64,
+        ceiling: u64,
+    ) -> Option<(QueryMemoryGuard, MemoryReservation)> {
         let limit = self.storage.io_config().max_inflight_bytes;
-        if bytes > MAX_METADATA_PROBE_BYTES
+        if bytes > ceiling
             || (limit != 0 && bytes > limit)
             || bytes > self.memory.available_bytes() / 2
         {
@@ -2224,7 +2232,7 @@ impl NamespaceCacheManager {
                     &key,
                     &seg_dir,
                     &footer,
-                    use_lazy_primary,
+                    use_lazy_primary.then_some(seg_ref),
                     &lazy_named,
                     entries,
                 )
@@ -2410,7 +2418,7 @@ impl NamespaceCacheManager {
             &key,
             &seg_dir,
             &footer,
-            use_lazy_primary,
+            use_lazy_primary.then_some(seg_ref),
             &lazy_named,
             entries,
         )
@@ -2427,11 +2435,11 @@ impl NamespaceCacheManager {
         key: &object_store::path::Path,
         seg_dir: &Path,
         footer: &KsegV2Footer,
-        primary: bool,
+        primary: Option<&SegmentRef>,
         named: &BTreeSet<String>,
         entries: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<bool> {
-        if !primary && named.is_empty() {
+        if primary.is_none() && named.is_empty() {
             return entries.await;
         }
         let io = self.storage.io_config();
@@ -2449,16 +2457,35 @@ impl NamespaceCacheManager {
                 || io.max_inflight_bytes >= 2 * MAX_METADATA_PROBE_BYTES);
         let headers = async {
             let spaces = primary
-                .then_some(None)
+                .map(|_| None)
                 .into_iter()
                 .chain(named.iter().map(|s| Some(s.as_str())));
             let mut warm = true;
             for space in spaces {
                 let name = space.map(named_vec_artifact_file);
                 if let Some(entry) = footer.entry(name.as_deref().unwrap_or(VEC_ARTIFACT_FILE)) {
-                    let (_, cached) =
-                        ensure_krbq_coarse_header_for(&self.storage, key, entry, seg_dir, space)
-                            .await?;
+                    // Hold the memory reservations across the GET and parse.
+                    // A named index never inherits the primary leaf count.
+                    let probe = primary
+                        .filter(|_| {
+                            space.is_none()
+                                && io.max_inflight_bytes != 0
+                                && self.storage.key_provider().is_none()
+                        })
+                        .and_then(|segment| primary_probe(segment, &footer.meta, entry))
+                        .filter(|_| !seg_dir.join(VEC_HEADER_CACHE_FILE).exists())
+                        .and_then(|n| self.reserve_probe(n, 2 << 20).map(|guard| (n, guard)))
+                        // Leave the full transport window for overlapping metadata.
+                        .filter(|_| self.memory.available_bytes() >= io.max_inflight_bytes);
+                    let (_, cached) = ensure_header_with_probe(
+                        &self.storage,
+                        key,
+                        entry,
+                        seg_dir,
+                        space,
+                        probe.as_ref().map(|p| p.0),
+                    )
+                    .await?;
                     warm &= cached;
                 }
             }

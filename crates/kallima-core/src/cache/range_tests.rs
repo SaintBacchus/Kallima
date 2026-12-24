@@ -5,17 +5,20 @@ use crate::index::default_registry;
 use crate::runtime::{with_exec_context, ExecutionContext};
 use std::time::Duration;
 
+fn golden_primary() -> Result<(SegmentRef, Vec<u8>)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/golden/krbq_v1/ns/golden_krbq_v1");
+    let manifest: Manifest =
+        serde_json::from_slice(&fs::read(root.join("manifests/000000000001.json"))?)
+            .map_err(|e| KallimaError::CorruptArtifact(format!("golden manifest: {e}")))?;
+    let seg = manifest.segments[0].clone();
+    let raw = fs::read(root.join(format!("segments/{}.kseg", seg.seg_id)))?;
+    Ok((seg, raw))
+}
+
 #[tokio::test]
 async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/golden/krbq_v1/ns/golden_krbq_v1/segments");
-    let raw = fs::read(
-        fs::read_dir(root)?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|ext| ext == "kseg"))
-            .ok_or_else(|| KallimaError::CorruptArtifact("missing golden KSEG".into()))?,
-    )?;
+    let (seg, raw) = golden_primary()?;
     let (start, len, crc) = parse_kseg_v2_trailer(&raw)
         .ok_or_else(|| KallimaError::CorruptArtifact("missing KSEG trailer".into()))?;
     let mut footer =
@@ -83,7 +86,14 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
         };
         let warm = with_exec_context(
             ExecutionContext::default_system(),
-            cache.hydrate_with_vectors(&key, dir.path(), &footer, true, &BTreeSet::new(), metadata),
+            cache.hydrate_with_vectors(
+                &key,
+                dir.path(),
+                &footer,
+                Some(&seg),
+                &BTreeSet::new(),
+                metadata,
+            ),
         )
         .await?;
         assert!(!warm);
@@ -91,9 +101,14 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
         let before = store.metrics().range_gets;
         assert!(
             cache
-                .hydrate_with_vectors(&key, dir.path(), &footer, true, &BTreeSet::new(), async {
-                    Ok(true)
-                })
+                .hydrate_with_vectors(
+                    &key,
+                    dir.path(),
+                    &footer,
+                    Some(&seg),
+                    &BTreeSet::new(),
+                    async { Ok(true) }
+                )
                 .await?
         );
         assert_eq!(store.metrics().range_gets, before);
@@ -104,14 +119,7 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
 #[tokio::test]
 async fn split_footer_fetches_only_missing_prefix_and_checks_both_halves() -> Result<()> {
     let ns = "golden_krbq_v1";
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/golden/krbq_v1/ns")
-        .join(ns);
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(root.join("manifests/000000000001.json"))?)
-            .map_err(|e| KallimaError::CorruptArtifact(format!("golden manifest: {e}")))?;
-    let mut seg = manifest.segments[0].clone();
-    let raw = fs::read(root.join(format!("segments/{}.kseg", seg.seg_id)))?;
+    let (mut seg, raw) = golden_primary()?;
     let (start, _, crc) = parse_kseg_v2_trailer(&raw)
         .ok_or_else(|| KallimaError::CorruptArtifact("missing golden trailer".into()))?;
     let footer = &raw[start as usize..raw.len() - KSEG_V2_TRAILER_LEN];
@@ -172,5 +180,155 @@ async fn split_footer_fetches_only_missing_prefix_and_checks_both_halves() -> Re
         store.metrics().bytes_downloaded - before.bytes_downloaded,
         (len + KSEG_V2_TRAILER_LEN) as u64 + docs_size
     );
+    Ok(())
+}
+
+#[test]
+fn flat_probe_only_predicts_the_standard_layout() {
+    use crate::index::vector::ivf_rabitq::KrbqHeader;
+    let hint = KrbqHeader::flat_prefix_hint;
+    assert_eq!(hint(99_000, 1536, 315), Some(1_321_820));
+    assert_eq!(hint(99_000, 1024, 315), Some(676_700));
+    assert_eq!(hint(99_000, 0, 315), None);
+    assert_eq!(hint(99_000, usize::MAX, 315), None);
+    assert_eq!(hint(99_000, 1536, usize::MAX), None);
+    assert_eq!(hint(99_000, 1536, 630), None);
+    assert_eq!(hint(1_000_000, 1536, 1000), None);
+}
+
+#[tokio::test]
+async fn reserved_primary_probe_checks_request_count_and_obeys_actual_directory() -> Result<()> {
+    // Only the coarse prefix is read. The directory describes 128 leaves
+    // of 128 rows each, without materializing a 16 MiB vector index.
+    let (mut seg, raw) = golden_primary()?;
+    let (start, len, crc) = parse_kseg_v2_trailer(&raw)
+        .ok_or_else(|| KallimaError::CorruptArtifact("missing KSEG trailer".into()))?;
+    let mut footer =
+        parse_kseg_v2_footer(&raw[start as usize..start as usize + len as usize], crc)?;
+    seg.doc_count = 16_384;
+    footer.meta.doc_count = seg.doc_count;
+    footer.meta.vector_count = seg.doc_count;
+    footer.meta.vector_dim = Some(1536);
+    let dir_off = 80u64 + 128 * (4096 + 4);
+    let exact = dir_off + 128 * (16 + 80);
+    let leaf = 128u32 * (16 + 1024);
+    let normal = Some(128);
+    let high = 64 << 20;
+    let low = 512 << 10;
+    for (nlist, io, memory, named, summaries, padding, requests) in [
+        (normal, high, high, false, true, 0, 1),
+        (None, high, high, false, true, 0, 2),
+        (Some(127), high, high, false, true, 0, 2),
+        (normal, low, high, false, true, 0, 2),
+        (normal, 0, high, false, true, 0, 2),
+        (normal, 512 << 20, high, false, true, 0, 2),
+        (normal, high, low, false, true, 0, 2),
+        (normal, high, high, true, true, 0, 2),
+        // A padded prefix must fetch its suffix. A historical writer
+        // without summaries must never cache extra bytes from a leaf.
+        (normal, high, high, false, true, 4096, 2),
+        (normal, high, high, false, false, 0, 1),
+        (normal, high, high, false, false, 0, 2),
+    ] {
+        seg.vector_nlist = nlist;
+        let prefix = dir_off + 128 * 16 + if summaries { 128 * 80 } else { 0 } + padding;
+        let ids_off = prefix + 128 * u64::from(leaf);
+        let mut bytes = b"KRBQ\x01\x00\x04\x01".to_vec();
+        for value in [1536u32, 2048, 16384, 128] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for offset in [0, 0, 80, dir_off, prefix, ids_off] {
+            bytes.extend(offset.to_le_bytes());
+        }
+        bytes.extend((if summaries { 15u32 } else { 7u32 }).to_le_bytes());
+        bytes.resize(dir_off as usize, 0);
+        for i in 0..128 {
+            bytes.extend((prefix + i * u64::from(leaf)).to_le_bytes());
+            bytes.extend(leaf.to_le_bytes());
+            bytes.extend(128u32.to_le_bytes());
+        }
+        bytes.resize(prefix.max(exact) as usize, 0);
+        let raw_len = ids_off + 4 + 16_384 * 12;
+        let space = named.then_some("title");
+        let names = space.into_iter().map(str::to_owned).collect();
+        footer.entries = vec![KsegEntrySpec {
+            name: space
+                .map(named_vec_artifact_file)
+                .unwrap_or_else(|| VEC_ARTIFACT_FILE.into()),
+            offset: 0,
+            raw_len,
+            compressed_len: raw_len,
+            encoding: EntryEncoding::Raw,
+            crc32: 0,
+        }];
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(StorageClient::from_config_with_io(
+            &crate::StorageConfig::Memory,
+            IoConfig {
+                max_inflight_bytes: io,
+                ..Default::default()
+            },
+        )?);
+        let key = store.segment_key("ns", &seg.seg_id);
+        let corrupt = if requests == 1 && summaries {
+            let mut bad = bytes.clone();
+            bad[dir_off as usize] ^= 1;
+            Some(bad)
+        } else {
+            None
+        };
+        store.put_overwrite(&key, bytes.into()).await?;
+        let cache = NamespaceCacheManager::new(
+            CacheConfig {
+                dir: root.path().to_owned(),
+                ..Default::default()
+            },
+            store.clone(),
+            Arc::new(default_registry()),
+            Arc::new(SystemClock),
+        )?;
+        // A tight read budget still admits the older, smaller prefix.
+        let tight = !summaries && requests == 2;
+        let tracker = crate::runtime::QueryGuardrailTracker::new(
+            crate::config::QueryGuardrailsConfig {
+                max_memory_per_query: memory,
+                max_bytes_to_read: if tight { prefix } else { high },
+                ..Default::default()
+            },
+            None,
+        );
+        let ctx = ExecutionContext::builder(Arc::new(SystemClock))
+            .guardrails(Some(tracker.clone()))
+            .build();
+        let read = || {
+            cache.hydrate_with_vectors(
+                &key,
+                root.path(),
+                &footer,
+                (!named).then_some(&seg),
+                &names,
+                async { Ok(true) },
+            )
+        };
+        assert!(!with_exec_context(ctx.clone(), read()).await?);
+        assert!(with_exec_context(ctx, read()).await?);
+        assert_eq!(tracker.usage().memory_bytes, 0);
+        assert_eq!(store.metrics().range_gets, requests);
+        let expected = if tight { prefix } else { prefix.max(exact) };
+        assert_eq!(store.metrics().bytes_downloaded, expected);
+        assert_eq!(tracker.usage().bytes_read, expected);
+        let path = root.path().join(vec_header_cache_file_for(space));
+        assert_eq!(fs::metadata(&path)?.len(), prefix);
+        if let Some(bad) = corrupt {
+            fs::remove_file(&path)?;
+            store.put_overwrite(&key, bad.into()).await?;
+            assert!(matches!(
+                read().await,
+                Err(KallimaError::CorruptArtifact(_))
+            ));
+            assert_eq!(store.metrics().range_gets, requests + 1);
+            assert!(!path.exists());
+        }
+    }
     Ok(())
 }

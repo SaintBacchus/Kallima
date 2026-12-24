@@ -198,6 +198,27 @@ fn check_vec_entry(entry: &KsegEntrySpec) -> Result<()> {
     Ok(())
 }
 
+/// Only recent primary segments have a trained leaf count. Cross-check it
+/// with the independently decoded footer before extending a cold probe.
+pub(super) fn primary_probe(
+    segment: &crate::storage::manifest::SegmentRef,
+    meta: &crate::storage::kseg::SegmentMeta,
+    entry: &KsegEntrySpec,
+) -> Option<u64> {
+    if segment.vector_engine != RabitqBits::Bits4.engine_id()
+        || meta.vector_engine != segment.vector_engine
+        || meta.seg_id != segment.seg_id
+        || meta.doc_count != segment.doc_count
+        || meta.vector_count > meta.doc_count
+        || entry.name != crate::storage::kseg::VEC_ARTIFACT_FILE
+    {
+        return None;
+    }
+    let n =
+        KrbqHeader::flat_prefix_hint(meta.vector_count, meta.vector_dim?, segment.vector_nlist?)?;
+    (n > INITIAL_HEADER_PROBE_BYTES && n <= entry.raw_len / 16).then_some(n)
+}
+
 /// Ensures `seg_dir/vec_header.bin` exists locally (fetching ONLY `[0..partitions_off]` of `vec.idx`
 /// via bounded HTTP `Range` if cold) and parses [`KrbqCoarseIndex`].
 /// Returns `(coarse, was_warm)`.
@@ -219,6 +240,17 @@ pub async fn ensure_krbq_coarse_header_for(
     seg_dir: &Path,
     space: Option<&str>,
 ) -> Result<(KrbqCoarseIndex, bool)> {
+    ensure_header_with_probe(storage, seg_key, vec_entry, seg_dir, space, None).await
+}
+
+pub(super) async fn ensure_header_with_probe(
+    storage: &StorageClient,
+    seg_key: &ObjPath,
+    vec_entry: &KsegEntrySpec,
+    seg_dir: &Path,
+    space: Option<&str>,
+    probe_hint: Option<u64>,
+) -> Result<(KrbqCoarseIndex, bool)> {
     check_vec_entry(vec_entry)?;
     let header_path = seg_dir.join(vec_header_cache_file_for(space));
     if header_path.exists() {
@@ -229,11 +261,14 @@ pub async fn ensure_krbq_coarse_header_for(
     }
 
     // A fixed 512 KiB probe can transfer every partition of a small
-    // index and discard them before the first wave. Keep the large-index
-    // ceiling and limit speculative reads to 1/16 with a 32 KiB floor.
+    // index and discard them before the first wave. Preserve the 1/16
+    // ceiling and 32 KiB floor even with a reserved larger probe.
+    let ceiling = probe_hint
+        .unwrap_or_default()
+        .max(INITIAL_HEADER_PROBE_BYTES);
     let probe_len = vec_entry
         .raw_len
-        .min((vec_entry.raw_len / 16).clamp(32 << 10, INITIAL_HEADER_PROBE_BYTES));
+        .min((vec_entry.raw_len / 16).clamp(32 << 10, ceiling));
     let probe = storage
         .get_range(seg_key, vec_entry.offset..vec_entry.offset + probe_len)
         .await?
@@ -247,7 +282,7 @@ pub async fn ensure_krbq_coarse_header_for(
     let need = hdr.coarse_prefix_bytes();
 
     let full_prefix = if probe.len() >= need {
-        probe[..need].to_vec()
+        probe.slice(..need)
     } else {
         let rem_start = vec_entry.offset + probe.len() as u64;
         let rem_end = vec_entry.offset + need as u64;
@@ -262,7 +297,7 @@ pub async fn ensure_krbq_coarse_header_for(
         let mut combined = Vec::with_capacity(need);
         combined.extend_from_slice(&probe);
         combined.extend_from_slice(&rem);
-        combined
+        combined.into()
     };
 
     let coarse = KrbqCoarseIndex::from_prefix_bytes(&full_prefix)?;

@@ -439,6 +439,26 @@ impl KrbqHeader {
         Ok(())
     }
 
+    /// Estimate the flat writer's prefix with per-leaf summaries. This is
+    /// only an I/O hint: old, custom or rebalanced layouts can differ. The
+    /// parsed header and directory still determine the actual layout.
+    pub(crate) fn flat_prefix_hint(count: usize, dim: usize, nlist: usize) -> Option<u64> {
+        if count == 0
+            || count > DEFAULT_HIERARCHICAL_THRESHOLD
+            || nlist != choose_nlist(count)
+            || dim == 0
+        {
+            return None;
+        }
+        // The dimension comes from the footer. Avoid unchecked padding
+        // or multiplication until the real KRBQ header has been parsed.
+        let pad = dim.max(16).checked_next_power_of_two()?;
+        let per_leaf = pad
+            .checked_mul(2)?
+            .checked_add(4 + 16 + KRBQ_SUMMARY_BYTES)?;
+        Some(KRBQ_HEADER_SIZE.checked_add(nlist.checked_mul(per_leaf)?)? as u64)
+    }
+
     /// Number of leading bytes of `vec.idx` required for Layer 3 cold `vec_header.bin`:
     /// - `KRBQ v1` (flat): `[0 .. partitions_off]`
     /// - `KRBQ v2` (hierarchical): `[0 .. dir_off]` (L1 super-centroids only, ALWAYS `< 512 KiB`!).
