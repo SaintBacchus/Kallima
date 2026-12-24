@@ -1933,6 +1933,7 @@ def open(
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
+    adaptive_ivf_probes: bool = False,
     docs_range_overfetch_bytes: int = 384 * 1024,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 32 * 1024 * 1024,
@@ -1947,6 +1948,10 @@ def open(
     embedder: EmbedFn | None = None,
 ) -> KallimaClient:
     """Opens an in-process embedded `KallimaClient`.
+
+    `adaptive_ivf_probes=True` lets an unfiltered primary vector query on
+    one fully visible high-dimensional cosine segment probe more IVF cells
+    when centroid scores cluster closely. This may increase Range traffic.
 
     `adaptive_ranges=True` allows each query to vary its Range concurrency with
     measured request latency and available memory. `max_parallel_ranges` remains
@@ -2090,6 +2095,7 @@ def open(
         },
         "default_fulltext_engine": fulltext_engine,
         "default_vector_engine": vector_engine,
+        "adaptive_ivf_probes": bool(adaptive_ivf_probes),
         "default_tokenizer": default_tokenizer,
     }
     if guardrails is not None:

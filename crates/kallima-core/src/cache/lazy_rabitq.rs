@@ -278,6 +278,16 @@ pub struct LazyRabitqHandle {
 }
 
 impl super::NamespaceCacheManager {
+    pub(crate) fn supports_adaptive_probes(&self, seg: &super::OpenedSegment) -> bool {
+        let id = seg
+            .vec_reader
+            .as_ref()
+            .map(|r| r.engine_id())
+            .or_else(|| seg.lazy_rabitq.as_ref().map(|r| r.engine_id()));
+        id.and_then(|name| self.registry.get_vector(name).ok())
+            .is_some_and(|backend| backend.supports_adaptive_probes())
+    }
+
     // Use the same registered backend settings as the mmap reader. The
     // ordinary single-branch Range path keeps its existing default budget.
     pub(crate) fn fusion_nprobe(&self, handle: &LazyRabitqHandle) -> Result<usize> {
@@ -689,6 +699,7 @@ impl LazyRabitqHandle {
             top_k,
             rerank_exact,
             None,
+            false,
             docs,
             LazyPredicate::Ids(pred),
             filter,
@@ -730,6 +741,7 @@ impl LazyRabitqHandle {
                 limit,
                 true,
                 None,
+                false,
                 docs,
                 LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
@@ -754,6 +766,7 @@ impl LazyRabitqHandle {
         top_k: usize,
         rerank_exact: bool,
         fusion_nprobe: Option<usize>,
+        adaptive: bool,
         docs: &MmapDocStore,
         pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
@@ -935,6 +948,13 @@ impl LazyRabitqHandle {
             top_k.saturating_mul(8).max(64)
         } else {
             fusion_limit.unwrap_or_else(|| top_k.saturating_mul(6).max(48))
+        };
+        let nprobe = if adaptive && !is_filtered && !fusion && matches!(pred, LazyPredicate::All) {
+            self.coarse
+                .header
+                .adaptive_nprobe(nprobe, ranked.len(), |i| ranked[i].c_base)
+        } else {
+            nprobe
         };
         let mut waves = ProbeWaves::new(
             nprobe,

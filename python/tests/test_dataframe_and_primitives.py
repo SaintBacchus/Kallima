@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from array import array
+import json
 from pathlib import Path
 
 import pytest
@@ -632,6 +633,27 @@ def test_live_oss_python_sdk_slices_1_to_5_if_env_present(tmp_path):
             writer.delete_namespace(ns)
         finally:
             writer.delete_namespace(branch_ns)
+
+
+def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
+    native = kallima._NativeEngine
+    configs = []
+
+    class RecordingEngine:
+        @staticmethod
+        def open_from_json(config, threads):
+            configs.append(json.loads(config))
+            return native.open_from_json(config, threads)
+
+    monkeypatch.setattr(kallima, "_NativeEngine", RecordingEngine)
+    with kallima.open(":memory:", adaptive_ranges=True):
+        pass
+    with kallima.open(":memory:", adaptive_ivf_probes=True):
+        pass
+    assert [(c["adaptive_ivf_probes"], c["io"]["adaptive_ranges"]) for c in configs] == [
+        (False, True),
+        (True, False),
+    ]
 
 
 def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):

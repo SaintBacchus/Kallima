@@ -312,6 +312,11 @@ pub fn extract_doc_filter_summary(
 pub trait VectorBackend: Send + Sync {
     fn engine_id(&self) -> &'static str;
 
+    /// A backend with an explicit probe ratio can decline per-query expansion.
+    fn supports_adaptive_probes(&self) -> bool {
+        false
+    }
+
     /// Optional first-wave probe budget for a Range reader serving RRF.
     /// Backends without partitioned Range access need no override.
     fn fusion_nprobe(&self, _partitions: usize) -> Option<usize> {
@@ -389,6 +394,17 @@ pub trait VectorReader: Send + Sync {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>>;
+
+    /// Single, fully visible primary vector branch. Preserve the visibility
+    /// predicate and the normal search contract for all other implementations.
+    fn search_adaptive(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        predicate: &dyn DocIdPredicate,
+    ) -> Result<Vec<VectorHit>> {
+        self.search(query, top_k, Some(predicate))
+    }
 
     /// Produce one branch of a multi-branch query before exact rescoring.
     /// Readers with a Range counterpart can match its partition selection.

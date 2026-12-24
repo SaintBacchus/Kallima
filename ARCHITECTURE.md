@@ -651,6 +651,7 @@ Kallima/
 ```toml
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
+adaptive_ivf_probes = false  # 高维 ivf-rabitq-v1 可按质心分数增加探测分区
 
 [storage]
 # 支持 "local"、"oss"、"cos"、"s3" 或 "memory"
@@ -1005,6 +1006,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 62（向量扫描与候选选择）**
     - [懒加载的标量过滤与时间窗口](docs/COW_MANIFEST_DESIGN.md#vector-cpu)保留 KCOL 行号位图，叠加删除和新版本遮罩。无过滤且时间窗口覆盖全部行时，仅检查探测行的跨段和增量覆盖。段无删除且没有更新来源时可跳过该检查。探测量和直读阈值仍按原策略决定。
     - 近似候选按估算分和物理槽号选取固定预算的前缀，再排序。常规自适应精排保留误差上界可能入选的候选，按第 K 大下界裁剪。沿用已有分区、行缓存和精排预算。见[零 HTTP 查询对照](BENCHMARKS.md#slice-62)。
+
+  - **Slice 63B（高维向量自适应探测）**
+    - 顶层 `adaptive_ivf_probes = true` 或 Python `kallima.open(..., adaptive_ivf_probes=True)` 允许默认 4-bit IVF 后端对[符合条件的单段查询](docs/COW_MANIFEST_DESIGN.md#adaptive-ivf)扩大探测范围。mmap 和 Range 共用分区选择逻辑。该选项与 `io.adaptive_ranges` 独立，旧配置默认关闭。完整构造 Rust `EngineConfig` 时需补充该字段。
+    - [DBpedia 冷查对照](BENCHMARKS.md#slice-63b)显示精排召回提高，但远程流量也明显增加。切换开关无需重建索引。
 
   - **Slice 64（Range 并发与串行依赖）**
     - [调度器](docs/COW_MANIFEST_DESIGN.md#range-scheduling)默认固定并发 4。设置 `io.adaptive_ranges = true` 后，按已观测启动延迟选择 4、8 或 16 路，始终受 `max_parallel_ranges`、全局优先级、内存和在途字节限制。Python 可用 `kallima.open(..., adaptive_ranges=True, max_parallel_ranges=16)`。旧配置文件沿用默认值。Rust 完整列出 `IoConfig` 字段时需补充新开关。

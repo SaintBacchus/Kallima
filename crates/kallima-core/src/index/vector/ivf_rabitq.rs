@@ -105,6 +105,7 @@ impl RabitqBits {
 pub struct IvfRabitqVectorBackend {
     bits: RabitqBits,
     nprobe_ratio: f32,
+    default_probes: bool,
     hierarchical_threshold: usize,
     #[cfg(test)]
     force_wide_ids: bool,
@@ -112,7 +113,10 @@ pub struct IvfRabitqVectorBackend {
 
 impl Default for IvfRabitqVectorBackend {
     fn default() -> Self {
-        Self::new(RabitqBits::Bits4, 0.16)
+        Self {
+            default_probes: true,
+            ..Self::new(RabitqBits::Bits4, 0.16)
+        }
     }
 }
 
@@ -121,6 +125,7 @@ impl IvfRabitqVectorBackend {
         Self {
             bits,
             nprobe_ratio: nprobe_ratio.clamp(0.02, 1.0),
+            default_probes: false,
             hierarchical_threshold: DEFAULT_HIERARCHICAL_THRESHOLD,
             #[cfg(test)]
             force_wide_ids: false,
@@ -221,6 +226,46 @@ pub struct KrbqHeader {
 }
 
 impl KrbqHeader {
+    /// Choose a prefix of already ranked non-empty leaves, before any leaf
+    /// reads. For cosine, the ranking score is the query/centroid dot product.
+    /// Use the runner-up so a single exceptional centroid cannot hide a
+    /// dense group of near ties. The gap of 0.20 was calibrated on 1536d
+    /// data (Slice-63B). Limit expansion to 1.8x
+    /// (rounded) and 52 leaves, without ever shrinking the original budget.
+    pub fn adaptive_nprobe(
+        &self,
+        base: usize,
+        available: usize,
+        score: impl Fn(usize) -> f32,
+    ) -> usize {
+        let base = base.min(available);
+        if self.version != KRBQ_VERSION
+            || self.bits != RabitqBits::Bits4
+            || self.metric != DistanceMetric::Cosine
+            || self.dim < 1536
+            || self.nlist <= 160
+            || !(2..52).contains(&base)
+            || base == available
+        {
+            return base;
+        }
+        let reference = score(1);
+        if !reference.is_finite() || reference <= 0.0 {
+            return base;
+        }
+        let ceiling = ((base * 9 + 2) / 5).min(52).min(available);
+        for count in base..ceiling {
+            let gap = reference - score(count - 1);
+            if !gap.is_finite() || gap < 0.0 {
+                return base;
+            }
+            if gap >= 0.20 {
+                return count;
+            }
+        }
+        ceiling
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < KRBQ_HEADER_SIZE || &bytes[0..4] != KRBQ_MAGIC {
             return Err(KallimaError::CorruptArtifact("invalid KRBQ header".into()));
@@ -1875,6 +1920,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
         self.bits.engine_id()
     }
 
+    fn supports_adaptive_probes(&self) -> bool {
+        self.default_probes
+    }
+
     fn fusion_nprobe(&self, partitions: usize) -> Option<usize> {
         Some(compute_nprobe(partitions, self.nprobe_ratio))
     }
@@ -3071,6 +3120,27 @@ impl VectorReader for IvfRabitqVectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>> {
+        self.search_partitions(query, top_k, filter, false)
+    }
+
+    fn search_adaptive(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        predicate: &dyn DocIdPredicate,
+    ) -> Result<Vec<VectorHit>> {
+        self.search_partitions(query, top_k, Some(predicate), true)
+    }
+}
+
+impl IvfRabitqVectorReader {
+    fn search_partitions(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        filter: Option<&dyn DocIdPredicate>,
+        adaptive: bool,
+    ) -> Result<Vec<VectorHit>> {
         if query.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
                 expected: self.coarse.header.dim,
@@ -3136,7 +3206,13 @@ impl VectorReader for IvfRabitqVectorReader {
         } else {
             0
         };
-        let mut target_probes = self.nprobe.min(ranked.len());
+        let mut target_probes = if adaptive {
+            self.coarse
+                .header
+                .adaptive_nprobe(self.nprobe, ranked.len(), |i| ranked[i].1)
+        } else {
+            self.nprobe.min(ranked.len())
+        };
         let mut scanned_docs = 0usize;
         let mut allowed_evaluated = 0usize;
         let mut part_cands: Vec<RabitqCandidate> = Vec::with_capacity(256);
@@ -3170,12 +3246,14 @@ impl VectorReader for IvfRabitqVectorReader {
                 }
             } else {
                 if probed == self.nprobe.min(ranked.len()) {
-                    target_probes = adaptive_filtered_target_probes(
+                    // An expanded prefix is a floor. Keep the predicate path’s
+                    // existing fallback if too few eligible candidates survive.
+                    target_probes = target_probes.max(adaptive_filtered_target_probes(
                         self.nprobe,
                         ranked.len(),
                         allowed_evaluated,
                         scanned_docs,
-                    );
+                    ));
                 }
                 if probed >= target_probes && allowed_evaluated >= min_filtered_hits {
                     break;
@@ -4134,6 +4212,83 @@ mod krbq_ids {
             .build(&records, 3, DistanceMetric::Dot, path, &budget)
             .unwrap();
         records
+    }
+
+    #[test]
+    fn adaptive_probes_preserve_explicit_backend_ratios() {
+        assert!(IvfRabitqVectorBackend::new_4bit().supports_adaptive_probes());
+        assert!(!IvfRabitqVectorBackend::new_1bit().supports_adaptive_probes());
+        for ratio in [0.02, 0.16, 1.0] {
+            let backend = IvfRabitqVectorBackend::new(RabitqBits::Bits4, ratio);
+            assert!(!backend.supports_adaptive_probes());
+        }
+    }
+
+    #[test]
+    fn adaptive_probes_expansion_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vec");
+        build(&path, false, false);
+        let header = KrbqHeader::parse(&fs::read(path).unwrap()).unwrap();
+        let h = KrbqHeader {
+            dim: 1536,
+            nlist: 315,
+            metric: DistanceMetric::Cosine,
+            ..header
+        };
+        // The runner-up, not the best score, is the reference. Closing
+        // the gap exactly at the threshold terminates the prefix.
+        let gap_at = |k| {
+            h.adaptive_nprobe(29, 315, |i| match i {
+                1 => 0.20,
+                i if i >= 28 => {
+                    if i + 1 >= k {
+                        0.0
+                    } else {
+                        0.05
+                    }
+                }
+                _ => panic!("unexpected rank"),
+            })
+        };
+        assert_eq!(gap_at(29), 29);
+        assert_eq!(gap_at(41), 41);
+        assert_eq!(gap_at(90), 52);
+        assert_eq!(h.adaptive_nprobe(29, 35, |_| 0.5), 35);
+        assert_eq!(h.adaptive_nprobe(24, 315, |_| 0.5), 43);
+        for score in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(h.adaptive_nprobe(29, 315, |_| score), 29);
+        }
+        assert_eq!(
+            h.adaptive_nprobe(29, 315, |i| if i == 1 { 0.5 } else { f32::NAN }),
+            29
+        );
+        for other in [
+            KrbqHeader { dim: 1024, ..h },
+            KrbqHeader { nlist: 160, ..h },
+            KrbqHeader {
+                bits: RabitqBits::Bits1,
+                ..h
+            },
+            KrbqHeader {
+                metric: DistanceMetric::Dot,
+                ..h
+            },
+            KrbqHeader {
+                metric: DistanceMetric::L2,
+                ..h
+            },
+            KrbqHeader { version: 2, ..h },
+            KrbqHeader { version: 3, ..h },
+        ] {
+            assert_eq!(other.adaptive_nprobe(29, 315, |_| panic!("read score")), 29);
+        }
+        for (base, available) in [(29, 0), (0, 315), (29, 17), (29, 29), (64, 315)] {
+            assert_eq!(
+                h.adaptive_nprobe(base, available, |_| panic!("read score")),
+                base.min(available)
+            );
+        }
     }
 
     #[test]

@@ -777,6 +777,7 @@ def open(
     tick_interval_ms: int = 500,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
+    adaptive_ivf_probes: bool = False,
     docs_range_overfetch_bytes: int = 393216,
     io_max_retries: int = 3,
     max_bg_bytes_per_sec: int = 33554432,

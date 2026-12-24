@@ -27,6 +27,10 @@ pub struct EngineConfig {
     pub default_fulltext_engine: String,
     #[serde(default = "default_vector_engine")]
     pub default_vector_engine: String,
+    /// Allow extra IVF probes for ambiguous high-dimensional cosine queries.
+    /// Off by default because a wider search can require additional Range reads.
+    #[serde(default)]
+    pub adaptive_ivf_probes: bool,
     #[serde(default = "crate::types::default_tokenizer_id")]
     pub default_tokenizer: String,
     /// Optional global fallback quota applied to namespaces without a per-namespace Manifest quota.
@@ -110,6 +114,7 @@ impl Default for EngineConfig {
             guardrails: QueryGuardrailsConfig::default(),
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
+            adaptive_ivf_probes: false,
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
             usage_max_tracked_namespaces: default_usage_max_tracked_namespaces(),
@@ -1037,6 +1042,17 @@ mod tests {
             prod.io.max_parallel_ranges,
             EngineConfig::default().io.max_parallel_ranges
         );
+    }
+
+    #[test]
+    fn adaptive_ivf_probes_require_opt_in() {
+        let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.adaptive_ivf_probes);
+        let cfg = EngineConfig::from_toml_str("adaptive_ivf_probes = true").unwrap();
+        let restored: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.adaptive_ivf_probes);
+        assert!(!restored.io.adaptive_ranges);
     }
 
     #[test]

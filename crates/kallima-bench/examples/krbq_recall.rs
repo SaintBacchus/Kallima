@@ -27,6 +27,9 @@ struct Args {
     /// Use rows 100..1000 only after freezing the comparison on 0..100.
     #[arg(long)]
     holdout: bool,
+    /// Also replay the opt-in high-dimensional policy using only centroid scores.
+    #[arg(long)]
+    adaptive: bool,
     /// Additional unfiltered partition counts. Always replay the native policy.
     #[arg(long, value_delimiter = ',', default_value = "36,44,52,60,72,88")]
     probes: Vec<usize>,
@@ -185,6 +188,13 @@ impl Replay {
                     .as_ref()
                     .is_none_or(|f| s.may_match_filter(f, Some(&self.meta.column_catalog), None))
             });
+            // Decide before inspecting any ground truth. Filtered controls
+            // reuse the unchanged selectivity budget below.
+            let adaptive = (args.adaptive && pct == 100).then(|| {
+                self.coarse
+                    .header
+                    .adaptive_nprobe(BASE, ranked.len(), |i| ranked[i].1)
+            });
             let mut order = vec![0; self.coarse.header.nlist];
             for (i, &(pid, _, _)) in ranked.iter().enumerate() {
                 order[pid] = i + 1;
@@ -247,6 +257,14 @@ impl Replay {
                     ("native", target),
                 ]
             };
+            if args.adaptive {
+                let native = plans
+                    .iter()
+                    .find(|(label, _)| *label == "native")
+                    .ok_or("missing baseline")?
+                    .1;
+                plans.push(("adaptive", adaptive.unwrap_or(native)));
+            }
             plans.sort_by_key(|&(_, p)| p);
             for (strategy, count) in plans {
                 extend(&mut rows, count)?;
@@ -313,13 +331,20 @@ impl Replay {
                             exact.contains(&gold[i]),
                         )
                     });
-                    let report = json!({
+                    let mut report = json!({
                         "q": q.index, "visible": pct, "policy": strategy,
                         "probes": count, "floor": floor, "matched": matched,
                         "scanned": first, "candidates": rows.len(), "truth": gold,
                         "leaf_rank": leaves, "approx_rank": ranks.map(|r| r.map(|i| i+1)),
                         "approx": approx, "picked": picked, "exact": exact, "stage": stages,
                     });
+                    if strategy == "adaptive" && pct == 100 {
+                        report["second_score"] = json!(ranked[1].1);
+                        report["boundary_scores"] = json!(ranked[BASE - 1..52.min(ranked.len())]
+                            .iter()
+                            .map(|item| item.1)
+                            .collect::<Vec<_>>());
+                    }
                     serde_json::to_writer(&mut *out, &report)?;
                     writeln!(out)?;
                 }

@@ -4583,6 +4583,19 @@ impl KallimaEngine {
             + usize::from(req.vector.is_some())
             + req.multi_vectors.len();
         let fusion = active_branches > 1;
+        // Apply the same eligibility test before choosing a cached or Range
+        // reader. Visibility and TTL are checked separately on both paths.
+        let adaptive = self.inner.cfg.adaptive_ivf_probes
+            && !fusion
+            && req.vector.is_some()
+            && req.filter.is_none()
+            && segments.len() == 1
+            && segments[0].del_bitmap.is_empty()
+            && delta.is_empty()
+            && self
+                .inner
+                .cache
+                .supports_adaptive_probes(&segments[0].reader);
 
         // Async Stage: Execute any partition-level HTTP Range `LazyRabitqHandle` vector searches
         // (both primary vector and per-space named vectors) on the async IO runtime first!
@@ -4635,6 +4648,7 @@ impl KallimaEngine {
                                     fusion
                                         .then(|| self.inner.cache.fusion_nprobe(lazy))
                                         .transpose()?,
+                                    adaptive,
                                     &seg.reader.docs,
                                     pred,
                                     req.filter.as_ref(),
@@ -4701,6 +4715,7 @@ impl KallimaEngine {
                                 fusion
                                     .then(|| self.inner.cache.fusion_nprobe(lazy))
                                     .transpose()?,
+                                false,
                                 &seg.reader.docs,
                                 pred,
                                 req.filter.as_ref(),
@@ -4888,7 +4903,15 @@ impl KallimaEngine {
                                 && seg.reader.docs.has_lossless_vectors()
                                 && vr.engine_id() != "flat-f32-v1";
                             let t_s1 = Instant::now();
-                            let stage1 = search_stage1(vr.as_ref(), q_vec, should_rerank, &pred)?;
+                            let stage1 = if adaptive && matches!(base_allow, DocFilterSet::All) {
+                                vr.search_adaptive(
+                                    q_vec,
+                                    vector_stage1_k(candidate_k, should_rerank),
+                                    &pred,
+                                )?
+                            } else {
+                                search_stage1(vr.as_ref(), q_vec, should_rerank, &pred)?
+                            };
                             collector_cpu.add_vec_fastscan_us(t_s1.elapsed().as_micros() as u64);
                             collector_cpu.add_candidates_stage1(stage1.len() as u64);
 
