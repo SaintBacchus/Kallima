@@ -270,6 +270,23 @@ impl RootLog {
         source: Manifest,
         listing: &NamespaceRemoteListing,
     ) -> Result<(Legacy, LegacyData, bool)> {
+        let mut batches = Vec::new();
+        let (prefix, source, sealed) = self
+            .scan_with(p, source, listing, |_, batch, len, crc| {
+                batches.push((batch, len, crc));
+                Ok(())
+            })
+            .await?;
+        Ok((prefix, (source, batches), sealed))
+    }
+
+    async fn scan_with(
+        &self,
+        p: &Prepare,
+        source: Manifest,
+        listing: &NamespaceRemoteListing,
+        mut visit: impl FnMut(&Manifest, WalBatch, usize, u32) -> Result<()>,
+    ) -> Result<(Legacy, Manifest, bool)> {
         let mut prefix = Legacy {
             prepare: p.clone(),
             last: source.compacted_wal_seq,
@@ -286,7 +303,6 @@ impl RootLog {
         let mut confirmed = p
             .confirmed
             .is_none_or(|c| c == (prefix.last, prefix.tail_sum));
-        let mut batches = Vec::new();
         let mut sealed = false;
         for &seq in listing
             .wal_seqs
@@ -323,12 +339,36 @@ impl RootLog {
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| corrupt("tail bytes overflow"))?;
             confirmed |= p.confirmed == Some((prefix.last, prefix.tail_sum));
-            batches.push((batch, data.len(), crc));
+            visit(&source, batch, data.len(), crc)?;
         }
         if !confirmed {
             return Err(corrupt("missing or modified pre-prepare tail"));
         }
-        Ok((prefix, (source, batches), sealed))
+        Ok((prefix, source, sealed))
+    }
+
+    // Only feed a private merge. No output may be exposed before checking the seal.
+    pub(crate) async fn visit_legacy(
+        &self,
+        root: &Root,
+        mut visit: impl FnMut(&Manifest, WalBatch) -> Result<()>,
+    ) -> Result<Option<Manifest>> {
+        let Some(legacy) = &root.view.legacy else {
+            return Ok(None);
+        };
+        let source = self.anchored_source(root, legacy).await?;
+        let (verified, source, sealed) = self
+            .scan_with(
+                &legacy.prepare,
+                source,
+                &self.inventory().await?,
+                |m, b, _, _| visit(m, b),
+            )
+            .await?;
+        if !sealed || &verified != legacy {
+            return Err(corrupt("sealed prefix mismatch"));
+        }
+        Ok(Some(source))
     }
 
     /// Validate the exact winning frame after a v3 PUT. A delayed create at

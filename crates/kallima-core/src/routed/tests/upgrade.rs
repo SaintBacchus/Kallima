@@ -283,6 +283,10 @@ async fn replay_physical_pages_preserves_optional_text_vectors_attributes_and_ma
         .collect();
     engine.upsert(NS, rows).await?;
     engine.compact(NS).await?;
+    // A smaller tier interleaves the first segment on both sides of a page boundary.
+    let extra = ["doc-0000-a", "doc-0255-a", "doc-0512-a"].map(seed);
+    let n = n + extra.len();
+    engine.upsert(NS, extra.into()).await?;
     let deleted = vec!["doc-0001".to_owned(), "doc-0256".to_owned()];
     engine.delete(NS, deleted.clone()).await?;
     engine.compact(NS).await?;
@@ -299,6 +303,10 @@ async fn replay_physical_pages_preserves_optional_text_vectors_attributes_and_ma
         .documents;
     assert_eq!(rows.len(), n - deleted.len());
     engine.shutdown().await;
+    let source = load_latest_manifest(&client(&objects), NS)
+        .await?
+        .ok_or("no source")?;
+    assert_eq!(source.segments.len(), 2);
     Upgrade::begin(client(&objects), NS, ISOLATED)
         .await?
         .finish()
@@ -309,6 +317,21 @@ async fn replay_physical_pages_preserves_optional_text_vectors_attributes_and_ma
     for row in rows {
         assert_eq!(docs.get(&row.id), Some(&row));
     }
+    cold.log
+        .commit(&cold.prepare_primary_index().await?)
+        .await?;
+    let oracle = cold.snapshot(1100, ValidityScope::All).await?;
+    let view = cold.lazy_snapshot(1100, ValidityScope::All).await?;
+    super::scan::compare(&view, &oracle).await?;
+    let head = view.page(512).await?;
+    let token = head.next.ok_or("missing cross-leaf cursor")?;
+    let tail = LazySnapshot::resume_in(client(&objects), NS, &token, 512).await?;
+    assert!(tail.next.is_none());
+    assert!(head
+        .documents
+        .iter()
+        .chain(&tail.documents)
+        .eq(oracle.iter()));
     Ok(())
 }
 
@@ -428,6 +451,7 @@ async fn lazy_v3_points_match_full_replay_across_text_pages_and_ordered_tail() -
         indexed.get_many(&ids).await?,
         ids.map(|id| eager.get(id).cloned())
     );
+    super::scan::compare(&indexed, &eager).await?;
     let indexed_expired = writer.lazy_snapshot(2_500, ValidityScope::All).await?;
     assert!(indexed_expired.get("d0256").await?.is_none());
     Ok(())
@@ -600,6 +624,11 @@ async fn primary_covers_seekable_pages_after_restart_and_checks_text_and_project
     for (id, result) in all.into_iter().zip(results) {
         assert_eq!(result.as_ref(), oracle.get(id), "{id}");
     }
+    super::scan::compare(&view, &oracle).await?;
+    let head = view.page(511).await?;
+    let token = head.next.ok_or("missing projection cursor")?;
+    let next = LazySnapshot::resume_in(client(&objects), NS, &token, 2).await?;
+    assert!(next.documents.iter().eq(oracle.iter().skip(511).take(2)));
     for (pattern, skip) in [("/points/", 3), ("/segments/", 0)] {
         store.fault_injector().add_rule(
             FaultRule::once(

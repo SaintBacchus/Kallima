@@ -1,7 +1,9 @@
+mod aggregation;
 mod compaction;
 mod incremental;
 mod lazy;
 mod primary;
+mod scan;
 mod validation;
 use super::*;
 use crate::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};

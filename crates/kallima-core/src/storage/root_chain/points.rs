@@ -1,7 +1,9 @@
 //! One immutable packed object per covered layer. The root checksums the
 //! sparse directory, then each parent checks the exact Range of its children.
 //! A negative is authoritative only within a committed, matching layer.
+mod scan;
 use super::*;
+pub(crate) use scan::{Ahead, LeafScan};
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Write};
 use streams::spool::Spool;
@@ -265,25 +267,13 @@ impl Index {
         log: &RootLog,
         span: Span,
     ) -> Result<T> {
-        let Span(start, len, raw, crc) = span;
-        let end = start
-            .checked_add(u64::from(len))
-            .filter(|n| *n <= self.size)
-            .ok_or_else(invalid)?;
-        if len == 0 || raw as usize > LIMIT || len as usize > LIMIT * 2 {
-            return Err(invalid());
-        }
+        let range = span.range(self)?;
         let bytes = log
             .store
-            .get_range(&self.path(log), start..end)
+            .get_range(&self.path(log), range)
             .await?
-            .filter(|v| v.len() == len as usize && crc32fast::hash(v) == crc)
             .ok_or_else(invalid)?;
-        let page = zstd::bulk::decompress(&bytes, raw as usize).map_err(corrupt)?;
-        if page.len() != raw as usize {
-            return Err(invalid());
-        }
-        serde_json::from_slice(&page).map_err(corrupt)
+        span.decode(&bytes)
     }
 
     // Sorted probes share one directory, one branch and one exact leaf at a
@@ -404,6 +394,27 @@ mod tests {
         assert_eq!(hits.len(), ids.len() + 1);
         assert!(matches!(hits[&long], Location(1, 0, None)));
         assert!(matches!(hits[&ids[0]], Location(1, 1, None)));
+        // An inclusive seek can start inside a leaf or between two IDs.
+        // The 3 leaf payloads are adjacent, so the seek costs one branch
+        // and one data request, without consulting point filters.
+        let mut scan = LeafScan::open(index.clone(), &log, Some("prefix-0000511")).await?;
+        let before = store.metrics().range_gets;
+        let batch = scan.read(&log, LEAF * 3).await?;
+        assert_eq!(batch.len(), 1 + LEAF * 2);
+        assert_eq!(batch[0].0, "prefix-0000511");
+        assert_eq!(store.metrics().range_gets - before, 2);
+        assert_eq!(scan.read(&log, 1).await?[0].0, "prefix-0001536");
+        let key = format!("prefix-{:07}x", FANOUT * LEAF - 2);
+        let mut scan = LeafScan::open(index.clone(), &log, Some(&key)).await?;
+        let batch = scan.read(&log, 3).await?;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, format!("prefix-{:07}", FANOUT * LEAF - 1));
+        let batch = scan.read(&log, 2).await?;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[1].0, long);
+        assert!(scan.read(&log, 1).await?.is_empty());
+        let mut scan = LeafScan::open(index, &log, Some("龍")).await?;
+        assert!(scan.read(&log, 1).await?.is_empty());
         for id in ids.iter().skip(1) {
             let Location(obj, row, _) = hits[id];
             assert_eq!(obj, 0);

@@ -1,5 +1,8 @@
 //! Read-only, unpinned metadata cuts. A handle cannot publish or authorize GC.
 use super::*;
+mod aggregate;
+mod pending;
+mod scan;
 use std::collections::BTreeSet;
 
 /// A fixed snapshot identity with deferred payload checks. Opening never
@@ -50,7 +53,16 @@ impl LazySnapshot {
     }
 
     async fn capture(reader: RoutedWriter, now_ms: i64, validity: ValidityScope) -> Result<Self> {
-        let root = reader.log.select_read_root(None).await?;
+        Self::at(reader, now_ms, validity, None).await
+    }
+
+    async fn at(
+        reader: RoutedWriter,
+        now_ms: i64,
+        validity: ValidityScope,
+        epoch: Option<u64>,
+    ) -> Result<Self> {
+        let root = reader.log.select_read_root(epoch).await?;
         let opened = async {
             reader.log.check_legacy_seal(&root).await?;
             Directory::open(

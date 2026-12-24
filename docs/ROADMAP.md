@@ -110,7 +110,7 @@
 - [x] **Slice-48　持久化主键索引与点读**。[根提交与分页定位](COW_MANIFEST_DESIGN.md#point-index)覆盖旧段和已归并文件，支持按输入顺序批量读取。[千万条点查和段数对照](../BENCHMARKS.md#slice-48)记录首条、末条、未命中及构建成本。
 - [x] **Slice-49　增量写入与条件判断**。[按批读取](../crates/kallima-core/src/routed/working_set.rs)关联 ID，维护精确的存活配额统计。[同根对照](../BENCHMARKS.md#slice-49)分开验证条件写的准备和提交。
 - [x] **Slice-50　增量验证 WAL 与 KRUN**。写者可显式开启[同一检查点内的校验复用](COW_MANIFEST_DESIGN.md#proof-reuse)。[逐对象对照](../BENCHMARKS.md#slice-50)覆盖追加、压实、切换和冷开。
-- [ ] **Slice-51　流式扫描、分页与聚合**。固定快照，有界归并与溢写。
+- [x] **Slice-51　流式扫描、分页与聚合**。[原根续页、按 ID 归并和分组外排](COW_MANIFEST_DESIGN.md#lazy-scan)通过全量模型对照。分别记录[首屏与逐行全扫](../BENCHMARKS.md#slice-51)。
 - [ ] **Slice-52　分区全文检索**。按需访问倒排并统一全局评分。
 - [ ] **Slice-53　分区向量检索**。按候选分区获取数据并精排，验证召回。
 - [ ] **Slice-54　固定资源的规模验收**。千万、亿和十亿级分别实测，核对积压与长尾。

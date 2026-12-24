@@ -7,7 +7,7 @@ use crate::storage::{
     manifest::{Manifest, SegmentRef},
     validate_namespace_id,
 };
-pub(super) use primary::lookup_many;
+pub(super) use primary::{lookup_many, scan::BaseScan};
 use std::path::PathBuf;
 
 /// A replay must not reuse files from another incarnation, even across processes.
@@ -65,56 +65,65 @@ pub(super) fn state(source: &Manifest, batches: &[(WalBatch, usize, u32)]) -> Re
         keys: BTreeMap::new(),
     };
     for (batch, _, _) in batches {
-        if state.wal_seq.checked_add(1) != Some(batch.seq) {
-            return Err(KallimaError::CorruptArtifact(
-                "non-contiguous v3 WAL tail".into(),
-            ));
-        }
-        state.wal_seq = batch.seq;
-        for op in &batch.ops {
-            let doc = match op {
-                WalOp::Upsert { document } => document,
-                WalOp::Supersede {
-                    old_id,
-                    new_document,
-                    effective_at_ms,
-                    idempotency_key,
-                } => {
-                    if let Some(key) = idempotency_key {
-                        if state.legacy_keys.contains_key(key) || state.keys.contains_key(key) {
-                            return Err(KallimaError::CorruptArtifact(
-                                "duplicate v3 supersede key".into(),
-                            ));
-                        }
-                        state.keys.insert(
-                            key.clone(),
-                            SupersedeResult {
-                                namespace: source.namespace_id.clone(),
-                                wal_seq: batch.seq,
-                                old_id: old_id.clone(),
-                                new_id: new_document.id.clone(),
-                                effective_at_ms: *effective_at_ms,
-                                deduplicated: false,
-                            },
-                        );
-                    }
-                    new_document
-                }
-                WalOp::Patch { .. } | WalOp::Delete { .. } | WalOp::RecordAccess { .. } => continue,
-                WalOp::UpsertEdges { .. } | WalOp::DeleteEdges { .. } => {
-                    return Err(graph_unsupported())
-                }
-            };
-            if let Some(v) = &doc.vector {
-                check_vector(v, *state.vector_dim.get_or_insert(v.len()))?;
-            }
-            for (space, v) in &doc.named_vectors {
-                crate::validate_vector_space_name(space)?;
-                check_vector(v, *state.named_dims.entry(space.clone()).or_insert(v.len()))?;
-            }
-        }
+        advance_state(&mut state, source, batch)?;
     }
     Ok(state)
+}
+
+pub(super) fn advance_state(
+    state: &mut WriteState,
+    source: &Manifest,
+    batch: &WalBatch,
+) -> Result<()> {
+    if state.wal_seq.checked_add(1) != Some(batch.seq) {
+        return Err(KallimaError::CorruptArtifact(
+            "non-contiguous v3 WAL tail".into(),
+        ));
+    }
+    state.wal_seq = batch.seq;
+    for op in &batch.ops {
+        let doc = match op {
+            WalOp::Upsert { document } => document,
+            WalOp::Supersede {
+                old_id,
+                new_document,
+                effective_at_ms,
+                idempotency_key,
+            } => {
+                if let Some(key) = idempotency_key {
+                    if state.legacy_keys.contains_key(key) || state.keys.contains_key(key) {
+                        return Err(KallimaError::CorruptArtifact(
+                            "duplicate v3 supersede key".into(),
+                        ));
+                    }
+                    state.keys.insert(
+                        key.clone(),
+                        SupersedeResult {
+                            namespace: source.namespace_id.clone(),
+                            wal_seq: batch.seq,
+                            old_id: old_id.clone(),
+                            new_id: new_document.id.clone(),
+                            effective_at_ms: *effective_at_ms,
+                            deduplicated: false,
+                        },
+                    );
+                }
+                new_document
+            }
+            WalOp::Patch { .. } | WalOp::Delete { .. } | WalOp::RecordAccess { .. } => continue,
+            WalOp::UpsertEdges { .. } | WalOp::DeleteEdges { .. } => {
+                return Err(graph_unsupported())
+            }
+        };
+        if let Some(v) = &doc.vector {
+            check_vector(v, *state.vector_dim.get_or_insert(v.len()))?;
+        }
+        for (space, v) in &doc.named_vectors {
+            crate::validate_vector_space_name(space)?;
+            check_vector(v, *state.named_dims.entry(space.clone()).or_insert(v.len()))?;
+        }
+    }
+    Ok(())
 }
 
 fn check_manifest(source: &Manifest) -> Result<()> {

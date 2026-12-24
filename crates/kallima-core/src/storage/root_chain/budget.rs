@@ -176,7 +176,30 @@ pub(in crate::storage) async fn transfer(bytes: u64, upload: bool) {
     tokio::time::sleep_until(deadline).await;
 }
 
+// Foreground scans have a separate disk cap. Preserve any enclosing
+// maintenance admission and transfer pacing.
+struct ScanLimit {
+    limit: u64,
+    used: AtomicU64,
+}
+tokio::task_local! {static SCAN: Arc<ScanLimit>;}
+
+pub(crate) async fn with_scratch_limit<T>(
+    bytes: u64,
+    task: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    SCAN.scope(
+        Arc::new(ScanLimit {
+            limit: bytes,
+            used: AtomicU64::new(0),
+        }),
+        task,
+    )
+    .await
+}
+
 pub(super) struct Scratch {
+    scan: Option<Arc<ScanLimit>>,
     job: Option<Arc<Job>>,
     bytes: u64,
 }
@@ -184,16 +207,31 @@ impl Default for Scratch {
     fn default() -> Self {
         Self {
             job: CURRENT.try_with(Arc::clone).ok(),
+            scan: SCAN.try_with(Arc::clone).ok(),
             bytes: 0,
         }
     }
 }
 impl Scratch {
     pub(super) fn reserve(&mut self, bytes: u64) -> Result<()> {
+        if let Some(scan) = &self.scan {
+            scan.used
+                .try_update(Relaxed, Relaxed, |used| {
+                    used.checked_add(bytes).filter(|n| *n <= scan.limit)
+                })
+                .map_err(|used| KallimaError::ResourceExhausted {
+                    pool: "scan_scratch",
+                    requested: bytes,
+                    available: scan.limit.saturating_sub(used),
+                })?;
+        }
         if let Some(job) = &self.job {
             let mut cap = job.pool.lock();
             let available = cap.limits.scratch_bytes.saturating_sub(cap.disk);
             if bytes > available {
+                if let Some(scan) = &self.scan {
+                    scan.used.fetch_sub(bytes, Relaxed);
+                }
                 return Err(KallimaError::ResourceExhausted {
                     pool: "maintenance_scratch",
                     requested: bytes,
@@ -210,6 +248,9 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if let Some(scan) = &self.scan {
+            scan.used.fetch_sub(self.bytes, Relaxed);
+        }
         if let Some(job) = &self.job {
             job.pool.lock().disk -= self.bytes;
             job.disk.fetch_sub(self.bytes, Relaxed);

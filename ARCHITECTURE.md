@@ -959,6 +959,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - v4 写者可调用 `enable_incremental_validation()`。通过 `root_log()` 与压实和切换共享[最近一次检查的文件身份](docs/COW_MANIFEST_DESIGN.md#proof-reuse)。仅在强一致 LIST 和可靠 ETag 的对象存储上使用。原有根格式和默认严格验证保持不变。
     - 每轮重新检查代际、根链、路由和完整水位。可能命中的 WAL 批次仍读取全部分片。冷绑定、显式恢复、全量回放和 GC 不使用缓存跳过数据检查。[逐阶段验证](BENCHMARKS.md#slice-50)包含 LIST 开销。
 
+  - **Slice 51（按 ID 流式扫描）**
+    - v4 惰性快照提供 [scan、count、page 和冷续页](crates/kallima-core/src/routed/snapshot/lazy/scan.rs)。顺序遍历主键页，在每个窗口内按对象合并相邻 Range，恢复 ID 顺序。无索引的旧层外排行位置。与已排序的补丁、归并文件和分区 WAL 归并，最后判定可见性。
+    - [单属性分组](crates/kallima-core/src/routed/snapshot/lazy/aggregate.rs)可逐组输出计数和可选求和。高基数超出驻留预算时按输入次序外排，组间再按计数和键排序。详见[资源界限](docs/COW_MANIFEST_DESIGN.md#lazy-scan)与[千万行实测](BENCHMARKS.md#slice-51)。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

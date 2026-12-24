@@ -1,5 +1,6 @@
 //! Index the immutable v3 layer before applying any v3 WAL patches. Text
 //! remains in KSEG. Only seekable scalar pages carry a covering projection.
+pub(in crate::routed) mod scan;
 use super::*;
 use crate::storage::{
     kcol::{KcolReader, KCOL_BLOCK_SIZE as BLOCK},
@@ -154,6 +155,24 @@ fn add_segment(
     Ok(())
 }
 
+impl Projection {
+    fn validate(&self, reference: &SegmentRef) -> Result<()> {
+        let start = self
+            .page
+            .checked_mul(BLOCK)
+            .filter(|n| *n < reference.doc_count)
+            .ok_or_else(invalid)?;
+        if self.segment != reference.seg_id
+            || self.rows.len() != (reference.doc_count - start).min(BLOCK)
+            || self.frame.range.end > reference.size_bytes
+            || self.frame.range.is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 type Group<'a> = Vec<(&'a str, u32)>;
 
 async fn read_block(
@@ -166,18 +185,7 @@ async fn read_block(
     rows: &mut BTreeMap<String, Document>,
 ) -> Result<()> {
     let block: Projection = index.page(&reader.log, span).await?;
-    let start = block
-        .page
-        .checked_mul(BLOCK)
-        .filter(|n| *n < reference.doc_count)
-        .ok_or_else(invalid)?;
-    if block.segment != reference.seg_id
-        || block.rows.len() != (reference.doc_count - start).min(BLOCK)
-        || block.frame.range.end > reference.size_bytes
-        || block.frame.range.is_empty()
-    {
-        return Err(invalid());
-    }
+    block.validate(reference)?;
     let mut positions = Vec::new();
     for (slot, &(id, row)) in group.iter().enumerate() {
         if row as usize / BLOCK != block.page

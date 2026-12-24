@@ -89,6 +89,11 @@ impl RoutedSnapshot {
     pub fn get(&self, id: &str) -> Option<&Document> {
         self.documents.get(id)
     }
+    /// Borrow the already materialized rows in ascending ID order.
+    pub fn iter(&self) -> impl Iterator<Item = &Document> {
+        self.documents.values()
+    }
+
     pub fn count(&self) -> usize {
         self.documents.len()
     }

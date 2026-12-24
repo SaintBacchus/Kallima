@@ -20,7 +20,7 @@ struct Limits {
     bytes: u64,
 }
 
-pub(in crate::storage::root_chain) struct Spool {
+pub(crate) struct Spool {
     limits: Limits,
     pending: BTreeMap<String, Vec<u8>>,
     used: u64,
@@ -28,7 +28,7 @@ pub(in crate::storage::root_chain) struct Spool {
 }
 
 impl Spool {
-    pub(in crate::storage::root_chain) fn new(rows: usize, bytes: u64) -> Result<Self> {
+    pub(crate) fn new(rows: usize, bytes: u64) -> Result<Self> {
         if rows == 0 || bytes == 0 {
             return Err(KallimaError::InvalidArgument("zero spool limit".into()));
         }
@@ -47,7 +47,7 @@ impl Spool {
         self.insert_charged(id, data, 0)
     }
 
-    pub(in crate::storage::root_chain) fn insert(&mut self, id: &str, data: Vec<u8>) -> Result<()> {
+    pub(crate) fn insert(&mut self, id: &str, data: Vec<u8>) -> Result<()> {
         // Index payloads, unlike WAL operations, do not contain their key.
         self.insert_charged(id, data, id.len() as u64)
     }
@@ -107,9 +107,7 @@ impl Spool {
         }))
     }
 
-    pub(in crate::storage::root_chain) fn sorted(
-        mut self,
-    ) -> Result<Box<dyn Iterator<Item = Result<Row>> + Send>> {
+    pub(crate) fn sorted(mut self) -> Result<Box<dyn Iterator<Item = Result<Row>> + Send>> {
         if self.runs.is_empty() {
             return Ok(Box::new(self.pending.into_iter().map(Ok)));
         }
@@ -206,6 +204,7 @@ impl Run {
         let mut out = BufWriter::new(File::create_new(run.dir.path().join("1"))?);
         let (mut count, mut bytes, mut reserved) = (0, 0, 0u64);
         for row in rows {
+            crate::runtime::check_current_interrupt_now()?;
             let (id, data) = row?;
             let size = data.len() as u64;
             if size > limits.bytes {
@@ -378,6 +377,41 @@ mod tests {
 
     fn size(op: &WalOp) -> Result<usize> {
         Ok(serde_json::to_vec(op).map_err(std::io::Error::other)?.len())
+    }
+
+    #[tokio::test]
+    async fn foreground_limit_reclaims_files_and_reservations_on_failure() -> Result<()> {
+        crate::storage::root_chain::with_scratch_limit(22, async {
+            let mut spool = Spool::new(1, 128)?;
+            spool.insert("a", vec![1])?;
+            spool.insert("b", vec![2])?;
+            let path = spool.runs[0].dir.path().to_owned();
+            assert!(path.exists());
+            assert!(matches!(
+                spool.sorted(),
+                Err(KallimaError::ResourceExhausted {
+                    pool: "scan_scratch",
+                    available: 0,
+                    ..
+                })
+            ));
+            assert!(!path.exists());
+            // Retry inside the *same* scope. The second run is still open
+            // when its owning iterator is dropped before the first row.
+            let run = Run::write(
+                Limits {
+                    rows: 1,
+                    bytes: 128,
+                },
+                0,
+                std::iter::once(Ok(("a".into(), vec![1]))),
+            )?;
+            let retry = run.dir.path().to_owned();
+            drop(Merge::new(vec![run])?);
+            assert!(!retry.exists());
+            Ok(())
+        })
+        .await
     }
 
     #[test]
