@@ -54,7 +54,9 @@ def limits(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
         except ValueError:
             pass  # missing, "max", or malformed
         try:
-            memory_caps.append(int(read(group / "memory.max")))
+            cap = int(read(group / "memory.max"))
+            if cap > 0:
+                memory_caps.append(cap)
         except ValueError:
             pass
 

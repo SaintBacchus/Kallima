@@ -55,6 +55,7 @@ thread_local! {
 pub(super) enum Lookup {
     Full,
     Empty,
+    BodyEmpty,
     Projected {
         searcher: Searcher,
         _guard: QueryMemoryGuard,
@@ -69,6 +70,8 @@ enum Stop {
     Full,
     #[error("no matching body terms")]
     Empty,
+    #[error("no matching body terms; evaluate other fields only")]
+    BodyEmpty,
 }
 
 pub(super) fn open(
@@ -127,6 +130,7 @@ pub(super) fn open(
                     return Ok(match stop {
                         Stop::Full => Lookup::Full,
                         Stop::Empty => Lookup::Empty,
+                        Stop::BodyEmpty => Lookup::BodyEmpty,
                     });
                 }
             }
@@ -388,10 +392,10 @@ fn project(
             hits.push((key, ord));
         }
     }
-    // A hot path can rule out the query without fetching any term info.
+    // A hot path can rule out the body clause without fetching any term info.
     // Older splits already loaded it with the root: always check those bytes.
-    let skip = hits.is_empty() && probe.can_skip;
-    if tail > 0 && (!skip || pages.hot.is_none()) {
+    let body_empty = hits.is_empty();
+    if tail > 0 && (!body_empty || pages.hot.is_none()) {
         let terms = u64::from_le_bytes(
             pages.bytes[len - 16..len - 8]
                 .try_into()
@@ -414,8 +418,12 @@ fn project(
             return Err(invalid());
         }
     }
-    if skip {
-        return Err(io::Error::other(Stop::Empty));
+    if body_empty {
+        return Err(io::Error::other(if probe.can_skip {
+            Stop::Empty
+        } else {
+            Stop::BodyEmpty
+        }));
     }
     // Never expose a map with missing pages. Emit a complete query-only FST
     // with original ordinals. Keep the FileSlice length by putting unused

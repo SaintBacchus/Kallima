@@ -514,6 +514,34 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
             1,
         )?;
         term_reads();
+
+        let kallima_core::index::spi::DocFilterSet::Allow(expected_filter) =
+            local.evaluate_filter(Some(&even), 100)?
+        else {
+            panic!("expected Allow filter set");
+        };
+        let kallima_core::index::spi::DocFilterSet::Allow(actual_filter) =
+            reader.evaluate_filter(Some(&even), 100)?
+        else {
+            panic!("expected Allow filter set");
+        };
+        assert_eq!(actual_filter, expected_filter);
+        let filter_trace = std::mem::take(&mut *rec.trace.lock().unwrap());
+        if resident {
+            assert!(
+                !filter_trace
+                    .requests
+                    .iter()
+                    .any(|r| r.start < store + size && r.end > store),
+                "evaluate_filter unexpectedly read .store: {:?}",
+                filter_trace.requests
+            );
+        } else {
+            assert!(filter_trace
+                .requests
+                .iter()
+                .any(|r| r.start < store + size && r.end > store));
+        }
     }
 
     // Reject at the root, a high-fanout hex branch, and a deep node on a
@@ -523,6 +551,40 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         let read = term_reads();
         assert!(read.is_empty(), "cold .term reads for {q}: {read:?}");
     }
+
+    // Filtered misses and text-only boosts must still skip .term completely,
+    // while invalid filters still fail validation before sparse skipping.
+    let bad_regex = Filter::Regex {
+        field: "title".into(),
+        pattern: "[unclosed".into(),
+    };
+    assert!(open()?
+        .search_bm25("87rapidfrequencz", Some(&bad_regex), 100, 10)
+        .is_err());
+    check(
+        open()?.as_ref(),
+        "87rapidfrequencz",
+        Standard,
+        Some(&even),
+        0,
+    )?;
+    let filtered_miss = term_reads();
+    assert!(
+        filtered_miss.is_empty(),
+        "filtered hot miss read .term: {filtered_miss:?}"
+    );
+    let text_boost = FullTextOptions {
+        field_boosts: [("text".into(), 2.0)].into(),
+        ..Default::default()
+    };
+    assert!(open()?
+        .search_bm25_with_options("87rapidfrequencz", &text_boost, Some(&even), 100, 10)?
+        .is_empty());
+    let boosted_miss = term_reads();
+    assert!(
+        boosted_miss.is_empty(),
+        "text-boosted hot miss read .term: {boosted_miss:?}"
+    );
 
     // Reopen for each measurement so no warmed dictionary can hide a full read.
     for (q, count) in [("alpha", 3), (a.as_str(), 1), (near_miss.as_str(), 0)] {
@@ -578,6 +640,24 @@ fn large_ksp2_dictionary_is_sparse_and_query_local() -> Result<()> {
         |r: &dyn FullTextReader| r.search_bm25_with_options("onlytitle", &weighted, None, 100, 10);
     let expected = by_title(local.as_ref())?;
     assert_eq!(expected.len(), 1);
+    // Body miss with an active attribute boost must not fall back to loading
+    // the full body .term dictionary into the shared reader.
+    term_reads();
+    let fresh_weighted = open()?;
+    assert_eq!(by_title(fresh_weighted.as_ref())?, expected);
+    let weighted_term_reads = term_reads();
+    assert!(
+        weighted_term_reads.len() * 2 < terms.clone().count(),
+        "attr-boosted body miss downloaded full .term: {weighted_term_reads:?}"
+    );
+    assert!(fresh_weighted
+        .search_bm25_with_options("87rapidfrequencz", &weighted, None, 100, 10)?
+        .is_empty());
+    let weighted_hot_miss = term_reads();
+    assert!(
+        weighted_hot_miss.is_empty(),
+        "attr-boosted hot miss read .term: {weighted_hot_miss:?}"
+    );
     assert_eq!(by_title(shared)?, expected);
 
     // A failed block lookup must not become a cached miss. The same reader

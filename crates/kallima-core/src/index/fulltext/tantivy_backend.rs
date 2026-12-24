@@ -739,6 +739,11 @@ impl FullTextReader for TantivyReader {
         }
 
         let text_weight = options.field_boosts.get("text").copied().unwrap_or(1.0);
+        let has_attr_boost = self.fields.attr_body.is_some()
+            && options
+                .field_boosts
+                .iter()
+                .any(|(name, &boost)| name != "text" && boost > 0.0);
         use super::sparse_terms::Lookup;
         let shared = self.reader.searcher();
         let projected = match &self.range_fetcher {
@@ -755,19 +760,20 @@ impl FullTextReader for TantivyReader {
                     self.fields.body,
                     fetcher,
                     &tokens,
-                    filter.is_none() && options.field_boosts.is_empty(),
+                    !has_attr_boost,
                 )?
             }
             _ => Lookup::Full,
         };
-        let searcher = match &projected {
-            Lookup::Full => shared,
+        let (searcher, skip_body) = match &projected {
+            Lookup::Full => (shared, false),
             Lookup::Empty => return Ok(Vec::new()),
-            Lookup::Projected { searcher, .. } => searcher.clone(),
+            Lookup::BodyEmpty => (shared, true),
+            Lookup::Projected { searcher, .. } => (searcher.clone(), false),
         };
         let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
-        if text_weight > 0.0 {
+        if text_weight > 0.0 && !skip_body {
             if let Some(q) = self.build_field_text_query(
                 &searcher,
                 self.fields.body,
@@ -880,6 +886,11 @@ impl FullTextReader for TantivyReader {
                     message: e.to_string(),
                 })?;
 
+        if let Some(column) = &self.cached_ids {
+            if let Some(allow) = filter_ids(column, &doc_addrs)? {
+                return Ok(DocFilterSet::Allow(allow));
+            }
+        }
         let mut allow = HashSet::with_capacity(doc_addrs.len());
         for addr in doc_addrs {
             let doc: TantivyDocument = searcher.doc(addr).map_err(|e| KallimaError::Backend {
@@ -894,6 +905,11 @@ impl FullTextReader for TantivyReader {
     }
 }
 
+// ord_to_str replays a prefix-compressed block from its first key.
+// Point reads are cheap for a few hits. For larger sets, scan the
+// resident dictionary once in ordinal order.
+const FAST_ID_POINT_LIMIT: usize = 8;
+
 // Only return complete results. A missing value or insufficient scratch space
 // selects the original batched store lookup for the entire ranked set.
 fn ranked_ids(
@@ -902,12 +918,8 @@ fn ranked_ids(
 ) -> Result<Option<Vec<TextHit>>> {
     use crate::runtime::{check_current_interrupt, reserve_current_query_memory};
 
-    // ord_to_str replays a prefix-compressed block from its first key.
-    // Point reads are cheap for a few hits. For larger sets, scan the
-    // resident dictionary once in ordinal order and scatter back into rank.
-    const POINT_LIMIT: usize = 8;
     let mut pending = Vec::new();
-    let _scratch = if top.len() > POINT_LIMIT {
+    let _scratch = if top.len() > FAST_ID_POINT_LIMIT {
         let bytes = top
             .len()
             .saturating_mul(std::mem::size_of::<(u64, usize)>());
@@ -934,7 +946,7 @@ fn ranked_ids(
             return Ok(None);
         }
         let mut doc_id = String::new();
-        if top.len() > POINT_LIMIT {
+        if top.len() > FAST_ID_POINT_LIMIT {
             pending.push((ord, rank));
         } else if !matches!(column.ord_to_str(ord, &mut doc_id), Ok(true)) {
             return Ok(None);
@@ -962,6 +974,73 @@ fn ranked_ids(
         }
     }
     Ok(Some(hits))
+}
+
+fn filter_ids(
+    column: &tantivy::columnar::StrColumn,
+    addrs: &HashSet<DocAddress>,
+) -> Result<Option<HashSet<String>>> {
+    use crate::runtime::{check_current_interrupt, reserve_current_query_memory};
+
+    if addrs.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+    let scan = addrs.len() > FAST_ID_POINT_LIMIT;
+    let mut pending = Vec::new();
+    let _scratch = if scan {
+        let bytes = addrs.len().saturating_mul(std::mem::size_of::<u64>());
+        let Ok(guard) = reserve_current_query_memory(bytes as u64) else {
+            return Ok(None);
+        };
+        pending.reserve_exact(addrs.len());
+        Some(guard)
+    } else {
+        None
+    };
+    let mut allow = HashSet::with_capacity(addrs.len());
+    for (idx, &addr) in addrs.iter().enumerate() {
+        check_current_interrupt(idx)?;
+        if addr.segment_ord != 0 || addr.doc_id >= column.num_rows() {
+            return Ok(None);
+        }
+        let Some(ord) = column.ords().first(addr.doc_id) else {
+            return Ok(None);
+        };
+        if ord >= column.num_terms() as u64 {
+            return Ok(None);
+        }
+        if scan {
+            pending.push(ord);
+        } else {
+            let mut doc_id = String::new();
+            if !matches!(column.ord_to_str(ord, &mut doc_id), Ok(true)) {
+                return Ok(None);
+            }
+            allow.insert(doc_id);
+        }
+    }
+    if scan {
+        pending.sort_unstable();
+        pending.dedup();
+        let Ok(mut keys) = column.dictionary().stream() else {
+            return Ok(None);
+        };
+        let mut wanted = pending.into_iter().peekable();
+        while wanted.peek().is_some() {
+            if !keys.advance() {
+                return Ok(None);
+            }
+            let ord = keys.term_ord();
+            check_current_interrupt(ord as usize)?;
+            if wanted.next_if_eq(&ord).is_some() {
+                let Ok(id) = std::str::from_utf8(keys.key()) else {
+                    return Ok(None);
+                };
+                allow.insert(id.to_string());
+            }
+        }
+    }
+    Ok(Some(allow))
 }
 
 /// Computes the lexicographical exclusive upper bound for all byte strings starting with `prefix`.
@@ -1720,10 +1799,23 @@ mod tests {
                 assert_eq!(hit.score, *score);
                 assert_eq!(hit.doc_id, ids[addr.doc_id as usize]);
             }
+            let addr_set: HashSet<_> = top[..n].iter().map(|&(_, addr)| addr).collect();
+            let expected_set: HashSet<String> = addr_set
+                .iter()
+                .map(|addr| ids[addr.doc_id as usize].to_string())
+                .collect();
+            assert_eq!(filter_ids(&column, &addr_set)?.unwrap(), expected_set);
         }
+        assert!(filter_ids(&column, &HashSet::new())?.unwrap().is_empty());
         top[8].1 = DocAddress::new(0, 99);
         assert!(ranked_ids(&column, &top)?.is_none());
+        let bad_set: HashSet<_> = top.iter().map(|&(_, addr)| addr).collect();
+        assert!(filter_ids(&column, &bad_set)?.is_none());
         top[8].1 = DocAddress::new(0, 0);
+        let full_set: HashSet<_> = (0..ids.len() as u32)
+            .map(|row| DocAddress::new(0, row))
+            .collect();
+        let one_set: HashSet<_> = [DocAddress::new(0, 0)].into_iter().collect();
         let tracker = QueryGuardrailTracker::new(
             QueryGuardrailsConfig {
                 max_memory_per_query: 1,
@@ -1737,6 +1829,8 @@ mod tests {
         let _guard = SyncExecContextGuard::enter(Some(ctx));
         assert!(ranked_ids(&column, &top)?.is_none());
         assert!(ranked_ids(&column, &top[..1])?.is_some());
+        assert!(filter_ids(&column, &full_set)?.is_none());
+        assert!(filter_ids(&column, &one_set)?.is_some());
         assert_eq!(tracker.usage().memory_bytes, 0);
         Ok(())
     }

@@ -41,6 +41,8 @@ class DevResources(unittest.TestCase):
             (leaf / "memory.max").write_text("max")
             self.assertEqual(limits(root, membership), (2, 6 * GIB))
             (leaf / "cpu.max").write_text("50000 100000")
+            (leaf / "memory.max").write_text("0")
+            self.assertEqual(limits(root, membership), (1, 6 * GIB))
             (leaf / "memory.max").write_text(str(2 * GIB))
             self.assertEqual(limits(root, membership), (1, 2 * GIB))
 
