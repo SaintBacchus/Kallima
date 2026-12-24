@@ -111,6 +111,86 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn disk_prefix_fills_ram_before_a_wider_filter_needs_the_whole_leaf() -> Result<()> {
+    let mut f = Fixture::new(1024)?;
+    let mut h = f.add_space(None, 1.)?;
+    f.put(&h.seg_key, &f.bytes).await?;
+    let (leaf_id, &dir) = h
+        .coarse
+        .directory
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.count > 0)
+        .ok_or_else(|| KallimaError::CorruptArtifact("empty test directory".into()))?;
+    let wave = [RankedLeafPartition {
+        leaf_id,
+        dir,
+        c_base: 0.,
+        q_res_norm: 0.,
+    }];
+    let start = (h.vec_entry.offset + dir.offset) as usize;
+    let leaf = &f.bytes[start..start + dir.byte_len as usize];
+    let short = [dir.count as usize * 16];
+    let path = partition_cache_path(&h.seg_dir.join(PARTITIONS_CACHE_DIR), leaf_id);
+    let prefix = path.with_extension("prefix");
+    write_atomic_file(&f.store, &prefix, &leaf[..short[0]])?;
+
+    // Reopen with a populated disk cache and an empty memory cache.
+    let mut wrote = false;
+    let before = f.store.metrics();
+    with_exec_context(
+        ExecutionContext::background(Arc::new(SystemClock)),
+        h.fetch_partition_prefixes(&wave, Some(&short), &mut wrote),
+    )
+    .await?;
+    assert_eq!(f.cache.stats().entries, 0);
+    let first = h
+        .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
+        .await?;
+    assert_eq!(first[0].as_ref(), &leaf[..short[0]]);
+    assert_eq!(f.cache.stats().entries, 1);
+
+    // Even if a full file appears on disk, a sufficient RAM prefix wins.
+    fs::write(&path, leaf)?;
+    let hot = h
+        .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
+        .await?;
+    assert!(Arc::ptr_eq(&first[0], &hot[0]));
+    assert!(!wrote);
+    assert_eq!(f.store.metrics().range_gets, before.range_gets);
+    fs::remove_file(&path)?;
+
+    // A larger prefix request promotes to a full leaf. That full RAM hit
+    // must now outrank the smaller prefix, even after losing the disk file.
+    let wider = [short[0] + 1];
+    let full = h
+        .fetch_partition_prefixes(&wave, Some(&wider), &mut wrote)
+        .await?;
+    assert_eq!(full[0].as_ref(), leaf);
+    assert!(wrote);
+    fs::remove_file(&path)?;
+    let hot = h
+        .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
+        .await?;
+    assert!(Arc::ptr_eq(&full[0], &hot[0]));
+    assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
+    assert_eq!(
+        f.store.metrics().bytes_downloaded - before.bytes_downloaded,
+        leaf.len() as u64
+    );
+
+    // A new handle without RAM entries still prefers a valid full disk file.
+    h.block_cache = None;
+    fs::write(&path, leaf)?;
+    let disk = h
+        .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
+        .await?;
+    assert_eq!(disk[0].as_ref(), leaf);
+    assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_rows_repeat_rescore_and_evict_without_page_overfetch() -> Result<()> {
     for dim in [1024, 1536] {
         let mut f = Fixture::new(dim)?;

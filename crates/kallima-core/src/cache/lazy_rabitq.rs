@@ -1469,6 +1469,11 @@ impl LazyRabitqHandle {
             None => BlockCacheKey::new(seg_key_str, format!("p_{pid:05}")),
             Some(s) => BlockCacheKey::new(seg_key_str, format!("{s}/p_{pid:05}")),
         };
+        let make_prefix_key = |pid| {
+            let mut key = make_block_key(pid);
+            key.block_id.push_str(".prefix");
+            key
+        };
         let bypass = current_bypass_cache();
         let profile = current_profile();
         let mut results: Vec<Option<Arc<[u8]>>> = vec![None; wave.len()];
@@ -1488,6 +1493,30 @@ impl LazyRabitqHandle {
                     }
                 }
             }
+            // Check both memory tiers before touching the filesystem.
+            // Full partitions take precedence within each tier. A wider
+            // query replaces a short hit with a full read, never a second
+            // filter-specific prefix.
+            let full = dir.byte_len as usize;
+            let mut need = lengths.map_or(full, |v| v[i]);
+            let mut disk_prefix = None;
+            if need < full {
+                let key = make_prefix_key(pid);
+                if let Some(bytes) = self
+                    .block_cache
+                    .as_ref()
+                    .and_then(|bc| bc.get(&key, bypass))
+                {
+                    if (need..full).contains(&bytes.len()) {
+                        results[i] = Some(bytes);
+                        cache_hits += 1;
+                        continue;
+                    }
+                    need = full;
+                } else {
+                    disk_prefix = Some(key);
+                }
+            }
             let p_path = partition_cache_path(&parts_dir, pid);
             if p_path.exists() {
                 if let Ok(bytes) = fs::read(&p_path) {
@@ -1502,19 +1531,15 @@ impl LazyRabitqHandle {
                     }
                 }
             }
-            let full = dir.byte_len as usize;
-            let mut need = lengths.map_or(full, |v| v[i]);
-            if need < full {
-                // At most one prefix per leaf. A wider second query promotes
-                // to a complete partition, never overwriting shared prefixes.
-                let key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}.prefix"));
-                let cached = self
-                    .block_cache
-                    .as_ref()
-                    .and_then(|bc| bc.get(&key, bypass));
+            if let Some(key) = disk_prefix {
                 let disk = p_path.with_extension("prefix");
-                if let Some(bytes) = cached.or_else(|| sparse::cached_prefix(&disk, 1, full - 1)) {
-                    if (need..full).contains(&bytes.len()) {
+                if let Some(bytes) = sparse::cached_prefix(&disk, 1, full - 1) {
+                    if bytes.len() >= need {
+                        // Admit a disk hit under the same bounded key as a
+                        // fresh Range fill. Repeated queries reuse this Arc.
+                        if let Some(bc) = &self.block_cache {
+                            bc.insert(key, bytes.clone(), bypass);
+                        }
                         results[i] = Some(bytes);
                         cache_hits += 1;
                         continue;
@@ -1581,8 +1606,7 @@ impl LazyRabitqHandle {
                 } else {
                     write_atomic_file(&self.storage, &p_path.with_extension("prefix"), slice)?;
                     if let Some(bc) = &self.block_cache {
-                        let key = BlockCacheKey::new(seg_key_str, format!("p_{pid:05}.prefix"));
-                        bc.insert(key, shared.clone(), bypass);
+                        bc.insert(make_prefix_key(pid), shared.clone(), bypass);
                     }
                 }
                 *wrote_cache = true;
