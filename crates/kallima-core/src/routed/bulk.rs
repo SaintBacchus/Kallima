@@ -41,6 +41,9 @@ impl RoutedWriter {
                 &mut BTreeMap::new(),
                 &mut state,
             )?;
+            if ops.is_empty() {
+                return Err(KallimaError::InvalidArgument("empty import".into()));
+            }
             state.wal_seq = 1;
             let encoded = serde_json::to_string(&state)
                 .map_err(|e| KallimaError::Serialization(e.to_string()))?;

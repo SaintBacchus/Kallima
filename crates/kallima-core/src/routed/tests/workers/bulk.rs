@@ -161,7 +161,10 @@ async fn first_writer_and_gc_compete_for_the_same_registration_slot() -> TestRes
     writer
         .write(&[put("winner", WriteCondition::None)], 12)
         .await?;
-    assert!(writer.log.register_bulk_import(&pending).await.is_err());
+    assert!(matches!(
+        writer.log.register_bulk_import(&pending).await,
+        Err(KallimaError::PreconditionFailed(_))
+    ));
     assert!(writer.log.publish_build(pending.ticket()).await.is_err());
     let visible = writer.replay().await?.1;
     assert_eq!(visible.len(), 1);
@@ -258,6 +261,50 @@ async fn incomplete_runs_late_generations_and_resource_limits_fail_closed() -> T
         assert!(log.publish_build(valid.ticket()).await.is_err());
     }
     assert!(fresh.replay().await?.1.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missed_patches_are_empty_imports_but_online_noops() -> TestResult {
+    let store = client(&Arc::new(InMemory::new()));
+    let writer = start(&store).await?;
+    let shared = pool(BYTES)?;
+    let misses = [LEFT, RIGHT].map(|id| Change {
+        op: WalOp::Patch {
+            patch: PatchDoc {
+                id: id.into(),
+                text: Some("unmatched".into()),
+                ..Default::default()
+            },
+        },
+        condition: WriteCondition::None,
+    });
+    let before = store.metrics().puts;
+    assert!(matches!(
+        writer.begin_import(&misses, 10, cuts(), 1, BYTES).await,
+        Err(KallimaError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        writer
+            .prepare_bulk_import(&misses, 10, options()?, &shared)
+            .await,
+        Err(KallimaError::InvalidArgument(_))
+    ));
+    assert_eq!(writer.write(&misses, 10).await?.wal_seq, 0);
+    assert_eq!(store.metrics().puts, before);
+    assert_eq!(shared.usage(), (0, 0));
+    assert!(writer.log.active_build().await?.is_none());
+
+    let mut mixed = misses.to_vec();
+    mixed.push(put(LEFT, WriteCondition::None));
+    let prepared = writer
+        .prepare_bulk_import(&mixed, 10, options()?, &shared)
+        .await?;
+    writer.log.register_bulk_import(&prepared).await?;
+    writer.log.publish_build(prepared.ticket()).await?;
+    let visible = writer.replay().await?.1;
+    assert_eq!(visible.len(), 1);
+    assert!(visible.contains_key(LEFT));
     Ok(())
 }
 
