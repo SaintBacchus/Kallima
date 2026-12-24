@@ -1,4 +1,4 @@
-//! Optional KHOT slices of Tantivy 0.22's body TermInfoStore. Only its block
+//! Optional KHOT slices and cold pages of Tantivy 0.22's body TermInfoStore. Only its block
 //! boundaries are needed here. Tantivy still interprets every TermInfo and
 //! reads the original postings and positions at the original ordinals.
 use std::collections::BTreeSet;
@@ -7,6 +7,10 @@ use std::ops::Range;
 use super::term_hotcache::{Slice, Window};
 
 pub(super) const MAX_STORE: usize = 256 * 1024;
+// A query may page a larger store than we are prepared to copy at pack time.
+// The complete metadata is bounded separately from the packed payload.
+pub(super) const MAX_PAGED_STORE: usize = 8 << 20;
+const MAX_DIRECTORY: usize = 1 << 20;
 const MAX_HINTS: usize = 16 * 1024;
 const MAX_PAYLOAD: usize = 8 * 1024;
 const TERMS: usize = 256;
@@ -18,9 +22,9 @@ fn word(bytes: &[u8]) -> Option<usize> {
     usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok()
 }
 
-fn directory_len(terms: usize) -> Option<usize> {
+pub(super) fn directory_len(terms: usize) -> Option<usize> {
     let len = HEADER.checked_add(terms.div_ceil(TERMS).checked_mul(RECORD)?)?;
-    (terms != 0 && len <= MAX_HINTS).then_some(len)
+    (terms != 0 && len <= MAX_DIRECTORY).then_some(len)
 }
 
 /// Check the entire directory before using any offsets. The first term of a
@@ -31,7 +35,7 @@ fn blocks(directory: &[u8], terms: usize, total: usize) -> Option<Vec<Range<usiz
     if directory.len() != base
         || word(directory)? != base - HEADER
         || word(&directory[8..])? != terms
-        || total > MAX_STORE
+        || total > MAX_PAGED_STORE
     {
         return None;
     }
@@ -65,6 +69,28 @@ fn blocks(directory: &[u8], terms: usize, total: usize) -> Option<Vec<Range<usiz
     (pos == total).then_some(spans)
 }
 
+/// Unlike the small hot-store fallback, distant ordinals should not pull in
+/// every intervening page. The caller coalesces and deduplicates block IDs.
+pub(super) fn packed_ranges(
+    directory: &[u8],
+    terms: usize,
+    total: usize,
+    ordinals: impl Iterator<Item = u64>,
+) -> Option<Vec<Range<usize>>> {
+    let spans = blocks(directory, terms, total)?;
+    let mut ranges = Vec::new();
+    for ord in ordinals {
+        let ord = usize::try_from(ord).ok()?;
+        if ord >= terms {
+            return None;
+        }
+        if !ord.is_multiple_of(TERMS) {
+            ranges.push(spans.get(ord / TERMS)?.clone());
+        }
+    }
+    Some(ranges)
+}
+
 pub(super) fn collect(
     name: &str,
     start: usize,
@@ -72,7 +98,8 @@ pub(super) fn collect(
     terms: usize,
     ordinals: impl Iterator<Item = u64>,
 ) -> Option<Vec<Slice>> {
-    let directory = store.get(..directory_len(terms)?)?;
+    let len = directory_len(terms).filter(|&n| n <= MAX_HINTS)?;
+    let directory = store.get(..len)?;
     let spans = blocks(directory, terms, store.len())?;
     let mut out = vec![(name.to_owned(), start as u64, directory.to_vec())];
     let mut budget = (MAX_HINTS - directory.len()).min(MAX_PAYLOAD);

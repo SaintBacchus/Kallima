@@ -209,6 +209,27 @@ impl Ksp2HotcacheBundle {
         })
     }
 
+    // Corruption tests need the body extent in each composite file and
+    // must not accidentally use the healthy copy of a damaged KHOT slice.
+    #[cfg(test)]
+    pub(super) fn cold_body_fields(&mut self, src: &Path) -> Result<Vec<Range<usize>>> {
+        let (_, ranges, _, _) = record_hotcache_ranges(src)?;
+        let mut fields = Vec::new();
+        for (name, reads) in ranges {
+            if !name.ends_with(".term") {
+                continue;
+            }
+            let [kind, meta, map, ..] = reads.as_slice() else {
+                return Err(KallimaError::CorruptArtifact("missing body ranges".into()));
+            };
+            assert_eq!((kind.len(), meta.len(), meta.end), (4, 12, kind.start));
+            let base = self.footer.entries[&name].0 as usize;
+            fields.push(base + map.start..base + kind.end);
+            Arc::make_mut(&mut self.hot_slices).remove(&name);
+        }
+        Ok(fields)
+    }
+
     pub fn hot_slice_count(&self) -> usize {
         self.hot_slices.values().map(Vec::len).sum()
     }
@@ -294,11 +315,13 @@ impl RecordingDirectory {
             .push(range);
     }
 
-    fn snapshot_recorded(&self) -> HashMap<String, Vec<Range<usize>>> {
+    fn recorded_for(&self, name: &str) -> Vec<Range<usize>> {
         self.recorded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn take_recorded(&self) -> HashMap<String, Vec<Range<usize>>> {
@@ -485,20 +508,28 @@ fn record_hotcache_ranges(
 
     let mut hints = Hints::default();
     let mut postings = None;
+    let mut remaining = KSP2_INITIAL_TAIL_PROBE_BYTES as usize;
     for seg_reader in searcher.segment_readers() {
         // 1. Term dictionary FST / sstable index blocks (body, attr_body, attrs).
         if let Ok(inv) = seg_reader.inverted_index(fields.body) {
-            if searcher.segment_readers().len() == 1 {
-                for (name, reads) in rec_dir.snapshot_recorded() {
-                    if name.ends_with(".term") {
-                        if let Some((body, terms)) =
-                            term_hotcache::collect(&rec_dir.inner, &name, &reads, inv.terms())
-                        {
-                            hints = body;
-                            if !terms.is_empty() {
-                                postings = Some((inv.clone(), terms));
-                            }
-                        }
+            // Record each dictionary independently. Do not scan an unbounded
+            // number of vocabularies for a fixed-size optional hint budget.
+            if remaining > 0 {
+                let name = format!("{}.term", seg_reader.segment_id().uuid_string());
+                let reads = rec_dir.recorded_for(&name);
+                if let Some((body, terms)) =
+                    term_hotcache::collect(&rec_dir.inner, &name, &reads, inv.terms())
+                {
+                    remaining = remaining.saturating_sub(
+                        body.navigation
+                            .iter()
+                            .map(|(_, _, b)| b.len())
+                            .sum::<usize>(),
+                    );
+                    hints.navigation.extend(body.navigation);
+                    hints.term_info.extend(body.term_info);
+                    if searcher.segment_readers().len() == 1 && !terms.is_empty() {
+                        postings = Some((inv.clone(), terms));
                     }
                 }
             }

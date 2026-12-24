@@ -1,9 +1,9 @@
 //! Query-local exact lookups in large Tantivy 0.22 FST dictionaries.
 //!
 //! Tantivy normally opens a field by reading its entire FST. Here its own
-//! dictionary reader still locates the field, reads the original term-info
-//! store and scores the original postings. Only the term -> ordinal map is
-//! projected onto the exact keys of a private, single-query searcher.
+//! dictionary reader still locates each field and interprets the exact
+//! term-info blocks and postings at their original ordinals. Only the
+//! requested keys can be reached on this private, single-query searcher.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -18,6 +18,7 @@ use tantivy_fst::raw::Fst;
 
 use super::tantivy_hotcache::{Ksp2BlockFetcher, FT_RANGE_BLOCK_SIZE as BLOCK};
 use super::term_hotcache::Window;
+use super::term_info;
 use crate::error::{KallimaError, Result};
 use crate::runtime::{
     check_current_interrupt_now, current_guardrails, reserve_current_query_memory, QueryMemoryGuard,
@@ -41,10 +42,12 @@ fn fits(bytes: u64) -> bool {
 struct Probe {
     fetcher: Arc<dyn Ksp2BlockFetcher>,
     keys: BTreeSet<String>,
+    field_len: u64,
     type_at: Option<u64>,
     info_range: Option<Range<u64>>,
     info: Option<(u64, OwnedBytes)>,
     guard: Option<QueryMemoryGuard>,
+    keep_empty: bool,
 }
 
 thread_local! {
@@ -57,7 +60,7 @@ pub(super) enum Lookup {
     BodyEmpty,
     Projected {
         searcher: Searcher,
-        _guard: QueryMemoryGuard,
+        _guards: Vec<QueryMemoryGuard>,
     },
 }
 
@@ -94,7 +97,7 @@ pub(super) fn open(
     tokens: &[String],
     can_skip: bool,
 ) -> Result<Lookup> {
-    if shared.segment_readers().len() != 1 || !eligible(fetcher.as_ref(), tokens) {
+    if !eligible(fetcher.as_ref(), tokens) {
         return Ok(Lookup::Full);
     }
     // SegmentReader caches each opened dictionary. A projection must never
@@ -106,17 +109,27 @@ pub(super) fn open(
         .try_into()
         .map_err(backend)?;
     let searcher = reader.searcher();
-    let [segment] = searcher.segment_readers() else {
+    // Do not score independent per-segment queries. Searcher computes BM25
+    // statistics across *all* segments, including those without a matching
+    // term. Keep a private empty map there, but retain the original token
+    // counts, field norms, document addresses and native TopDocs tie order.
+    let multi = searcher.segment_readers().len() > 1;
+    let mut guards = Vec::new();
+    for segment in searcher.segment_readers() {
+        match probe(segment, body, fetcher, tokens, multi)? {
+            Projection::Full => {} // Unsupported or small field; read normally.
+            Projection::Empty if multi => return Ok(Lookup::Full),
+            Projection::Empty if can_skip => return Ok(Lookup::Empty),
+            Projection::Empty => return Ok(Lookup::BodyEmpty),
+            Projection::Hit(guard) => guards.push(guard),
+        }
+    }
+    if guards.is_empty() {
         return Ok(Lookup::Full);
-    };
-    Ok(match probe(segment, body, fetcher, tokens)? {
-        Projection::Full => Lookup::Full,
-        Projection::Empty if can_skip => Lookup::Empty,
-        Projection::Empty => Lookup::BodyEmpty,
-        Projection::Hit(guard) => Lookup::Projected {
-            searcher,
-            _guard: guard,
-        },
+    }
+    Ok(Lookup::Projected {
+        searcher,
+        _guards: guards,
     })
 }
 
@@ -142,7 +155,7 @@ pub(super) fn walk_segments(
     for segment in segments {
         check_current_interrupt_now()?;
         let reader = SegmentReader::open(&segment).map_err(backend)?;
-        let projection = probe(&reader, body, fetcher, tokens)?;
+        let projection = probe(&reader, body, fetcher, tokens, false)?;
         if !matches!(projection, Projection::Empty) {
             // A small or unsupported dictionary is opened normally here.
             visit(&reader)?;
@@ -164,6 +177,7 @@ fn probe(
     body: Field,
     fetcher: &Arc<dyn Ksp2BlockFetcher>,
     tokens: &[String],
+    keep_empty: bool,
 ) -> Result<Projection> {
     check_current_interrupt_now()?;
     struct Restore(Option<Probe>);
@@ -172,13 +186,30 @@ fn probe(
             ACTIVE.set(self.0.take());
         }
     }
+    // A .term is a composite file. Tantivy splits the field's FileSlice
+    // *before* requesting FST bytes. Absolute KSP2 bounds alone cannot
+    // prevent a bad length from underflowing that split into another field.
+    let sizes = segment.space_usage()?;
+    let field_bytes = |component: &tantivy::space_usage::PerFieldSpaceUsage| {
+        component
+            .fields()
+            .find(|(f, _)| **f == body)
+            .map(|(_, usage)| usage.total().get_bytes())
+    };
+    let field_len = field_bytes(sizes.termdict()).unwrap_or(0);
+    let postings = field_bytes(sizes.postings());
+    if postings.is_some_and(|n| n < 8 || field_len < 16) {
+        return Err(invalid().into());
+    }
     let _restore = Restore(ACTIVE.replace(Some(Probe {
         fetcher: fetcher.clone(),
         keys: tokens.iter().cloned().collect(),
+        field_len,
         type_at: None,
         info_range: None,
         info: None,
         guard: None,
+        keep_empty,
     })));
     if let Err(error) = segment.inverted_index(body) {
         check_current_interrupt_now()?;
@@ -192,10 +223,40 @@ fn probe(
         }
         return Err(backend(error));
     }
-    Ok(ACTIVE
-        .take()
-        .and_then(|p| p.guard)
-        .map_or(Projection::Full, Projection::Hit))
+    let Some(p) = ACTIVE.take() else {
+        return Ok(Projection::Full);
+    };
+    // Check the native decoder's result before BM25 can use a corrupt
+    // frequency as a miss or slice a posting outside the component.
+    if p.info.is_some() {
+        let postings = postings.unwrap_or(0).saturating_sub(8);
+        let positions = field_bytes(sizes.positions()).unwrap_or(0);
+        let with_positions = segment
+            .schema()
+            .get_field_entry(body)
+            .field_type()
+            .get_index_record_option()
+            == Some(tantivy::schema::IndexRecordOption::WithFreqsAndPositions);
+        let index = segment.inverted_index(body).map_err(backend)?;
+        for key in p.keys {
+            let term = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                index.terms().get(key.as_bytes())
+            }))
+            .map_err(|_| invalid())??;
+            if term.is_some_and(|t| {
+                t.doc_freq == 0
+                    || t.doc_freq > segment.max_doc()
+                    || t.postings_range.is_empty()
+                    || t.postings_range.end as u64 > postings
+                    || t.positions_range.start > t.positions_range.end
+                    || (with_positions && t.positions_range.is_empty())
+                    || t.positions_range.end as u64 > positions
+            }) {
+                return Err(invalid().into());
+            }
+        }
+    }
+    Ok(p.guard.map_or(Projection::Full, Projection::Hit))
 }
 
 // Match only the field dictionary reads made by TermDictionary::open:
@@ -223,27 +284,26 @@ pub(super) fn read(
             }
         }
         if let Some(info) = p.info_range.take().filter(|i| i.start == range.end) {
-            if !(MIN_FST..=MAX_FST).contains(&len) || !fits(len as u64 + SCRATCH) {
+            let extra = info.end - info.start;
+            if len < 32 || extra < 16 {
+                return Err(invalid());
+            }
+            // A compact FST can still be followed by a very large store.
+            // Reserve both private buffers before touching remote pages.
+            let large_store = extra > term_info::MAX_STORE as u64;
+            if (len < MIN_FST && !large_store)
+                || len > MAX_FST
+                || extra > term_info::MAX_PAGED_STORE as u64
+                || !fits(len as u64 + SCRATCH + extra)
+            {
                 return Err(io::Error::other(Stop::Full));
             }
-            // The term-info store immediately follows the root. Coalesce
-            // small stores into the same request and pin for Tantivy's three
-            // subreads even if block cache admission fails.
-            let extra = info.end - info.start;
-            let tail = if extra <= super::term_info::MAX_STORE as u64
-                && extra + 4 * BLOCK <= fetcher.prefetch_budget()
-                && fits(len as u64 + SCRATCH + extra)
-            {
-                extra
-            } else {
-                0
-            };
             let reserve = |bytes| {
                 reserve_current_query_memory(bytes).map_err(|_| io::Error::other(Stop::Full))
             };
             let _scratch = reserve(SCRATCH)?;
-            p.guard = Some(reserve(len as u64 + tail)?);
-            return project(fetcher.as_ref(), range, &mut p, tail as usize, hot);
+            p.guard = Some(reserve(len as u64 + extra)?);
+            return project(fetcher.as_ref(), range, &mut p, extra as usize, hot);
         }
         let data = ordinary()?;
         if p.type_at.take() == Some(range.end)
@@ -252,10 +312,14 @@ pub(super) fn read(
         {
             let mut raw = [0; 8];
             raw.copy_from_slice(&data[..8]);
-            p.info_range = range
-                .start
-                .checked_sub(u64::from_le_bytes(raw))
-                .map(|start| start..range.start);
+            let store = u64::from_le_bytes(raw);
+            // 12-byte FST footer + 4-byte dictionary type, at least 32
+            // bytes for the FST itself and 16 for the TermInfo header.
+            if !(16..=p.field_len.saturating_sub(16 + 32)).contains(&store) {
+                return Err(invalid());
+            }
+            let start = range.start.checked_sub(store).ok_or_else(invalid)?;
+            p.info_range = Some(start..range.start);
         } else if data.as_slice() == 1u32.to_le_bytes() {
             p.type_at = Some(range.start);
         }
@@ -278,12 +342,12 @@ struct Pages<'a> {
 }
 
 impl Pages<'_> {
-    fn node(&mut self, addr: usize) -> io::Result<()> {
+    fn missing(&self, addr: usize) -> io::Result<Option<Range<usize>>> {
         let start = addr.saturating_sub(NODE_BYTES - 1);
         let first = (self.range.start + start as u64) / BLOCK;
         let last = (self.range.start + addr as u64) / BLOCK;
         if (first..=last).all(|b| self.loaded.contains(&b)) {
-            return Ok(());
+            return Ok(None);
         }
         // The state, optional count and pack sizes are in the final three
         // bytes. Only use the node if the entire backwards encoding is hot.
@@ -292,13 +356,14 @@ impl Pages<'_> {
             let available = hot.covered(addr + 1);
             if available >= 3 {
                 let len = (self.range.end - self.range.start) as usize;
+                let bytes = &self.bytes[..len];
                 let size = std::panic::catch_unwind(|| {
-                    Fst::new(&self.bytes[..len]).map(|fst| fst.node(addr).as_slice().len())
+                    Fst::new(bytes).map(|fst| fst.node(addr).as_slice().len())
                 })
                 .map_err(|_| invalid())?
                 .map_err(|_| invalid())?;
                 if size <= NODE_BYTES && size <= available {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -310,12 +375,15 @@ impl Pages<'_> {
             .min(5 * BLOCK)
             .saturating_sub(BLOCK) as usize;
         let range = start.min((addr + 1).saturating_sub(window))..addr + 1;
-        self.load(std::slice::from_ref(&range))
+        Ok(Some(range))
     }
 
     fn load(&mut self, ranges: &[Range<usize>]) -> io::Result<()> {
         let mut ids = BTreeSet::new();
         for range in ranges {
+            if range.start >= range.end || range.end > self.bytes.len() {
+                return Err(invalid());
+            }
             let first = (self.range.start + range.start as u64) / BLOCK;
             let last = (self.range.start + range.end as u64 - 1) / BLOCK;
             ids.extend((first..=last).filter(|b| !self.loaded.contains(b)));
@@ -325,8 +393,16 @@ impl Pages<'_> {
         }
         check_current_interrupt_now().map_err(io::Error::other)?;
         let ids: Vec<_> = ids.into_iter().collect();
+        let limit = (self.source.prefetch_budget().min(SCRATCH / 2) / BLOCK).max(1) as usize;
+        for batch in ids.chunks(limit) {
+            self.load_batch(batch)?;
+        }
+        Ok(())
+    }
+
+    fn load_batch(&mut self, ids: &[u64]) -> io::Result<()> {
         let batched = if ids.len() as u64 * BLOCK <= self.source.prefetch_budget() {
-            match self.source.fetch_block_set(&ids) {
+            match self.source.fetch_block_set(ids) {
                 Err(KallimaError::ResourceExhausted { pool, .. })
                     if pool == crate::runtime::MemoryPoolKind::InflightIo.as_str() =>
                 {
@@ -354,7 +430,7 @@ impl Pages<'_> {
         if blocks.len() != ids.len() {
             return Err(invalid());
         }
-        for (id, data) in ids.into_iter().zip(blocks) {
+        for (&id, data) in ids.iter().zip(blocks) {
             let start = id * BLOCK;
             if data.len() as u64 != BLOCK.min(self.source.total_len().saturating_sub(start)) {
                 return Err(invalid());
@@ -384,11 +460,14 @@ fn project(
         loaded: BTreeSet::new(),
         bytes: vec![0; len + tail],
     };
+    let paged = tail > term_info::MAX_STORE;
     if hot.fill(&mut pages.bytes[..len]) {
         pages.hot = Some(hot);
     } else {
-        // Keep the original combined Range plan for older splits.
-        pages.load(&[0..16, len - 16 - NODE_BYTES..len + tail])?;
+        // Older small stores share the root read. Never attach the entire
+        // large store to the root when navigation hints are absent.
+        let end = if paged { len } else { len + tail };
+        pages.load(&[0..16, len.saturating_sub(16 + NODE_BYTES)..end])?;
     }
     let mut root = [0; 8];
     root.copy_from_slice(&pages.bytes[len - 8..len]);
@@ -401,36 +480,68 @@ fn project(
 
     // Decode only complete nodes using the pinned tantivy-fst version. It
     // assumes trusted offsets, so reject malformed transitions at the boundary.
+    let terms = u64::from_le_bytes(
+        pages.bytes[len - 16..len - 8]
+            .try_into()
+            .map_err(|_| invalid())?,
+    );
+    let terms = usize::try_from(terms).map_err(|_| invalid())?;
+    let expected = term_info::directory_len(terms)
+        .filter(|&n| n <= tail)
+        .ok_or_else(invalid)?;
+
+    // Advance every term through resident nodes before asking the scheduler
+    // for another round. Each path stops at its first missing node, including
+    // the terminal node whose final output is consumed by get(). No child
+    // address is inferred from a partially populated page.
+    let mut paths: Vec<_> = probe
+        .keys
+        .iter()
+        .map(|key| (key.as_bytes(), len - 17))
+        .collect();
+    let mut ranges = Vec::new();
+    if paged && pages.hot.is_none() {
+        ranges.push(len..len + expected);
+    }
+    loop {
+        check_current_interrupt_now().map_err(io::Error::other)?;
+        for (remaining, addr) in &mut paths {
+            while *addr != 0 {
+                if let Some(range) = pages.missing(*addr)? {
+                    ranges.push(range);
+                    break;
+                }
+                let Some((&byte, rest)) = remaining.split_first() else {
+                    *addr = 0;
+                    break;
+                };
+                let next = std::panic::catch_unwind(|| {
+                    let fst = Fst::new(&pages.bytes[..len]).map_err(|_| invalid())?;
+                    let node = fst.node(*addr);
+                    if node.as_slice().len() > NODE_BYTES {
+                        return Err(invalid());
+                    }
+                    Ok(node.find_input(byte).map(|i| node.transition_addr(i)))
+                })
+                .map_err(|_| invalid())??;
+                let next = next.unwrap_or_default();
+                if next >= *addr || (next != 0 && next < 16) {
+                    return Err(invalid());
+                }
+                *addr = next;
+                *remaining = rest;
+            }
+        }
+        if ranges.is_empty() {
+            break;
+        }
+        pages.load(&ranges)?;
+        ranges.clear();
+    }
+
     let mut hits = Vec::new();
     for key in &probe.keys {
         check_current_interrupt_now().map_err(io::Error::other)?;
-        let mut addr = len - 17;
-        for &b in key.as_bytes() {
-            if addr == 0 {
-                break;
-            }
-            pages.node(addr)?;
-            let next = std::panic::catch_unwind(|| {
-                let fst = Fst::new(&pages.bytes[..len]).map_err(|_| invalid())?;
-                let node = fst.node(addr);
-                if node.as_slice().len() > NODE_BYTES {
-                    return Err(invalid());
-                }
-                Ok(node.find_input(b).map(|i| node.transition_addr(i)))
-            })
-            .map_err(|_| invalid())??;
-            let Some(next) = next else {
-                break;
-            };
-            if next >= addr || (next != 0 && next < 16) {
-                return Err(invalid());
-            }
-            addr = next;
-        }
-        // get() also consults the terminal node for the final output.
-        if addr != 0 {
-            pages.node(addr)?;
-        }
         let ordinal = std::panic::catch_unwind(|| {
             let fst = Fst::new(&pages.bytes[..len]).map_err(|_| invalid())?;
             let ord = fst.get(key).map(|o| o.value());
@@ -447,30 +558,56 @@ fn project(
     // A hot path can rule out the body clause without fetching any term info.
     // Older splits already loaded it with the root: always check those bytes.
     let body_empty = hits.is_empty();
-    if tail > 0 && (!body_empty || pages.hot.is_none()) {
-        let terms = u64::from_le_bytes(
-            pages.bytes[len - 16..len - 8]
-                .try_into()
-                .map_err(|_| invalid())?,
-        );
-        let sparse = pages.hot.and_then(|window| {
-            super::term_info::project(
-                window,
-                len,
-                &mut pages.bytes[len..],
-                usize::try_from(terms).ok()?,
+    if !body_empty || pages.hot.is_none() || probe.keep_empty {
+        if paged {
+            let directory = len..len + expected;
+            pages.load(std::slice::from_ref(&directory))?;
+            let mut ranges = term_info::packed_ranges(
+                &pages.bytes[directory],
+                terms,
+                tail,
                 hits.iter().map(|&(_, ord)| ord),
             )
-        });
-        let missing = sparse.unwrap_or(len..len + tail);
-        if !missing.is_empty() {
-            pages.load(std::slice::from_ref(&missing))?;
+            .ok_or_else(invalid)?;
+            for r in &mut ranges {
+                *r = len + r.start..len + r.end;
+            }
+            pages.load(&ranges)?;
+        } else {
+            let sparse = pages.hot.and_then(|window| {
+                term_info::project(
+                    window,
+                    len,
+                    &mut pages.bytes[len..],
+                    terms,
+                    hits.iter().map(|&(_, ord)| ord),
+                )
+            });
+            let full = sparse.is_none();
+            let missing = sparse.unwrap_or(len..len + tail);
+            if !missing.is_empty() {
+                pages.load(std::slice::from_ref(&missing))?;
+            }
+            // Missing or unusable KHOT hints select a full small-store
+            // read, not an unchecked directory. A zero or stale offset
+            // can otherwise route a valid term to another packed block.
+            if full {
+                term_info::packed_ranges(
+                    &pages.bytes[len..len + expected],
+                    terms,
+                    tail,
+                    std::iter::empty(),
+                )
+                .ok_or_else(invalid)?;
+            }
         }
-        if tail < 16 || pages.bytes[len + 8..len + 16] != pages.bytes[len - 16..len - 8] {
+        if pages.bytes[len..len + 8] != ((expected - 16) as u64).to_le_bytes()
+            || pages.bytes[len + 8..len + 16] != pages.bytes[len - 16..len - 8]
+        {
             return Err(invalid());
         }
     }
-    if body_empty {
+    if body_empty && !probe.keep_empty {
         return Err(io::Error::other(Stop::Empty));
     }
     // Never expose a map with missing pages. Emit a complete query-only FST
@@ -488,22 +625,135 @@ fn project(
     pages.bytes[dst..len].copy_from_slice(&compact[16..]);
     pages.bytes[len - 8..len].copy_from_slice(&root);
     let projected = Fst::new(&pages.bytes[..len]).map_err(|_| invalid())?;
-    if hits
-        .iter()
-        .any(|&(key, ord)| projected.get(key).map(|o| o.value()) != Some(ord))
+    if projected.len() != hits.len()
+        || hits
+            .iter()
+            .any(|&(key, ord)| projected.get(key).map(|o| o.value()) != Some(ord))
     {
         return Err(io::Error::other(Stop::Full));
     }
     let bytes = OwnedBytes::new(pages.bytes);
-    if tail > 0 {
-        probe.info = Some((pages.range.end, bytes.slice(len..len + tail)));
-    }
+    probe.info = Some((pages.range.end, bytes.slice(len..len + tail)));
     Ok(bytes.slice(0..len))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the real Tantivy writer and reader, including the inline
+    // reference ordinal of a block, a distant ordinal and the short tail.
+    #[derive(Debug)]
+    struct Dictionary {
+        data: Vec<u8>,
+        reads: std::sync::Mutex<Vec<Range<u64>>>,
+    }
+
+    impl Ksp2BlockFetcher for Dictionary {
+        fn total_len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn prefetch_budget(&self) -> u64 {
+            1 << 20
+        }
+        fn fetch_blocks(&self, first: u64, last: u64) -> Result<Vec<Arc<[u8]>>> {
+            (first..=last)
+                .map(|block| {
+                    let r = block * BLOCK..((block + 1) * BLOCK).min(self.total_len());
+                    self.reads.lock().unwrap().push(r.clone());
+                    Ok(Arc::from(&self.data[r.start as usize..r.end as usize]))
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn native_info_store_boundary_projects_only_complete_requested_blocks() -> io::Result<()> {
+        use tantivy::directory::FileSlice;
+        use tantivy::postings::TermInfo;
+        use tantivy::termdict::{TermDictionary, TermDictionaryBuilder};
+
+        for n in [103_712usize, 103_713, 103_714] {
+            let mut builder = TermDictionaryBuilder::create(Vec::new())?;
+            let key = |i: usize| {
+                format!(
+                    "{i:06}x{:016x}",
+                    (i as u64).wrapping_mul(6364136223846793005)
+                )
+            };
+            for i in 0..n {
+                builder.insert(
+                    key(i),
+                    &TermInfo {
+                        doc_freq: 1,
+                        postings_range: i..i + 1,
+                        positions_range: i..i + 1,
+                    },
+                )?;
+            }
+            let data = builder.finish()?;
+            let end = data.len() - 16;
+            let size = u64::from_le_bytes(data[end..end + 8].try_into().unwrap()) as usize;
+            assert_eq!(size.cmp(&term_info::MAX_STORE), n.cmp(&103_713));
+            let map = end - size;
+            let source = Arc::new(Dictionary {
+                data,
+                reads: Default::default(),
+            });
+            let mut probe = Probe {
+                fetcher: source.clone(),
+                keys: [key(1), key(256), key(n / 2), key(n - 1), "unknown".into()]
+                    .into_iter()
+                    .collect(),
+                field_len: source.total_len(),
+                type_at: None,
+                info_range: None,
+                info: None,
+                guard: None,
+                keep_empty: false,
+            };
+            let hot = Window {
+                start: 0,
+                slices: &[],
+            };
+            let fst = project(source.as_ref(), 0..map as u64, &mut probe, size, hot)?;
+            let (_, info) = probe.info.take().unwrap();
+            let mut bytes = fst.as_slice().to_vec();
+            bytes.extend_from_slice(&info);
+            bytes.extend_from_slice(&source.data[end..]);
+            let full = TermDictionary::open(FileSlice::from(source.data.clone()))?;
+            let sparse = TermDictionary::open(FileSlice::from(bytes))?;
+            for word in &probe.keys {
+                assert_eq!(sparse.get(word)?, full.get(word)?, "{word}");
+            }
+            let fetched: u64 = source
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r.end
+                        .min(end as u64)
+                        .saturating_sub(r.start.max(map as u64))
+                })
+                .sum();
+            if size > term_info::MAX_STORE {
+                assert!(fetched < size as u64 / 2, "term info: {fetched} of {size}");
+                let mut corrupt = source.data.clone();
+                corrupt[map + 16] = 1; // Invalid first packed-data offset.
+                let damaged = Dictionary {
+                    data: corrupt,
+                    reads: Default::default(),
+                };
+                assert!(project(&damaged, 0..map as u64, &mut probe, size, hot).is_err());
+            } else {
+                // A legacy split without optional hot slices keeps the old
+                // root + whole small-store plan through the exact boundary.
+                assert_eq!(fetched, size as u64);
+            }
+        }
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct Cold;
@@ -545,10 +795,11 @@ mod tests {
             };
             assert!(window.fill(&mut pages.bytes));
             if cached == size {
-                pages.node(root).unwrap();
+                assert!(pages.missing(root).unwrap().is_none());
                 assert!(pages.loaded.is_empty());
             } else {
-                let err = pages.node(root).unwrap_err();
+                let range = pages.missing(root).unwrap().unwrap();
+                let err = pages.load(&[range]).unwrap_err();
                 assert!(err.to_string().contains("uncached node"));
             }
         }
