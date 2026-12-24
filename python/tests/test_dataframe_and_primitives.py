@@ -364,21 +364,24 @@ def test_group_commit_coalescing_and_delta_backpressure_python_sdk(tmp_path):
         max_delta_bytes_per_ns=10 * 1024,
         max_total_delta_bytes=0,
     )
+    # One batch fits below the 75% soft threshold. Two batches exceed
+    # 10 KiB on vector data alone, so the hard stall cannot race an
+    # earlier background compaction.
     for r in range(8):
         batch = [
             {
                 "id": f"bp_{r}_{j}",
                 "text": f"backpressure doc {r} {j}",
-                "vector": [0.1] * 128,
+                "vector": [0.1] * 216,
             }
             for j in range(6)
         ]
         db_bp.upsert("py_bp", batch)
-        assert db_bp.metrics()["cache"]["delta_heap_bytes"] <= 10 * 1024
+        mb = db_bp.metrics()
+        assert 5 * 1024 < mb["cache"]["delta_heap_bytes"] <= 10 * 1024 * 3 // 4
+        assert mb["backpressure_stalls"] == r
+        assert mb["compactions_completed"] == r
 
-    mb = db_bp.metrics()
-    assert mb["backpressure_stalls"] >= 3
-    assert mb["compactions_completed"] >= 3
     assert db_bp.count("py_bp") == 48
 
 
