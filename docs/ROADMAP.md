@@ -1,7 +1,7 @@
 # Kallima Roadmap & Backlog (`docs/ROADMAP.md`)
 
-> 本文档追踪 Kallima 从核心原型（Phase 1–2）、工业级通用数据内核深化（Phase 3：Slices 11–21）到发布流水线与生态拓展（Phase 4）的优先级排期与任务状态。
-> 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md)、[SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md) 与 [SLICE_11_TO_21_DESIGN.md](SLICE_11_TO_21_DESIGN.md)。
+> 已交付特性至 Slice-33。下一阶段的[写时复制与在线分片计划](#cow-roadmap)从 Slice-34 开始。
+> 详细设计见 [ARCHITECTURE.md](../ARCHITECTURE.md)、[BENCHMARKS.md](../BENCHMARKS.md)、[SLICE_6_TO_10_DESIGN.md](SLICE_6_TO_10_DESIGN.md)、[SLICE_11_TO_21_DESIGN.md](SLICE_11_TO_21_DESIGN.md) 与 [COW_MANIFEST_DESIGN.md](COW_MANIFEST_DESIGN.md)。
 
 ---
 
@@ -48,23 +48,61 @@
 
 ---
 
+## 生态接入与对象存储查询优化（Slices 22–33，已交付）
+
+- [x] **Slice 22（零守护进程 `stdio` MCP Server + Fail-Open Antigravity 生命周期 Hooks + 插件安装器）**：直接内置进单二进制 [`kallima-cli`](../crates/kallima-cli/Cargo.toml)（**`24 MiB`**，零新增外部 crate 依赖），提供 10 大 Agent 记忆工具（`memory_remember`/`recall`/`supersede`/`lineage`/`relate`/`graph`/`forget`/`namespaces`/`snapshot`/`stats`）、Fail-Open 可选 Embedding 桥接、Antigravity `SessionStart`/`PreInvocation`/`Stop` 严格 protojson 钩子与 `kallima mcp install --target antigravity|claude|codex`，完成本机真实 Antigravity 工作区联调（MCP 握手 `7.10 ms`、`PreInvocation` 召回 `23.94 ms`、故障 100% Fail-Open `{}`）。
+- [x] **Slices 23–27**　合并查询 Range、受控预取、按需读取正文页、跨段并行回填与全文检索。
+- [x] **Slices 28–33**　按需加载词典与 TermInfo，合并段尾探测和正文元数据读取，缓存 FST 导航节点与短倒排表，从快速字段读取命中 ID。各项实现与实测见[架构第 11 节](../ARCHITECTURE.md)和[基准第 22–32 节](../BENCHMARKS.md)。
+
+---
+
 ## P1：后续按需安排（进阶能力、发布流水线与重度回归）
 
 - [ ] **可选 Namespace 级 `cluster_by` 段内聚簇排序**：按自定义低基数+时间键物理重排 `.kseg`（带 PK 二级映射与多段 `HeapMerge`，显式 opt-in，默认仍按 `doc_id` 零开销）。
 - [ ] **自动化发布流水线（`.github/workflows/release.yml`）**：Tag 触发多平台 Python wheel（`manylinux_2_28 x86_64/aarch64`、`macOS arm64`、`sdist`）PyPI OIDC 发布 + `kallima-core` crates.io 发布 + 静态 `kallima-cli` Release。
 - [ ] **定时 / 手动重度回归与性能防退化流水线（`.github/workflows/nightly-regression.yml`）**：全量 `tests/regression/1_matrix/`、`2_chaos/`、`--profile large-100k`/`1m`、热力图趋势防退化与阿里云 OSS 真云定时回归。
 - [ ] **可选查询前端（基于 Slice 12 `LogicalPlan`/`Expr`，零内核重构）**：按需挂载轻量 SQL 前端、自定义高阶检索 DSL 或 DataFusion `TableProvider`。
-- [ ] **平滑分布式扩展（「可小 · 可多 · 可大」三态合一，兼容千万级 Namespace 与单表十亿级）**：
-  - **自适应两态 Sharding（`Manifest v4`）**：99.9% 小/中租户维持 `sharding = None`（零额外 RTT / 零迁移 / 沉睡 0 内存）；超大租户（`> 10M`）按需拆分 `N` 个逻辑 Shard（`hash(doc_id) % N`，单 Shard 控制在 `~5M–10M` 最佳甜点区），读路径并行 Scatter-Gather（Global RRF + 两阶段聚合 + HLL10 跨片归并），写路径按 `(ns_id, shard_id)` 无状态一致性哈希路由吃满 Group Commit；
-  - **单段全流式 K-路归并 & 容量封顶**：将 `compact/mod.rs` 的 `suffix_live_docs: Vec<Document>` 升级为基于有序 `docs.kcol` 的 K-路流式归并迭代器；单段达容量上限自动封存为只读 Frozen Base Segment，并将 `KRBQ` `doc_id` 偏移放宽至 `u64`；
-  - **存算彻底解耦的无状态弹性构建 Worker**：独立无状态 `kallima-worker`（可用 Spot 机 / K8s Job / Ray）通过对象存储原生条件写 Lease 租约认领脏 Shard 异步 Compaction，并支持 `1B+` 离线按 Shard 并行建库与零停机在线 Resharding；
-  - **千万 Namespace 防翻车三红线**：① 严禁中心化全量元数据表（坚持无状态公式哈希路由 + 按需懒加载 Manifest LRU）；② 严禁全桶 `LIST` 扫脏（坚持事件驱动脏任务投递，沉睡租户 0 扫描）；③ 大表与小租户计算池/缓存/IO 物理隔离防噪声邻居。
+
+<a id="cow-roadmap"></a>
+
+### 大空间扩展与共享不可变段（Slices 34–46，计划中）
+
+[设计文档](COW_MANIFEST_DESIGN.md) · [故障与性能验收](../BENCHMARKS.md#cow-validation)。以下编号为建议实施顺序，均未交付。每个空间从单流开始，按实测压力分别扩展写入、存储和计算。千万条是测试档位，十亿级是目标规模。
+
+#### A. 兼容性与根提交（设计第 2–4 节）
+
+目标是在隔离的测试前缀完成可恢复的跨片原子写入。现有 Namespace 继续走 v3 路径。
+
+- [ ] **Slice-34　格式兼容与单流对照**。补齐旧格式样本、必需能力检查和确定性故障注入。验证旧清单仍可读，未知必需能力阻止写入、恢复和清扫，单流路径不增加路由请求。
+- [ ] **Slice-35　稳定哈希与不可变目录**。冻结哈希测试向量和半开区间编码。验证范围无重叠、无空洞，拆合后未涉及范围的键归属不变，修改目录只复制变更路径。
+- [ ] **Slice-36　编号根提交与检查点**。用条件创建发布一个完整视图，验证并发提交、响应丢失、检查点恢复和旧编号迟到写入。任何结果不明的提交都不得触发误删。
+- [ ] **Slice-37　固定路由的多 WAL 合批**。并行准备载荷，统一根提交。验证跨片批写、条件写与 `supersede` 在部分上传失败、重试和冷启动后仍整批可见或整批不可见。
+
+#### B. 共享读取、回收与在线切换（依赖 A，设计第 4、5、7 节）
+
+先在固定拓扑验证读写等价与回收安全。通过 Slice-40 后才进入既有空间的升级演练。
+
+- [ ] **Slice-38　跨流读快照与版本覆盖**。固定根、各流截点和读时间。用单流重放核对点查、分页、计数、Patch、删除与 TTL。过期游标不能切换到新视图。
+- [ ] **Slice-39　共享段查询与归并**。对同一可见段只调度一次搜索，在截断前屏蔽旧版本。对照全文全局统计、RRF、聚合与过滤结果，另测向量 Recall@10。
+- [ ] **Slice-40　可达性 GC 与发布隔离**。覆盖固定快照、保留窗口、恢复、未决任务和同名重建。模拟读者跨越宽限期、清扫与根提交竞争，验证受保护对象零误删、无保护孤儿最终可回收。
+- [ ] **Slice-41　v3 首次升级与故障接管**。先隔离旧客户端和维护任务，让封存帧与旧 WAL 追加竞争同一槽位。验证两种胜出顺序及封存响应丢失，接管后向前完成，已确认尾部不丢不重。
+- [ ] **Slice-42　手动在线拆分与归并**。只在显式请求下切换写入范围。用 MinIO 请求记录证明切换任务对历史段与位图的读写和复制字节均为零，记录最长写入停顿、P99 与根提交冲突率。
+
+#### C. 后台整理、并行构建与自适应扩容（设计第 6 节）
+
+有界归并可在固定拓扑上先开发。启用自动拆分前，必须证明持续写入下的历史整理能够收敛。
+
+- [ ] **Slice-43　流式归并与容量封顶**。以有序 K 路归并替换 `suffix_live_docs` 的全量驻留，按容量封段，验证 `KRBQ` 偏移扩宽至 `u64` 的兼容性。共享尾部按完整批次推进水位，部分输出不能提前回收父 WAL。
+- [ ] **Slice-44　后台资源预算与背压**。在 Slice-42 的切换实验中加入 Slice-43 的整理任务。分别计量前台延迟、下载、上传、复制、临时磁盘与积压。达到预算时限速，恢复后验证积压消退。
+- [ ] **Slice-45　无状态并行构建与接管**。复用根提交、任务保护和有界建段，先做离线整批发布，再测跨机压实。注入 Worker 退出和过期令牌提交，验证每份输入只生效一次，扩缩进程无需搬迁历史段。
+- [ ] **Slice-46　自动拆合与规模验收**。在手动切换、整理和接管通过后，按负载窗口及高低水位启用自动决策。先对照单个千万条空间与大量沉睡空间，再扩大跨机规模。热点单键、根提交饱和或整理积压时验证能抑制无效拆分。
+
+**共同约束**　按需缓存活跃目录，按事件分配任务，隔离大、小租户的 CPU、缓存和 I/O 预算。禁止为沉睡空间常驻目录、扫描全桶寻找脏任务或维护全量租户路由表。持久化和 GC 的每次改动都需确定性故障测试与集合校验。独立多流提交和跨 Namespace 零复制克隆另行设计。
 
 ---
 
 ## P2：Phase 4 生态拓展（按需推进）
 
-- [x] **Slice 22（零守护进程 `stdio` MCP Server + Fail-Open Antigravity 生命周期 Hooks + 插件安装器）**：直接内置进单二进制 [`kallima-cli`](../crates/kallima-cli/Cargo.toml)（**`24 MiB`**，零新增外部 crate 依赖），提供 10 大 Agent 记忆工具（`memory_remember`/`recall`/`supersede`/`lineage`/`relate`/`graph`/`forget`/`namespaces`/`snapshot`/`stats`）、Fail-Open 可选 Embedding 桥接、Antigravity `SessionStart`/`PreInvocation`/`Stop` 严格 protojson 钩子与 `kallima mcp install --target antigravity|claude|codex`，完成本机真实 Antigravity 工作区联调（MCP 握手 `7.10 ms`、`PreInvocation` 召回 `23.94 ms`、故障 100% Fail-Open `{}`）。
 - [ ] **TypeScript / Node.js 原生绑定（`napi-rs`）**：进程内调用 `KallimaEngine`。
 - [ ] **Web Playground 与 Egress / 热力图交互看板** & **Python Agent 框架（LangGraph / Mem0）薄适配层**。
 

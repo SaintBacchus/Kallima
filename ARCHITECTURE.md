@@ -106,13 +106,13 @@ flowchart TD
 > 1. `object_store::LocalFileSystem` 不支持基于 ETag 的 `PutMode::Update`，因此采用 SlateDB 风格的编号不可变 Manifest（旧版本经宽限期延迟 GC 清理），全链路仅依赖原子创建原语 `PutMode::Create`。
 > 2. **阿里云 OSS / 腾讯云 COS 关键协议差异**：阿里云 OSS 的 S3 兼容 `PutObject` 接口对标准 `If-None-Match: *` 返回 `400 NotImplemented`，而是通过原生头 `x-oss-forbid-overwrite: true`（要求 Bucket **关闭版本控制**，冲突返回 `409 FileAlreadyExists`）提供原子不覆盖写入。因此 Layer 1 默认集成 OpenDAL `services-oss` / `services-cos`（`storage-oss` feature，并对 `aliyuncs.com` / `myqcloud.com` Endpoint 自动升级），跨 LocalFS、S3/R2/MinIO、阿里云 OSS 与腾讯云 COS 实现 100% 一致的无锁 CAS 语义。
 
-### 3.2 `manifests/{epoch:012}.json` 结构（v2 多段分层 LSM + v1 向后兼容）
+### 3.2 `manifests/{epoch:012}.json` 结构（v3，兼容 v1 / v2）
 
-最新 `epoch` 的 Manifest 是单个 Namespace 的单一真相锚点（Source of Truth），`segments` 按**由旧到新（`oldest -> newest`）**有序排列（加载历史 v1 `active_segment` 时自动归一化至 `segments`）：
+当前[清单格式](crates/kallima-core/src/storage/manifest.rs)为 v3。单个 Namespace 的读视图由同一代际内的最新清单和已提交、尚未压实的单流 WAL 共同决定。`segments` 按由旧到新排列，读取 v1 时将 `active_segment` 归一化至 `segments`。代际由存储层绑定，不从清单正文解析物理前缀。以下为省略可选字段的示例。
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "namespace_id": "agent_user_42",
   "epoch": 7,
   "compacted_wal_seq": 18,
@@ -147,10 +147,10 @@ flowchart TD
 }
 ```
 
-- `epoch`：每次成功 Compaction 递增 1，通过 `PutMode::Create` 抢占 `{epoch+1:012}.json` 完成原子提交。
+- `epoch` 随清单提交递增。压实、快照固定和其他元数据变更通过 `PutMode::Create` 争用下一编号。普通写入以条件创建 WAL 提交，无需逐批发布清单。
 - `segments`：多段分层 LSM 栈（默认 `max_segments = 4`、`tier_size_ratio = 4`）；当少量文档更新、局部 `Patch` 或删除时，旧基线段 `.kseg` **完全不重写**，仅为其递增不可变删除位图版本号 `del_gen`（`{seg_id}.{del_gen:06}.del`）并追加极小 L0 段，将写放大降低 `50×–750×`。
 - `compacted_wal_seq` & `compacted_setsum`：已合并进 `segments` 的最大 WAL 序号与可交换校验和（借鉴 Chroma `wal3`）。
-- `pending_gc`：被取代的旧 `.kseg`、旧 `.del`、已合并 `.wal` 与旧 Manifest 的延迟回收列表（超过 `delete_after_ms` 后安全物理删除，避免并发冷读 404）。
+- `pending_gc` 记录被取代的段、位图、已合并的 WAL 和旧清单。超过 `delete_after_ms` 后仍需检查快照保护和提交状态，详见第 6.2 节。
 
 ### 3.3 WAL 对象格式（`wal/{seq:012}.wal`）
 
@@ -360,6 +360,14 @@ stateDiagram-v2
 2. 初代仍使用原有 `ns/{ns}/` 布局。重建后，读写选择最大编号对应的 `ns/{ns}/g/{n:020}/` 子目录。清单里的相对键仍使用逻辑空间名，删除时按清单所属代际解析。新旧空间即使重复使用相同的 WAL 序号或 epoch 也不会访问同一个对象。
 3. 清理后保留最新编号的控制对象。仅有控制对象的空间不会出现在 `list_namespaces` 中。迟到的旧请求可能在清理结束后留下不可见对象，可通过 `sweep_orphans(ns, min_age_secs)` 清理。不要手动删除最新代际标记。迁移和备份需要保留该标记。
 4. 升级时先停止旧客户端的写入、压缩和清扫，再切换全部读写实例。旧客户端不了解重建后的布局，不能与新客户端混用。
+
+### 6.4 未来扩展边界（P1 提案）
+
+当前相邻清单可复用同一代际内未改动的段。`branch_namespace` 会将所需对象复制到目标空间，删除源空间不会使目标失去这些文件。普通 S3 复制接口也不保证共享底层块。
+
+拟议的 [COW Manifest 与在线写入分片](docs/COW_MANIFEST_DESIGN.md) 将写入分区、存储段和构建进程分别扩展。低负载空间保留 v3 单流路径。分片空间在同一代际内共享历史段和封存 WAL，逻辑切换无需搬迁历史段，物理重写由后台按预算执行。每个读视图按物理段去重，回收依据所有受保护根的可达对象并集。
+
+这一协议尚未上线。首次迁移必须封住旧 WAL 的直接追加路径。分片模式下，跨片批次与路由变更争用同一个根提交槽。前者可并行上传载荷，发布仍按 Namespace 串行排序。独立写入提交和跨空间共享都有额外的一致性要求。
 
 ---
 
@@ -891,6 +899,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
+- **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)先验证兼容性、读视图和 GC，再开放写分区切换与并行构建。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。
 - **Phase 4（生态与发布）**：TypeScript（`napi-rs`）绑定、Python Agent 框架（LangGraph / Mem0）薄适配层、Web Playground 与多平台 PyPI / crates.io / GitHub Release 自动化发布流水线。
 - **P1 按需进阶（待真实业务规模驱动）**：多维聚集排序键（`cluster_by` / Z-Order）、稀疏向量 / `limit.per` / N-gram 正则索引、夜间重度长稳回归与 `1M+` 真云基准流水线、可选轻量查询前端（DSL / SQL）。
 

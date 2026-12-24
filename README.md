@@ -201,10 +201,11 @@ async fn main() -> kallima_core::Result<()> {
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-layer embedded architecture, Tiered LSM + `KDEL` deletion bitmaps, `docs.kcol` + `.kseg v2` Range cold search, `ivf-rabitq-v1` FastScan & streaming out-of-core build, Time Travel / Schema / Quotas, and zero-copy Arrow/Python SDK.
+- [Copy-on-write manifests and online write partitioning](docs/COW_MANIFEST_DESIGN.md) — Design proposal for sharing immutable segments within a namespace generation, switching write routes, and reclaiming shared objects safely. The current engine uses one WAL stream per namespace.
 - [BENCHMARKS.md](BENCHMARKS.md) — 5-dimension evaluation metrics, Suite 1 (`lite` / `large-100k` / **`1m` million-scale streaming**), Suite 3 `10,000`-namespace Scale-to-Zero results, and **Suite 4 live Singapore Bailian `text-embedding-v4` + Aliyun OSS results**.
 - [docs/SLICE_6_TO_10_DESIGN.md](docs/SLICE_6_TO_10_DESIGN.md) — Phase 2 kernel deepening design spec (Slices 6–10, all delivered).
 - [docs/SLICE_11_TO_21_DESIGN.md](docs/SLICE_11_TO_21_DESIGN.md) — Phase 3 master architecture spec (Slices 11–21: Runtime Foundation & Heatmaps, Vortex-style `DType`/`Layout Tree` & Query IR, Guardrails & `__sys_*`, HLL Stats & `EXPLAIN`, `ColumnId`, Streaming Compaction, Bi-Temporal & Graph Memory, 10M Cold Search, `kallima-cli`, and ClickHouse-style Regression Fortress).
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones and prioritized backlog (Phase 3 Slices 11–21, P1 `cluster_by`/Release/Nightly CI & Phase 4 ecosystem).
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Completed milestones through Slice-33, the [proposed implementation sequence for Slices 34–46](docs/ROADMAP.md#cow-roadmap), and the release and integration backlog.
 - [AGENTS.md](AGENTS.md) — Architectural invariants, development resource selection, and verification workflow.
 
 ---

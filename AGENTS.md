@@ -59,7 +59,8 @@
 - **对抗式自审（关键持久化/并发代码合并前）**：
   - 逐一检查：崩溃点是否会留下半成品文件？ETag/Conditional Put 冲突是否安全重试且零丢数据？旧段 GC 是否存在并发 404 窗口？本地缓存与 FD 句柄是否存在泄漏？
 
-## 5. 合入编号
+## 5. 提交信息与合入编号
 
+- 以设计文档为主的提交，标题统一以大写 `DESIGN` 开头，格式为 `DESIGN: <具体设计变更>`。例如 `DESIGN: plan copy-on-write manifests and online write partitioning`。正文说明关键决策、兼容性影响和后续验证。设计提交不占用 `Slice-N` 或 `Review-N` 编号。
 - 特性开发沿用 `Slice-N`，例如 `Slice-1`。
 - 代码审查及修复可使用独立递增的 `Review-N`，例如 `Review-1`。在提交信息和对应 PR 标题中使用同一个任务编号。GitHub 自动分配的 PR 编号另外记录。
