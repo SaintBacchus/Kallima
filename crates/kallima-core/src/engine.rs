@@ -4610,7 +4610,7 @@ impl KallimaEngine {
         let mut lazy_vec_hits: Vec<VectorHit> = Vec::new();
         let mut lazy_named_vec_hits: Vec<Vec<VectorHit>> =
             vec![Vec::new(); req.multi_vectors.len()];
-        let t_lazy_start = Instant::now();
+        let timer = crate::observability::lazy::LazyQueryTimer::new(Some(collector.clone()));
         if let Some(ref q_vec) = req.vector {
             let has_lazy = segments
                 .iter()
@@ -4663,6 +4663,7 @@ impl KallimaEngine {
                                     Some(&catalog),
                                     schema.as_ref(),
                                     None,
+                                    &timer,
                                 )
                                 .await?;
                             if wrote_cache {
@@ -4730,6 +4731,7 @@ impl KallimaEngine {
                                 Some(&catalog),
                                 schema.as_ref(),
                                 None,
+                                &timer,
                             )
                             .await?;
                         if wrote_cache {
@@ -4740,7 +4742,7 @@ impl KallimaEngine {
                 }
             }
         }
-        let lazy_elapsed_us = t_lazy_start.elapsed().as_micros() as u64;
+        let (lazy_query_us, lazy_fetch_us) = timer.phases();
         let docs_gap_limit = self.inner.storage.io_config().docs_range_overfetch_bytes;
         let req = Arc::new(req);
         let delta_shadow_allowance = delta.deleted_ids.len() + delta.upserts.len();
@@ -5364,9 +5366,9 @@ impl KallimaEngine {
 
         // Account any lazy RaBitQ rerank IO/CPU under Fetch Phase and partition IO/FastScan under Query Phase.
         let total_query_phase_us = cpu_query_phase_us
-            .saturating_add(lazy_elapsed_us)
+            .saturating_add(lazy_query_us)
             .saturating_add(index_elapsed_us);
-        let total_fetch_phase_us = cpu_fetch_phase_us;
+        let total_fetch_phase_us = cpu_fetch_phase_us.saturating_add(lazy_fetch_us);
         Ok((out, total_query_phase_us, total_fetch_phase_us))
     }
 

@@ -2,6 +2,7 @@
 //! and the bounded slow-query ring.
 
 pub mod heatmap;
+pub(crate) mod lazy;
 pub mod profile;
 
 use std::collections::HashMap;

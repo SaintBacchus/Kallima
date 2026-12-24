@@ -38,6 +38,7 @@ use crate::index::vector::ivf_rabitq::{
     adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqL2Block,
     KrbqPartitionSummary, RabitqBits, RabitqCandidate, RabitqPreparedQuery, RankedLeafPartition,
 };
+use crate::observability::lazy::{LazyQueryTimer, Rerank};
 use crate::runtime::context::{
     check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
 };
@@ -761,6 +762,7 @@ impl LazyRabitqHandle {
             catalog,
             schema,
             None,
+            &LazyQueryTimer::new(current_profile()),
         )
         .await
     }
@@ -806,6 +808,7 @@ impl LazyRabitqHandle {
                 None,
                 None,
                 Some(&mut direct),
+                &LazyQueryTimer::new(current_profile()),
             )
             .await?;
         Ok((hits, direct))
@@ -828,6 +831,7 @@ impl LazyRabitqHandle {
         catalog: Option<&ColumnCatalog>,
         schema: Option<&NamespaceSchema>,
         mut direct_rows: Option<&mut usize>,
+        timer: &LazyQueryTimer,
     ) -> Result<(Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
@@ -846,7 +850,7 @@ impl LazyRabitqHandle {
             ));
         };
 
-        let profile = current_profile();
+        let profile = &timer.profile;
         let mut wrote_cache = false;
         let routed = direct_rows.is_some();
         let fusion = fusion_nprobe.is_some();
@@ -873,7 +877,7 @@ impl LazyRabitqHandle {
         });
         let exact_rows = async |rows: Vec<(String, usize)>| -> Result<Vec<VectorHit>> {
             let mut scored = if local_lossless {
-                let t_cpu = Instant::now();
+                let cpu = timer.start(Rerank::Cpu);
                 let mut out = Vec::with_capacity(rows.len());
                 for (i, (id, _)) in rows.into_iter().enumerate() {
                     check_current_interrupt(i)?;
@@ -884,13 +888,13 @@ impl LazyRabitqHandle {
                         });
                     }
                 }
+                drop(cpu);
                 if let Some(ref p) = profile {
-                    p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
                     p.add_reranked_exact(out.len() as u64);
                 }
                 out
             } else {
-                self.score_rows_via_range(&rows, q_prepared, metric, routed)
+                self.score_rows_timed(&rows, q_prepared, metric, routed, timer)
                     .await?
             };
             scored.sort_by(|a, b| {
@@ -1152,7 +1156,7 @@ impl LazyRabitqHandle {
 
         // Subcase 3a: Local `docs_vec.bin` already mmap'd -> online error-bound pruning!
         if local_lossless {
-            let t_cpu = Instant::now();
+            let cpu = timer.start(Rerank::Cpu);
             let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(candidate_k + 1);
             let mut reranked = 0u64;
             for (idx, cand) in candidates.iter().enumerate() {
@@ -1169,8 +1173,8 @@ impl LazyRabitqHandle {
                 let exact = score_local(doc_id).unwrap_or(cand.est_score);
                 push_top_k(&mut heap, candidate_k, exact, idx);
             }
+            drop(cpu);
             if let Some(ref p) = profile {
-                p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
                 p.add_reranked_exact(reranked);
             }
             let hits = finalize_heap(heap, |idx| {
@@ -1211,7 +1215,7 @@ impl LazyRabitqHandle {
             }
 
             let mut exact_hits = self
-                .score_rows_via_range(&survivors, q_prepared, metric, routed)
+                .score_rows_timed(&survivors, q_prepared, metric, routed, timer)
                 .await?;
             exact_hits.sort_by(|a, b| {
                 b.score
@@ -1630,6 +1634,24 @@ impl LazyRabitqHandle {
         metric: DistanceMetric,
         routed: bool,
     ) -> Result<Vec<VectorHit>> {
+        self.score_rows_timed(
+            rows,
+            q_prepared,
+            metric,
+            routed,
+            &LazyQueryTimer::new(current_profile()),
+        )
+        .await
+    }
+
+    async fn score_rows_timed(
+        &self,
+        rows: &[(String, usize)],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        routed: bool,
+        timer: &LazyQueryTimer,
+    ) -> Result<Vec<VectorHit>> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1651,7 +1673,6 @@ impl LazyRabitqHandle {
             Miss(Range<u64>, Option<BlockCacheKey>),
         }
 
-        let profile = current_profile();
         // The physical object and absolute range identify the same bytes across
         // query paths, but separate generations and named vector columns.
         let row_bytes = self.vector_dim * 4;
@@ -1698,18 +1719,13 @@ impl LazyRabitqHandle {
         let spans = if missing.is_empty() {
             Vec::new()
         } else {
-            let t_io = Instant::now();
-            let spans = self
-                .storage
+            let _io = timer.start(Rerank::Io);
+            self.storage
                 .get_ranges_coalesced(&self.seg_key, &missing, current_io_priority())
-                .await?;
-            if let Some(ref p) = profile {
-                p.add_rerank_io_us(t_io.elapsed().as_micros() as u64);
-            }
-            spans
+                .await?
         };
 
-        let t_cpu = Instant::now();
+        let cpu = timer.start(Rerank::Cpu);
         let mut hits = Vec::with_capacity(rows.len());
         let mut scratch = Vec::new();
         let mut fills = Vec::new();
@@ -1774,8 +1790,8 @@ impl LazyRabitqHandle {
                 bc.insert_row(key, raw, bypass);
             }
         }
-        if let Some(ref p) = profile {
-            p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
+        drop(cpu);
+        if let Some(ref p) = timer.profile {
             p.add_reranked_exact(hits.len() as u64);
         }
         Ok(hits)

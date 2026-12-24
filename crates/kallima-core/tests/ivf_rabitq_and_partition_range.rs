@@ -1040,6 +1040,12 @@ async fn hybrid_rrf_keeps_branch_tail_across_lossless_scan() -> kallima_core::Re
         let profile = single_query.profile.unwrap();
         assert_eq!(profile.partitions_probed, reference.partitions_probed);
         assert!((1..=64).contains(&profile.reranked_exact));
+        let assert_serial_fetch = |p: &kallima_core::observability::QueryProfile| {
+            // A single segment's exact I/O, scoring and hydration are disjoint.
+            assert!(p.fetch_phase_us >= p.rerank_io_us + p.rerank_cpu_us + p.doc_hydrate_us);
+            assert!(p.total_us >= p.query_phase_us + p.fetch_phase_us);
+        };
+        assert_serial_fetch(&profile);
 
         let reader = open("reader")?;
         let mut cases = Vec::new();
@@ -1132,6 +1138,8 @@ async fn hybrid_rrf_keeps_branch_tail_across_lossless_scan() -> kallima_core::Re
         for (request, cold) in &cases {
             let repeat = reader.query(NS, request.clone()).await?;
             assert_eq!(signature(&repeat), signature(cold));
+            assert_serial_fetch(cold.profile.as_ref().unwrap());
+            assert_serial_fetch(repeat.profile.as_ref().unwrap());
         }
         let mut overlay_query = cases[0].0.clone();
         if id == "ivf-rabitq-v1" {

@@ -35,8 +35,11 @@ pub struct QueryProfile {
     pub rrf_decay_us: u64,
 
     // --- Fetch Phase (Exact Rerank & Document Hydration) ---
+    /// Wall time. Includes the union of lazy rerank intervals, excluded from Query.
     pub fetch_phase_us: u64,
+    /// Cumulative time across rerank tasks. Can exceed Fetch wall time with parallel segments.
     pub rerank_io_us: u64,
+    /// Cumulative time across rerank tasks, including local exact scoring.
     pub rerank_cpu_us: u64,
     pub doc_hydrate_us: u64,
     pub snippet_us: u64,
