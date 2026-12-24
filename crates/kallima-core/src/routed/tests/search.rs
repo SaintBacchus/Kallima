@@ -2,7 +2,7 @@
 #![cfg(any(feature = "ft-tantivy", feature = "ft-sqlite"))]
 
 use super::*;
-use crate::cache::{delta::DeltaOverlay, NamespaceCacheManager, SegmentNeeds};
+use crate::cache::{delta::DeltaOverlay, ActiveSegment, NamespaceCacheManager, SegmentNeeds};
 use crate::clock::ManualClock;
 use crate::index::default_registry;
 use crate::query::{rrf_fuse, RrfConfig};
@@ -29,6 +29,18 @@ fn change(op: WalOp) -> Change {
         op,
         condition: WriteCondition::None,
     }
+}
+
+fn shared_ranges<'a>(view: &RoutedSnapshot, segments: &'a [ActiveSegment]) -> Vec<SharedRange<'a>> {
+    segments
+        .iter()
+        .flat_map(|segment| {
+            view.routes().map(move |route| SharedRange {
+                partition: route.partition,
+                segment,
+            })
+        })
+        .collect()
 }
 
 async fn insert(
@@ -113,7 +125,7 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
         ..SegmentNeeds::HYBRID_QUANTIZED
     };
     let (segments, _) = cache
-        .open_manifest_segments_with(NS, &manifest.segments, &[], needs)
+        .open_manifest_segments_with(NS, &manifest.segments, &[], needs.clone())
         .await?;
 
     // Keep new attributes in the WAL only, so the shared base requires no catalog remapping.
@@ -167,15 +179,7 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
     }
     assert_eq!(oracle.upserts.len(), 9);
     let view = writer.snapshot(NOW, ValidityScope::Current).await?;
-    let mut refs = Vec::new();
-    for segment in &segments {
-        for route in view.routes() {
-            refs.push(SharedRange {
-                partition: route.partition,
-                segment,
-            });
-        }
-    }
+    let mut refs = shared_ranges(&view, &segments);
     assert_eq!(refs.len(), 4);
     let mut conflicting = segments[0].clone();
     conflicting.del_gen += 1;
@@ -223,6 +227,8 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
     let exact = view.search_plan(&[])?.search(&query)?;
     assert_eq!(hits.fused, exact.fused);
     assert_eq!((hits.exact_rows, exact.exact_rows), (2, 9));
+    assert_eq!((hits.exact_fallbacks, exact.exact_fallbacks), (0, 0));
+    assert_eq!((hits.posting_candidates, exact.posting_candidates), (4, 4));
     let mut masked = segments[0].clone();
     let slot = masked
         .reader
@@ -252,6 +258,7 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
     let mut query = query;
     query.top_k = 1;
     let first = plan.search(&query)?;
+    assert_eq!(first.posting_candidates, 4);
     assert_eq!(first.text.first(), text.first());
     assert_eq!(first.vector.first(), vector.first());
     assert_eq!(first.text[0].doc_id, "ruby");
@@ -268,6 +275,8 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
     query.filter = Some(filter.clone());
     query.top_k = 10;
     let filtered = plan.search(&query)?;
+    assert_eq!(filtered.posting_candidates, 1);
+    assert_eq!(filtered.exact_fallbacks, 0);
     assert_eq!(
         filtered.text,
         oracle.search_bm25("orchid", Some(&filter), NOW, 10)
@@ -286,6 +295,36 @@ async fn shared_segments_score_once_against_the_global_visible_corpus() -> TestR
     assert_eq!(totals.num_rows(), 1);
     assert_eq!(totals.value_at(0, "count").as_i64(), Some(2));
     assert_eq!(totals.value_at(0, "sum_units").as_i64(), Some(16));
+
+    // Exercise both physical fallbacks. Leave one source unindexed and
+    // give the other a disjoint vector index so its allow-list returns
+    // too few candidates. Repeated range references still count once.
+    let (mut fallback, _) = cache
+        .open_manifest_segments_with(NS, &manifest.segments, &[], needs)
+        .await?;
+    let disjoint = Arc::get_mut(&mut fallback[0].reader)
+        .ok_or("shared reader")?
+        .vec_reader
+        .take();
+    Arc::get_mut(&mut fallback[1].reader)
+        .ok_or("shared reader")?
+        .vec_reader = disjoint;
+    let plan = view.search_plan(&shared_ranges(&view, &fallback))?;
+    let masked = plan.search(&query)?;
+    assert_eq!((masked.exact_fallbacks, masked.exact_rows), (0, 2));
+    assert_eq!(masked.fused, filtered.fused);
+    query.filter = None;
+    let all = plan.search(&query)?;
+    assert_eq!(
+        (all.vector_searches, all.exact_fallbacks, all.exact_rows),
+        (1, 2, 9)
+    );
+    assert_eq!(all.fused, exact.fused);
+    assert_eq!(all.vector, exact.vector);
+    query.text = Some("neverpresent".into());
+    let absent = plan.search(&query)?;
+    assert_eq!(absent.posting_candidates, 0);
+    assert!(absent.text.is_empty());
     Ok(())
 }
 

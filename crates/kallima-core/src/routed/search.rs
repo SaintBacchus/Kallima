@@ -229,7 +229,12 @@ impl RoutedPlan<'_> {
                 source.score_vectors(self.snapshot, query.filter.as_ref(), q, k, &mut hits)?;
             }
         }
-        hits.text = score_docs_bm25_with_options_checked(&tokens, &query.options, &corpus, k)?;
+        // The scorer merges all matching fields by ID and sorts before
+        // truncating. Count that same list before applying the branch limit.
+        hits.text =
+            score_docs_bm25_with_options_checked(&tokens, &query.options, &corpus, corpus.len())?;
+        hits.posting_candidates = hits.text.len();
+        hits.text.truncate(k);
         hits.vector.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -312,9 +317,13 @@ impl Source<'_> {
         }
         // Unindexed tail or underfilled ANN list. Exhaust this source instead
         // of padding with stale hits or guessing an oversampling factor.
+        let before = hits.exact_rows;
         for doc in self.eligible(filter).filter(|d| d.vector.is_some()) {
             hits.exact_rows += 1;
             rerank(doc, q, hits)?;
+        }
+        if self.segment.is_some() && hits.exact_rows > before {
+            hits.exact_fallbacks += 1;
         }
         Ok(())
     }
