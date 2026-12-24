@@ -18,7 +18,7 @@ pub struct SharedRange<'a> {
     pub segment: &'a ActiveSegment,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct RoutedQuery {
     pub text: Option<String>,
     pub options: FullTextOptions,
@@ -29,6 +29,20 @@ pub struct RoutedQuery {
     /// Defaults to top_k. Smaller values are rejected.
     pub branch_k: Option<usize>,
     pub top_k: usize,
+}
+
+impl RoutedQuery {
+    pub(super) fn validate_rrf(&self) -> Result<()> {
+        if !self.rrf.k.is_finite()
+            || self.rrf.k < 0.
+            || [self.rrf.vector_weight, self.rrf.bm25_weight]
+                .iter()
+                .any(|w| !w.is_finite() || *w < 0.)
+        {
+            return Err(invalid("invalid RRF parameters"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Debug)]
@@ -46,6 +60,9 @@ pub struct RoutedHits {
     pub indexed_rows: usize,
     /// Eligible vectors evaluated exhaustively, including underfilled ANN lists.
     pub exact_rows: usize,
+    /// Physical segments scored by exhaustive vector reads, including
+    /// sparse allow-lists. The incremental tail has no physical segment.
+    pub exact_fallbacks: usize,
 }
 
 struct Source<'a> {
@@ -190,14 +207,7 @@ impl RoutedPlan<'_> {
         {
             return Err(invalid("invalid field boost"));
         }
-        if !query.rrf.k.is_finite()
-            || query.rrf.k < 0.
-            || [query.rrf.vector_weight, query.rrf.bm25_weight]
-                .iter()
-                .any(|w| !w.is_finite() || *w < 0.)
-        {
-            return Err(invalid("invalid RRF parameters"));
-        }
+        query.validate_rrf()?;
         let q = query.vector.as_deref().map(normalized).transpose()?;
         let tokens = query
             .text
@@ -242,7 +252,7 @@ impl RoutedPlan<'_> {
     }
 }
 
-fn normalized(q: &[f32]) -> Result<Vec<f32>> {
+pub(super) fn normalized(q: &[f32]) -> Result<Vec<f32>> {
     let norm = q.iter().map(|v| v * v).sum::<f32>().sqrt();
     if q.is_empty() || !norm.is_finite() {
         return Err(invalid("invalid query vector"));

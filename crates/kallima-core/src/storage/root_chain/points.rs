@@ -346,6 +346,15 @@ impl Index {
 }
 
 impl RootLog {
+    pub(crate) fn legacy_key_count(&self, root: &Root) -> Result<u64> {
+        self.check_scope(root)?;
+        let index = root.view.legacy_index.as_ref().ok_or_else(|| {
+            KallimaError::PreconditionFailed("publish a primary index for the legacy layer".into())
+        })?;
+        index.check(root.view.legacy_binding()?)?;
+        Ok(index.count)
+    }
+
     pub(super) async fn build_runs(&self, root: &Root) -> Result<Option<Index>> {
         let mut index = Builder::new()?;
         self.index_runs(root, &mut index).await?;

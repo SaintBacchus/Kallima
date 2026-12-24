@@ -11,7 +11,7 @@
 //! - Backed by [`MemoryManager`] RAII [`MemoryReservation`] (`BlockAndPartitionCache` pool) and
 //!   implements [`MemoryEvictor`] so global RAM pressure can cooperatively reclaim blocks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +35,7 @@ impl BlockCacheKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SegmentTier {
     Probation,
     Protected,
@@ -48,11 +48,44 @@ struct CacheEntry {
     _reservation: MemoryReservation,
 }
 
+#[derive(Default)]
 struct CacheState {
-    entries: HashMap<BlockCacheKey, CacheEntry>,
+    // Share key strings. Each resident block has exactly one LRU entry,
+    // including blocks touched repeatedly or demoted to probation.
+    entries: HashMap<Arc<BlockCacheKey>, CacheEntry>,
+    order: BTreeMap<(SegmentTier, u64), Arc<BlockCacheKey>>,
     probation_bytes: u64,
     protected_bytes: u64,
     seq: u64,
+}
+
+impl CacheState {
+    fn link(&mut self, key: Arc<BlockCacheKey>, entry: CacheEntry) {
+        let len = entry.data.len() as u64;
+        match entry.tier {
+            SegmentTier::Probation => self.probation_bytes += len,
+            SegmentTier::Protected => self.protected_bytes += len,
+        }
+        self.order.insert((entry.tier, entry.last_seq), key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn unlink(&mut self, key: &BlockCacheKey) -> Option<(Arc<BlockCacheKey>, CacheEntry)> {
+        let (key, entry) = self.entries.remove_entry(key)?;
+        self.order.remove(&(entry.tier, entry.last_seq));
+        let len = entry.data.len() as u64;
+        match entry.tier {
+            SegmentTier::Probation => self.probation_bytes -= len,
+            SegmentTier::Protected => self.protected_bytes -= len,
+        }
+        Some((key, entry))
+    }
+
+    fn pop_oldest(&mut self, tier: SegmentTier) -> Option<(Arc<BlockCacheKey>, CacheEntry)> {
+        let (_, key) = self.order.range((tier, 0)..=(tier, u64::MAX)).next()?;
+        let key = key.clone();
+        self.unlink(&key)
+    }
 }
 
 /// Telemetry snapshot for [`SegmentedBlockCache`].
@@ -92,12 +125,7 @@ impl SegmentedBlockCache {
             probation_cap,
             protected_cap,
             memory,
-            state: Mutex::new(CacheState {
-                entries: HashMap::new(),
-                probation_bytes: 0,
-                protected_bytes: 0,
-                seq: 0,
-            }),
+            state: Mutex::new(CacheState::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             promotions: AtomicU64::new(0),
@@ -117,49 +145,33 @@ impl SegmentedBlockCache {
             return None;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(existing_tier) = st.entries.get(key).map(|e| e.tier) else {
+        let Some(data) = st.entries.get(key).map(|e| e.data.clone()) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
 
         if bypass_cache {
-            return st.entries.get(key).map(|e| e.data.clone());
+            return Some(data);
         }
 
-        st.seq = st.seq.saturating_add(1);
-        let seq = st.seq;
-        let data = {
-            let entry = st.entries.get_mut(key)?;
-            entry.last_seq = seq;
-            let len = entry.data.len() as u64;
-            let cloned = entry.data.clone();
-            if existing_tier == SegmentTier::Probation && len <= self.protected_cap {
-                entry.tier = SegmentTier::Protected;
-                st.probation_bytes = st.probation_bytes.saturating_sub(len);
-                st.protected_bytes = st.protected_bytes.saturating_add(len);
-                self.promotions.fetch_add(1, Ordering::Relaxed);
-            }
-            cloned
-        };
+        let (key, mut entry) = st.unlink(key)?;
+        st.seq += 1;
+        entry.last_seq = st.seq;
+        if entry.tier == SegmentTier::Probation && data.len() as u64 <= self.protected_cap {
+            entry.tier = SegmentTier::Protected;
+            self.promotions.fetch_add(1, Ordering::Relaxed);
+        }
+        st.link(key, entry);
 
-        // Demote oldest `Protected` entries into `Probation` if `Protected` exceeds 75% cap.
+        // Preserve the original access sequence on demotion. The newly
+        // promoted block is newest and fits protected on its own.
         while st.protected_bytes > self.protected_cap {
-            let victim = st
-                .entries
-                .iter()
-                .filter(|(k, e)| e.tier == SegmentTier::Protected && *k != key)
-                .min_by_key(|(_, e)| e.last_seq)
-                .map(|(k, _)| k.clone());
-            let Some(vkey) = victim else {
+            let Some((key, mut entry)) = st.pop_oldest(SegmentTier::Protected) else {
                 break;
             };
-            if let Some(e) = st.entries.get_mut(&vkey) {
-                let len = e.data.len() as u64;
-                e.tier = SegmentTier::Probation;
-                st.protected_bytes = st.protected_bytes.saturating_sub(len);
-                st.probation_bytes = st.probation_bytes.saturating_add(len);
-            }
+            entry.tier = SegmentTier::Probation;
+            st.link(key, entry);
         }
 
         // Trim `Probation` if demotion pushed total usage above `capacity_bytes`.
@@ -181,18 +193,7 @@ impl SegmentedBlockCache {
         // First make room inside `Probation` locally (WITHOUT touching `Protected`!) before reserving global RAM.
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = st.entries.remove(&key) {
-                let old_len = old.data.len() as u64;
-                match old.tier {
-                    SegmentTier::Probation => {
-                        st.probation_bytes = st.probation_bytes.saturating_sub(old_len);
-                    }
-                    SegmentTier::Protected => {
-                        st.protected_bytes = st.protected_bytes.saturating_sub(old_len);
-                    }
-                }
-                drop(old);
-            }
+            drop(st.unlink(&key));
             self.trim_probation_locked(&mut st, len);
             // If `Protected` + `len` still exceeds total capacity (single huge block), skip admitting
             // rather than letting a cold one-shot block wipe out the hot `Protected` working set!
@@ -215,6 +216,11 @@ impl SegmentedBlockCache {
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent fill may already have published this immutable
+        // block and promoted it. Keep its tier and release our reservation.
+        if st.entries.contains_key(&key) {
+            return true;
+        }
         self.trim_probation_locked(&mut st, len);
         if st
             .protected_bytes
@@ -225,11 +231,10 @@ impl SegmentedBlockCache {
             drop(reservation);
             return false;
         }
-        st.seq = st.seq.saturating_add(1);
+        st.seq += 1;
         let seq = st.seq;
-        st.probation_bytes = st.probation_bytes.saturating_add(len);
-        st.entries.insert(
-            key,
+        st.link(
+            Arc::new(key),
             CacheEntry {
                 data,
                 tier: SegmentTier::Probation,
@@ -243,24 +248,14 @@ impl SegmentedBlockCache {
     /// Removes all cached blocks belonging to segments whose key starts with `seg_prefix`.
     pub fn invalidate_prefix(&self, seg_prefix: &str) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<BlockCacheKey> = st
+        let keys: Vec<Arc<BlockCacheKey>> = st
             .entries
             .keys()
             .filter(|k| k.seg_key.starts_with(seg_prefix))
             .cloned()
             .collect();
         for k in keys {
-            if let Some(old) = st.entries.remove(&k) {
-                let len = old.data.len() as u64;
-                match old.tier {
-                    SegmentTier::Probation => {
-                        st.probation_bytes = st.probation_bytes.saturating_sub(len);
-                    }
-                    SegmentTier::Protected => {
-                        st.protected_bytes = st.protected_bytes.saturating_sub(len);
-                    }
-                }
-            }
+            drop(st.unlink(&k));
         }
     }
 
@@ -270,21 +265,10 @@ impl SegmentedBlockCache {
             .probation_cap
             .min(self.capacity_bytes.saturating_sub(st.protected_bytes));
         while st.probation_bytes.saturating_add(incoming_bytes) > max_probation {
-            let victim = st
-                .entries
-                .iter()
-                .filter(|(_, e)| e.tier == SegmentTier::Probation)
-                .min_by_key(|(_, e)| e.last_seq)
-                .map(|(k, _)| k.clone());
-            let Some(vkey) = victim else {
+            if st.pop_oldest(SegmentTier::Probation).is_none() {
                 break;
-            };
-            if let Some(removed) = st.entries.remove(&vkey) {
-                let len = removed.data.len() as u64;
-                st.probation_bytes = st.probation_bytes.saturating_sub(len);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-                drop(removed);
             }
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -315,29 +299,11 @@ impl MemoryEvictor for SegmentedBlockCache {
         // Evict Probation tail first, then Protected tail only if global RAM pressure requires it.
         for tier in [SegmentTier::Probation, SegmentTier::Protected] {
             while freed < target_bytes {
-                let victim = st
-                    .entries
-                    .iter()
-                    .filter(|(_, e)| e.tier == tier)
-                    .min_by_key(|(_, e)| e.last_seq)
-                    .map(|(k, _)| k.clone());
-                let Some(vkey) = victim else {
+                let Some((_, removed)) = st.pop_oldest(tier) else {
                     break;
                 };
-                if let Some(removed) = st.entries.remove(&vkey) {
-                    let len = removed.data.len() as u64;
-                    match removed.tier {
-                        SegmentTier::Probation => {
-                            st.probation_bytes = st.probation_bytes.saturating_sub(len);
-                        }
-                        SegmentTier::Protected => {
-                            st.protected_bytes = st.protected_bytes.saturating_sub(len);
-                        }
-                    }
-                    freed = freed.saturating_add(len);
-                    self.evictions.fetch_add(1, Ordering::Relaxed);
-                    drop(removed);
-                }
+                freed = freed.saturating_add(removed.data.len() as u64);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
         freed
@@ -347,6 +313,118 @@ impl MemoryEvictor for SegmentedBlockCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_rows_make_room_for_partitions_in_lru_order() {
+        let mem = MemoryManager::new(8 << 20);
+        let cache = SegmentedBlockCache::new(8 << 20, mem.clone());
+        let row = |i: usize| BlockCacheKey::new("seg", format!("row/{i}"));
+        let data: Arc<[u8]> = Arc::from(vec![0u8; 256]);
+        let hot = BlockCacheKey::new("hot", "a");
+        let warm = BlockCacheKey::new("hot", "b");
+        for key in [&hot, &warm] {
+            assert!(cache.insert(key.clone(), data.clone(), false));
+            assert!(cache.get(key, false).is_some());
+        }
+        for i in 0..8192 {
+            assert!(cache.insert(row(i), data.clone(), false));
+        }
+        // Bypass reads cannot protect the oldest row from the incoming partition.
+        assert!(cache.get(&row(0), true).is_some());
+        let part = BlockCacheKey::new("seg", "p_1");
+        assert!(cache.insert(part, Arc::from(vec![1u8; 256 << 10]), false));
+        assert_eq!(cache.stats().evictions, 1024);
+        for i in 0..8192 {
+            assert_eq!(cache.get(&row(i), true).is_some(), i >= 1024);
+        }
+        // Repeated accesses must not leave obsolete LRU records.
+        for _ in 0..1024 {
+            assert!(cache.get(&hot, false).is_some());
+        }
+        let st = cache.state.lock().unwrap();
+        assert_eq!(st.order.len(), st.entries.len());
+        drop(st);
+        assert_eq!(cache.evict_bytes((2 << 20) + 1), (2 << 20) + 256);
+        assert!(cache.get(&warm, true).is_none());
+        assert!(cache.get(&hot, true).is_some());
+        assert_eq!(mem.used_bytes(), 256);
+        cache.invalidate_prefix("hot");
+        assert!(cache.state.lock().unwrap().order.is_empty());
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn demotion_preserves_age_relative_to_probation() {
+        let cache = SegmentedBlockCache::new(4096, MemoryManager::new(8192));
+        let key = |i: usize| BlockCacheKey::new("s", i.to_string());
+        let data: Arc<[u8]> = Arc::from(vec![0u8; 256]);
+        for i in 0..16 {
+            assert!(cache.insert(key(i), data.clone(), false));
+            if i < 12 {
+                assert!(cache.get(&key(i), false).is_some());
+            }
+        }
+        assert!(cache.get(&key(0), false).is_some());
+        assert!(cache.get(&key(1), true).is_some());
+        assert!(cache.get(&key(12), false).is_some());
+        assert_eq!(cache.stats().protected_bytes, 3072);
+        assert!(cache.insert(key(16), data, false));
+        for i in 0..17 {
+            assert_eq!(cache.get(&key(i), true).is_some(), i != 1);
+        }
+    }
+
+    #[test]
+    fn concurrent_fill_during_reservation_keeps_one_charge_and_promotion() {
+        // Force the first fill through cooperative eviction. A second fill
+        // completes while the first has released the cache lock to reserve.
+        struct Gate(std::sync::Barrier);
+        impl MemoryEvictor for Gate {
+            fn pool(&self) -> MemoryPoolKind {
+                MemoryPoolKind::BlockAndPartitionCache
+            }
+            fn evict_bytes(&self, _: u64) -> u64 {
+                self.0.wait();
+                self.0.wait();
+                0
+            }
+        }
+        let mem = MemoryManager::new(1024);
+        let cache = SegmentedBlockCache::new(1024, mem.clone());
+        let held = mem
+            .try_reserve(MemoryPoolKind::BlockAndPartitionCache, 1024)
+            .unwrap();
+        let gate = Arc::new(Gate(std::sync::Barrier::new(2)));
+        let evictor: Arc<dyn MemoryEvictor> = gate.clone();
+        mem.register_evictor(Arc::downgrade(&evictor));
+        let key = BlockCacheKey::new("seg", "shared");
+        let data: Arc<[u8]> = Arc::from(vec![0u8; 128]);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| cache.insert(key.clone(), data.clone(), false));
+            gate.0.wait();
+            drop(held);
+            let admitted = cache.insert(key.clone(), data.clone(), false);
+            let hit = cache.get(&key, false);
+            gate.0.wait();
+            assert!(first.join().unwrap());
+            assert!(admitted && hit.is_some());
+        });
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.entries, stats.probation_bytes, stats.protected_bytes),
+            (1, 0, 128)
+        );
+        assert_eq!(mem.used_bytes(), 128);
+        // Explicit replacement with different bytes must also unlink the old tier.
+        assert!(cache.insert(key, Arc::from(vec![1u8; 64]), false));
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.entries, stats.probation_bytes, stats.protected_bytes),
+            (1, 64, 0)
+        );
+        assert_eq!(cache.evict_bytes(u64::MAX), 64);
+        assert_eq!(mem.used_bytes(), 0);
+    }
 
     #[test]
     fn test_segmented_block_cache_resists_sequential_scan_pollution() {

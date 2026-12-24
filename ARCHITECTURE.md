@@ -967,6 +967,10 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 通过 [主键文件中的精确正文词数](docs/COW_MANIFEST_DESIGN.md#routed-bm25)和可选的原始词频 SPI，在单根上聚合跨段文档频率和平均文长。先判定可见性与过滤，再统一排名。旧段和分区尾部使用相同的短语频率定义。
     - `LazySnapshot::search_text` 支持正文标准查询与短语。调用方使用同根批量点读回填。未建倒排的增量和可见性元数据仍有扫描成本，[逐请求测量](BENCHMARKS.md#slice-52)区分正文帧、索引、元数据和候选。
 
+  - **Slice 53（分区向量检索与精排）**
+    - [单根向量查询与混合检索](docs/COW_MANIFEST_DESIGN.md#routed-vector)共用历史所有权和增量遮罩。KRBQ 按候选分区取数，按空间的 KDVC 槽位取回原始向量。与增量行统一按余弦分数和 ID 排序后，再按全局分支排名融合。
+    - 稀疏直读和未建分区索引的精确扫描单列次数与行数。[同一向量集对照](BENCHMARKS.md#slice-53)核对 Recall@10、跨段候选、原始向量下载和连续查询开销。
+
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 
 - **P1 大空间扩展**按[实施顺序](docs/ROADMAP.md#cow-roadmap)补充独立主机间并行构建、故障接管与自动拆合的验证。[验证计划](BENCHMARKS.md#cow-validation)分别约束切换和后台整理的 I/O。

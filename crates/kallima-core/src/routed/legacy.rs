@@ -2,6 +2,7 @@
 use super::*;
 mod primary;
 pub(super) mod text;
+pub(super) mod vector;
 use crate::cache::{delta::DeltaOverlay, ActiveSegment, NamespaceCacheManager, SegmentNeeds};
 use crate::storage::{
     generation_ns,
@@ -180,7 +181,13 @@ fn check_segment(
                 .vector_dim()
                 .is_some_and(|dim| Some(dim) != source.vector_dim)
             || reader.remote_named_lossless_spaces.iter().any(|space| {
-                reader.docs.named_vector_dim(space) != source.named_vector_dims.get(space).copied()
+                // Only requested sidecars are local during a routed ANN query.
+                // Lazy handles validate their own coarse header and row layout.
+                let local = reader.docs.named_vector_dim(space);
+                (needs.all_named_lossless
+                    || (!needs.lazy_vec_ok && needs.named_vectors.contains(space))
+                    || local.is_some())
+                    && local != source.named_vector_dims.get(space).copied()
             }))
     {
         return Err(KallimaError::CorruptArtifact(format!(

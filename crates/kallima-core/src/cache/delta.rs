@@ -648,6 +648,26 @@ impl DeltaOverlay {
     }
 }
 
+/// Use the same f32 reduction order as the materialized routed plan.
+/// An unaligned little-endian KDVC row may otherwise differ by a few
+/// ULPs from the identical vector in a WAL replacement, breaking ties.
+pub(crate) fn score_routed_row(unit: &[f32], bytes: &[u8], scratch: &mut Vec<f32>) -> Result<f32> {
+    let (words, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() || words.len() != unit.len() {
+        return Err(crate::error::KallimaError::CorruptArtifact(
+            "invalid rerank row dimension".into(),
+        ));
+    }
+    scratch.clear();
+    scratch.extend(words.iter().map(|b| f32::from_le_bytes(*b)));
+    if scratch.iter().any(|v| !v.is_finite()) {
+        return Err(crate::error::KallimaError::CorruptArtifact(
+            "non-finite vector row in rerank".into(),
+        ));
+    }
+    Ok(score_exact(unit, scratch, DistanceMetric::Cosine))
+}
+
 pub(crate) fn score_exact(q: &[f32], v: &[f32], metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => {

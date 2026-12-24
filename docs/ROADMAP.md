@@ -112,7 +112,7 @@
 - [x] **Slice-50　增量验证 WAL 与 KRUN**。写者可显式开启[同一检查点内的校验复用](COW_MANIFEST_DESIGN.md#proof-reuse)。[逐对象对照](../BENCHMARKS.md#slice-50)覆盖追加、压实、切换和冷开。
 - [x] **Slice-51　流式扫描、分页与聚合**。[原根续页、按 ID 归并和分组外排](COW_MANIFEST_DESIGN.md#lazy-scan)通过全量模型对照。分别记录[首屏与逐行全扫](../BENCHMARKS.md#slice-51)。
 - [x] **Slice-52　分区全文检索**。[按快照计算全局 BM25](COW_MANIFEST_DESIGN.md#routed-bm25)，支持正文词项和短语。[千万条冷、热查询](../BENCHMARKS.md#slice-52)分别核对倒排流量和正文回填。
-- [ ] **Slice-53　分区向量检索**。按候选分区获取数据并精排，验证召回。
+- [x] **Slice-53　分区向量检索**。[按候选读取向量、跨段精排与混合排名](COW_MANIFEST_DESIGN.md#routed-vector)。[六组真实语料对照](../BENCHMARKS.md#slice-53)逐组核对召回与精确回退。
 - [ ] **Slice-54　固定资源的规模验收**。千万、亿和十亿级分别实测，核对积压与长尾。
 
 ---

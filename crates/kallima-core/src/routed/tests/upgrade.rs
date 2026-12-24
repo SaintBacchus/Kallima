@@ -735,3 +735,4 @@ async fn first_capped_write_bootstraps_metadata_then_updates_only_touched_ids() 
 
 #[cfg(feature = "ft-tantivy")]
 mod text;
+mod vector;

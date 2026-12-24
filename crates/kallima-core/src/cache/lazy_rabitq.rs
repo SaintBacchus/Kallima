@@ -123,7 +123,12 @@ pub async fn ensure_krbq_coarse_header_for(
         return Ok((coarse, true));
     }
 
-    let probe_len = vec_entry.raw_len.min(INITIAL_HEADER_PROBE_BYTES);
+    // A fixed 512 KiB probe can transfer every partition of a small
+    // index and discard them before the first wave. Keep the large-index
+    // ceiling and limit speculative reads to 1/16 with a 32 KiB floor.
+    let probe_len = vec_entry
+        .raw_len
+        .min((vec_entry.raw_len / 16).clamp(32 << 10, INITIAL_HEADER_PROBE_BYTES));
     let probe = storage
         .get_range(seg_key, vec_entry.offset..vec_entry.offset + probe_len)
         .await?
@@ -312,8 +317,12 @@ impl LazyRabitqHandle {
     /// Loads (or lazily fetches via 1 Range GET) `docs_vec.bin` header+slot table ONLY when
     /// `vector_count < doc_count` (sparse vectors). When every doc has a vector, `vec_slot == doc_idx`
     /// with ZERO extra bytes fetched!
-    async fn ensure_slots_map(&self, wrote_cache: &mut bool) -> Result<Option<&VecSlotsMapping>> {
-        if self.is_dense_vectors() {
+    async fn ensure_slots_map(
+        &self,
+        wrote_cache: &mut bool,
+        verify_dense: bool,
+    ) -> Result<Option<&VecSlotsMapping>> {
+        if self.is_dense_vectors() && !verify_dense {
             return Ok(None);
         }
         let Some(ref dv_entry) = self.docs_vec_entry else {
@@ -327,7 +336,8 @@ impl LazyRabitqHandle {
                 let cache_path = self
                     .seg_dir
                     .join(docs_vec_slots_cache_file_for(self.space.as_deref()));
-                let raw = if cache_path.exists() {
+                let cached = cache_path.exists();
+                let raw = if cached {
                     fs::read(&cache_path)?
                 } else {
                     let hdr_len = (DOCS_VEC_HEADER_SIZE + self.doc_count * 4) as u64;
@@ -341,11 +351,19 @@ impl LazyRabitqHandle {
                                 self.seg_key
                             ))
                         })?;
-                    write_atomic_file(&self.storage, &cache_path, &bytes)?;
-                    *wrote_cache = true;
                     bytes.to_vec()
                 };
-                parse_vec_slots_mapping(&raw, self.doc_count, self.vector_count)
+                let map = parse_vec_slots_mapping(
+                    &raw,
+                    self.doc_count,
+                    self.vector_count,
+                    self.vector_dim,
+                )?;
+                if !cached {
+                    write_atomic_file(&self.storage, &cache_path, &raw)?;
+                    *wrote_cache = true;
+                }
+                Ok::<_, KallimaError>(map)
             })
             .await?;
         Ok(Some(map))
@@ -361,6 +379,7 @@ impl LazyRabitqHandle {
         pq: &RabitqPreparedQuery,
         is_filtered: bool,
         summary_pred: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)>,
+        complete_directory: bool,
         wrote_cache: &mut bool,
     ) -> Result<(Vec<RankedLeafPartition>, usize)> {
         if !self.coarse.is_hierarchical() {
@@ -392,7 +411,12 @@ impl LazyRabitqHandle {
         }
 
         let base_l1 = self.coarse.default_l1_probe();
-        let initial_l1 = if is_filtered {
+        // A routed mask may exclude every row in the first groups even
+        // when they contain many leaves. Rank the whole coarse directory
+        // so filtered waves can keep probing until the budget is met.
+        let initial_l1 = if complete_directory {
+            l1_ranked.len()
+        } else if is_filtered {
             base_l1.saturating_mul(2).min(l1_ranked.len())
         } else {
             base_l1.min(l1_ranked.len())
@@ -545,6 +569,94 @@ impl LazyRabitqHandle {
         catalog: Option<&ColumnCatalog>,
         schema: Option<&NamespaceSchema>,
     ) -> Result<(Vec<VectorHit>, bool)> {
+        self.search_impl(
+            q_vec,
+            q_prepared,
+            metric,
+            candidate_k,
+            top_k,
+            rerank_exact,
+            docs,
+            pred,
+            filter,
+            catalog,
+            schema,
+            None,
+        )
+        .await
+    }
+
+    /// RoutedPlan's budget cuts the approximate list *before* reading
+    /// raw rows. Keep that contract distinct from the engine's adaptive
+    /// reranker, which may score more rows to refine its candidate list.
+    #[cfg(any(test, feature = "experimental-routing"))]
+    pub(crate) async fn search_routed(
+        &self,
+        unit: &[f32],
+        k: usize,
+        docs: &MmapDocStore,
+        pred: &dyn DocIdPredicate,
+    ) -> Result<(Vec<VectorHit>, usize)> {
+        let expected = self
+            .vector_count
+            .checked_mul(self.vector_dim)
+            .and_then(|n| n.checked_add(self.doc_count))
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(DOCS_VEC_HEADER_SIZE));
+        if docs.len() != self.doc_count
+            || self.vector_count > self.doc_count
+            || self.coarse.header.metric != DistanceMetric::Cosine
+            || self.vector_dim != unit.len()
+            || self.docs_vec_entry.as_ref().is_none_or(|e| {
+                Some(e.raw_len) != expected.map(|n| n as u64)
+                    || e.raw_len != e.compressed_len
+                    || e.offset.checked_add(e.raw_len).is_none()
+            })
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "inconsistent KRBQ rerank sidecar".into(),
+            ));
+        }
+        let limit = k.min(self.vector_count);
+        let mut direct = 0;
+        let (hits, _) = self
+            .search_impl(
+                unit,
+                unit,
+                DistanceMetric::Cosine,
+                limit,
+                limit,
+                true,
+                docs,
+                pred,
+                // The exact bitmap already includes the filter and read
+                // defaults. Bloom tags cannot preserve e.g. epsilon-based
+                // numeric equality across types. Do not prune a second time.
+                None,
+                None,
+                None,
+                Some(&mut direct),
+            )
+            .await?;
+        Ok((hits, direct))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_impl(
+        &self,
+        q_vec: &[f32],
+        q_prepared: &[f32],
+        metric: DistanceMetric,
+        candidate_k: usize,
+        top_k: usize,
+        rerank_exact: bool,
+        docs: &MmapDocStore,
+        pred: &dyn DocIdPredicate,
+        filter: Option<&Filter>,
+        catalog: Option<&ColumnCatalog>,
+        schema: Option<&NamespaceSchema>,
+        mut direct_rows: Option<&mut usize>,
+    ) -> Result<(Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
         if q_vec.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
@@ -564,7 +676,8 @@ impl LazyRabitqHandle {
 
         let profile = current_profile();
         let mut wrote_cache = false;
-        let slots_map = self.ensure_slots_map(&mut wrote_cache).await?;
+        let routed = direct_rows.is_some();
+        let slots_map = self.ensure_slots_map(&mut wrote_cache, routed).await?;
         // A warmed primary sidecar says nothing about availability or scores in another space.
         let local_lossless = match self.space.as_deref() {
             Some(space) => docs.has_named_lossless_vectors(space),
@@ -586,7 +699,9 @@ impl LazyRabitqHandle {
                 self.coarse.header.nlist,
                 !local_lossless,
             );
-            if allow_set.len() <= direct_cutoff && (local_lossless || self.docs_vec_entry.is_some())
+            if allow_set.len() <= direct_cutoff
+                && (!routed || allow_set.len() <= candidate_k)
+                && (local_lossless || self.docs_vec_entry.is_some())
             {
                 if let Some(ref p) = profile {
                     p.add_partitions_pruned(self.coarse.header.nlist as u64);
@@ -636,13 +751,17 @@ impl LazyRabitqHandle {
                     }
                     out
                 } else {
-                    self.score_rows_via_range(&rows, q_prepared, metric).await?
+                    self.score_rows_via_range(&rows, q_prepared, metric, routed)
+                        .await?
                 };
                 scored.sort_by(|a, b| {
                     b.score
                         .total_cmp(&a.score)
                         .then_with(|| a.doc_id.cmp(&b.doc_id))
                 });
+                if let Some(count) = direct_rows.take() {
+                    *count = scored.len();
+                }
                 scored.truncate(candidate_k);
                 return Ok((scored, wrote_cache));
             }
@@ -654,14 +773,16 @@ impl LazyRabitqHandle {
         // =====================================================================
         let t_coarse = Instant::now();
         let pq = self.coarse.prepare_query(q_vec)?;
-        let is_filtered = filter.is_some() || pred.exact_allow_set().is_some();
+        // A routed search always has a visibility predicate, just like
+        // the materialized plan's mask, even without a user filter.
+        let is_filtered = routed || filter.is_some() || pred.exact_allow_set().is_some();
         let filter_fn = filter
             .map(|f| move |sum: &KrbqPartitionSummary| sum.may_match_filter(f, catalog, schema));
         let pred_ref: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)> = filter_fn
             .as_ref()
             .map(|f| f as &(dyn Fn(&KrbqPartitionSummary) -> bool + Sync));
         let (ranked, bloom_pruned) = self
-            .resolve_ranked_leaves_async(&pq, is_filtered, pred_ref, &mut wrote_cache)
+            .resolve_ranked_leaves_async(&pq, is_filtered, pred_ref, routed, &mut wrote_cache)
             .await?;
         if let Some(ref p) = profile {
             p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
@@ -673,13 +794,16 @@ impl LazyRabitqHandle {
             return Ok((Vec::new(), wrote_cache));
         }
 
-        let min_filtered_hits = if is_filtered {
+        let min_filtered_hits = if routed {
+            top_k.saturating_mul(8).max(64)
+        } else if is_filtered {
             (top_k.saturating_mul(6)).max(48)
         } else {
             0
         };
 
-        let mut candidates: Vec<RabitqCandidate> = Vec::with_capacity((top_k * 8).max(128));
+        let mut candidates: Vec<RabitqCandidate> =
+            Vec::with_capacity(top_k.saturating_mul(8).clamp(128, 8192));
         let mut probed = 0usize;
         let first_wave = self.nprobe.min(ranked.len());
         let mut target_probes = first_wave;
@@ -763,6 +887,9 @@ impl LazyRabitqHandle {
                 .then_with(|| a.vec_slot.cmp(&b.vec_slot))
         });
 
+        if routed {
+            candidates.truncate(candidate_k);
+        }
         let slot_to_doc_id = |vec_slot: u32| -> String {
             let doc_idx = match slots_map {
                 None => vec_slot,
@@ -841,7 +968,7 @@ impl LazyRabitqHandle {
             }
 
             let mut exact_hits = self
-                .score_rows_via_range(&survivors, q_prepared, metric)
+                .score_rows_via_range(&survivors, q_prepared, metric, routed)
                 .await?;
             exact_hits.sort_by(|a, b| {
                 b.score
@@ -919,7 +1046,7 @@ impl LazyRabitqHandle {
         let pq = self.coarse.prepare_query(q_vec)?;
         let mut wrote_cache = false;
         let (ranked, bloom_pruned) = self
-            .resolve_ranked_leaves_async(&pq, is_filtered, summary_pred, &mut wrote_cache)
+            .resolve_ranked_leaves_async(&pq, is_filtered, summary_pred, false, &mut wrote_cache)
             .await?;
         if ranked.is_empty() {
             return Ok((
@@ -1052,7 +1179,7 @@ impl LazyRabitqHandle {
         let exact_reranked = survivors.len();
 
         let exact_hits = self
-            .score_rows_via_range(&survivors, q_prepared, metric)
+            .score_rows_via_range(&survivors, q_prepared, metric, false)
             .await?;
         let mut out: Vec<(u32, f32)> = Vec::with_capacity(exact_hits.len());
         for hit in exact_hits {
@@ -1188,6 +1315,7 @@ impl LazyRabitqHandle {
         rows: &[(String, usize)],
         q_prepared: &[f32],
         metric: DistanceMetric,
+        routed: bool,
     ) -> Result<Vec<VectorHit>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -1208,10 +1336,33 @@ impl LazyRabitqHandle {
                 vec_slot,
             ));
         }
+        // Key by the immutable segment and absolute range, so a named
+        // sidecar can never borrow a row from the primary space. Tiny
+        // rows would cost more cache metadata than payload.
+        let cache = self
+            .block_cache
+            .as_deref()
+            .filter(|_| routed && self.vector_dim >= 64);
+        let bypass = current_bypass_cache();
+        let key = |r: &Range<u64>| {
+            BlockCacheKey::new(
+                self.seg_key.as_ref(),
+                format!("rerank/{}-{}", r.start, r.end),
+            )
+        };
+        let mut cached = Vec::with_capacity(rows.len());
+        let mut missing = Vec::new();
+        for r in &ranges {
+            let prior = cache.and_then(|bc| bc.get(&key(r), bypass));
+            if prior.is_none() {
+                missing.push(r.clone());
+            }
+            cached.push(prior);
+        }
         let t_io = Instant::now();
         let spans = self
             .storage
-            .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
+            .get_ranges_coalesced(&self.seg_key, &missing, current_io_priority())
             .await?;
         if let Some(ref p) = profile {
             p.add_rerank_io_us(t_io.elapsed().as_micros() as u64);
@@ -1219,42 +1370,47 @@ impl LazyRabitqHandle {
 
         let t_cpu = Instant::now();
         let mut hits = Vec::with_capacity(rows.len());
+        let mut scratch = Vec::new();
         let mut seen: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
         for (i, ((doc_id, _), range)) in rows.iter().zip(ranges.iter()).enumerate() {
             check_current_interrupt(i)?;
             if seen.insert(doc_id.as_str(), 1).is_some() {
-                continue;
-            }
-            let span = spans
-                .iter()
-                .find(|f| range.start >= f.span.start && range.end <= f.span.end)
-                .ok_or_else(|| {
-                    KallimaError::CorruptArtifact(format!(
-                        "missing coalesced docs_vec.bin row range in {}",
-                        self.seg_key
-                    ))
-                })?;
-            let buf = span.data.as_ref().ok_or_else(|| {
-                KallimaError::CorruptArtifact(format!(
-                    "missing docs_vec.bin row bytes in {}",
-                    self.seg_key
-                ))
-            })?;
-            let s = (range.start - span.span.start) as usize;
-            let e = (range.end - span.span.start) as usize;
-            if e > buf.len() {
                 return Err(KallimaError::CorruptArtifact(
-                    "truncated docs_vec.bin row range response".into(),
+                    "duplicate vector row in rerank".into(),
                 ));
             }
-            let raw_bytes = &buf[s..e];
+            let raw_bytes = if let Some(bytes) = &cached[i] {
+                bytes.as_ref()
+            } else {
+                let idx = spans.partition_point(|span| span.span.end <= range.start);
+                let span = spans
+                    .get(idx)
+                    .filter(|s| s.span.start <= range.start && s.span.end >= range.end)
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact("missing vector row range".into())
+                    })?;
+                let start = (range.start - span.span.start) as usize;
+                let end = (range.end - span.span.start) as usize;
+                span.data
+                    .as_ref()
+                    .and_then(|b| b.get(start..end))
+                    .ok_or_else(|| {
+                        KallimaError::CorruptArtifact("missing or truncated vector row".into())
+                    })?
+            };
             let score = match metric {
+                DistanceMetric::Cosine if routed => {
+                    crate::cache::delta::score_routed_row(q_prepared, raw_bytes, &mut scratch)?
+                }
                 DistanceMetric::Cosine => {
                     crate::simd::cosine_unit_q_f32_bytes(q_prepared, raw_bytes)
                 }
                 DistanceMetric::Dot => crate::simd::dot_f32_bytes(q_prepared, raw_bytes),
                 DistanceMetric::L2 => -crate::simd::l2_sq_f32_bytes(q_prepared, raw_bytes),
             };
+            if let Some(bc) = cache.filter(|_| cached[i].is_none()) {
+                bc.insert(key(range), Arc::from(raw_bytes), bypass);
+            }
             hits.push(VectorHit {
                 doc_id: doc_id.clone(),
                 score,
@@ -1307,6 +1463,7 @@ fn parse_vec_slots_mapping(
     raw: &[u8],
     expected_docs: usize,
     expected_vecs: usize,
+    expected_dim: usize,
 ) -> Result<VecSlotsMapping> {
     if raw.len() < DOCS_VEC_HEADER_SIZE || &raw[0..4] != DOCS_VEC_MAGIC {
         return Err(KallimaError::CorruptArtifact(
@@ -1315,6 +1472,14 @@ fn parse_vec_slots_mapping(
     }
     let num_docs = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
     let num_vecs = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+    if raw[4..8] != 1u32.to_le_bytes()
+        || raw[8..12] != (expected_dim as u32).to_le_bytes()
+        || num_vecs > num_docs
+    {
+        return Err(KallimaError::CorruptArtifact(
+            "invalid vector sidecar version, dimension or count".into(),
+        ));
+    }
     if num_docs != expected_docs || num_vecs != expected_vecs {
         return Err(KallimaError::CorruptArtifact(format!(
             "docs_vec.bin header counts mismatch: got ({num_docs}, {num_vecs}), expected ({expected_docs}, {expected_vecs})"
@@ -1327,20 +1492,28 @@ fn parse_vec_slots_mapping(
         ));
     }
     let mut doc_idx_to_slot = Vec::with_capacity(num_docs);
-    let mut slot_to_doc_idx = vec![0u32; num_vecs];
+    let mut slot_to_doc_idx = vec![u32::MAX; num_vecs];
     for doc_idx in 0..num_docs {
         let off = DOCS_VEC_HEADER_SIZE + doc_idx * 4;
         let slot = i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if slot < -1 {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid absent vector slot".into(),
+            ));
+        }
         doc_idx_to_slot.push(slot);
         if slot >= 0 {
             let s = slot as usize;
-            if s >= num_vecs {
+            if s >= num_vecs || slot_to_doc_idx[s] != u32::MAX {
                 return Err(KallimaError::CorruptArtifact(
-                    "docs_vec.bin slot index out of bounds".into(),
+                    "duplicate or out-of-bounds docs_vec.bin slot".into(),
                 ));
             }
             slot_to_doc_idx[s] = doc_idx as u32;
         }
+    }
+    if slot_to_doc_idx.contains(&u32::MAX) {
+        return Err(KallimaError::CorruptArtifact("missing vector slot".into()));
     }
     Ok(VecSlotsMapping {
         slot_to_doc_idx,
@@ -1356,6 +1529,31 @@ mod krbq_ids {
         extract_kseg_v2_entry_atomic, parse_kseg_v2_footer, parse_kseg_v2_trailer,
         VEC_ARTIFACT_FILE,
     };
+
+    #[test]
+    fn row_map_rejects_inconsistent_vector_sidecars() {
+        let mut raw = DOCS_VEC_MAGIC.to_vec();
+        for n in [1i32, 128, 3, 2, 0, -1, 1] {
+            raw.extend_from_slice(&n.to_le_bytes());
+        }
+        let parse = |data: &[u8]| parse_vec_slots_mapping(data, 3, 2, 128);
+        assert_eq!(parse(&raw).unwrap().slot_to_doc_idx, [0, 2]);
+        for (offset, val) in [
+            (4, 2i32),
+            (8, 64),
+            (12, 2),
+            (16, 1),
+            (20, -1),
+            (24, -2),
+            (28, 0),
+            (28, 2),
+        ] {
+            let mut bad = raw.clone();
+            bad[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+            assert!(parse(&bad).is_err());
+        }
+        assert!(parse(&raw[..raw.len() - 1]).is_err());
+    }
 
     #[tokio::test]
     async fn krbq_frozen_legacy_and_wide_remote_ranges() {

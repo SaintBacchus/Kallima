@@ -17,6 +17,15 @@ async fn seeded(store: &Arc<StorageClient>, now: i64) -> Result<RoutedWriter> {
 }
 
 async fn assert_expired(view: &LazySnapshot) {
+    let query = RoutedQuery {
+        vector: Some(vec![1., 0.]),
+        top_k: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        view.search_vector(&query, None, 1).await,
+        Err(KallimaError::SnapshotExpired(_))
+    ));
     assert!(matches!(
         view.get(LEFT).await,
         Err(KallimaError::SnapshotExpired(_))
@@ -173,5 +182,51 @@ async fn same_epoch_in_a_new_generation_cannot_replace_the_frozen_root() -> Test
     assert_eq!(current.root().epoch(), view.root().epoch());
     assert_expired(&view).await;
     assert_eq!(current.get(LEFT).await?.map(|d| d.updated_at_ms), Some(200));
+    Ok(())
+}
+
+#[tokio::test]
+async fn vector_tail_before_and_after_compaction_checks_limits_and_damage() -> TestResult {
+    let store = client(&Arc::new(InMemory::new()));
+    let writer = seeded(&store, 100).await?;
+    let mut q = RoutedQuery {
+        vector: Some(vec![1., 0.]),
+        top_k: 1,
+        branch_k: Some(2),
+        ..Default::default()
+    };
+    for compacted in [false, true] {
+        if compacted {
+            let change = writer.log.prepare_compaction(1, 1 << 20).await?;
+            writer.log.commit(&change).await?;
+        }
+        let view = writer.lazy_snapshot(100, All).await?;
+        let hits = view.search_vector(&q, Some("alt"), 2).await?;
+        assert_eq!(
+            (hits.segment_searches, hits.exact_rows, hits.exact_fallbacks),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            hits.vector
+                .iter()
+                .map(|h| h.doc_id.as_str())
+                .collect::<Vec<_>>(),
+            [LEFT, RIGHT]
+        );
+        assert!(view.search_vector(&q, Some("../alt"), 2).await.is_err());
+        assert!(view.search_vector(&q, None, 1).await.is_err());
+    }
+    let view = writer.lazy_snapshot(100, All).await?;
+    q.vector = Some(vec![f32::NAN, 1.]);
+    assert!(view.search_vector(&q, None, 2).await.is_err());
+    q.vector = Some(vec![1.]);
+    assert!(matches!(
+        view.search_vector(&q, None, 2).await,
+        Err(KallimaError::DimensionMismatch { .. })
+    ));
+    q.vector = Some(vec![1., 0.]);
+    missing(&store, "/runs/", 1);
+    assert!(view.search_vector(&q, None, 2).await.is_err());
+    assert_eq!(store.fault_injector().fired_count(ReadGet), 1);
     Ok(())
 }

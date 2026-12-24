@@ -24,6 +24,7 @@ impl Terms {
         if let Some(f) = &q.filter {
             f.validate()?;
         }
+        q.validate_rrf()?;
         if q.text.is_none()
             || q.vector.is_some()
             || q.branch_k.is_some_and(|n| n < q.top_k)
@@ -31,11 +32,6 @@ impl Terms {
                 .field_boosts
                 .iter()
                 .any(|(name, b)| !b.is_finite() || *b < 0. || (name != "text" && *b != 0.))
-            || !q.rrf.k.is_finite()
-            || q.rrf.k < 0.
-            || [q.rrf.bm25_weight, q.rrf.vector_weight]
-                .iter()
-                .any(|w| !w.is_finite() || *w < 0.)
         {
             return Err(KallimaError::InvalidArgument(
                 "expected a body-only BM25 or phrase query".into(),

@@ -4,6 +4,7 @@ mod aggregate;
 mod pending;
 mod scan;
 mod text;
+mod vector;
 mod visible;
 use std::collections::BTreeSet;
 
