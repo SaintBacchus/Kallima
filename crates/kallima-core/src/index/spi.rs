@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{KallimaError, Result};
+use crate::schema::{ColumnCatalog, NamespaceSchema};
 use crate::types::{
     DistanceMetric, Document, Filter, FullTextOptions, TextHit, VectorHit, VectorRecord,
 };
@@ -311,6 +312,12 @@ pub fn extract_doc_filter_summary(
 pub trait VectorBackend: Send + Sync {
     fn engine_id(&self) -> &'static str;
 
+    /// Optional first-wave probe budget for a Range reader serving RRF.
+    /// Backends without partitioned Range access need no override.
+    fn fusion_nprobe(&self, _partitions: usize) -> Option<usize> {
+        None
+    }
+
     fn build(
         &self,
         records: &[VectorRecord],
@@ -382,6 +389,29 @@ pub trait VectorReader: Send + Sync {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>>;
+
+    /// Produce one branch of a multi-branch query before exact rescoring.
+    /// Readers with a Range counterpart can match its partition selection.
+    /// The predicate remains authoritative, even when summaries are available.
+    fn search_for_fusion(
+        &self,
+        query: &[f32],
+        stage1_k: usize,
+        _rerank_exact: bool,
+        predicate: &dyn DocIdPredicate,
+        _filter: Option<(&Filter, &ColumnCatalog, Option<&NamespaceSchema>)>,
+    ) -> Result<Vec<VectorHit>> {
+        self.search(query, stage1_k, Some(predicate))
+    }
+}
+
+/// Shared budget for quantized candidates before exact rescoring.
+pub(crate) fn vector_stage1_k(candidate_k: usize, rerank_exact: bool) -> usize {
+    if rerank_exact {
+        candidate_k.saturating_mul(2).max(128)
+    } else {
+        candidate_k
+    }
 }
 
 /// Registry enabling zero-downtime backend swaps or custom hand-rolled engine drop-ins.

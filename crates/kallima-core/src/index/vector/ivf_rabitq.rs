@@ -7,6 +7,8 @@
 //! - 3-pass 2C2G out-of-core streaming builder (`VectorBackend::build_streaming`) with bounded
 //!   per-partition disk spill buffers.
 
+pub(crate) mod fusion;
+
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -1873,6 +1875,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
         self.bits.engine_id()
     }
 
+    fn fusion_nprobe(&self, partitions: usize) -> Option<usize> {
+        Some(compute_nprobe(partitions, self.nprobe_ratio))
+    }
+
     fn build(
         &self,
         records: &[VectorRecord],
@@ -2992,6 +2998,71 @@ impl VectorReader for IvfRabitqVectorReader {
 
     fn len(&self) -> usize {
         self.coarse.header.num_vecs
+    }
+
+    fn search_for_fusion(
+        &self,
+        query: &[f32],
+        stage1_k: usize,
+        rerank_exact: bool,
+        predicate: &dyn DocIdPredicate,
+        filter: Option<(&Filter, &ColumnCatalog, Option<&NamespaceSchema>)>,
+    ) -> Result<Vec<VectorHit>> {
+        let limit = stage1_k.min(self.len());
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let allow = predicate.exact_allow_set();
+        if rerank_exact
+            && allow
+                .is_some_and(|ids| ids.len() <= fusion::direct_limit(&self.coarse.header, limit))
+        {
+            // The local cutoff is at least the remote cutoff, and all allowed
+            // rows fit in Stage 1. The engine will rescore every one of them.
+            return self.search(query, limit, Some(predicate));
+        }
+        let pq = self.coarse.prepare_query(query)?;
+        let filtered = allow.is_some() || filter.is_some();
+        let summary = filter.map(|(f, catalog, schema)| {
+            move |s: &KrbqPartitionSummary| s.may_match_filter(f, Some(catalog), schema)
+        });
+        let ranked = self.coarse.rank_fusion_leaves(
+            &pq,
+            filtered,
+            self.nprobe,
+            summary
+                .as_ref()
+                .map(|f| f as &dyn Fn(&KrbqPartitionSummary) -> bool),
+        );
+        let mut waves =
+            fusion::ProbeWaves::new(self.nprobe, ranked.len(), filtered.then_some(limit));
+        let mut heap = BinaryHeap::with_capacity(limit);
+        let mut part = Vec::new();
+        let (mut matched, mut scanned) = (0, 0);
+        while let Some(wave) = waves.next(matched, scanned) {
+            for &(pid, base, norm) in &ranked[wave] {
+                crate::runtime::context::check_current_interrupt_now()?;
+                let dir = self.coarse.directory[pid];
+                let start = dir.offset as usize;
+                let count = dir.count as usize;
+                part.clear();
+                self.coarse.score_partition_bytes(
+                    &self.mmap[start..start + dir.byte_len as usize],
+                    count,
+                    &pq,
+                    base,
+                    norm,
+                    |slot| predicate.allows(self.doc_id(slot as usize)),
+                    &mut part,
+                )?;
+                scanned += count;
+                matched += part.len();
+                for row in &part {
+                    push_top_k(&mut heap, limit, row.est_score, row.vec_slot as usize);
+                }
+            }
+        }
+        Ok(finalize_heap(heap, |slot| self.doc_id(slot).to_owned()))
     }
 
     fn search(

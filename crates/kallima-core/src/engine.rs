@@ -32,7 +32,9 @@ use crate::governance::{
     NamespaceUsageSnapshot, UsageLedger, UsageSink, VerifyOptions, VerifyReport,
 };
 use crate::index::default_registry;
-use crate::index::spi::{DocFilterSet, DocIdPredicate, EngineRegistry};
+use crate::index::spi::{
+    vector_stage1_k, DocFilterSet, DocIdPredicate, EngineRegistry, VectorReader,
+};
 use crate::observability::{
     HeatmapSnapshot, ObservabilityHub, QueryProfile, QueryProfileCollector,
 };
@@ -4572,6 +4574,15 @@ impl KallimaEngine {
         }
 
         let candidate_k = (req.top_k.saturating_mul(4)).max(64);
+        // Decide once from requested branches, before any individual branch
+        // can return empty. RRF scores depend on the entire branch tail.
+        let has_text = req.text.is_some();
+        let has_graph = req.graph.is_some();
+        let active_branches = usize::from(has_text)
+            + usize::from(has_graph)
+            + usize::from(req.vector.is_some())
+            + req.multi_vectors.len();
+        let fusion = active_branches > 1;
 
         // Async Stage: Execute any partition-level HTTP Range `LazyRabitqHandle` vector searches
         // (both primary vector and per-space named vectors) on the async IO runtime first!
@@ -4621,6 +4632,9 @@ impl KallimaEngine {
                                     candidate_k,
                                     req.top_k,
                                     req.rerank_exact,
+                                    fusion
+                                        .then(|| self.inner.cache.fusion_nprobe(lazy))
+                                        .transpose()?,
                                     &seg.reader.docs,
                                     pred,
                                     req.filter.as_ref(),
@@ -4684,6 +4698,9 @@ impl KallimaEngine {
                                 candidate_k,
                                 req.top_k,
                                 req.rerank_exact,
+                                fusion
+                                    .then(|| self.inner.cache.fusion_nprobe(lazy))
+                                    .transpose()?,
                                 &seg.reader.docs,
                                 pred,
                                 req.filter.as_ref(),
@@ -4810,6 +4827,24 @@ impl KallimaEngine {
                     Vec::new()
                 };
 
+                let search_stage1 =
+                    |reader: &dyn VectorReader,
+                     query: &[f32],
+                     exact: bool,
+                     pred: &dyn DocIdPredicate| {
+                        let limit = vector_stage1_k(candidate_k, exact);
+                        if fusion {
+                            reader.search_for_fusion(
+                                query,
+                                limit,
+                                exact,
+                                pred,
+                                req.filter.as_ref().map(|f| (f, &catalog, schema.as_ref())),
+                            )
+                        } else {
+                            reader.search(query, limit, Some(pred))
+                        }
+                    };
                 // 2a. Optional primary Vector branch across local mmap `VectorReader`s + `lazy_vec_hits` + `DeltaOverlay`
                 let vec_hits: Vec<VectorHit> = if let Some(ref q_vec) = req.vector {
                     let mut q_unit_buf = Vec::new();
@@ -4852,13 +4887,8 @@ impl KallimaEngine {
                             let should_rerank = req.rerank_exact
                                 && seg.reader.docs.has_lossless_vectors()
                                 && vr.engine_id() != "flat-f32-v1";
-                            let stage1_k = if should_rerank {
-                                (candidate_k.saturating_mul(2)).max(128)
-                            } else {
-                                candidate_k
-                            };
                             let t_s1 = Instant::now();
-                            let stage1 = vr.search(q_vec, stage1_k, Some(&pred))?;
+                            let stage1 = search_stage1(vr.as_ref(), q_vec, should_rerank, &pred)?;
                             collector_cpu.add_vec_fastscan_us(t_s1.elapsed().as_micros() as u64);
                             collector_cpu.add_candidates_stage1(stage1.len() as u64);
 
@@ -4957,13 +4987,8 @@ impl KallimaEngine {
                             let should_rerank = req.rerank_exact
                                 && seg.reader.docs.has_named_lossless_vectors(&nv.name)
                                 && vr.engine_id() != "flat-f32-v1";
-                            let stage1_k = if should_rerank {
-                                (candidate_k.saturating_mul(2)).max(128)
-                            } else {
-                                candidate_k
-                            };
                             let t_s1 = Instant::now();
-                            let stage1 = vr.search(q_vec, stage1_k, Some(&pred))?;
+                            let stage1 = search_stage1(vr.as_ref(), q_vec, should_rerank, &pred)?;
                             collector_cpu.add_vec_fastscan_us(t_s1.elapsed().as_micros() as u64);
                             collector_cpu.add_candidates_stage1(stage1.len() as u64);
 
@@ -5111,11 +5136,6 @@ impl KallimaEngine {
                 for (hits, w) in &named_vec_branches {
                     all_vec_branches.push((hits.as_slice(), *w));
                 }
-                let has_text = req.text.is_some();
-                let has_graph = req.graph.is_some();
-                let active_branches =
-                    usize::from(has_text) + all_vec_branches.len() + usize::from(has_graph);
-
                 let mut candidates: Vec<FusedHit> = if active_branches == 0 {
                     let t_f = Instant::now();
                     let res = collect_pure_filter_candidates(

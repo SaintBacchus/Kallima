@@ -925,3 +925,269 @@ async fn test_live_aliyun_oss_ivf_rabitq_partition_range_if_env_present() {
     let _ = writer.delete_namespace(&ns).await;
     test_res.unwrap();
 }
+
+/// Reproduce the cache transition from the public SDK. The reference uses
+/// pure ANN with exact reranking off, then independently rescores the first
+/// 128 rows. RRF must see vector ranks 45 and 64 but not rank 65 for K=10.
+#[tokio::test]
+async fn hybrid_rrf_keeps_branch_tail_across_lossless_scan() -> kallima_core::Result<()> {
+    use kallima_core::index::vector::ivf_rabitq::RabitqBits;
+    use kallima_core::simd::cosine_unit_q_f32_bytes;
+    use kallima_core::types::NamedVectorQuery;
+    use kallima_core::{QueryResponse, ScanRequest};
+
+    const NS: &str = "fusion";
+    let (records, queries) = generate_clustered(1024, 64, 32, 2, 642_345);
+    let q = &queries[0];
+    let inv = norm_sq_f32(q).sqrt().recip();
+    let unit: Vec<_> = q.iter().map(|v| v * inv).collect();
+
+    for (id, backend) in [
+        ("ivf-rabitq-v1", IvfRabitqVectorBackend::new_4bit()),
+        (
+            "ivf-rabitq-1bit-v1",
+            IvfRabitqVectorBackend::new_1bit().with_hierarchical_threshold(0),
+        ),
+    ] {
+        let root = tempdir()?;
+        let backend = Arc::new(backend);
+        let with_backend = |cache: &str,
+                            backend: Arc<IvfRabitqVectorBackend>|
+         -> kallima_core::Result<KallimaEngine> {
+            let mut cfg = EngineConfig {
+                storage: StorageConfig::Local {
+                    local_root: root.path().join("store"),
+                },
+                default_vector_engine: id.into(),
+                ..Default::default()
+            };
+            cfg.cache.dir = root.path().join(cache);
+            cfg.compaction.wal_count_threshold = 0;
+            cfg.compaction.wal_bytes_threshold = 0;
+            let storage = Arc::new(StorageClient::from_config(&cfg.storage)?);
+            let mut registry = default_registry();
+            registry.register_vector(backend);
+            KallimaEngine::open_with(
+                cfg,
+                registry,
+                Arc::new(ManualClock::new(1_700_000_000_000)),
+                storage,
+            )
+        };
+        let open = |cache: &str| with_backend(cache, backend.clone());
+        let writer = open("writer")?;
+        writer
+            .upsert(
+                NS,
+                records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| UpsertDoc {
+                        id: r.doc_id.clone(),
+                        text: Some(r.doc_id.clone()),
+                        vector: Some(r.vector.clone()),
+                        named_vectors: BTreeMap::from([(
+                            "title".into(),
+                            records[records.len() - 1 - i].vector.clone(),
+                        )]),
+                        attributes: BTreeMap::from([(
+                            "bucket".into(),
+                            AttrValue::I64((i % 32) as i64),
+                        )]),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+            .await?;
+        assert!(writer.compact_full(NS).await?.performed);
+        drop(writer);
+
+        let single = QueryRequest {
+            vector: Some(q.clone()),
+            profile: true,
+            ..Default::default()
+        };
+        let oracle = open("oracle")?;
+        let approx = oracle
+            .query(
+                NS,
+                QueryRequest {
+                    top_k: 128,
+                    rerank_exact: false,
+                    ..single.clone()
+                },
+            )
+            .await?;
+        let reference = approx.profile.as_ref().unwrap();
+        assert!(reference.partitions_probed > 0);
+        assert_eq!(reference.reranked_exact, 0);
+        assert_eq!(approx.results.len(), 128);
+        let mut exact: Vec<_> = approx
+            .results
+            .iter()
+            .map(|h| {
+                let i: usize = h.id[4..].parse().unwrap();
+                let raw: Vec<u8> = records[i]
+                    .vector
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                (h.id.clone(), cosine_unit_q_f32_bytes(&unit, &raw))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let single_query = oracle.query(NS, single.clone()).await?;
+        let profile = single_query.profile.unwrap();
+        assert_eq!(profile.partitions_probed, reference.partitions_probed);
+        assert!((1..=64).contains(&profile.reranked_exact));
+
+        let reader = open("reader")?;
+        let mut cases = Vec::new();
+        for rank in [45, 64, 65] {
+            let (target, score) = &exact[rank - 1];
+            let mut hybrid = QueryRequest {
+                text: Some(target.clone()),
+                ..single.clone()
+            };
+            hybrid.rrf.bm25_weight = 4.;
+            let result = reader.query(NS, hybrid.clone()).await?;
+            let profile = result.profile.as_ref().unwrap();
+            assert_eq!(profile.partitions_probed, reference.partitions_probed);
+            assert_eq!(
+                (profile.candidates_stage1, profile.reranked_exact),
+                (128, 128)
+            );
+            let anchor = result.results.iter().find(|h| h.id == *target).unwrap();
+            assert!(anchor.bm25_score.is_some());
+            assert_eq!(anchor.vector_score, (rank <= 64).then_some(*score));
+            cases.push((hybrid, result));
+        }
+        let named = NamedVectorQuery::new("title", queries[1].clone());
+        let selective = Filter::Eq {
+            field: "bucket".into(),
+            value: AttrValue::I64(0),
+        };
+        for request in [
+            QueryRequest {
+                vector: None,
+                multi_vectors: vec![named.clone()],
+                text: Some("doc_00015".into()),
+                ..single.clone()
+            },
+            QueryRequest {
+                multi_vectors: vec![named.clone()],
+                ..single.clone()
+            },
+            QueryRequest {
+                multi_vectors: vec![named.clone()],
+                filter: Some(selective.clone()),
+                ..single.clone()
+            },
+            QueryRequest {
+                multi_vectors: vec![named.clone()],
+                filter: Some(selective),
+                rerank_exact: false,
+                ..single.clone()
+            },
+            QueryRequest {
+                multi_vectors: vec![named],
+                filter: Some(Filter::Lt {
+                    field: "bucket".into(),
+                    value: AttrValue::I64(10),
+                }),
+                ..single.clone()
+            },
+        ] {
+            let result = reader.query(NS, request.clone()).await?;
+            let profile = result.profile.as_ref().unwrap();
+            assert_eq!(result.results.len(), 10);
+            if matches!(request.filter, Some(Filter::Eq { .. })) {
+                assert!(result
+                    .results
+                    .iter()
+                    .all(|h| h.attributes.get("bucket") == Some(&AttrValue::I64(0))));
+                if request.rerank_exact {
+                    assert_eq!(profile.partitions_probed, 0);
+                    assert_eq!(profile.reranked_exact, 64);
+                }
+            }
+            if !request.rerank_exact {
+                assert_eq!(profile.reranked_exact, 0);
+            }
+            cases.push((request, result));
+        }
+        let signature = |resp: &QueryResponse| {
+            resp.results
+                .iter()
+                .map(|h| {
+                    (
+                        h.id.clone(),
+                        h.score.to_bits(),
+                        h.vector_score.map(f32::to_bits),
+                        h.bm25_score.map(f32::to_bits),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (request, cold) in &cases {
+            let repeat = reader.query(NS, request.clone()).await?;
+            assert_eq!(signature(&repeat), signature(cold));
+        }
+        let mut overlay_query = cases[0].0.clone();
+        if id == "ivf-rabitq-v1" {
+            let all = with_backend(
+                "all-probes",
+                Arc::new(IvfRabitqVectorBackend::new(RabitqBits::Bits4, 1.)),
+            )?;
+            let all_result = all.query(NS, overlay_query.clone()).await?;
+            let p = all_result.profile.as_ref().unwrap();
+            assert!(p.partitions_probed > reference.partitions_probed);
+            assert_eq!(p.partitions_pruned, 0);
+            assert_eq!(p.reranked_exact, 128);
+            all.warm_namespace(NS, kallima_core::WarmMode::Full).await?;
+            assert_eq!(
+                signature(&all.query(NS, overlay_query.clone()).await?),
+                signature(&all_result)
+            );
+        }
+        let scan = reader
+            .scan(
+                NS,
+                ScanRequest {
+                    include_vectors: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(scan.documents.len(), records.len());
+        drop(scan);
+        for (request, cold) in cases {
+            let full = reader.query(NS, request).await?;
+            assert_eq!(signature(&full), signature(&cold), "{id}");
+            let p = full.profile.unwrap();
+            let cp = cold.profile.unwrap();
+            assert_eq!(p.partitions_probed, 0);
+            assert_eq!(
+                (p.candidates_stage1, p.reranked_exact),
+                (cp.candidates_stage1, cp.reranked_exact)
+            );
+        }
+
+        // A WAL mask must still suppress the deleted hit without turning an
+        // unrestricted query into a filtered ANN expansion on one path.
+        let victim = exact[0].0.clone();
+        overlay_query.text = Some(victim.clone());
+        reader.delete(NS, vec![victim.clone()]).await?;
+        let masked = open("masked")?.query(NS, overlay_query.clone()).await?;
+        assert_eq!(
+            masked.profile.as_ref().unwrap().partitions_probed,
+            reference.partitions_probed
+        );
+        assert!(masked.results.iter().all(|h| h.id != victim));
+        assert_eq!(
+            signature(&reader.query(NS, overlay_query).await?),
+            signature(&masked)
+        );
+    }
+    Ok(())
+}

@@ -29,8 +29,9 @@ use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::MmapDocStore;
 use crate::cache::ActiveSegment;
 use crate::error::{KallimaError, Result};
-use crate::index::spi::DocIdPredicate;
+use crate::index::spi::{vector_stage1_k, DocIdPredicate};
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
+use crate::index::vector::ivf_rabitq::fusion::{direct_limit, ProbeWaves};
 use crate::index::vector::ivf_rabitq::{
     adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqL2Block,
     KrbqPartitionSummary, RabitqBits, RabitqCandidate, RabitqPreparedQuery, RankedLeafPartition,
@@ -105,19 +106,20 @@ impl LazyPredicate<'_> {
     }
 }
 
+fn compare_candidates(a: &RabitqCandidate, b: &RabitqCandidate) -> std::cmp::Ordering {
+    b.est_score
+        .total_cmp(&a.est_score)
+        .then_with(|| a.vec_slot.cmp(&b.vec_slot))
+}
+
 /// Full adaptive reranking must retain candidates outside the approximate
 /// budget: their upper bounds can still qualify them for exact scoring.
 fn order_candidates(rows: &mut Vec<RabitqCandidate>, limit: Option<usize>) {
-    let cmp = |a: &RabitqCandidate, b: &RabitqCandidate| {
-        b.est_score
-            .total_cmp(&a.est_score)
-            .then_with(|| a.vec_slot.cmp(&b.vec_slot))
-    };
     if let Some(k) = limit.filter(|&k| k < rows.len()) {
-        rows.select_nth_unstable_by(k, cmp);
+        rows.select_nth_unstable_by(k, compare_candidates);
         rows.truncate(k);
     }
-    rows.sort_by(cmp);
+    rows.sort_by(compare_candidates);
 }
 
 fn kth_lower_bound(rows: &[RabitqCandidate], top_k: usize) -> f32 {
@@ -273,6 +275,18 @@ pub struct LazyRabitqHandle {
     vector_dim: usize,
     nprobe: usize,
     slots_map: OnceCell<VecSlotsMapping>,
+}
+
+impl super::NamespaceCacheManager {
+    // Use the same registered backend settings as the mmap reader. The
+    // ordinary single-branch Range path keeps its existing default budget.
+    pub(crate) fn fusion_nprobe(&self, handle: &LazyRabitqHandle) -> Result<usize> {
+        let backend = self.registry.get_vector(handle.engine_id())?;
+        Ok(backend
+            .fusion_nprobe(handle.nlist())
+            .unwrap_or(handle.nprobe)
+            .clamp(1, handle.nlist().max(1)))
+    }
 }
 
 impl LazyRabitqHandle {
@@ -480,6 +494,7 @@ impl LazyRabitqHandle {
         is_filtered: bool,
         summary_pred: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)>,
         complete_directory: bool,
+        nprobe: usize,
         wrote_cache: &mut bool,
     ) -> Result<(Vec<RankedLeafPartition>, usize)> {
         if !self.coarse.is_hierarchical() {
@@ -510,16 +525,13 @@ impl LazyRabitqHandle {
             return Ok((Vec::new(), l1_pruned));
         }
 
-        let base_l1 = self.coarse.default_l1_probe();
         // A routed mask may exclude every row in the first groups even
         // when they contain many leaves. Rank the whole coarse directory
         // so filtered waves can keep probing until the budget is met.
         let initial_l1 = if complete_directory {
             l1_ranked.len()
-        } else if is_filtered {
-            base_l1.saturating_mul(2).min(l1_ranked.len())
         } else {
-            base_l1.min(l1_ranked.len())
+            self.coarse.initial_groups(is_filtered, l1_ranked.len())
         };
         let mut l2_blocks = self
             .fetch_l2_blocks_batch(&l1_ranked[..initial_l1], wrote_cache)
@@ -532,7 +544,7 @@ impl LazyRabitqHandle {
 
         // If filtered query pruned most leaves in initial L1 wave and more surviving L1 groups
         // exist, expand once so low-selectivity filtered queries keep >= 0.96 recall.
-        if is_filtered && leaves.len() < self.nprobe && initial_l1 < l1_ranked.len() {
+        if is_filtered && leaves.len() < nprobe && initial_l1 < l1_ranked.len() {
             let extra_blocks = self
                 .fetch_l2_blocks_batch(&l1_ranked[initial_l1..], wrote_cache)
                 .await?;
@@ -676,6 +688,7 @@ impl LazyRabitqHandle {
             candidate_k,
             top_k,
             rerank_exact,
+            None,
             docs,
             LazyPredicate::Ids(pred),
             filter,
@@ -716,6 +729,7 @@ impl LazyRabitqHandle {
                 limit,
                 limit,
                 true,
+                None,
                 docs,
                 LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
@@ -739,6 +753,7 @@ impl LazyRabitqHandle {
         candidate_k: usize,
         top_k: usize,
         rerank_exact: bool,
+        fusion_nprobe: Option<usize>,
         docs: &MmapDocStore,
         pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
@@ -766,6 +781,8 @@ impl LazyRabitqHandle {
         let profile = current_profile();
         let mut wrote_cache = false;
         let routed = direct_rows.is_some();
+        let fusion = fusion_nprobe.is_some();
+        let nprobe = fusion_nprobe.unwrap_or(self.nprobe);
         let slots_map = self.ensure_slots_map(&mut wrote_cache, routed).await?;
         // A warmed primary sidecar says nothing about availability or scores in another space.
         let local_lossless = match self.space.as_deref() {
@@ -777,22 +794,68 @@ impl LazyRabitqHandle {
             None => docs.score_doc_exact(id, q_prepared, metric),
         };
 
+        // RRF needs the complete vector branch, including ranks below the
+        // requested final K. Match mmap's approximate window before raw I/O.
+        let fusion_limit = fusion.then(|| {
+            vector_stage1_k(
+                candidate_k,
+                rerank_exact && (local_lossless || self.docs_vec_entry.is_some()),
+            )
+            .min(self.vector_count)
+        });
+        let exact_rows = async |rows: Vec<(String, usize)>| -> Result<Vec<VectorHit>> {
+            let mut scored = if local_lossless {
+                let t_cpu = Instant::now();
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, (id, _)) in rows.into_iter().enumerate() {
+                    check_current_interrupt(i)?;
+                    if let Some(s) = score_local(&id) {
+                        out.push(VectorHit {
+                            doc_id: id,
+                            score: s,
+                        });
+                    }
+                }
+                if let Some(ref p) = profile {
+                    p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
+                    p.add_reranked_exact(out.len() as u64);
+                }
+                out
+            } else {
+                self.score_rows_via_range(&rows, q_prepared, metric, routed)
+                    .await?
+            };
+            scored.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            Ok(scored)
+        };
+
         // =====================================================================
         // Step 1: Cost-guided ultra-selective filter fast-path -> skip ALL partitions,
         //         fetch ONLY the allowed rows directly from `docs_vec.bin` via Range!
         // =====================================================================
         let filtered = pred.filtered();
-        if filtered && (local_lossless || self.docs_vec_entry.is_some()) {
-            let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
-                self.coarse.header.num_vecs,
-                self.coarse.header.dim,
-                self.coarse.header.nlist,
-                !local_lossless,
-            );
-            let cutoff = if routed {
-                direct_cutoff.min(candidate_k)
+        if filtered
+            && (!fusion || rerank_exact)
+            && (local_lossless || self.docs_vec_entry.is_some())
+        {
+            let cutoff = if let Some(limit) = fusion_limit {
+                direct_limit(&self.coarse.header, limit)
             } else {
-                direct_cutoff
+                let direct_cutoff = crate::types::cost_guided_direct_row_cutoff(
+                    self.coarse.header.num_vecs,
+                    self.coarse.header.dim,
+                    self.coarse.header.nlist,
+                    !local_lossless,
+                );
+                if routed {
+                    direct_cutoff.min(candidate_k)
+                } else {
+                    direct_cutoff
+                }
             };
             if let Some(indices) = pred.direct_indices(kcol, cutoff) {
                 if let Some(ref p) = profile {
@@ -820,31 +883,12 @@ impl LazyRabitqHandle {
                     return Ok((Vec::new(), wrote_cache));
                 }
 
-                let mut scored = if local_lossless {
-                    let t_cpu = Instant::now();
-                    let mut out = Vec::with_capacity(rows.len());
-                    for (id, _) in rows {
-                        if let Some(s) = score_local(&id) {
-                            out.push(VectorHit {
-                                doc_id: id,
-                                score: s,
-                            });
-                        }
-                    }
+                if fusion {
                     if let Some(ref p) = profile {
-                        p.add_rerank_cpu_us(t_cpu.elapsed().as_micros() as u64);
-                        p.add_reranked_exact(out.len() as u64);
+                        p.add_candidates_stage1(rows.len() as u64);
                     }
-                    out
-                } else {
-                    self.score_rows_via_range(&rows, q_prepared, metric, routed)
-                        .await?
-                };
-                scored.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.doc_id.cmp(&b.doc_id))
-                });
+                }
+                let mut scored = exact_rows(rows).await?;
                 if let Some(count) = direct_rows.take() {
                     *count = scored.len();
                 }
@@ -868,7 +912,14 @@ impl LazyRabitqHandle {
             .as_ref()
             .map(|f| f as &(dyn Fn(&KrbqPartitionSummary) -> bool + Sync));
         let (ranked, bloom_pruned) = self
-            .resolve_ranked_leaves_async(&pq, is_filtered, pred_ref, routed, &mut wrote_cache)
+            .resolve_ranked_leaves_async(
+                &pq,
+                is_filtered,
+                pred_ref,
+                routed,
+                nprobe,
+                &mut wrote_cache,
+            )
             .await?;
         if let Some(ref p) = profile {
             p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
@@ -882,24 +933,24 @@ impl LazyRabitqHandle {
 
         let min_filtered_hits = if routed {
             top_k.saturating_mul(8).max(64)
-        } else if is_filtered {
-            (top_k.saturating_mul(6)).max(48)
         } else {
-            0
+            fusion_limit.unwrap_or_else(|| top_k.saturating_mul(6).max(48))
         };
-
+        let mut waves = ProbeWaves::new(
+            nprobe,
+            ranked.len(),
+            is_filtered.then_some(min_filtered_hits),
+        );
         let mut candidates: Vec<RabitqCandidate> =
             Vec::with_capacity(top_k.saturating_mul(8).clamp(128, 8192));
         let mut probed = 0usize;
-        let first_wave = self.nprobe.min(ranked.len());
-        let mut target_probes = first_wave;
-        let mut wave_size = first_wave;
+        let mut matched = 0usize;
         let mut scanned_docs = 0usize;
 
-        while probed < ranked.len() {
+        while let Some(window) = waves.next(matched, scanned_docs) {
             check_current_interrupt_now()?;
-            let end = (probed + wave_size).min(ranked.len());
-            let wave = &ranked[probed..end];
+            probed = window.end;
+            let wave = &ranked[window];
             let t_io = Instant::now();
             let part_blobs = self.fetch_partitions_batch(wave, &mut wrote_cache).await?;
             if let Some(ref p) = profile {
@@ -911,6 +962,7 @@ impl LazyRabitqHandle {
                 check_current_interrupt_now()?;
                 let count = item.dir.count as usize;
                 scanned_docs = scanned_docs.saturating_add(count);
+                let prior = candidates.len();
                 self.coarse.score_partition_bytes(
                     bytes,
                     count,
@@ -926,41 +978,26 @@ impl LazyRabitqHandle {
                     },
                     &mut candidates,
                 )?;
+                matched += candidates.len() - prior;
+                // Bound retained fusion candidates by Stage 1 plus one
+                // partition. Probe expansion still sees all eligible rows.
+                if let Some(limit) = fusion_limit {
+                    if candidates.len() >= limit.saturating_mul(2) {
+                        candidates.select_nth_unstable_by(limit, compare_candidates);
+                        candidates.truncate(limit);
+                    }
+                }
             }
             if let Some(ref p) = profile {
                 p.add_vec_fastscan_us(t_fs.elapsed().as_micros() as u64);
             }
-
-            probed = end;
-            if !is_filtered {
-                break;
-            }
-            if probed == first_wave {
-                target_probes = adaptive_filtered_target_probes(
-                    self.nprobe,
-                    ranked.len(),
-                    candidates.len(),
-                    scanned_docs,
-                );
-            }
-            if probed >= target_probes && candidates.len() >= min_filtered_hits {
-                break;
-            }
-            let remaining = ranked.len().saturating_sub(probed);
-            if remaining == 0 {
-                break;
-            }
-            wave_size = if probed < target_probes {
-                (target_probes - probed).min(remaining)
-            } else {
-                (wave_size * 2).min(remaining)
-            };
         }
 
         if let Some(ref p) = profile {
             p.add_partitions_probed(probed as u64);
             p.add_partitions_pruned((bloom_pruned + ranked.len().saturating_sub(probed)) as u64);
-            p.add_candidates_stage1(candidates.len() as u64);
+            // As on mmap, fusion reports the retained Stage 1 window.
+            p.add_candidates_stage1(fusion_limit.map_or(matched, |k| k.min(matched)) as u64);
         }
 
         if candidates.is_empty() {
@@ -969,7 +1006,7 @@ impl LazyRabitqHandle {
 
         order_candidates(
             &mut candidates,
-            (routed || !rerank_exact).then_some(candidate_k),
+            fusion_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
         );
         let slot_to_doc_id = |vec_slot: u32| {
             let doc_idx = match slots_map {
@@ -992,6 +1029,18 @@ impl LazyRabitqHandle {
                 })
                 .collect();
             return Ok((hits, wrote_cache));
+        }
+
+        if fusion && (local_lossless || self.docs_vec_entry.is_some()) {
+            // Keep the full bounded Stage 1 window. A final-K error cutoff
+            // would silently remove lower-ranked rows contributing to RRF.
+            let rows = candidates
+                .into_iter()
+                .map(|c| (slot_to_doc_id(c.vec_slot).to_owned(), c.vec_slot as usize))
+                .collect();
+            let mut scored = exact_rows(rows).await?;
+            scored.truncate(candidate_k);
+            return Ok((scored, wrote_cache));
         }
 
         // Subcase 3a: Local `docs_vec.bin` already mmap'd -> online error-bound pruning!
@@ -1129,7 +1178,14 @@ impl LazyRabitqHandle {
         let pq = self.coarse.prepare_query(q_vec)?;
         let mut wrote_cache = false;
         let (ranked, bloom_pruned) = self
-            .resolve_ranked_leaves_async(&pq, is_filtered, summary_pred, false, &mut wrote_cache)
+            .resolve_ranked_leaves_async(
+                &pq,
+                is_filtered,
+                summary_pred,
+                false,
+                self.nprobe,
+                &mut wrote_cache,
+            )
             .await?;
         if ranked.is_empty() {
             return Ok((
