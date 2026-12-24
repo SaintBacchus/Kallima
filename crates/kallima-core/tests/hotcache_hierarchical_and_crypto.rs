@@ -53,6 +53,8 @@ use tokio::sync::oneshot;
 
 #[path = "hotcache_hierarchical_and_crypto/lazy_vectors.rs"]
 mod lazy_vectors;
+#[path = "hotcache_hierarchical_and_crypto/scalar_pruning.rs"]
+mod scalar_pruning;
 
 #[derive(Debug, Clone)]
 struct RecordedRead {

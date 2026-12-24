@@ -87,6 +87,13 @@ pub struct SegmentRef {
     /// primary index. Older manifests may omit the statistic entirely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_nlist: Option<usize>,
+    /// Optional immutable, exact values for selected promoted scalar columns.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::storage::kcol::ScalarSummary::decode"
+    )]
+    pub scalar_summary: Option<crate::storage::kcol::ScalarSummary>,
     pub doc_count: usize,
     /// LSM tier level (`0` = freshly flushed WAL mini-segment, `1+` = merged tiers).
     #[serde(default)]
@@ -293,13 +300,24 @@ pub(crate) async fn load_manifest_epoch_in(
     epoch: u64,
     generation: Option<&str>,
 ) -> Result<Option<Manifest>> {
+    Ok(load_manifest_with_bytes(store, ns, epoch, generation)
+        .await?
+        .map(|(manifest, _)| manifest))
+}
+
+pub(crate) async fn load_manifest_with_bytes(
+    store: &StorageClient,
+    ns: &str,
+    epoch: u64,
+    generation: Option<&str>,
+) -> Result<Option<(Manifest, Bytes)>> {
     let key = store.manifest_epoch_key(&generation_ns(ns, generation), epoch);
     let Some(bytes) = store.get_bytes(&key).await? else {
         return Ok(None);
     };
     let mut manifest = decode_manifest(&bytes, ns, epoch)?;
     manifest.generation = generation.map(str::to_owned);
-    Ok(Some(manifest))
+    Ok(Some((manifest, bytes)))
 }
 
 /// All consumers of stored manifests, including fsck, must use this boundary.

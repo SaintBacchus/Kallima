@@ -1050,6 +1050,16 @@ impl LazyDiskTracker {
     }
 }
 
+// A hint for the last private read. The complete immutable manifest lives
+// in the ordinary bounded block cache. No filtered readers are retained.
+#[derive(Clone)]
+struct PruningRoot {
+    namespace: String,
+    generation: Option<String>,
+    epoch: u64,
+    checksum: u32,
+}
+
 pub struct NamespaceCacheManager {
     cfg: CacheConfig,
     storage: Arc<StorageClient>,
@@ -1057,6 +1067,7 @@ pub struct NamespaceCacheManager {
     clock: Arc<dyn Clock>,
     memory: Arc<MemoryManager>,
     block_cache: Arc<SegmentedBlockCache>,
+    pruning_root: Mutex<Option<PruningRoot>>,
     residency: Arc<CacheResidency>,
     inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     snapshot_inflight: SnapshotInflightMap,
@@ -1107,6 +1118,7 @@ impl NamespaceCacheManager {
             clock,
             memory,
             block_cache,
+            pruning_root: Mutex::default(),
             inflight: Mutex::new(HashMap::new()),
             snapshot_inflight: Mutex::new(HashMap::new()),
             #[cfg(feature = "ft-tantivy")]
@@ -1276,10 +1288,72 @@ impl NamespaceCacheManager {
         create_if_missing: bool,
         needs: SegmentNeeds,
     ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
+        self.hydrate_filtered(ns, create_if_missing, needs, None)
+            .await
+    }
+
+    fn pruning_root_key(&self, ns: &str, generation: Option<&str>, epoch: u64) -> BlockCacheKey {
+        let path = self
+            .storage
+            .manifest_epoch_key(&generation_ns(ns, generation), epoch);
+        BlockCacheKey::new(path.as_ref(), "complete-manifest")
+    }
+
+    fn previous_pruning_root(&self, ns: &str) -> Option<Manifest> {
+        let hint = self
+            .pruning_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|h| h.namespace == ns)
+            .cloned()?;
+        let key = self.pruning_root_key(ns, hint.generation.as_deref(), hint.epoch);
+        let bytes = self.block_cache.get(&key, false)?;
+        if crc32fast::hash(&bytes) != hint.checksum {
+            return None;
+        }
+        let mut root = crate::storage::manifest::decode_manifest(&bytes, ns, hint.epoch).ok()?;
+        root.generation = hint.generation;
+        Some(root)
+    }
+
+    fn remember_pruning_root(&self, ns: &str, root: &Manifest, bytes: &[u8]) {
+        if !self.block_cache.can_hold(bytes.len() as u64) {
+            return;
+        }
+        let key = self.pruning_root_key(ns, root.generation.as_deref(), root.epoch);
+        if self.block_cache.insert(key, Arc::from(bytes), false) {
+            let hint = PruningRoot {
+                namespace: ns.to_owned(),
+                generation: root.generation.clone(),
+                epoch: root.epoch,
+                checksum: crc32fast::hash(bytes),
+            };
+            *self.pruning_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(hint);
+        }
+    }
+
+    pub(crate) async fn hydrate_filtered(
+        &self,
+        ns: &str,
+        create_if_missing: bool,
+        needs: SegmentNeeds,
+        filter: Option<&crate::types::Filter>,
+    ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
         let now = self.clock.now_ms();
+        // Never upgrade excluded readers on a shared handle. A filtered view
+        // uses a fresh listing and a private handle when the old view can prune.
+        let hot = || {
+            self.peek_hot(ns).filter(|handle| {
+                filter.is_none_or(|f| {
+                    let state = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    state.manifest.pruned_segments(f).is_none()
+                })
+            })
+        };
 
         // 1. Fast in-memory Hot path (zero async lock contention) when all requested components are ready.
-        if let Some(handle) = self.peek_hot(ns) {
+        if let Some(handle) = hot() {
             let satisfied = {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                 st.segments.iter().all(|s| s.reader.satisfies(&needs))
@@ -1309,7 +1383,7 @@ impl NamespaceCacheManager {
 
         // 3. Double-check `hot` map: either share an already-hydrated handle or upgrade missing components in-place!
         let now = self.clock.now_ms();
-        if let Some(handle) = self.peek_hot(ns) {
+        if let Some(handle) = hot() {
             let satisfied = {
                 let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
                 st.segments.iter().all(|s| s.reader.satisfies(&needs))
@@ -1342,9 +1416,24 @@ impl NamespaceCacheManager {
             return Ok(Some((handle, tier)));
         }
 
-        // 4. Inspect remote namespace state in a SINGLE `LIST` call.
+        // 4. Validate exactly as for Hot refresh. The cursor starts at the
+        // compacted WAL boundary because private reads always replay the tail.
         let t_manifest = Instant::now();
-        let listing = self.storage.inspect_namespace(ns).await?;
+        let use_hint = filter.is_some() && !crate::runtime::context::current_bypass_cache();
+        let prior = use_hint.then(|| self.previous_pruning_root(ns)).flatten();
+        let listing = match &prior {
+            Some(root) => {
+                self.storage
+                    .inspect_hot_namespace(
+                        ns,
+                        root.generation.as_deref(),
+                        Some(root.epoch),
+                        root.compacted_wal_seq,
+                    )
+                    .await?
+            }
+            None => self.storage.inspect_namespace(ns).await?,
+        };
         if listing.has_tombstone {
             return Err(KallimaError::NamespaceDeleted(ns.to_string()));
         }
@@ -1385,17 +1474,31 @@ impl NamespaceCacheManager {
         }
 
         // 5. Load latest manifest (or synthesize epoch 0 if only WALs exist prior to manifest creation).
-        let mut manifest = match listing.latest_manifest_epoch {
-            Some(ep) => {
-                load_manifest_epoch_in(&self.storage, ns, ep, listing.generation.as_deref())
-                    .await?
-                    .ok_or_else(|| {
-                        KallimaError::PreconditionFailed(format!(
-                            "manifest {ep} changed during hydration of {ns}"
-                        ))
-                    })?
+        let mut fetched = None;
+        let validated = prior.filter(|m| {
+            m.generation == listing.generation && Some(m.epoch) == listing.latest_manifest_epoch
+        });
+        let mut manifest = match (validated, listing.latest_manifest_epoch) {
+            (Some(root), _) => root,
+            (None, Some(ep)) => {
+                let (root, bytes) = crate::storage::manifest::load_manifest_with_bytes(
+                    &self.storage,
+                    ns,
+                    ep,
+                    listing.generation.as_deref(),
+                )
+                .await?
+                .ok_or_else(|| {
+                    KallimaError::PreconditionFailed(format!(
+                        "manifest {ep} changed during hydration of {ns}"
+                    ))
+                })?;
+                if use_hint {
+                    fetched = Some(bytes);
+                }
+                root
             }
-            None => {
+            (None, None) => {
                 let mut empty = Manifest::new_empty(ns, now);
                 empty.generation = listing.generation.clone();
                 empty
@@ -1440,10 +1543,22 @@ impl NamespaceCacheManager {
             needs
         };
 
-        // 7. Open all LSM segments in order (oldest -> newest) fetching ONLY requested components!
+        // Patches and supersessions can turn an excluded row into a match.
+        // They need the original body and vectors before applying the filter.
+        let selected = filter
+            .filter(|_| !has_patch)
+            .and_then(|f| manifest.pruned_segments(f));
+        if let Some(bytes) = fetched.filter(|_| selected.is_some()) {
+            self.remember_pruning_root(ns, &manifest, &bytes);
+        }
         let physical = generation_ns(ns, listing.generation.as_deref());
         let (segments, all_warm) = self
-            .open_manifest_segments_with(&physical, &manifest.segments, &[], open_needs)
+            .open_manifest_segments_with(
+                &physical,
+                selected.as_deref().unwrap_or(&manifest.segments),
+                &[],
+                open_needs,
+            )
             .await?;
         let tier = if !segments.is_empty() && all_warm {
             CacheStatus::Warm
@@ -1513,7 +1628,11 @@ impl NamespaceCacheManager {
             deleted: AtomicBool::new(false),
         });
 
-        self.insert_hot_with_lru(ns, handle.clone());
+        // Keep the full manifest for quota accounting. A partial reader set
+        // must never leak into writes, unfiltered queries or another filter.
+        if selected.is_none() && (filter.is_none() || self.peek_hot(ns).is_none()) {
+            self.insert_hot_with_lru(ns, handle.clone());
+        }
         Ok(Some((handle, tier)))
     }
 
@@ -2981,6 +3100,17 @@ impl NamespaceCacheManager {
         manifest: Manifest,
         needs: SegmentNeeds,
     ) -> Result<(Arc<SnapshotHandle>, CacheStatus)> {
+        self.open_filtered_snapshot(ns, manifest, needs, None).await
+    }
+
+    pub(crate) async fn open_filtered_snapshot(
+        &self,
+        ns: &str,
+        manifest: Manifest,
+        needs: SegmentNeeds,
+        filter: Option<&crate::types::Filter>,
+    ) -> Result<(Arc<SnapshotHandle>, CacheStatus)> {
+        let selected = filter.and_then(|f| manifest.pruned_segments(f));
         let key = (
             generation_ns(ns, manifest.generation.as_deref()).into_owned(),
             manifest.epoch,
@@ -2992,7 +3122,10 @@ impl NamespaceCacheManager {
 
         // 1. Fast path: already open in bounded snapshot LRU with all requested components.
         let fast_hit = { self.residency.snapshots().get(&key).cloned() };
-        if let Some(handle) = fast_hit.filter(same_snapshot) {
+        if let Some(handle) = fast_hit
+            .filter(same_snapshot)
+            .filter(|_| selected.is_none())
+        {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -3024,7 +3157,10 @@ impl NamespaceCacheManager {
 
         let now = self.clock.now_ms();
         let locked_hit = { self.residency.snapshots().get(&key).cloned() };
-        if let Some(handle) = locked_hit.filter(same_snapshot) {
+        if let Some(handle) = locked_hit
+            .filter(same_snapshot)
+            .filter(|_| selected.is_none())
+        {
             let satisfied = {
                 let segs = handle.segments.read().unwrap_or_else(|e| e.into_inner());
                 segs.iter().all(|s| s.reader.satisfies(&needs))
@@ -3062,7 +3198,12 @@ impl NamespaceCacheManager {
             .unwrap_or_default();
 
         let (segments, all_warm) = self
-            .open_manifest_segments_with(&key.0, &manifest.segments, &reuse_pool, needs)
+            .open_manifest_segments_with(
+                &key.0,
+                selected.as_deref().unwrap_or(&manifest.segments),
+                &reuse_pool,
+                needs,
+            )
             .await?;
         let tier = if !segments.is_empty() && all_warm {
             self.hits_warm.fetch_add(1, Ordering::Relaxed);
@@ -3083,7 +3224,9 @@ impl NamespaceCacheManager {
             segments: RwLock::new(segments),
             last_access_ms: AtomicI64::new(now),
         });
-        self.insert_snapshot_with_lru(key, handle.clone());
+        if selected.is_none() {
+            self.insert_snapshot_with_lru(key, handle.clone());
+        }
         Ok((handle, tier))
     }
 

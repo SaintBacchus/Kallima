@@ -593,6 +593,7 @@ async fn test_legacy_kseg_v1_backward_compatibility_and_zero_downtime_v2_upgrade
         size_bytes: v1_len,
         docs_tail_bytes: None,
         vector_nlist: None,
+        scalar_summary: None,
         doc_count: docs.len(),
         level: 1,
         del_gen: 0,

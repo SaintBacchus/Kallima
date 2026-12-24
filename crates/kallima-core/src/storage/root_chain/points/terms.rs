@@ -500,6 +500,7 @@ mod tests {
                 size_bytes: 1,
                 docs_tail_bytes: None,
                 vector_nlist: None,
+                scalar_summary: None,
                 doc_count: n,
                 level: 0,
                 del_gen: 0,

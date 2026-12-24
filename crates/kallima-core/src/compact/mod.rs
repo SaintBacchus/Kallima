@@ -277,6 +277,7 @@ impl SegmentDocsVecFileReader {
 /// - Provides `sweep_namespace_orphans` to reclaim crash-orphaned `.kseg`/`.del` objects safely
 pub struct Compactor {
     cfg: CompactionConfig,
+    scalar_segment_pruning: bool,
     ft_engine_id: String,
     vec_engine_id: String,
     tokenizer_id: String,
@@ -294,6 +295,11 @@ pub struct Compactor {
 }
 
 impl Compactor {
+    pub(crate) fn with_scalar_segment_pruning(mut self, enabled: bool) -> Self {
+        self.scalar_segment_pruning = enabled;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: CompactionConfig,
@@ -353,6 +359,7 @@ impl Compactor {
         let permits = cfg.concurrency.max(1);
         Self {
             cfg,
+            scalar_segment_pruning: false,
             ft_engine_id,
             vec_engine_id,
             tokenizer_id,
@@ -1395,6 +1402,7 @@ impl Compactor {
             let tok_id = self.tokenizer_id.clone();
             let input_catalog = base_manifest.column_catalog.clone();
             let catalog_for_pack = next_catalog.clone();
+            let scalar_segment_pruning = self.scalar_segment_pruning;
             let scratch = scratch_dir.clone();
             let build_permit = permit.clone();
             let named_dims_for_pack = inferred_named_dims.clone();
@@ -1648,6 +1656,11 @@ impl Compactor {
                     maybe_trim_heap();
 
                     let kcol_seq = KcolReader::open_sequential(&kcol_out)?;
+                    let summary = if scalar_segment_pruning {
+                        kcol_seq.scalar_summary(&seg_id_clone)
+                    } else {
+                        None
+                    };
                     let ft_path_opt = if doc_count > 0 {
                         let mut ft_iter = kcol_seq.index_documents(doc_count, &catalog_for_pack)?;
                         ft_backend.build_streaming_with_tokenizer(
@@ -1838,7 +1851,7 @@ impl Compactor {
                     }
                     maybe_trim_heap();
 
-                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist));
+                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist, summary));
                     if final_output {
                         break;
                     }
@@ -1956,7 +1969,9 @@ impl Compactor {
             }
 
             let mut staged = Vec::with_capacity(build_results.len());
-            for (new_seg_id, kseg_path, packed, count, vector_nlist) in build_results {
+            for (new_seg_id, kseg_path, packed, count, vector_nlist, scalar_summary) in
+                build_results
+            {
                 let seg_key = self.storage.segment_key(&physical, &new_seg_id);
                 self.storage.put_create_file(&seg_key, &kseg_path).await?;
                 uploaded_keys.push(seg_key);
@@ -1970,6 +1985,7 @@ impl Compactor {
                     size_bytes: packed.size_bytes,
                     docs_tail_bytes: packed.docs_tail_bytes,
                     vector_nlist,
+                    scalar_summary,
                     doc_count: count,
                     level: new_seg_level,
                     del_gen: 0,

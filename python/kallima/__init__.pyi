@@ -764,6 +764,7 @@ def open(
     gc_grace_period_secs: int = 300,
     max_segments: int = 4,
     tier_size_ratio: int = 4,
+    scalar_segment_pruning: bool = False,
     group_commit_ms: int = 0,
     group_commit_max_ops: int = 256,
     group_commit_max_bytes: int = 1048576,

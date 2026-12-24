@@ -53,6 +53,10 @@ pub struct EngineConfig {
     /// Optional global fallback quota applied to namespaces without a per-namespace Manifest quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_quota: Option<NamespaceQuota>,
+    /// Publish bounded exact scalar sets on compaction and use them to skip
+    /// disjoint segments during filtered search. Old segments remain readable.
+    #[serde(default)]
+    pub scalar_segment_pruning: bool,
     /// Bounded LRU capacity for per-namespace usage metering & sliding rate windows (default: 4096).
     #[serde(default = "default_usage_max_tracked_namespaces")]
     pub usage_max_tracked_namespaces: usize,
@@ -140,6 +144,7 @@ impl Default for EngineConfig {
             lazy_vector_concurrency: default_lazy_vector_concurrency(),
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
+            scalar_segment_pruning: false,
             usage_max_tracked_namespaces: default_usage_max_tracked_namespaces(),
             encryption: EncryptionConfig::default(),
         }

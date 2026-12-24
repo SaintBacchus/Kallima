@@ -1920,6 +1920,7 @@ def open(
     gc_grace_period_secs: int = 300,
     max_segments: int = 4,
     tier_size_ratio: int = 4,
+    scalar_segment_pruning: bool = False,
     group_commit_ms: int = 0,
     group_commit_max_ops: int = 256,
     group_commit_max_bytes: int = 1024 * 1024,
@@ -1970,6 +1971,9 @@ def open(
     across gaps between `docs.kcol` text ranges in one ranked query (384 KiB
     by default). Only the native S3 backend uses measured latency to bridge
     gaps. Set it to zero to read only the requested ranges.
+
+    `scalar_segment_pruning=True` records small exact value sets when compacting
+    and skips segments disjoint from equality or IN filters during search.
 
     Supported `uri` formats:
     - Ephemeral in-memory store (3-second zero-config onboarding): `":memory:"` or `"memory://"`
@@ -2109,6 +2113,7 @@ def open(
         },
         "rerank_disk_cache": rerank_disk_cache,
         "default_fulltext_engine": fulltext_engine,
+        "scalar_segment_pruning": bool(scalar_segment_pruning),
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
         "lazy_vector_concurrency": lazy_vector_concurrency,

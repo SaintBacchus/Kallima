@@ -1260,18 +1260,21 @@ impl KallimaEngine {
         memory.register_evictor(Arc::downgrade(&block_cache) as Weak<dyn MemoryEvictor>);
         memory.register_evictor(Arc::downgrade(&cache) as Weak<dyn MemoryEvictor>);
 
-        let compactor = Arc::new(Compactor::new_with_runtime(
-            cfg.compaction.clone(),
-            cfg.default_fulltext_engine.clone(),
-            cfg.default_vector_engine.clone(),
-            cfg.default_tokenizer.clone(),
-            storage.clone(),
-            registry,
-            cache.clone(),
-            clock.clone(),
-            memory.clone(),
-            executor.clone(),
-        ));
+        let compactor = Arc::new(
+            Compactor::new_with_runtime(
+                cfg.compaction.clone(),
+                cfg.default_fulltext_engine.clone(),
+                cfg.default_vector_engine.clone(),
+                cfg.default_tokenizer.clone(),
+                storage.clone(),
+                registry,
+                cache.clone(),
+                clock.clone(),
+                memory.clone(),
+                executor.clone(),
+            )
+            .with_scalar_segment_pruning(cfg.scalar_segment_pruning),
+        );
 
         let idle_unload_secs = cfg.cache.idle_unload_secs;
         let scheduler = Arc::new(MaintenanceScheduler::new(
@@ -3180,13 +3183,35 @@ impl KallimaEngine {
         needs: SegmentNeeds,
         consistency: ConsistencyLevel,
     ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
+        self.hydrate_filtered_read(ns, needs, consistency, None)
+            .await
+    }
+
+    async fn hydrate_filtered_read(
+        &self,
+        ns: &str,
+        needs: SegmentNeeds,
+        consistency: ConsistencyLevel,
+        filter: Option<&Filter>,
+    ) -> Result<Option<(Arc<HotNamespace>, CacheStatus)>> {
         for _ in 0..2 {
-            let (handle, status) = match self.hydrate(ns, false, needs.clone()).await {
+            let (handle, status) = match self
+                .inner
+                .cache
+                .hydrate_filtered(ns, false, needs.clone(), filter)
+                .await
+            {
                 Err(KallimaError::NamespaceDeleted(_)) => continue,
                 Ok(Some(pair)) => pair,
                 Ok(None) => return Ok(None),
                 Err(err) => return Err(err),
             };
+            let observe = status != CacheStatus::Hot
+                && filter.is_none_or(|_| {
+                    let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
+                    st.segments.len() == st.manifest.segments.len()
+                });
+            self.note_ns_activity(ns, &handle, observe);
             if status == CacheStatus::Hot {
                 let t = Instant::now();
                 let sync = self
@@ -4420,12 +4445,17 @@ impl KallimaEngine {
             graph: req.graph.is_some(),
         };
 
+        // Graph traversal needs unfiltered intermediate vertices, and access
+        // tracking must use the shared live handle rather than a private view.
+        let pruning_filter = req.filter.as_ref().filter(|_| {
+            self.inner.cfg.scalar_segment_pruning && req.graph.is_none() && !req.record_access
+        });
         if let Some(ref as_of) = req.as_of {
             let (snap_manifest, eval_now_ms) = self.resolve_snapshot_manifest(ns, as_of).await?;
             let (snap_handle, cache_status) = self
                 .inner
                 .cache
-                .get_or_open_snapshot(ns, snap_manifest, needs)
+                .open_filtered_snapshot(ns, snap_manifest, needs, pruning_filter)
                 .await?;
             let quota_now_ms = self.inner.clock.now_ms();
             let storage_bytes = self
@@ -4479,7 +4509,7 @@ impl KallimaEngine {
         }
 
         let Some((handle, cache_status)) = self
-            .hydrate_read(ns, needs.clone(), req.consistency)
+            .hydrate_filtered_read(ns, needs.clone(), req.consistency, pruning_filter)
             .await?
         else {
             if require_exists {
