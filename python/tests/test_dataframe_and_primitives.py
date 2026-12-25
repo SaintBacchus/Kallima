@@ -1045,7 +1045,9 @@ def test_slice11_runtime_memory_profile_and_heatmap_python_sdk(tmp_path):
         assert prof["namespace"] == "obs_ns"
         assert isinstance(prof["trace_id"], str) and len(prof["trace_id"]) >= 16
         assert prof["result_count"] == 5
-        assert prof["total_us"] >= prof["query_phase_us"] + prof["fetch_phase_us"]
+        assert prof["total_us"] >= (
+            prof["prepare_phase_us"] + prof["query_phase_us"] + prof["fetch_phase_us"]
+        )
         for key in (
             "manifest_us",
             "wal_replay_us",
@@ -1356,6 +1358,7 @@ def test_slice13_guardrails_circuit_breakers_and_sys_tables_arrow_duckdb_python_
 
         sq_tbl = db.sys_table("__sys_slow_queries", order_by=[("total_us", "desc")], limit=5)
         assert sq_tbl.num_rows >= 1
+        assert "prepare_phase_us" in sq_tbl.columns
         assert "query_phase_us" in sq_tbl.columns and "fetch_phase_us" in sq_tbl.columns
 
         usage_tbl = db.sys_table("__sys_usage", filter={"namespace": "ns_hot"})

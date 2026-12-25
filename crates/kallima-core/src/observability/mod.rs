@@ -19,7 +19,7 @@ pub use heatmap::{
 };
 pub use profile::{QueryProfile, QueryProfileCollector, SlowQueryRing};
 
-pub const HEATMAP_METRICS: [&str; 9] = [
+pub const HEATMAP_METRICS: [&str; 10] = [
     "query_e2e_hot",
     "query_e2e_warm",
     "query_e2e_cold",
@@ -29,6 +29,7 @@ pub const HEATMAP_METRICS: [&str; 9] = [
     "storage_bg",
     "io_queue_wait",
     "cpu_queue_wait",
+    "prepare_phase",
 ];
 
 /// Central per-engine observability hub for rolling heatmaps, Prometheus histograms, and slow queries.
@@ -73,6 +74,7 @@ impl ObservabilityHub {
             CacheStatus::Cold => "query_e2e_cold",
         };
         self.record_latency_us(tier_metric, profile.total_us);
+        self.record_latency_us("prepare_phase", profile.prepare_phase_us);
         self.record_latency_us("query_phase", profile.query_phase_us);
         self.record_latency_us("fetch_phase", profile.fetch_phase_us);
         self.slow_queries.maybe_record(profile);
@@ -117,6 +119,16 @@ impl ObservabilityHub {
                     Some(&format!("tier=\"{tier}\"")),
                 );
             }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP kallima_prepare_phase_us Read view preparation latency in microseconds."
+        );
+        let _ = writeln!(out, "# TYPE kallima_prepare_phase_us histogram");
+        if let Some(hm) = self.heatmaps.get("prepare_phase") {
+            hm.cumulative()
+                .append_prometheus(out, "kallima_prepare_phase_us", None);
         }
 
         let _ = writeln!(

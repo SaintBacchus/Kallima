@@ -215,10 +215,13 @@ pub fn format_query_profile(p: &QueryProfile) -> String {
     );
     let _ = writeln!(
         out,
-        "  Query Phase : {:>6} us (manifest={} wal={} filter={} bm25={} vec_coarse={} vec_part_io={} vec_fastscan={} rrf_decay={})",
+        "  Preparation   {:>6} us (manifest={} wal={})",
+        p.prepare_phase_us, p.manifest_us, p.wal_replay_us
+    );
+    let _ = writeln!(
+        out,
+        "  Query Phase : {:>6} us (filter={} bm25={} vec_coarse={} vec_part_io={} vec_fastscan={} rrf_decay={})",
         p.query_phase_us,
-        p.manifest_us,
-        p.wal_replay_us,
         p.filter_us,
         p.bm25_us,
         p.vec_coarse_us,

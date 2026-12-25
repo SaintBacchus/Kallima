@@ -4474,6 +4474,7 @@ impl KallimaEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let empty_delta = DeltaOverlay::new(snap_handle.manifest.compacted_wal_seq);
+            let prepare_phase_us = t0.elapsed().as_micros() as u64;
             let (results, query_phase_us, fetch_phase_us) = self
                 .execute_query_on_view(
                     ns,
@@ -4500,10 +4501,11 @@ impl KallimaEngine {
             );
             let total_us = t0.elapsed().as_micros() as u64;
             collector.observe_peak_mem(self.inner.memory.used_bytes());
-            let prof = collector.finalize(
+            let prof = collector.finalize_with_prepare(
                 cache_status,
                 total_us,
                 results.len(),
+                prepare_phase_us,
                 query_phase_us,
                 fetch_phase_us,
             );
@@ -4525,7 +4527,8 @@ impl KallimaEngine {
                 return Err(KallimaError::NamespaceNotFound(ns.to_string()));
             }
             let total_us = t0.elapsed().as_micros() as u64;
-            let prof = collector.finalize(CacheStatus::Cold, total_us, 0, total_us, 0);
+            let prof =
+                collector.finalize_with_prepare(CacheStatus::Cold, total_us, 0, total_us, 0, 0);
             self.inner.observability.record_query_profile(&prof);
             return Ok(QueryResponse {
                 namespace: ns.to_string(),
@@ -4558,6 +4561,7 @@ impl KallimaEngine {
                 st.delta.clone(),
             )
         };
+        let prepare_phase_us = t0.elapsed().as_micros() as u64;
         let (results, query_phase_us, fetch_phase_us) = self
             .execute_query_on_view(
                 ns,
@@ -4582,10 +4586,11 @@ impl KallimaEngine {
 
         let total_us = t0.elapsed().as_micros() as u64;
         collector.observe_peak_mem(self.inner.memory.used_bytes());
-        let prof = collector.finalize(
+        let prof = collector.finalize_with_prepare(
             cache_status,
             total_us,
             results.len(),
+            prepare_phase_us,
             query_phase_us,
             fetch_phase_us,
         );

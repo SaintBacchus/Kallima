@@ -1034,11 +1034,12 @@ fn build_physical_node(
 /// partition pruning, exact rerank counts, and Range IO bill.
 pub fn format_explain_analyze_summary(profile: &QueryProfile) -> String {
     format!(
-        "Execution Summary: total_us={}, query_phase_us={} (manifest={}, wal={}, filter={}, bm25={}, vec_coarse={}, vec_part_io={}, vec_fastscan={}, rrf={}), fetch_phase_us={} (rerank_io={}, rerank_cpu={}, hydrate={}, snippet={}), partitions_probed={}, partitions_pruned={}, reranked_exact={}, range_gets={}, bytes_downloaded={}, cache_status={:?}\n",
+        "Execution Summary: total_us={}, prepare_phase_us={} (manifest={}, wal={}), query_phase_us={} (filter={}, bm25={}, vec_coarse={}, vec_part_io={}, vec_fastscan={}, rrf={}), fetch_phase_us={} (rerank_io={}, rerank_cpu={}, hydrate={}, snippet={}), partitions_probed={}, partitions_pruned={}, reranked_exact={}, range_gets={}, bytes_downloaded={}, cache_status={:?}\n",
         profile.total_us,
-        profile.query_phase_us,
+        profile.prepare_phase_us,
         profile.manifest_us,
         profile.wal_replay_us,
+        profile.query_phase_us,
         profile.filter_us,
         profile.bm25_us,
         profile.vec_coarse_us,

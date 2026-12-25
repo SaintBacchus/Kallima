@@ -1,0 +1,33 @@
+{
+  "settings": {
+    "worker_threads": 2,
+    "fulltext_engine": "tantivy-split-v2",
+    "vector_engine": "ivf-rabitq-2bit-v1",
+    "auto_compact": false,
+    "auto_orphan_sweep": false,
+    "wal_count_threshold": 0,
+    "wal_bytes_threshold": 0,
+    "max_segments": 256,
+    "tier_size_ratio": 2,
+    "gc_grace_period_secs": 30,
+    "memory_budget_bytes": 3221225472,
+    "writer_memory_bytes": 15728640,
+    "block_cache_bytes": 100663296,
+    "max_disk_bytes": 536870912,
+    "max_parallel_ranges": 4,
+    "max_bg_bytes_per_sec": 134217728,
+    "s3_head_page_keys": 256,
+    "s3_compact_head": true,
+    "s3_coalesce_ranges": true,
+    "cluster_ivf_partitions": true,
+    "adaptive_ivf_probes": true,
+    "lazy_vector_concurrency": 2,
+    "shared_ivf_rerank": true,
+    "reuse_ivf_window": true,
+    "adaptive_ranges": false
+  },
+  "guardrails": {
+    "max_bytes_to_read": 1073741824,
+    "max_rows_to_read": 2000000
+  }
+}

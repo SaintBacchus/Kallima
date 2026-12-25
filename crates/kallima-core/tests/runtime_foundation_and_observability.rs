@@ -643,6 +643,16 @@ async fn test_query_profile_query_fetch_split_slow_ring_prometheus_and_heatmaps(
     assert_eq!(prof.namespace, "obs_ns");
     assert!(!prof.trace_id.is_empty());
     assert_eq!(prof.result_count, 5);
+    assert!(prof.prepare_phase_us + prof.query_phase_us + prof.fetch_phase_us <= prof.total_us);
+    // Old slow-query records must still decode after the new field is introduced.
+    let mut old = serde_json::to_value(&prof).unwrap();
+    assert_eq!(
+        old.as_object_mut().unwrap().remove("prepare_phase_us"),
+        Some(prof.prepare_phase_us.into())
+    );
+    let decoded: kallima_core::observability::QueryProfile = serde_json::from_value(old).unwrap();
+    assert_eq!(decoded.prepare_phase_us, 0);
+    assert_eq!(decoded.query_phase_us, prof.query_phase_us);
     assert!(prof.total_us > 0);
     assert!(prof.candidates_stage1 > 0);
 
@@ -703,6 +713,11 @@ async fn test_query_profile_query_fetch_split_slow_ring_prometheus_and_heatmaps(
     assert!(prom.contains("kallima_memory_pool_bytes{pool=\"hot_readers\"}"));
     assert!(prom.contains("# TYPE kallima_query_e2e_us histogram"));
     assert!(prom.contains("# TYPE kallima_query_phase_us histogram"));
+    assert!(prom.contains("# TYPE kallima_prepare_phase_us histogram"));
+    assert_eq!(
+        engine.latency_heatmap("prepare_phase").unwrap().total_count,
+        3
+    );
     assert!(prom.contains("# TYPE kallima_fetch_phase_us histogram"));
     assert!(prom.contains("# TYPE kallima_queue_wait_us histogram"));
 
@@ -719,4 +734,27 @@ async fn test_query_profile_query_fetch_split_slow_ring_prometheus_and_heatmaps(
     }
     assert_eq!(bucket_lines, 64);
     assert!(prev >= 2);
+
+    // An absent namespace spends its time resolving the view. No search ran.
+    for top_k in [0, 10] {
+        let p = engine
+            .query(
+                "missing_profile",
+                QueryRequest {
+                    text: Some("empty".into()),
+                    top_k,
+                    profile: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .profile
+            .unwrap();
+        assert_eq!(
+            (p.result_count, p.query_phase_us, p.fetch_phase_us),
+            (0, 0, 0)
+        );
+        assert_eq!(p.prepare_phase_us, if top_k == 0 { 0 } else { p.total_us });
+    }
 }

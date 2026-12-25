@@ -23,6 +23,12 @@ pub struct QueryProfile {
     pub total_us: u64,
     pub result_count: usize,
 
+    /// Wall time from query timing start until the read view is ready. Includes
+    /// quota checks, snapshot/manifest resolution, WAL replay and reader opens.
+    /// Manifest and WAL counters are nested work, not extra phases.
+    #[serde(default)]
+    pub prepare_phase_us: u64,
+
     // --- Query Phase (Index Search & Scoring) ---
     pub query_phase_us: u64,
     pub manifest_us: u64,
@@ -93,6 +99,7 @@ impl Default for QueryProfile {
             cache_status: CacheStatus::Hot,
             total_us: 0,
             result_count: 0,
+            prepare_phase_us: 0,
             query_phase_us: 0,
             manifest_us: 0,
             wal_replay_us: 0,
@@ -374,6 +381,25 @@ impl QueryProfileCollector {
         query_phase_us: u64,
         fetch_phase_us: u64,
     ) -> QueryProfile {
+        self.finalize_with_prepare(
+            cache_status,
+            total_us,
+            result_count,
+            0,
+            query_phase_us,
+            fetch_phase_us,
+        )
+    }
+
+    pub(crate) fn finalize_with_prepare(
+        &self,
+        cache_status: CacheStatus,
+        total_us: u64,
+        result_count: usize,
+        prepare_phase_us: u64,
+        query_phase_us: u64,
+        fetch_phase_us: u64,
+    ) -> QueryProfile {
         QueryProfile {
             trace_id: self.trace_id.clone(),
             namespace: self.namespace.clone(),
@@ -381,6 +407,7 @@ impl QueryProfileCollector {
             cache_status,
             total_us,
             result_count,
+            prepare_phase_us,
             query_phase_us,
             manifest_us: self.manifest_us.load(Ordering::Relaxed),
             wal_replay_us: self.wal_replay_us.load(Ordering::Relaxed),

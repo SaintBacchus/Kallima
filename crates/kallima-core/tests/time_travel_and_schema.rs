@@ -241,12 +241,17 @@ async fn test_time_travel_epochs_tags_and_gc_protection() {
                 text: Some("serverless memory".into()),
                 vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
                 top_k: 5,
+                profile: true,
                 as_of: Some(SnapshotRef::Tag("v1".into())),
                 ..QueryRequest::default()
             },
         )
         .await
         .unwrap();
+    let timing = q_hist.profile.as_ref().unwrap();
+    assert!(
+        timing.prepare_phase_us + timing.query_phase_us + timing.fetch_phase_us <= timing.total_us
+    );
     assert_eq!(q_hist.results.len(), 2);
     assert_eq!(q_hist.results[0].id, "doc_1");
     assert!(q_hist.results[0].score > q_hist.results[1].score);

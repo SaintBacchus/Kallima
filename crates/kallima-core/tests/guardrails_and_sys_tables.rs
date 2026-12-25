@@ -849,6 +849,7 @@ async fn test_sys_virtual_tables_all_six_plan_aggregate_and_readonly_guards() {
                 "cache_status".into(),
                 "result_count".into(),
                 "total_us".into(),
+                "prepare_phase_us".into(),
                 "query_phase_us".into(),
                 "fetch_phase_us".into(),
             ]),

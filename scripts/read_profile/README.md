@@ -1,0 +1,27 @@
+# 千万条只读归因
+
+使用 Slice-88 已验证的只读夹具、100 个不可变 KSG2、32 维 f32 矩阵和原到达表前四题。对照只改变 Release SDK。每个场景新建两个进程、两个空 SDK 缓存和独立中继，两个版本同时运行。操作系统页缓存保留。每个进程串行执行，逐题立即重复。
+
+- sequence 依次执行带向量的 get、BM25、向量和混合查询。只有第一条是独立冷查。前三次访问可能决定后续读者的加载方式。
+- bm25、vector、hybrid 各自从空缓存启动，题目与 sequence 相应位置完全相同。使用强一致和 settings.json 原预算，不开后台任务。
+- 每个操作保留单调时钟调用窗口，按区间交集拆分来自同一物理 Range 的响应。并发重叠仅合并中继时间，重试和重复响应照实计费。统计中继从收到请求至取得上游响应的耗时，含每请求附加的 20 ms。该值与引擎阶段可能重叠。
+- 进程高水位由 Linux VmHWM 给出，随进程累积。另列调用前后 RSS、引擎记账、缓存文件逻辑长度和分配块字节。get 无独立查询 Profile。旧 SDK 的剩余时间包含准备，新 SDK 的剩余时间排除了准备。每种操作只有一对诊断样本，不推断分位数或吞吐增益。
+
+## 重算
+
+使用 Python 3.12，在仓库根运行。参数依次为测量目录、该次控制对象布局和不可变段条目映射。核对实验档案中的校验和后再重算。
+
+```sh
+python3 -B -m unittest scripts.read_profile.test_attribution
+python3 -B scripts/read_profile/verify.py "$RUN/formal" "$RUN/layout.json" "$RUN/entry-map.json"
+```
+
+重跑需要在本机配置归档中的 relay88.py、fork88.py 和 map92.py，按 Slice-88 夹具说明设置两个隔离的 MinIO 实例及 FT_USER、FT_SECRET_FILE。前者只读别名校验不可变段 ETag，后者保存本次空增量视图。先在计时之外校验对象、矩阵及目录并生成 entry-map.json，将中继目录和 boto3 放在 PYTHONPATH 中。两个解压 SDK 目录均直接包含 kallima 包。保留充足临时磁盘，进程退出即回收各自的临时缓存。
+
+```sh
+cp "$(python3 -B "$FIXTURE/fork88.py")" "$RUN/layout.json"
+python3 -B scripts/read_profile/run.py --before "$BASE_SDK" --after "$NEW_SDK" \
+  --fixture "$FIXTURE" --layout "$RUN/layout.json" --settings scripts/read_profile/settings.json \
+  --cache "$CACHE_PARENT" --out "$RUN/formal"
+cp "$FIXTURE/entry-map.json" "$RUN/entry-map.json"
+```

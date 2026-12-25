@@ -550,7 +550,9 @@ async fn test_cli_live_performance_xray_commands() {
     let (code, stdout, stderr) = run_bin(&["--uri", &uri, "--json", "heatmap", "--list"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(v["metrics"].as_array().unwrap().len(), 9);
+    let metrics = v["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 10);
+    assert!(metrics.iter().any(|m| m == "prepare_phase"));
 
     let html_path = dir.path().join("out/heatmap.html");
     let html_str = html_path.display().to_string();

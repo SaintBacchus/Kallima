@@ -149,6 +149,7 @@ impl SysTableKind {
                 ("range_gets".into(), DType::U64),
                 ("bytes_downloaded".into(), DType::U64),
                 ("peak_mem_bytes".into(), DType::U64),
+                ("prepare_phase_us".into(), DType::U64),
             ],
             Self::Usage => vec![
                 ("namespace".into(), DType::Utf8),
@@ -383,6 +384,7 @@ pub fn build_sys_slow_queries_batch(profiles: &[QueryProfile]) -> Result<ColumnB
     let mut c_rgets = Vec::with_capacity(n);
     let mut c_dl = Vec::with_capacity(n);
     let mut c_pmem = Vec::with_capacity(n);
+    let mut c_prepare = Vec::with_capacity(n);
 
     for p in profiles {
         let cs = match p.cache_status {
@@ -415,35 +417,10 @@ pub fn build_sys_slow_queries_batch(profiles: &[QueryProfile]) -> Result<ColumnB
         c_rgets.push(ScalarValue::U64(p.range_gets));
         c_dl.push(ScalarValue::U64(p.bytes_downloaded));
         c_pmem.push(ScalarValue::U64(p.peak_mem_bytes));
+        c_prepare.push(ScalarValue::U64(p.prepare_phase_us));
     }
 
-    let schema = vec![
-        ("trace_id".into(), DType::Utf8),
-        ("namespace".into(), DType::Utf8),
-        ("timestamp_ms".into(), DType::I64),
-        ("cache_status".into(), DType::Utf8),
-        ("result_count".into(), DType::U64),
-        ("total_us".into(), DType::U64),
-        ("query_phase_us".into(), DType::U64),
-        ("fetch_phase_us".into(), DType::U64),
-        ("manifest_us".into(), DType::U64),
-        ("wal_replay_us".into(), DType::U64),
-        ("filter_us".into(), DType::U64),
-        ("bm25_us".into(), DType::U64),
-        ("vec_coarse_us".into(), DType::U64),
-        ("vec_part_io_us".into(), DType::U64),
-        ("vec_fastscan_us".into(), DType::U64),
-        ("rrf_decay_us".into(), DType::U64),
-        ("rerank_io_us".into(), DType::U64),
-        ("rerank_cpu_us".into(), DType::U64),
-        ("doc_hydrate_us".into(), DType::U64),
-        ("snippet_us".into(), DType::U64),
-        ("io_queue_wait_us".into(), DType::U64),
-        ("cpu_queue_wait_us".into(), DType::U64),
-        ("range_gets".into(), DType::U64),
-        ("bytes_downloaded".into(), DType::U64),
-        ("peak_mem_bytes".into(), DType::U64),
-    ];
+    let schema = SysTableKind::SlowQueries.schema();
     let columns = vec![
         ColumnVector::from_scalars(&DType::Utf8, &c_trace),
         ColumnVector::from_scalars(&DType::Utf8, &c_ns),
@@ -470,6 +447,7 @@ pub fn build_sys_slow_queries_batch(profiles: &[QueryProfile]) -> Result<ColumnB
         ColumnVector::from_scalars(&DType::U64, &c_rgets),
         ColumnVector::from_scalars(&DType::U64, &c_dl),
         ColumnVector::from_scalars(&DType::U64, &c_pmem),
+        ColumnVector::from_scalars(&DType::U64, &c_prepare),
     ];
     ColumnBatch::new(schema, columns)
 }
