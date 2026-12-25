@@ -8,6 +8,8 @@
 
 [Slice-79 的多段探测对照](docs/REMOTE_RESULTS.md#slice-79)复用两套 99,000 行索引，单列原版、每段固定扩探与共享预算的召回、冷查和热查。
 
+[Slice-82 强一致元数据读取](docs/REMOTE_RESULTS.md#slice-82)仅改变原生 S3 探测页的键数上限，分别核对冷热 LIST 请求、响应体字节、读延迟、峰值 RSS 及逐题有序结果。
+
 [Slice-81 跨段共享精排](docs/REMOTE_RESULTS.md#slice-81)在同一份 2 位索引上核对原向量 Range、总流量、精排召回及冷热时延。
 
 [Slice-80 的 4 位和 2 位 FastScan 对照](docs/REMOTE_RESULTS.md#slice-80)复用上轮输入和探测预算，分别核对索引体积、实际分区下载、原向量精排和关闭精排时的召回。

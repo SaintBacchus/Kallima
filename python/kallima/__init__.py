@@ -1932,6 +1932,7 @@ def open(
     auto_compact: bool = False,
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
+    s3_head_page_keys: int = 128,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
@@ -1968,6 +1969,10 @@ def open(
     `lazy_vector_concurrency` limits simultaneous lazy IVF segment searches
     to 1 (default), 2 or 4. All segments share the same Range budget.
 
+    `s3_head_page_keys` sets the native S3 namespace head LIST limit (1–1000,
+    default 128). A larger page can save round trips on high-latency stores
+    at the cost of listing more keys per refresh. Truncated pages use log scans.
+
     `adaptive_ranges=True` allows each query to vary its Range concurrency with
     measured request latency and available memory. `max_parallel_ranges` remains
     the upper bound (default 4). Use a larger bound for high-latency stores.
@@ -1997,6 +2002,8 @@ def open(
 
     if rerank_disk_cache not in ("off", "always", "repeated"):
         raise ValueError("rerank_disk_cache must be off, always or repeated")
+    if type(s3_head_page_keys) is not int or not 1 <= s3_head_page_keys <= 1000:
+        raise ValueError("s3_head_page_keys must be an integer between 1 and 1000")
     if type(lazy_vector_concurrency) is not int or lazy_vector_concurrency not in (1, 2, 4):
         raise ValueError("lazy_vector_concurrency must be 1, 2 or 4")
 
@@ -2101,6 +2108,7 @@ def open(
             "max_total_delta_bytes": int(max_total_delta_bytes),
         },
         "io": {
+            "s3_head_page_keys": s3_head_page_keys,
             "max_parallel_ranges": int(max_parallel_ranges),
             "adaptive_ranges": bool(adaptive_ranges),
             "docs_range_overfetch_bytes": int(docs_range_overfetch_bytes),

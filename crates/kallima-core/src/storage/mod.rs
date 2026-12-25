@@ -344,6 +344,12 @@ impl StorageClient {
     /// Builds a `StorageClient` whose IO scheduler honors `io_cfg` (priority pool sizes, retry
     /// policy, Range coalescing / fan-out depth).
     pub fn from_config_with_io(cfg: &StorageConfig, io_cfg: IoConfig) -> Result<Self> {
+        // MaxKeys=0 can return an empty page even for a non-empty namespace.
+        if !(1..=1000).contains(&io_cfg.s3_head_page_keys) {
+            return Err(KallimaError::InvalidArgument(
+                "io.s3_head_page_keys must be between 1 and 1000".into(),
+            ));
+        }
         let (store, prefix): (Arc<dyn ObjectStore>, Option<String>) = match cfg {
             StorageConfig::Local { local_root } => {
                 fs::create_dir_all(local_root)?;
@@ -1857,6 +1863,22 @@ mod tests {
     };
     use crate::types::{DistanceMetric, Document};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn reject_invalid_head_limits_before_opening_storage() {
+        for size in [0, 1, 128, 256, 1000, 1001, usize::MAX] {
+            let cfg = IoConfig {
+                s3_head_page_keys: size,
+                ..Default::default()
+            };
+            let client = StorageClient::from_config_with_io(&StorageConfig::Memory, cfg);
+            if (1..=1000).contains(&size) {
+                assert_eq!(client.unwrap().io_config().s3_head_page_keys, size);
+            } else {
+                assert!(matches!(client, Err(KallimaError::InvalidArgument(_))));
+            }
+        }
+    }
 
     #[test]
     fn test_validate_namespace_id() {

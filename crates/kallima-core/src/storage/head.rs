@@ -8,6 +8,7 @@ use object_store::ObjectMeta;
 use std::collections::HashSet;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
+#[cfg(test)]
 const LARGE_HEAD_KEYS: usize = 128;
 const MAX_HINTS: usize = 4096;
 // Once an offset no longer starts with zero, a new 13-digit key could
@@ -28,11 +29,16 @@ pub(super) struct WalPrefix {
 }
 
 impl WalPrefix {
-    fn from_truncated(ordered: bool, prefix: &str, keys: &[ObjectMeta]) -> Option<Self> {
+    fn from_truncated(
+        ordered: bool,
+        prefix: &str,
+        keys: &[ObjectMeta],
+        page_keys: usize,
+    ) -> Option<Self> {
         // Without a delimiter StartAfter=g covers g/, generation,
         // incarnations/ and tombstone.json before reaching wal/. Accept
         // only the original layout and fail closed on unexpected keys.
-        if !ordered || keys.len() != LARGE_HEAD_KEYS {
+        if !ordered || keys.len() != page_keys {
             return None;
         }
         let (marker, rest) = keys.split_first()?;
@@ -105,6 +111,7 @@ impl S3Heads {
         if self.large(ns) {
             return Ok(HeadPage::Logs(None));
         }
+        let page_keys = store.io_config().s3_head_page_keys;
         store.lists.fetch_add(1, Ordering::Relaxed);
         let page = store
             .io
@@ -116,7 +123,7 @@ impl S3Heads {
                             // g/ is the first relevant subtree, before generation,
                             // incarnations/, manifests/, tombstone.json and wal/.
                             offset: self.ordered.then(|| format!("{prefix}g")),
-                            max_keys: Some(LARGE_HEAD_KEYS),
+                            max_keys: Some(page_keys),
                             ..Default::default()
                         },
                     )
@@ -124,14 +131,18 @@ impl S3Heads {
                     .map_err(|e| KallimaError::Storage(e.to_string()))
             })
             .await?;
-        if page.page_token.is_none() {
+        // A full page can be complete. Only trust an undelimited result
+        // without a continuation, never infer completeness from its length.
+        let flat = page.result.common_prefixes.is_empty();
+        if flat && page.page_token.is_none() && page.result.objects.len() <= page_keys {
             return Ok(HeadPage::Complete(page.result.objects));
         }
         // Never forward a continuation token under a different prefix.
         let wal = WalPrefix::from_truncated(
-            self.ordered && page.result.common_prefixes.is_empty(),
+            self.ordered && flat,
             prefix,
             &page.result.objects,
+            page_keys,
         );
         let mut hints = self.large.lock().unwrap_or_else(|e| e.into_inner());
         if hints.len() >= MAX_HINTS {
@@ -344,10 +355,57 @@ impl StorageClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::IoConfig;
     use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use object_store::list::PaginatedListResult;
     use object_store::memory::InMemory;
+    use object_store::{ListResult, ObjectStore};
 
     const NS: &str = "logs";
+
+    struct MemoryPages(Arc<dyn ObjectStore>);
+
+    impl PaginatedListStore for MemoryPages {
+        fn list_paginated<'a, 'b, 'f>(
+            &'a self,
+            prefix: Option<&'b str>,
+            opts: PaginatedListOptions,
+        ) -> BoxFuture<'f, object_store::Result<PaginatedListResult>>
+        where
+            'a: 'f,
+            'b: 'f,
+            Self: 'f,
+        {
+            assert_eq!(prefix, Some("db/ns/logs/"));
+            assert_eq!(opts.offset.as_deref(), Some("db/ns/logs/g"));
+            assert!(opts.page_token.is_none() && opts.delimiter.is_none());
+            let limit = opts.max_keys.unwrap();
+            let stream = self.0.list_with_offset(
+                Some(&ObjPath::from(prefix.unwrap())),
+                &ObjPath::from(opts.offset.unwrap()),
+            );
+            Box::pin(async move {
+                let mut objects: Vec<_> = stream.try_collect().await?;
+                let page_token = (objects.len() > limit).then(|| "more".to_owned());
+                objects.truncate(limit);
+                Ok(PaginatedListResult {
+                    result: ListResult {
+                        objects,
+                        common_prefixes: vec![],
+                    },
+                    page_token,
+                })
+            })
+        }
+    }
+
+    fn reader(writer: &StorageClient, io: IoConfig) -> StorageClient {
+        let pages = Arc::new(MemoryPages(writer.store.clone()));
+        let mut reader = StorageClient::new_with_io(writer.store.clone(), Some("db".into()), io);
+        reader.s3_heads = Some(S3Heads::new(pages, true));
+        reader
+    }
 
     async fn fixture() -> Result<(StorageClient, Vec<ObjectMeta>)> {
         let store = StorageClient::new(Arc::new(InMemory::new()), Some("db".into()));
@@ -368,7 +426,122 @@ mod tests {
     }
 
     fn first(keys: &[ObjectMeta]) -> Option<WalPrefix> {
-        WalPrefix::from_truncated(true, "db/ns/logs/", keys)
+        WalPrefix::from_truncated(true, "db/ns/logs/", keys, LARGE_HEAD_KEYS)
+    }
+
+    #[tokio::test]
+    async fn single_page_refresh_observes_gc_deletion_and_recreation() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        assert_eq!(IoConfig::default().s3_head_page_keys, LARGE_HEAD_KEYS);
+        let default = reader(&writer, IoConfig::default());
+        let initial = default.inspect_namespace(NS).await?;
+        assert_eq!(default.metrics().lists, 4);
+        let generation = initial.generation.as_deref();
+        let tail = default
+            .inspect_hot_namespace(NS, generation, Some(1), 140)
+            .await?;
+        assert_eq!(tail.wal_seqs, [140]);
+        assert_eq!(default.metrics().lists, 7);
+        let reader = reader(
+            &writer,
+            IoConfig {
+                s3_head_page_keys: 256,
+                ..Default::default()
+            },
+        );
+        let warm = reader.inspect_namespace(NS).await?;
+        assert_eq!(warm.generation, initial.generation);
+        let before = reader.metrics();
+        let hot = reader
+            .inspect_hot_namespace(NS, generation, Some(1), 140)
+            .await?;
+        assert_eq!(hot.wal_seqs, initial.wal_seqs);
+        assert_eq!(reader.metrics().lists - before.lists, 1);
+        assert_eq!(reader.metrics().gets, before.gets);
+
+        writer
+            .put_create(&writer.manifest_epoch_key(NS, 2), Bytes::new())
+            .await?;
+        for seq in 1..=139 {
+            writer.delete_key(&writer.wal_key(NS, seq)).await?;
+        }
+        let compacted = reader
+            .inspect_hot_namespace(NS, generation, Some(1), 140)
+            .await?;
+        assert_eq!(compacted.latest_manifest_epoch, Some(2));
+        assert_eq!(compacted.wal_seqs, [140]);
+        writer
+            .put_create(&writer.tombstone_key(NS), Bytes::new())
+            .await?;
+        let deleted = reader
+            .inspect_hot_namespace(NS, generation, Some(2), 140)
+            .await?;
+        assert!(deleted.has_tombstone);
+
+        // The old generation's tombstone and WAL still exist.
+        writer
+            .put_create(
+                &writer.key("ns/logs/incarnations/00000000000000000001"),
+                Bytes::new(),
+            )
+            .await?;
+        let physical = generation_ns(NS, Some("r-1"));
+        writer
+            .put_create(&writer.wal_key(&physical, 1), Bytes::new())
+            .await?;
+        let fresh = reader
+            .inspect_hot_namespace(NS, generation, Some(2), 140)
+            .await?;
+        assert_eq!(fresh.generation.as_deref(), Some("r-1"));
+        assert_eq!(fresh.wal_seqs, [1]);
+        assert!(!fresh.has_tombstone);
+        assert_eq!(fresh.latest_manifest_epoch, None);
+        assert_eq!(reader.metrics().lists - before.lists, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_page_boundary_resumes_wals_then_uses_hot_tail() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        let reader = reader(
+            &writer,
+            IoConfig {
+                s3_head_page_keys: 256,
+                ..Default::default()
+            },
+        );
+        // The generation, one manifest and 254 WALs exactly fill one page.
+        for seq in 141..=254 {
+            writer
+                .put_create(&writer.wal_key(NS, seq), Bytes::new())
+                .await?;
+        }
+        let full = reader.inspect_namespace(NS).await?;
+        assert_eq!(full.wal_seqs, (1..=254).collect::<Vec<_>>());
+        assert_eq!(reader.metrics().lists, 1);
+        let generation = full.generation.as_deref();
+        writer
+            .put_create(&writer.wal_key(NS, 255), Bytes::new())
+            .await?;
+        let overflow = reader
+            .inspect_hot_namespace(NS, generation, Some(1), 254)
+            .await?;
+        assert_eq!(overflow.wal_seqs, (1..=255).collect::<Vec<_>>());
+        // First page, resumed WAL, manifests and control. A hard-coded 128
+        // would reject the prefix and require another control request.
+        assert_eq!(reader.metrics().lists, 5);
+        for seq in 256..=257 {
+            writer
+                .put_create(&writer.wal_key(NS, seq), Bytes::new())
+                .await?;
+            let before = reader.metrics();
+            let tail = reader
+                .inspect_hot_namespace(NS, generation, Some(1), seq - 1)
+                .await?;
+            assert_eq!(tail.wal_seqs, [seq - 1, seq]);
+            assert_eq!(reader.metrics().lists - before.lists, 3);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -377,7 +550,7 @@ mod tests {
         let good = first(&keys).unwrap();
         assert_eq!(good.seqs, (1..=126).collect::<Vec<_>>());
         assert_eq!(good.after, store.wal_key(NS, 126));
-        assert!(WalPrefix::from_truncated(false, "db/ns/logs/", &keys).is_none());
+        assert!(WalPrefix::from_truncated(false, "db/ns/logs/", &keys, LARGE_HEAD_KEYS).is_none());
         assert!(first(&keys[..127]).is_none());
         let mut page = keys.clone();
         page.swap(43, 44);

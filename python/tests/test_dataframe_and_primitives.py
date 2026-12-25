@@ -653,10 +653,13 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
         pass
     with kallima.open(":memory:", adaptive_ivf_probes=True):
         pass
-    with kallima.open(":memory:", lazy_vector_concurrency=4, max_parallel_ranges=2):
+    with kallima.open(
+        ":memory:", lazy_vector_concurrency=4, max_parallel_ranges=2, s3_head_page_keys=256
+    ):
         pass
     assert [c["lazy_vector_concurrency"] for c in configs] == [1, 1, 4]
     assert configs[-1]["io"]["max_parallel_ranges"] == 2
+    assert [c["io"]["s3_head_page_keys"] for c in configs] == [128, 128, 256]
     assert [(c["adaptive_ivf_probes"], c["io"]["adaptive_ranges"]) for c in configs] == [
         (False, True),
         (True, False),
@@ -665,6 +668,15 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
     for invalid in (0, 3, 8, True, 2.5):
         with pytest.raises(ValueError, match="lazy_vector_concurrency"):
             kallima.open(":memory:", lazy_vector_concurrency=invalid)
+
+
+def test_s3_head_page_keys_bounds():
+    for size in (1, 1000):
+        with kallima.open(":memory:", s3_head_page_keys=size):
+            pass
+    for invalid in (-1, 0, 1001, True, 128.0):
+        with pytest.raises(ValueError, match="s3_head_page_keys"):
+            kallima.open(":memory:", s3_head_page_keys=invalid)
 
 
 def test_slice6_scheduler_knobs_close_and_context_manager_python_sdk(tmp_path):

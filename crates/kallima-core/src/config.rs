@@ -626,6 +626,11 @@ pub struct IoConfig {
     /// Max concurrent background compaction/GC IO calls (default: 2 on 2C2G).
     #[serde(default = "default_bg_io_concurrency")]
     pub max_background_concurrency: usize,
+    /// Native S3 ListObjectsV2 MaxKeys for namespace head discovery (1..=1000).
+    /// A complete page saves round trips but lists every matching key on each
+    /// refresh. Does not cap maintenance inventories or individual log scans.
+    #[serde(default = "default_s3_head_page_keys")]
+    pub s3_head_page_keys: usize,
     /// Max concurrent Range reads per execution context, shared across segments and prefetch batches (default: 4).
     #[serde(default = "default_max_parallel_ranges")]
     pub max_parallel_ranges: usize,
@@ -670,6 +675,10 @@ fn default_bg_io_concurrency() -> usize {
     2
 }
 
+fn default_s3_head_page_keys() -> usize {
+    128
+}
+
 fn default_max_parallel_ranges() -> usize {
     4
 }
@@ -704,6 +713,7 @@ impl Default for IoConfig {
             max_foreground_concurrency: default_fg_io_concurrency(),
             max_prewarm_concurrency: default_prewarm_io_concurrency(),
             max_background_concurrency: default_bg_io_concurrency(),
+            s3_head_page_keys: default_s3_head_page_keys(),
             max_parallel_ranges: default_max_parallel_ranges(),
             adaptive_ranges: false,
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
@@ -1106,6 +1116,24 @@ mod tests {
         assert!(restored.adaptive_ivf_probes);
         assert!(restored.shared_ivf_rerank);
         assert!(!restored.io.adaptive_ranges);
+    }
+
+    #[test]
+    fn s3_head_page_size_defaults_and_round_trips() {
+        for legacy in ["", "[io]", "[io]\nmax_parallel_ranges = 2"] {
+            assert_eq!(
+                EngineConfig::from_toml_str(legacy)
+                    .unwrap()
+                    .io
+                    .s3_head_page_keys,
+                128
+            );
+        }
+        let cfg = EngineConfig::from_toml_str("[io]\ns3_head_page_keys = 256").unwrap();
+        let restored: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored.io.s3_head_page_keys, 256);
+        assert_eq!(restored.io.max_parallel_ranges, 4);
     }
 
     #[test]

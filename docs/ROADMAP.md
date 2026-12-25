@@ -150,6 +150,7 @@
 - [x] **Slice-79**　[跨段共享扩探预算](COW_MANIFEST_DESIGN.md#shared-ivf)。DBpedia 自动三段的主集与确认集召回均达到 95%，中文维基和过滤组结果不变。[同参对照](REMOTE_RESULTS.md#slice-79)后保留显式开关。
 - [x] **Slice-80**　[2 位 FastScan 与远程精排上限](COW_MANIFEST_DESIGN.md#two-bit-fastscan)。DBpedia 维持 95% 以上的精排召回，冷查下载低于 18 MiB。[同参对照](REMOTE_RESULTS.md#slice-80)同时记录关闭精排的召回损失。新编码需显式启用并重新建段。
 - [x] **Slice-81**　[原向量精排跨段共享](COW_MANIFEST_DESIGN.md#shared-ivf-rerank)。DBpedia 逐题精排结果不变，原向量 Range 减少 49.41%。[同参验证](REMOTE_RESULTS.md#slice-81)中热查尾延迟超预算，保留显式开关。
+- [x] **Slice-82**　[强一致读的 S3 单页探测](COW_MANIFEST_DESIGN.md#s3-head-page)。DBpedia 热查从 3 次 LIST 减为 1 次，P95 配对改善 30.79%，单题多下载 51,329 B。[同参验证](REMOTE_RESULTS.md#slice-82)后默认仍为 128 键。
 
 ---
 
