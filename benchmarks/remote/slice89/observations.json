@@ -1,0 +1,15 @@
+{
+  "cgroup": {
+    "cpu": 400000,
+    "memory": 34359738368,
+    "period": 100000
+  },
+  "core_source_sha256": "a0a30164a46c82caf9a68b801ef54b095bb5295505b075a61a5863f6b01a183f",
+  "injection_ms": 20,
+  "protocol_input_sha256": "f3696880997f4977975e2dd88109b0c9992394a0694170485fef6edd23c2488b",
+  "protocol_record_sha256": "4185784f506ab65e8c355c1acbe8489a191f2eb0ac7bcffc79fb707c44cb4c5c",
+  "protocol_source_sha256": "7fcf3e676d7897e02ba4355cdbed8df21f78cdc9c7f17cf2317eecbdcb1b25ab",
+  "real_hosts": 1,
+  "release_head": "c5c2ac4f6502a3da6a48edc0b78a917a344cf1c3",
+  "same_machine_containers": true
+}
