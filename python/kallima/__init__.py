@@ -1953,6 +1953,7 @@ def open(
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
+    low_dim_ivf_probe_multiplier: int = 1,
     shared_ivf_rerank: bool = False,
     reuse_ivf_window: bool = False,
     lazy_vector_concurrency: int = 1,
@@ -1977,6 +1978,18 @@ def open(
     cluster closely. Multiple segments share up to 24 additional probes.
     A single segment keeps its own adaptive limit. This may increase Range
     traffic. Disabled by default.
+
+    `low_dim_ivf_probe_multiplier` (integer 1–8, default 1) widens the IVF
+    search for unfiltered primary cosine queries with exact reranking,
+    up to 256 dimensions, top_k <= 32 and at most 8 immutable segments.
+    Eligible 2-bit v1/v2 segments with more than 160 leaves probe at most
+    384 leaves and 64 groups each. Flat v1 reranks max(64, 4 * top_k) rows
+    per segment, including after a full warm-up. This reduces the ordinary
+    mmap limit from 128 to 64 at top_k=10 and from 256 to 128 at top_k=32.
+    Hierarchical v2 may rerank up to 256 rows per segment. Wider probing can
+    change the approximate candidate order and decrease recall. Measure both
+    recall and Range costs before enabling. Queries that exceed the reserved
+    memory budget fail without silently lowering the multiplier.
 
     `shared_ivf_rerank=True` lets unfiltered, high-dimensional cosine queries
     share a window of up to max(5 * top_k, 32) candidates for exact scoring
@@ -2035,6 +2048,8 @@ def open(
         raise ValueError("rerank_disk_cache must be off, always or repeated")
     if type(s3_head_page_keys) is not int or not 1 <= s3_head_page_keys <= 1000:
         raise ValueError("s3_head_page_keys must be an integer between 1 and 1000")
+    if type(low_dim_ivf_probe_multiplier) is not int or not 1 <= low_dim_ivf_probe_multiplier <= 8:
+        raise ValueError("low_dim_ivf_probe_multiplier must be an integer between 1 and 8")
     if type(lazy_vector_concurrency) is not int or lazy_vector_concurrency not in (1, 2, 4):
         raise ValueError("lazy_vector_concurrency must be 1, 2 or 4")
 
@@ -2166,6 +2181,7 @@ def open(
         "scalar_segment_pruning": bool(scalar_segment_pruning),
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
+        "low_dim_ivf_probe_multiplier": low_dim_ivf_probe_multiplier,
         "shared_ivf_rerank": bool(shared_ivf_rerank),
         "reuse_ivf_window": bool(reuse_ivf_window),
         "cluster_ivf_partitions": bool(cluster_ivf_partitions),

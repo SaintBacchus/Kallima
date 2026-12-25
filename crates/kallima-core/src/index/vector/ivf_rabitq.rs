@@ -3239,7 +3239,7 @@ impl VectorReader for IvfRabitqVectorReader {
         let ranked = self.coarse.rank_fusion_leaves(
             &pq,
             filtered,
-            self.nprobe,
+            fusion::ProbeBudget::base(self.nprobe),
             summary
                 .as_ref()
                 .map(|f| f as &dyn Fn(&KrbqPartitionSummary) -> bool),
@@ -3281,7 +3281,7 @@ impl VectorReader for IvfRabitqVectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>> {
-        self.search_partitions(query, top_k, filter, 0)
+        self.search_partitions(query, top_k, filter, 0, None)
     }
 
     fn search_adaptive(
@@ -3290,7 +3290,7 @@ impl VectorReader for IvfRabitqVectorReader {
         top_k: usize,
         predicate: &dyn DocIdPredicate,
     ) -> Result<Vec<VectorHit>> {
-        self.search_partitions(query, top_k, Some(predicate), usize::MAX)
+        self.search_partitions(query, top_k, Some(predicate), usize::MAX, None)
     }
 
     fn extra_probe_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
@@ -3304,7 +3304,31 @@ impl VectorReader for IvfRabitqVectorReader {
         predicate: &dyn DocIdPredicate,
         max_extra: usize,
     ) -> Result<Vec<VectorHit>> {
-        self.search_partitions(query, top_k, Some(predicate), max_extra)
+        self.search_partitions(query, top_k, Some(predicate), max_extra, None)
+    }
+
+    fn probe_multiplier_memory(&self, multiplier: usize, candidate_k: usize, gap: u64) -> u64 {
+        self.coarse
+            .probe_multiplier_memory(self.nprobe, multiplier, candidate_k, gap)
+    }
+
+    fn search_with_probe_multiplier(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+        predicate: &dyn DocIdPredicate,
+        multiplier: usize,
+    ) -> Result<Vec<VectorHit>> {
+        let budget =
+            fusion::ProbeBudget::low_dim(&self.coarse.header, self.nprobe, multiplier, candidate_k);
+        let Some(limit) = budget.exact_rows else {
+            return self.search(
+                query,
+                crate::index::spi::vector_stage1_k(candidate_k, true),
+                Some(predicate),
+            );
+        };
+        self.search_partitions(query, limit, Some(predicate), 0, Some(budget))
     }
 }
 
@@ -3315,6 +3339,7 @@ impl IvfRabitqVectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
         max_extra: usize,
+        expanded: Option<fusion::ProbeBudget>,
     ) -> Result<Vec<VectorHit>> {
         if query.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
@@ -3374,14 +3399,21 @@ impl IvfRabitqVectorReader {
             }
         }
 
-        let ranked = self.coarse.rank_partitions(&pq);
-        let is_filtered = filter.is_some();
+        // A newer-segment overlay still masks rows, but must not trigger
+        // an unbounded filtered fallback beyond the requested probe cap.
+        let ranked = match expanded {
+            Some(budget) => self.coarse.rank_fusion_leaves(&pq, false, budget, None),
+            None => self.coarse.rank_partitions(&pq),
+        };
+        let is_filtered = filter.is_some() && expanded.is_none();
         let min_filtered_hits = if is_filtered {
             (top_k.saturating_mul(8)).max(64)
         } else {
             0
         };
-        let mut target_probes = if max_extra != 0 {
+        let mut target_probes = if let Some(budget) = expanded {
+            budget.nprobe.min(ranked.len())
+        } else if max_extra != 0 {
             self.coarse
                 .header
                 .adaptive_nprobe(self.nprobe, ranked.len(), |i| ranked[i].1)
@@ -3394,6 +3426,9 @@ impl IvfRabitqVectorReader {
         let mut part_cands: Vec<RabitqCandidate> = Vec::with_capacity(256);
 
         for (probe_idx, &(pid, c_base, q_res_norm)) in ranked.iter().enumerate() {
+            if expanded.is_some() {
+                crate::runtime::check_current_interrupt_now()?;
+            }
             let dir = self.coarse.directory[pid];
             let ps = dir.offset as usize;
             let pe = ps + dir.byte_len as usize;
@@ -4574,6 +4609,96 @@ mod krbq_ids {
             let backend = IvfRabitqVectorBackend::new(RabitqBits::Bits4, ratio);
             assert!(!backend.supports_adaptive_probes());
         }
+    }
+
+    #[test]
+    fn low_dim_probes_bound_flat_and_hierarchical_queries() -> Result<()> {
+        use fusion::ProbeBudget;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("vec");
+        build(&path, true, false);
+        let mut coarse = KrbqCoarseIndex::from_prefix_bytes(&fs::read(path)?)?;
+        let group = coarse.l1_groups[0];
+        coarse.l1_groups.resize(47, group);
+        let h = KrbqHeader {
+            bits: RabitqBits::Bits2,
+            metric: DistanceMetric::Cosine,
+            dim: 100,
+            nlist: 2176,
+            ..coarse.header
+        };
+        for (multiplier, leaves, groups, rows) in [
+            (1, 48, 14, None),
+            (2, 96, 28, Some(128)),
+            (3, 144, 42, Some(192)),
+            (4, 192, 47, Some(256)),
+            (8, 384, 47, Some(256)),
+        ] {
+            let budget = ProbeBudget::low_dim(&h, 48, multiplier, 64);
+            assert_eq!(budget.nprobe, leaves);
+            assert_eq!(budget.exact_rows, rows);
+            assert_eq!(coarse.initial_groups(false, 47, budget), groups);
+            assert_eq!(coarse.initial_groups(true, 47, budget), 28);
+        }
+        coarse.header = h;
+        assert_eq!(coarse.probe_multiplier_memory(48, 1, 64, 8192), 0);
+        let bytes = coarse.probe_multiplier_memory(48, 2, 64, 0);
+        assert!(bytes > 2 * (h.partitions_off - h.dir_off));
+        assert_eq!(
+            coarse.probe_multiplier_memory(48, 2, 64, 8192),
+            bytes + 127 * 8192
+        );
+        assert_eq!(
+            coarse.probe_multiplier_memory(48, 2, 64, u64::MAX),
+            u64::MAX
+        );
+        coarse.l1_groups.resize(128, group);
+        let max = ProbeBudget::low_dim(&h, 48, 8, 64);
+        assert_eq!(coarse.initial_groups(false, 128, max), 64);
+        let flat = KrbqHeader {
+            version: KRBQ_VERSION,
+            nlist: 500,
+            flags: h.flags & !KRBQ_FLAG_HIERARCHICAL_L1,
+            ..h
+        };
+        let base = compute_nprobe(500, 0.16);
+        assert_eq!(base, 36);
+        for (m, leaves) in [(2, 72), (4, 144), (8, 250)] {
+            let budget = ProbeBudget::low_dim(&flat, base, m, 64);
+            assert_eq!(budget.nprobe, leaves);
+            assert_eq!(budget.exact_rows, Some(64));
+        }
+        for other in [
+            KrbqHeader { dim: 1024, ..h },
+            KrbqHeader { dim: 1536, ..h },
+            KrbqHeader {
+                version: KRBQ_VERSION_3,
+                ..h
+            },
+            KrbqHeader {
+                metric: DistanceMetric::Dot,
+                ..h
+            },
+            KrbqHeader {
+                bits: RabitqBits::Bits4,
+                ..h
+            },
+            KrbqHeader { nlist: 160, ..h },
+        ] {
+            assert_eq!(
+                ProbeBudget::low_dim(&other, 48, 4, 64),
+                ProbeBudget::base(48)
+            );
+        }
+        for (nprobe, multiplier, k) in
+            [(48, 9, 64), (48, usize::MAX, 64), (49, 2, 64), (48, 2, 129)]
+        {
+            assert_eq!(
+                ProbeBudget::low_dim(&h, nprobe, multiplier, k),
+                ProbeBudget::base(nprobe)
+            );
+        }
+        Ok(())
     }
 
     #[test]

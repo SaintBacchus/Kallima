@@ -28,6 +28,7 @@ use crate::runtime::{
 pub(super) enum ProbePlan {
     Disabled,
     Single,
+    LowDim { multiplier: usize, bytes: u64 },
     Shared(Vec<(usize, f32)>),
 }
 
@@ -36,9 +37,16 @@ impl ProbePlan {
 
     pub(super) fn limit(&self, idx: usize) -> usize {
         match self {
-            Self::Disabled => 0,
+            Self::Disabled | Self::LowDim { .. } => 0,
             Self::Single => usize::MAX,
             Self::Shared(best) => best.iter().filter(|(i, _)| *i == idx).count(),
+        }
+    }
+
+    pub(super) fn multiplier(&self) -> usize {
+        match self {
+            Self::LowDim { multiplier, .. } => *multiplier,
+            _ => 1,
         }
     }
 
@@ -149,7 +157,16 @@ impl LazyVectorQuery<'_> {
         let Some(query) = self.req.vector.as_deref() else {
             return Ok(ProbePlan::Disabled);
         };
-        if !inner.cfg.adaptive_ivf_probes
+        // Limit amplification per query as well as per reader. Keep the
+        // high-dimensional adaptive policy independent of this option.
+        let low_dim = inner.cfg.low_dim_ivf_probe_multiplier > 1
+            && self.metric == DistanceMetric::Cosine
+            && query.len() <= 256
+            && self.segments.len() <= 8
+            && self.req.top_k <= 32
+            && self.req.rerank_exact
+            && self.req.time_decay.is_none();
+        if !(inner.cfg.adaptive_ivf_probes || low_dim)
             || self.fusion
             || self.req.filter.is_some()
             || !self.delta.is_empty()
@@ -159,6 +176,29 @@ impl LazyVectorQuery<'_> {
             })
         {
             return Ok(ProbePlan::Disabled);
+        }
+        if low_dim {
+            let multiplier = inner.cfg.low_dim_ivf_probe_multiplier;
+            let gap = inner.storage.io_config().range_coalesce_gap_bytes;
+            // Bound every admitted segment up front. Neither cache hits nor
+            // parallel scheduling may silently change the probe multiplier.
+            let mut bytes = 0u64;
+            for segment in self.segments {
+                let reader = &segment.reader;
+                let scratch = if let Some(local) = &reader.vec_reader {
+                    local.probe_multiplier_memory(multiplier, self.candidate_k, gap)
+                } else if let Some(remote) = &reader.lazy_rabitq {
+                    remote.probe_multiplier_memory(multiplier, self.candidate_k, gap)
+                } else {
+                    0
+                };
+                bytes = bytes.saturating_add(scratch);
+            }
+            return Ok(if bytes == 0 {
+                ProbePlan::Disabled
+            } else {
+                ProbePlan::LowDim { multiplier, bytes }
+            });
         }
         if self.segments.len() == 1 {
             return Ok(ProbePlan::Single);
@@ -231,9 +271,7 @@ impl LazyVectorQuery<'_> {
         let mut hits = Vec::new();
         if width == 1 && !share {
             for (idx, lazy) in jobs {
-                let (_, batch, _) = self
-                    .segment(idx, lazy, q, prepared, probes.limit(idx), None)
-                    .await?;
+                let (_, batch, _) = self.segment(idx, lazy, q, prepared, probes, None).await?;
                 hits.extend(batch);
             }
             return Ok(hits);
@@ -257,14 +295,7 @@ impl LazyVectorQuery<'_> {
                     active.push(async move {
                         let mut rows = Vec::new();
                         let batch = self
-                            .segment(
-                                idx,
-                                lazy,
-                                q,
-                                prepared,
-                                probes.limit(idx),
-                                share.then_some(&mut rows),
-                            )
+                            .segment(idx, lazy, q, prepared, probes, share.then_some(&mut rows))
                             .await?;
                         Ok::<_, crate::error::KallimaError>((batch, rows))
                     });
@@ -435,7 +466,7 @@ impl LazyVectorQuery<'_> {
         lazy: &LazyRabitqHandle,
         q: &[f32],
         prepared: &[f32],
-        max_extra: usize,
+        probes: &ProbePlan,
         deferred: Option<&mut Vec<RerankRow>>,
     ) -> Result<(usize, Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
@@ -465,7 +496,8 @@ impl LazyVectorQuery<'_> {
                 self.fusion
                     .then(|| self.engine.inner.cache.fusion_nprobe(lazy))
                     .transpose()?,
-                max_extra,
+                probes.limit(idx),
+                probes.multiplier(),
                 &seg.reader.docs,
                 pred,
                 self.req.filter.as_ref(),

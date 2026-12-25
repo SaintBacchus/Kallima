@@ -1225,6 +1225,11 @@ impl KallimaEngine {
         let _ = registry.get_fulltext(&cfg.default_fulltext_engine)?;
         let _ = registry.get_vector(&cfg.default_vector_engine)?;
         validate_tokenizer_id(&cfg.default_tokenizer)?;
+        if !(1..=8).contains(&cfg.low_dim_ivf_probe_multiplier) {
+            return Err(KallimaError::InvalidArgument(
+                "low_dim_ivf_probe_multiplier must be between 1 and 8".into(),
+            ));
+        }
         if !matches!(cfg.lazy_vector_concurrency, 1 | 2 | 4) {
             return Err(KallimaError::InvalidArgument(
                 "lazy_vector_concurrency must be 1, 2 or 4".into(),
@@ -4483,6 +4488,8 @@ impl KallimaEngine {
                     req.clone(),
                     eval_now_ms,
                     collector.clone(),
+                    &limits,
+                    est_working_bytes,
                 )
                 .await?;
             self.inner.usage.record_read(
@@ -4565,6 +4572,8 @@ impl KallimaEngine {
                 req.clone(),
                 now_ms,
                 collector.clone(),
+                &limits,
+                est_working_bytes,
             )
             .await?;
         self.inner
@@ -4606,6 +4615,8 @@ impl KallimaEngine {
         req: QueryRequest,
         now_ms: i64,
         collector: Arc<QueryProfileCollector>,
+        limits: &QueryGuardrailsConfig,
+        est_working_bytes: u64,
     ) -> Result<(Vec<ScoredDoc>, u64, u64)> {
         check_current_interrupt_now()?;
         if let (Some(q_vec), Some(exp_dim)) = (&req.vector, manifest_dim) {
@@ -4654,6 +4665,23 @@ impl KallimaEngine {
             timer: &timer,
         };
         let probes = search.primary_probes()?;
+        // Keep both reservations until the mmap stage completes. Refuse a
+        // query that exceeds its budget instead of changing its result set.
+        let _expanded_memory = if let lazy_vectors::ProbePlan::LowDim { bytes, .. } = &probes {
+            self.inner.circuit_breakers.check_memory_headroom(
+                limits,
+                &self.inner.memory,
+                est_working_bytes.saturating_add(*bytes),
+            )?;
+            let query = reserve_current_query_memory(*bytes)?;
+            let global = self
+                .inner
+                .memory
+                .try_reserve(MemoryPoolKind::HotReaders, *bytes)?;
+            Some((query, global))
+        } else {
+            None
+        };
         let lazy_vec_hits = match &req.vector {
             Some(q) => search.search(None, q, &probes).await?,
             None => Vec::new(),
@@ -4842,7 +4870,16 @@ impl KallimaEngine {
                                 && vr.engine_id() != "flat-f32-v1";
                             let t_s1 = Instant::now();
                             let extra = probes.limit(idx);
-                            let stage1 = if extra > 0 && matches!(base_allow, DocFilterSet::All) {
+                            let unrestricted = matches!(base_allow, DocFilterSet::All);
+                            let stage1 = if probes.multiplier() > 1 && unrestricted && should_rerank
+                            {
+                                vr.search_with_probe_multiplier(
+                                    q_vec,
+                                    candidate_k,
+                                    &pred,
+                                    probes.multiplier(),
+                                )?
+                            } else if extra > 0 && unrestricted {
                                 let limit = vector_stage1_k(candidate_k, should_rerank);
                                 if matches!(probes, lazy_vectors::ProbePlan::Single) {
                                     vr.search_adaptive(q_vec, limit, &pred)?

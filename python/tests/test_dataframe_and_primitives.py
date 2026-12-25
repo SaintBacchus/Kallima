@@ -656,6 +656,7 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
     with kallima.open(
         ":memory:",
         lazy_vector_concurrency=4,
+        low_dim_ivf_probe_multiplier=8,
         max_parallel_ranges=2,
         s3_head_page_keys=256,
         s3_compact_head=True,
@@ -665,6 +666,10 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
         reuse_ivf_window=True,
     ):
         pass
+    assert [c["low_dim_ivf_probe_multiplier"] for c in configs] == [1, 1, 8]
+    for invalid in (-1, 0, 9, True, 2.0, "2"):
+        with pytest.raises(ValueError, match="low_dim_ivf_probe_multiplier"):
+            kallima.open(":memory:", low_dim_ivf_probe_multiplier=invalid)
     assert [c["lazy_vector_concurrency"] for c in configs] == [1, 1, 4]
     assert configs[-1]["io"]["max_parallel_ranges"] == 2
     assert [c["cluster_ivf_partitions"] for c in configs] == [False, False, True]

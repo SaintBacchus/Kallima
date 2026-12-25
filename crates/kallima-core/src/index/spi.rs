@@ -425,6 +425,24 @@ pub trait VectorReader: Send + Sync {
         self.search(query, top_k, Some(predicate))
     }
 
+    /// Extra scratch to reserve for this reader before a wider search.
+    /// Must be independent of cache residency. Unsupported readers need none.
+    fn probe_multiplier_memory(&self, _multiplier: usize, _candidate_k: usize, _gap: u64) -> u64 {
+        0
+    }
+
+    /// Optional wider primary exact search. Unsupported readers keep their
+    /// ordinary Stage 1 budget and always apply the visibility predicate.
+    fn search_with_probe_multiplier(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+        predicate: &dyn DocIdPredicate,
+        _multiplier: usize,
+    ) -> Result<Vec<VectorHit>> {
+        self.search(query, vector_stage1_k(candidate_k, true), Some(predicate))
+    }
+
     /// Produce one branch of a multi-branch query before exact rescoring.
     /// Readers with a Range counterpart can match its partition selection.
     /// The predicate remains authoritative, even when summaries are available.

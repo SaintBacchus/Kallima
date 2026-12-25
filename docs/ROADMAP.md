@@ -157,11 +157,12 @@
 
 - [x] **Slice-84**　[同题复用共享精排候选](COW_MANIFEST_DESIGN.md#reuse-ivf-window)。DBpedia 强一致热查 P95 六轮配对改善 29.53%，仍为一次 LIST。[分组、压缩、换题与重开对照](REMOTE_RESULTS.md#slice-84)中部分场景超过预算，保留显式开关。
 - [x] **Slice-85**　[冷查合并与 2 位 IVF 物理重排](COW_MANIFEST_DESIGN.md#cluster-ivf)。[三组对照](REMOTE_RESULTS.md#slice-85)中，DBpedia 旧段减少 5.75% 请求，未达目标。重建后减少 28.80%，冷查 P95 配对下降 15.94%。两项默认关闭，构建前须先升级读取方。
-- [ ] **Slice-86**　在并发和内存上限内自适应调度。
-- [ ] **Slice-87**　百万级公开向量与精确真值对照。
-- [ ] **Slice-88**　千万级全文和向量混合读写。
-- [ ] **Slice-89**　亿级并行构建和跨机吞吐。
-- [ ] **Slice-90**　固定单机预算的十亿级实测。
+- [ ] **Slice-86**　[受控自适应调度](REMOTE_RESULTS.md#slice-86)已支持退让与限流恢复。DBpedia 冷查 P95 改善不足，中文维基退化，维持固定并发默认值。
+- [ ] **Slice-87**　[百万级 GloVe](REMOTE_RESULTS.md#slice-87)已核对 200 道题及三组可见范围的精确真值。原始配置无过滤召回低于 95%，Cohere Medium 未取得。
+- [x] **Slice-88**　[千万条一小时混写](REMOTE_RESULTS.md#slice-88)核对 360 次读取和 120 条回执。仅覆盖增量回收，3 GiB 引擎配置下进程峰值超过 5 GiB，需继续优化读取放大。
+- [ ] **Slice-89**　[1、2、4 路容器](REMOTE_RESULTS.md#slice-89)发布、重试、分裂保护与接管协议通过，亿级并行构建和真实跨机吞吐待测。
+- [ ] **Slice-90**　[本机千万档](REMOTE_RESULTS.md#slice-90)的 11 项全文恢复预算通过。亿级和十亿级、含向量的按需读取与跨机接管未验收。
+- [ ] **Slice-91**　[低维 2 位 IVF 受限扩探](REMOTE_RESULTS.md#slice-91)。自动五段 4 倍探测下冷查和换题召回均达标，单段 4 倍未达标。额外网络代价较高，默认倍率为 1。
 
 ---
 

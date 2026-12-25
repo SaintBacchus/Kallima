@@ -35,7 +35,7 @@ use crate::cache::ActiveSegment;
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{vector_stage1_k, DocIdPredicate};
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
-use crate::index::vector::ivf_rabitq::fusion::{direct_limit, ProbeWaves};
+use crate::index::vector::ivf_rabitq::fusion::{direct_limit, ProbeBudget, ProbeWaves};
 use crate::index::vector::ivf_rabitq::{
     adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqL2Block,
     KrbqPartitionSummary, RabitqBits, RabitqCandidate, RabitqPreparedQuery, RankedLeafPartition,
@@ -575,7 +575,7 @@ impl LazyRabitqHandle {
         is_filtered: bool,
         summary_pred: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)>,
         complete_directory: bool,
-        nprobe: usize,
+        budget: ProbeBudget,
         wrote_cache: &mut bool,
     ) -> Result<(Vec<RankedLeafPartition>, usize)> {
         if !self.coarse.is_hierarchical() {
@@ -612,7 +612,8 @@ impl LazyRabitqHandle {
         let initial_l1 = if complete_directory {
             l1_ranked.len()
         } else {
-            self.coarse.initial_groups(is_filtered, l1_ranked.len())
+            self.coarse
+                .initial_groups(is_filtered, l1_ranked.len(), budget)
         };
         let mut l2_blocks = self
             .fetch_l2_blocks_batch(&l1_ranked[..initial_l1], wrote_cache)
@@ -625,7 +626,7 @@ impl LazyRabitqHandle {
 
         // If filtered query pruned most leaves in initial L1 wave and more surviving L1 groups
         // exist, expand once so low-selectivity filtered queries keep >= 0.96 recall.
-        if is_filtered && leaves.len() < nprobe && initial_l1 < l1_ranked.len() {
+        if is_filtered && leaves.len() < budget.nprobe && initial_l1 < l1_ranked.len() {
             let extra_blocks = self
                 .fetch_l2_blocks_batch(&l1_ranked[initial_l1..], wrote_cache)
                 .await?;
@@ -742,6 +743,16 @@ impl LazyRabitqHandle {
         Ok(parsed)
     }
 
+    pub(crate) fn probe_multiplier_memory(
+        &self,
+        multiplier: usize,
+        candidate_k: usize,
+        gap: u64,
+    ) -> u64 {
+        self.coarse
+            .probe_multiplier_memory(self.nprobe, multiplier, candidate_k, gap)
+    }
+
     pub(crate) fn extra_probe_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
         self.coarse.extra_probe_scores(query, self.nprobe)
     }
@@ -775,6 +786,7 @@ impl LazyRabitqHandle {
             rerank_exact,
             None,
             0,
+            1,
             docs,
             LazyPredicate::Ids(pred),
             filter,
@@ -819,6 +831,7 @@ impl LazyRabitqHandle {
                 true,
                 None,
                 0,
+                1,
                 docs,
                 LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
@@ -846,6 +859,7 @@ impl LazyRabitqHandle {
         rerank_exact: bool,
         fusion_nprobe: Option<usize>,
         max_extra: usize,
+        multiplier: usize,
         docs: &MmapDocStore,
         pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
@@ -1001,6 +1015,20 @@ impl LazyRabitqHandle {
         // A routed search always has a visibility predicate, just like
         // the materialized plan's mask, even without a user filter.
         let is_filtered = routed || filter.is_some() || filtered;
+        let budget = if multiplier > 1
+            && !is_filtered
+            && !fusion
+            && self.space.is_none()
+            && rerank_exact
+            && (local_lossless || self.docs_vec_entry.is_some())
+            && matches!(pred, LazyPredicate::All | LazyPredicate::Overlay { .. })
+        {
+            ProbeBudget::low_dim(&self.coarse.header, nprobe, multiplier, candidate_k)
+        } else {
+            ProbeBudget::base(nprobe)
+        };
+        let nprobe = budget.nprobe;
+        let stage1_limit = fusion_limit.or(budget.exact_rows);
         let filter_fn = filter
             .map(|f| move |sum: &KrbqPartitionSummary| sum.may_match_filter(f, catalog, schema));
         let pred_ref: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)> = filter_fn
@@ -1012,7 +1040,7 @@ impl LazyRabitqHandle {
                 is_filtered,
                 pred_ref,
                 routed,
-                nprobe,
+                budget,
                 &mut wrote_cache,
             )
             .await?;
@@ -1045,11 +1073,15 @@ impl LazyRabitqHandle {
         } else {
             nprobe
         };
-        let mut waves = ProbeWaves::new(
-            nprobe,
-            ranked.len(),
-            is_filtered.then_some(min_filtered_hits),
-        );
+        let mut waves = if budget.exact_rows.is_some() {
+            ProbeWaves::expanded(nprobe, ranked.len(), self.nprobe)
+        } else {
+            ProbeWaves::new(
+                nprobe,
+                ranked.len(),
+                is_filtered.then_some(min_filtered_hits),
+            )
+        };
         let mut candidates: Vec<RabitqCandidate> =
             Vec::with_capacity(top_k.saturating_mul(8).clamp(128, 8192));
         let mut probed = 0usize;
@@ -1108,9 +1140,9 @@ impl LazyRabitqHandle {
                     &mut candidates,
                 )?;
                 matched += candidates.len() - prior;
-                // Bound retained fusion candidates by Stage 1 plus one
+                // Bound retained candidates by the Stage 1 window plus one
                 // partition. Probe expansion still sees all eligible rows.
-                if let Some(limit) = fusion_limit {
+                if let Some(limit) = stage1_limit {
                     if candidates.len() >= limit.saturating_mul(2) {
                         candidates.select_nth_unstable_by(limit, compare_candidates);
                         candidates.truncate(limit);
@@ -1126,8 +1158,8 @@ impl LazyRabitqHandle {
         if let Some(ref p) = profile {
             p.add_partitions_probed(probed as u64);
             p.add_partitions_pruned((bloom_pruned + ranked.len().saturating_sub(probed)) as u64);
-            // As on mmap, fusion reports the retained Stage 1 window.
-            p.add_candidates_stage1(fusion_limit.map_or(matched, |k| k.min(matched)) as u64);
+            // As on mmap, report retained candidates for bounded windows.
+            p.add_candidates_stage1(stage1_limit.map_or(matched, |k| k.min(matched)) as u64);
         }
 
         if candidates.is_empty() {
@@ -1140,13 +1172,13 @@ impl LazyRabitqHandle {
             && !local_lossless
             && self.docs_vec_entry.is_some()
             && self.space.is_none()
-            && !fusion
+            && stage1_limit.is_none()
             && !routed
             && !matches!(pred, LazyPredicate::Ids(_));
         if !partial_rerank {
             order_candidates(
                 &mut candidates,
-                fusion_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
+                stage1_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
             );
         }
         let doc_idx = |slot: u32| match slots_map {
@@ -1170,9 +1202,9 @@ impl LazyRabitqHandle {
             return Ok((hits, wrote_cache));
         }
 
-        if fusion && (local_lossless || self.docs_vec_entry.is_some()) {
-            // Keep the full bounded Stage 1 window. A final-K error cutoff
-            // would silently remove lower-ranked rows contributing to RRF.
+        if stage1_limit.is_some() && (local_lossless || self.docs_vec_entry.is_some()) {
+            // Keep the complete bounded Stage 1 prefix for both RRF and
+            // wider low-dimensional searches before exact scoring.
             let rows = candidates
                 .into_iter()
                 .map(|c| (slot_to_doc_id(c.vec_slot).to_owned(), c.vec_slot as usize))
@@ -1356,7 +1388,7 @@ impl LazyRabitqHandle {
                 is_filtered,
                 summary_pred,
                 false,
-                self.nprobe,
+                ProbeBudget::base(self.nprobe),
                 &mut wrote_cache,
             )
             .await?;

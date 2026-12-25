@@ -49,6 +49,151 @@ impl RecordingObjectStore {
 }
 
 #[tokio::test]
+async fn low_dim_probes_match_range_and_mmap_and_keep_visibility() -> kallima_core::Result<()> {
+    check_low_dim_probes(true).await?;
+    check_low_dim_probes(false).await
+}
+
+async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
+    use kallima_core::config::QueryGuardrailsOverride;
+    const NS: &str = "low-dim";
+    // v1 needs just over 160^2 rows per segment to exercise expansion.
+    let (rows, segments) = if hierarchical { (8192, 1) } else { (26000, 2) };
+    const DIM: usize = 8;
+    let dir = tempdir()?;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let storage = Arc::new(StorageClient::new(
+        Arc::new(RecordingObjectStore::new()),
+        None,
+    ));
+    let open = |name: &str, multiplier| {
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Memory,
+            default_vector_engine: "ivf-rabitq-2bit-v1".into(),
+            low_dim_ivf_probe_multiplier: multiplier,
+            lazy_vector_concurrency: 2,
+            ..Default::default()
+        };
+        cfg.cache.dir = dir.path().join(name);
+        cfg.compaction.wal_count_threshold = 0;
+        cfg.compaction.wal_bytes_threshold = 0;
+        let mut registry = default_registry();
+        // Exercise a real v2 directory without writing half a million rows.
+        registry.register_vector(Arc::new(
+            IvfRabitqVectorBackend::new_2bit().with_hierarchical_threshold(if hierarchical {
+                0
+            } else {
+                usize::MAX
+            }),
+        ));
+        KallimaEngine::open_with(cfg, registry, clock.clone(), storage.clone())
+    };
+    for invalid in [0, 9] {
+        assert!(matches!(
+            open("invalid", invalid),
+            Err(KallimaError::InvalidArgument(_))
+        ));
+    }
+    let writer = open("writer", 1)?;
+    let end = rows * segments;
+    for start in (0..end).step_by(1024) {
+        let batch = (start..end.min(start + 1024))
+            .map(|i| UpsertDoc {
+                id: format!("id-{i:05}"),
+                vector: Some(make_unit_vec(i, DIM)),
+                attributes: BTreeMap::from([("row".into(), AttrValue::I64(i as i64))]),
+                ..Default::default()
+            })
+            .collect();
+        writer.upsert(NS, batch).await?;
+    }
+    writer.compact_bounded(NS, rows, 128 << 20).await?;
+    let manifest = load_latest_manifest(&storage, NS).await?.unwrap();
+    assert_eq!(manifest.segments.len(), segments);
+    let control = open("base", 1)?;
+    let reader = open("wider", 2)?;
+    let query = QueryRequest {
+        vector: Some(make_unit_vec(17, DIM)),
+        profile: true,
+        ..Default::default()
+    };
+    let base = control.query(NS, query.clone()).await?.profile.unwrap();
+    let cold = reader.query(NS, query.clone()).await?;
+    let profile = cold.profile.as_ref().unwrap();
+    assert!(base.partitions_probed > 0);
+    assert_eq!(profile.partitions_probed, 2 * base.partitions_probed);
+    assert_eq!(profile.reranked_exact, 128);
+    assert_eq!(profile.candidates_stage1, 128);
+    assert_eq!(cold.results.len(), 10);
+    let tight = QueryRequest {
+        guardrails: Some(QueryGuardrailsOverride {
+            max_memory_per_query: Some(64 << 10),
+            ..Default::default()
+        }),
+        ..query.clone()
+    };
+    let rejected = |err: KallimaError| match err {
+        KallimaError::CircuitBreakerTripped {
+            breaker: "max_memory_per_query",
+            observed,
+            ..
+        } => observed,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    let needed = rejected(reader.query(NS, tight.clone()).await.unwrap_err());
+    assert!(needed > 64 << 10);
+    let signature = |r: &kallima_core::engine::QueryResponse| {
+        r.results
+            .iter()
+            .map(|h| (h.id.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let repeat = reader.query(NS, query.clone()).await?;
+    assert_eq!(signature(&cold), signature(&repeat));
+    assert_eq!(repeat.profile.unwrap().candidates_stage1, 128);
+    for restricted in [
+        QueryRequest {
+            filter: Some(Filter::Eq {
+                field: "row".into(),
+                value: AttrValue::I64(17),
+            }),
+            ..query.clone()
+        },
+        QueryRequest {
+            rerank_exact: false,
+            ..query.clone()
+        },
+        QueryRequest {
+            top_k: 33,
+            ..query.clone()
+        },
+    ] {
+        let expected = control.query(NS, restricted.clone()).await?;
+        let actual = reader.query(NS, restricted).await?;
+        assert_eq!(signature(&actual), signature(&expected));
+        assert_eq!(
+            actual.profile.unwrap().partitions_probed,
+            expected.profile.unwrap().partitions_probed
+        );
+    }
+    reader.warm_namespace(NS, WarmMode::Full).await?;
+    assert_eq!(needed, rejected(reader.query(NS, tight).await.unwrap_err()));
+    let full = reader.query(NS, query.clone()).await?;
+    assert_eq!(signature(&cold), signature(&full));
+    assert_eq!(full.profile.unwrap().candidates_stage1, 128);
+    let removed = cold.results[0].id.clone();
+    writer.delete(NS, vec![removed.clone()]).await?;
+    control.warm_namespace(NS, WarmMode::Full).await?;
+    let visible = reader.query(NS, query.clone()).await?;
+    assert!(visible.results.iter().all(|hit| hit.id != removed));
+    assert_eq!(
+        signature(&visible),
+        signature(&control.query(NS, query).await?)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn lazy_vector_segments_share_range_slots_and_preserve_serial_results(
 ) -> kallima_core::Result<()> {
     let store = Arc::new(RecordingObjectStore::new());

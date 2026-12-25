@@ -56,3 +56,16 @@ python3 -B verify_glove.py --root RUN_DIRECTORY --glove glove-data
 检验每次调用对应的请求记录摘要、请求及字节计数、20 ms 等待、索引摘要及跨轮次排序与得分。从 `single/results` 和 `auto/results` 各读取 3 轮。每轮无过滤 100 题，两个过滤组均为 0、11、…、99 共 10 题。每题冷查、同题热查和换题各一次。窗口内都比较同一题的冷热排序和分数，命中真值的余弦分数绝对误差上限为 0.00003。缺少原始向量时，只能检查真值外结果的分数不高于第十名加容差，无法逐项重算它们的精排分数。
 
 `slice87_queries.csv` 包含 2,160 条阶段记录。`slice87.csv` 以轮次、布局、过滤与阶段分组，耗时分位采用最近秩，RSS 取组内最大值，其余数值取逐题平均。开库耗时只在冷查行列出。`slice87_paired.csv` 按相同轮次、可见范围与阶段配对，召回差值为 auto 减 single 的百分点，其余变化率为相对 single 的百分比，分母为零时留空。过滤组每轮只有 10 题，P95 和 P99 均为该组最大值。
+
+## Slice-91 扩探对照
+
+同一输入的主对照交替使用 `low_dim_ivf_probe_multiplier=1` 和 `4`，另有单段倍率 1 与 8 的补测。该配置适用于低维 2 位 IVF，默认为 1。检查脚本和 `verify_glove.py` 放在同一目录。使用 Slice-91 的原始包，在解压目录运行下列命令。
+
+```sh
+python3 -B harness/verify_expansion.py --root formal --glove glove --previous previous
+python3 -B harness/verify_single.py --root diagnostic --glove glove --reference formal
+```
+
+主对照的 `formal/1` 与 `formal/4` 各自包含两种布局，`previous` 是 Slice-87 的三轮记录。`diagnostic/1` 与 `diagnostic/8` 只含单段。主实验及补测均每组独立测三轮。配对表汇总逐轮中位，变化率取同轮变化率的中位。主实验的旧版对照核验实际读取的对象键、非 LIST 区间与字节，不要求重传后生成的 LIST 压缩长度相同。倍率只改变无过滤查询的探测预算，两个过滤组的排序、分数、请求和响应体字节应逐题匹配。
+
+脚本读取 SDK 和 HTTP 记录，在线采集时另用原始 f32 矩阵重算所有命中分数。单段补测是在看到主实验的准确率之后增加，重复使用同一 200 题，不能用作独立验证集。

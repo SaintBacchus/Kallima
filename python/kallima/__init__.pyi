@@ -785,6 +785,7 @@ def open(
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
+    low_dim_ivf_probe_multiplier: int = 1,
     shared_ivf_rerank: bool = False,
     reuse_ivf_window: bool = False,
     lazy_vector_concurrency: int = 1,

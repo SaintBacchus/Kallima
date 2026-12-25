@@ -45,6 +45,14 @@ pub struct EngineConfig {
     /// prefixes. Off by default because wider searches may need more Range reads.
     #[serde(default)]
     pub adaptive_ivf_probes: bool,
+    /// Opt in to wider low-dimensional 2-bit cosine probes (1–8, 1 disables).
+    /// Only unfiltered primary exact queries with at most 8 immutable segments
+    /// and top_k <= 32 qualify. Increasing this can add substantial Range IO.
+    /// Flat v1 retains max(64, 4 * top_k) rows on both paths, half the
+    /// default mmap window. Recall can change after a full warm-up compared
+    /// to default settings. Budget failures abort instead of reducing probes.
+    #[serde(default = "default_low_dim_ivf_probe_multiplier")]
+    pub low_dim_ivf_probe_multiplier: usize,
     /// Pool the exact row budget across eligible remote two-bit IVF segments.
     /// Opt in only after measuring recall with the target embedding model.
     #[serde(default)]
@@ -130,6 +138,10 @@ fn default_vector_engine() -> String {
     "flat-sq8-v1".to_string()
 }
 
+fn default_low_dim_ivf_probe_multiplier() -> usize {
+    1
+}
+
 fn default_lazy_vector_concurrency() -> usize {
     1
 }
@@ -154,6 +166,7 @@ impl Default for EngineConfig {
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             adaptive_ivf_probes: false,
+            low_dim_ivf_probe_multiplier: default_low_dim_ivf_probe_multiplier(),
             shared_ivf_rerank: false,
             reuse_ivf_window: false,
             cluster_ivf_partitions: false,
@@ -1129,6 +1142,14 @@ mod tests {
     fn adaptive_ivf_probes_require_opt_in() {
         let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
         assert!(!legacy.adaptive_ivf_probes);
+        assert_eq!(legacy.low_dim_ivf_probe_multiplier, 1);
+        assert_eq!(
+            EngineConfig::production_defaults().low_dim_ivf_probe_multiplier,
+            1
+        );
+        let low = EngineConfig::from_toml_str("low_dim_ivf_probe_multiplier = 4").unwrap();
+        assert_eq!(low.low_dim_ivf_probe_multiplier, 4);
+        assert!(!low.adaptive_ivf_probes);
         let cfg = EngineConfig::from_toml_str(
             "adaptive_ivf_probes = true\nshared_ivf_rerank = true\nreuse_ivf_window = true",
         )
