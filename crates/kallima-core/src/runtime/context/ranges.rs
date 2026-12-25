@@ -9,7 +9,7 @@ pub(crate) struct RangeWindow {
     changed: Notify,
 }
 
-pub(crate) struct RangePermit<'a>(&'a RangeWindow);
+pub(crate) struct RangePermit<'a>(&'a RangeWindow, pub(crate) usize);
 
 impl RangeWindow {
     pub(crate) fn try_enter(&self, width: usize) -> Option<RangePermit<'_>> {
@@ -18,7 +18,7 @@ impl RangeWindow {
                 (n < width).then_some(n + 1)
             })
             .ok()
-            .map(|_| RangePermit(self))
+            .map(|_| RangePermit(self, width))
     }
 
     pub(crate) async fn enter(&self, width: impl Fn() -> usize) -> RangePermit<'_> {

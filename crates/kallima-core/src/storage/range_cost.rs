@@ -43,10 +43,18 @@ pub(super) fn assembly_buffer(bytes: u64) -> crate::error::Result<Vec<u8>> {
 }
 
 #[derive(Default)]
-pub(super) struct RangeCost(Mutex<(u64, u64)>);
+pub(super) struct RangeCost(Mutex<Samples>);
+
+#[derive(Default)]
+struct Samples {
+    startup_us: u64,
+    rate: u64,
+    slow: bool,
+    cooldown: u8,
+}
 
 impl RangeCost {
-    fn record(&self, startup: Duration, body: Duration, bytes: usize) {
+    pub(super) fn record(&self, startup: Duration, body: Duration, bytes: usize) {
         // Zero means no sample. Give each subsequent measurement 1/4 weight.
         fn smooth(old: u64, sample: u64) -> u64 {
             if old == 0 {
@@ -57,19 +65,44 @@ impl RangeCost {
         }
         let mut estimate = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let startup_us = startup.as_micros().clamp(1, MAX_STARTUP_US as u128) as u64;
-        estimate.0 = smooth(estimate.0, startup_us);
+        // A single slow response is common under jitter. Two consecutive
+        // jumps above twice the *previous* EWMA indicate a possible queue,
+        // not a reason to open more connections. Count down by completions
+        // so a stable new path can ramp up again without a timer.
+        let slow = estimate.startup_us != 0 && startup_us > (estimate.startup_us * 2).max(10_000);
+        estimate.cooldown = if slow && estimate.slow {
+            8
+        } else {
+            estimate.cooldown.saturating_sub(1)
+        };
+        estimate.slow = slow;
+        estimate.startup_us = smooth(estimate.startup_us, startup_us);
         if bytes >= MIN_BODY_BYTES {
             let rate = bytes as u128 * 1_000_000 / body.as_micros().max(1);
-            estimate.1 = smooth(estimate.1, rate.clamp(1, MAX_BYTES_PER_SEC as u128) as u64);
+            estimate.rate = smooth(
+                estimate.rate,
+                rate.clamp(1, MAX_BYTES_PER_SEC as u128) as u64,
+            );
         }
     }
 
-    pub(super) fn startup_us(&self) -> u64 {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    pub(super) fn window(&self, limit: usize) -> usize {
+        let samples = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let width = limit.min(match samples.startup_us {
+            0..=1_999 => 4,
+            2_000..=9_999 => 8,
+            _ => 16,
+        });
+        if samples.cooldown != 0 {
+            width.div_ceil(2)
+        } else {
+            width
+        }
     }
 
     fn estimate(&self) -> Option<(u64, u64)> {
-        let (us, rate) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let samples = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (us, rate) = (samples.startup_us, samples.rate);
         (us != 0 && rate != 0).then_some((us, rate))
     }
 }

@@ -40,9 +40,9 @@ async fn delayed_ranges_share_one_window_across_segments_and_prefetch() -> Resul
         assert!(client.get_range(&a, 0..1).await?.is_some());
         let io = client.io_scheduler();
         if adaptive {
-            assert_eq!(io.range_width(1), cap);
+            assert_eq!(io.range_width(FG, 1), cap);
         } else {
-            assert_eq!(io.range_cost.startup_us(), 0);
+            assert_eq!(io.range_cost.window(16), 4);
         }
         let ranges = (0..8).map(|n| 2 * n..2 * n + 1).collect::<Vec<_>>();
         let ctx = ExecutionContext::default_system();
@@ -162,14 +162,14 @@ async fn retry_and_hedge_cannot_bypass_limits_or_leak_after_throttling() -> Resu
         Err(KallimaError::Storage("HTTP 503".into()))
     });
     assert!(fail.await.is_err());
-    assert_eq!(io.range_width(1), 1);
+    assert_eq!(io.range_width(FG, 1), 1);
     for _ in 0..16 {
         io.execute_range_dedup("retry".into(), 0..1, FG, || async {
             Ok(Some(Bytes::from_static(b"x")))
         })
         .await?;
     }
-    assert_eq!(io.range_width(1), 4);
+    assert_eq!(io.range_width(FG, 1), 4);
     Ok(())
 }
 
@@ -393,5 +393,110 @@ async fn dropping_standalone_hedge_and_waiter_releases_fixed_window() -> Result<
         io.inflight_byte_sem.available_permits(),
         io.inflight_byte_max_permits as usize
     );
+    Ok(())
+}
+
+#[test]
+fn latency_jump_shrinks_only_new_work_then_recovers() {
+    let io = IoScheduler::new(config(4));
+    let sample = |ms| {
+        io.range_cost
+            .record(Duration::from_millis(ms), Duration::ZERO, 1)
+    };
+    sample(20);
+    sample(100);
+    assert_eq!(io.range_width(FG, 1), 4);
+    sample(100);
+    assert_eq!(io.range_width(FG, 1), 2);
+    for _ in 0..7 {
+        sample(100);
+    }
+    assert_eq!(io.range_width(FG, 1), 2);
+    sample(100);
+    assert_eq!(io.range_width(FG, 1), 4);
+}
+
+#[tokio::test]
+async fn old_inflight_reads_cannot_shortcut_throttle_recovery() -> Result<()> {
+    let mut cfg = config(4);
+    cfg.max_retries = 0;
+    let io = IoScheduler::new(cfg);
+    let released = tokio::sync::Notify::new();
+    let success = || async { Ok(Some(Bytes::from_static(b"x"))) };
+    let mut old = Box::pin(io.execute_range_dedup("old".into(), 0..1, FG, || async {
+        released.notified().await;
+        success().await
+    }));
+    assert!(futures::poll!(&mut old).is_pending());
+    let failure = io
+        .execute_range_dedup("busy".into(), 0..1, FG, || async {
+            Err(KallimaError::Storage("HTTP 429".into()))
+        })
+        .await;
+    assert!(failure.is_err());
+    released.notify_one();
+    old.await?;
+    for _ in 0..8 {
+        assert_eq!(io.range_width(FG, 1), 1);
+        io.execute_range_dedup("new".into(), 0..1, FG, success)
+            .await?;
+    }
+    assert_eq!(io.range_width(FG, 1), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn saturated_foreground_keeps_a_single_queued_leader_ahead_of_a_write() -> Result<()> {
+    use crate::observability::QueryProfileCollector;
+    for adaptive in [false, true] {
+        let mut cfg = config(4);
+        cfg.max_foreground_concurrency = 2;
+        cfg.adaptive_ranges = adaptive;
+        let io = IoScheduler::new(cfg);
+        let mem = attach(&io, 8192);
+        let first = io.acquire(FG).await?;
+        let second = io.acquire(FG).await?;
+        let profile = Arc::new(QueryProfileCollector::new("r".into(), "ns".into(), 0));
+        let ctx = ExecutionContext::builder(Arc::new(SystemClock))
+            .profile(Some(profile.clone()))
+            .build();
+        let readers = (0..4)
+            .map(|n| io.execute_range_dedup(n.to_string(), 0..1024, FG, futures::future::pending));
+        let mut reads = Box::pin(with_exec_context(
+            ctx.clone(),
+            futures::future::join_all(readers),
+        ));
+        assert!(futures::poll!(&mut reads).is_pending());
+        let mut write = Box::pin(io.execute_with_bytes(FG, 1024, || async { Ok(()) }));
+        assert!(futures::poll!(&mut write).is_pending());
+        drop((first, second));
+        assert!(futures::poll!(&mut reads).is_pending());
+        if adaptive {
+            assert!(matches!(
+                futures::poll!(&mut write),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        } else {
+            assert!(futures::poll!(&mut write).is_pending());
+        }
+        drop(reads);
+        if !adaptive {
+            write.await?;
+        }
+        assert_eq!(mem.used_bytes(), 0);
+        // A fresh attempt after dropping the active wave must not add to its peak.
+        with_exec_context(
+            ctx,
+            io.execute_range_dedup("next".into(), 0..1, FG, || async {
+                Ok(Some(Bytes::from_static(b"x")))
+            }),
+        )
+        .await?;
+        let report = profile.finalize(crate::cache::CacheStatus::Cold, 0, 0, 0, 0);
+        let peak = if adaptive { 1 } else { 2 };
+        assert_eq!(report.range_peak_inflight, peak);
+        assert_eq!(report.range_peak_bytes, peak * 1024);
+        assert_eq!(report.range_width_reductions, u64::from(adaptive));
+    }
     Ok(())
 }

@@ -251,6 +251,9 @@ const INFLIGHT_BYTE_UNIT: u64 = 4096;
 const HEDGED_MAX_RANGE_BYTES: u64 = 256 * 1024;
 const HEDGE_TOKEN_COST: i64 = 20; // <= 5% steady-state overhead
 const HEDGE_TOKEN_MAX: i64 = 100;
+// Low byte counts successful probes still needed (at most 32), high bits
+// identify the throttle event. Old completions must not reopen the window.
+const RECOVERY_MASK: u64 = 0xff;
 
 /// Per-`StorageClient` scheduler v2.
 pub struct IoScheduler {
@@ -268,7 +271,7 @@ pub struct IoScheduler {
     byte_unit: u64,
     pub(super) range_cost: RangeCost,
     standalone_window: RangeWindow,
-    recovery_reads: AtomicU64,
+    recovery_state: AtomicU64,
     bg_limiter: TokenBucketLimiter,
     range_dedup: Mutex<HashMap<RangeDedupKey, Arc<InflightRangeEntry>>>,
     hedge_credits: AtomicI64,
@@ -333,7 +336,7 @@ impl IoScheduler {
             byte_unit,
             range_cost: RangeCost::default(),
             standalone_window: RangeWindow::default(),
-            recovery_reads: AtomicU64::new(0),
+            recovery_state: AtomicU64::new(0),
             bg_limiter: TokenBucketLimiter::new(cfg.max_bg_bytes_per_sec),
             range_dedup: Mutex::new(HashMap::new()),
             // Start with 1 hedge credit (= 20 units) so the first slow tail read can hedge while
@@ -835,12 +838,12 @@ impl IoScheduler {
     // header samples are available, spend more concurrency on startup-bound
     // reads. A throttled client admits a single new read per query until it
     // has seen enough successful attempts to drain the previous wave.
-    fn range_width(&self, bytes: u64) -> usize {
+    fn range_width(&self, priority: IoPriority, bytes: u64) -> usize {
         let limit = self.cfg.max_parallel_ranges.max(1);
         if !self.cfg.adaptive_ranges {
             return limit;
         }
-        if self.recovery_reads.load(Ordering::Relaxed) != 0 {
+        if self.recovery_state.load(Ordering::Relaxed) & RECOVERY_MASK != 0 {
             return 1;
         }
         if self.cfg.max_inflight_bytes != 0 {
@@ -854,11 +857,13 @@ impl IoScheduler {
                 return 1;
             }
         }
-        limit.min(match self.range_cost.startup_us() {
-            0..=1_999 => 4,
-            2_000..=9_999 => 8,
-            _ => 16,
-        })
+        // Do not fill the foreground FIFO with another wave of ranges
+        // while reads and writes already occupy all slots. The last
+        // leader always makes progress through the fair hard semaphore.
+        if priority == IoPriority::Foreground && self.fg.available_permits() == 0 {
+            return 1;
+        }
+        self.range_cost.window(limit)
     }
 
     async fn execute_range_maybe_hedged<F, Fut>(
@@ -894,10 +899,19 @@ impl IoScheduler {
             ),
             None => None,
         };
-        let _window = match window {
-            Some(w) => Some(w.enter(|| self.range_width(est_bytes)).await),
+        let window_permit = match window {
+            Some(w) => Some(w.enter(|| self.range_width(priority, est_bytes)).await),
             None => None,
         };
+        let profile = ctx.as_ref().and_then(|c| c.profile.as_deref());
+        if let Some(prof) = profile {
+            if window_permit
+                .as_ref()
+                .is_some_and(|p| p.1 < self.cfg.max_parallel_ranges)
+            {
+                prof.record_narrow_window();
+            }
+        }
         if ctx.is_some() || window.is_some() {
             self.record_io_queue_wait(start.elapsed().as_micros() as u64);
         }
@@ -905,18 +919,31 @@ impl IoScheduler {
         // Observe every physical attempt, including retries and hedges. Neither
         // a queue wait nor retry backoff contributes to the latency estimate.
         let attempt = || async {
+            let generation = if self.cfg.adaptive_ranges {
+                self.recovery_state.load(Ordering::Relaxed) & !RECOVERY_MASK
+            } else {
+                0
+            };
+            let _active = profile.map(|prof| prof.start_range(est_bytes));
             let result = op().await;
             if self.cfg.adaptive_ranges {
                 match &result {
                     Err(e) if is_transient_storage_error(e) => {
                         let reads = self.cfg.max_parallel_ranges.clamp(1, 16) as u64;
-                        self.recovery_reads.store(2 * reads, Ordering::Relaxed);
+                        self.recovery_state
+                            .update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                                let next = (state & !RECOVERY_MASK).wrapping_add(RECOVERY_MASK + 1);
+                                next | (2 * reads)
+                            });
                     }
                     Ok(Some(chunk)) if chunk.bytes.len() as u64 == est_bytes => {
-                        let _ = self.recovery_reads.try_update(
+                        let _ = self.recovery_state.try_update(
                             Ordering::Relaxed,
                             Ordering::Relaxed,
-                            |n| n.checked_sub(1),
+                            |state| {
+                                (state & !RECOVERY_MASK == generation && state & RECOVERY_MASK != 0)
+                                    .then(|| state - 1)
+                            },
                         );
                     }
                     _ => {}
@@ -955,7 +982,7 @@ impl IoScheduler {
                     }
                     let slot = slots.map(Semaphore::try_acquire).transpose().ok()?;
                     let adaptive = match window {
-                        Some(w) => Some(w.try_enter(self.range_width(est_bytes))?),
+                        Some(w) => Some(w.try_enter(self.range_width(priority, est_bytes))?),
                         None => None,
                     };
                     let permit = self.acquire(priority).now_or_never()?.ok()?;

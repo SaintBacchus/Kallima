@@ -72,6 +72,15 @@ pub struct QueryProfile {
     pub reranked_exact: u64,
     pub bytes_downloaded: u64,
     pub range_gets: u64,
+    /// Peak concurrent physical Range attempts led by this query, including hedges.
+    #[serde(default)]
+    pub range_peak_inflight: u64,
+    /// Peak sum of requested bytes for these attempts, excluding queue and backoff.
+    #[serde(default)]
+    pub range_peak_bytes: u64,
+    /// Primary admissions made with a soft window below the configured ceiling.
+    #[serde(default)]
+    pub range_width_reductions: u64,
     pub peak_mem_bytes: u64,
 }
 
@@ -113,6 +122,9 @@ impl Default for QueryProfile {
             reranked_exact: 0,
             bytes_downloaded: 0,
             range_gets: 0,
+            range_peak_inflight: 0,
+            range_peak_bytes: 0,
+            range_width_reductions: 0,
             peak_mem_bytes: 0,
         }
     }
@@ -154,10 +166,36 @@ pub struct QueryProfileCollector {
     reranked_exact: AtomicU64,
     bytes_downloaded: AtomicU64,
     range_gets: AtomicU64,
+    active_ranges: AtomicU64,
+    active_bytes: AtomicU64,
+    range_peak_inflight: AtomicU64,
+    range_peak_bytes: AtomicU64,
+    range_width_reductions: AtomicU64,
     peak_mem_bytes: AtomicU64,
 }
 
+pub(crate) struct RangeAttempt<'a>(&'a QueryProfileCollector, u64);
+
+impl Drop for RangeAttempt<'_> {
+    fn drop(&mut self) {
+        self.0.active_bytes.fetch_sub(self.1, Ordering::Relaxed);
+        self.0.active_ranges.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl QueryProfileCollector {
+    pub(crate) fn start_range(&self, bytes: u64) -> RangeAttempt<'_> {
+        let count = self.active_ranges.fetch_add(1, Ordering::Relaxed) + 1;
+        let size = self.active_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.range_peak_inflight.fetch_max(count, Ordering::Relaxed);
+        self.range_peak_bytes.fetch_max(size, Ordering::Relaxed);
+        RangeAttempt(self, bytes)
+    }
+
+    pub(crate) fn record_narrow_window(&self) {
+        self.range_width_reductions.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn new(trace_id: String, namespace: String, timestamp_ms: i64) -> Self {
         Self {
             trace_id,
@@ -190,6 +228,11 @@ impl QueryProfileCollector {
             reranked_exact: AtomicU64::new(0),
             bytes_downloaded: AtomicU64::new(0),
             range_gets: AtomicU64::new(0),
+            active_ranges: AtomicU64::new(0),
+            active_bytes: AtomicU64::new(0),
+            range_peak_inflight: AtomicU64::new(0),
+            range_peak_bytes: AtomicU64::new(0),
+            range_width_reductions: AtomicU64::new(0),
             peak_mem_bytes: AtomicU64::new(0),
         }
     }
@@ -367,6 +410,9 @@ impl QueryProfileCollector {
             reranked_exact: self.reranked_exact.load(Ordering::Relaxed),
             bytes_downloaded: self.bytes_downloaded.load(Ordering::Relaxed),
             range_gets: self.range_gets.load(Ordering::Relaxed),
+            range_peak_inflight: self.range_peak_inflight.load(Ordering::Relaxed),
+            range_peak_bytes: self.range_peak_bytes.load(Ordering::Relaxed),
+            range_width_reductions: self.range_width_reductions.load(Ordering::Relaxed),
             peak_mem_bytes: self.peak_mem_bytes.load(Ordering::Relaxed),
         }
     }
