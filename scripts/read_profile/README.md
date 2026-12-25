@@ -60,3 +60,16 @@ python3 -B scripts/read_profile/verify_points.py 94 "$RUN/formal" --compat | cmp
 python3 -B scripts/read_profile/verify_ann.py "$RUN/formal" | cmp - "$RUN/formal.csv"
 python3 -B scripts/read_profile/verify_ann.py "$RUN/pilot" --pilot | cmp - "$RUN/pilot.csv"
 ```
+
+## Slice-96 内存与传输
+
+沿用 settings.json、Slice-92 物理段和前四题。三轮新旧 SDK 使用各自的进程、中继和空缓存，同机并发，轮流先启动。每臂按固定顺序连续点读、BM25、向量、混合，每题立即重复一次。单列搜索返回的 cache_status，只有第一题的首次访问从全空状态开始。完整重跑和采样细节见归档 formal/PROTOCOL.md。
+
+- 每题核对请求、响应字节与方法、物理范围、点读原始行、全文摘要、排序及分数、候选和精排数。用输入矩阵全扫描得到固定向量题的真值。离线核验使用归档中的真值行与余弦。
+- 约每 50 ms 采样一次进程与内存计数，额外记录操作边界。进程 VmHWM 与各池峰值是累积值，不能将各池峰值相加。采样最大 RSS 对应时刻的差额包含未驻留和估算误差。短暂峰值可能漏采，3.5 GiB 门槛按各进程 VmHWM 最坏值核对。
+- 计时后分别检查 1 B 查询限额拒绝、同实例两路恢复强读及卸载后的余额。附加诊断请求不计入正式查询。默认复核逐题列出物理计划差异，附加 --strict-plan 可拒绝任何变化。
+
+```sh
+python3 -B scripts/read_profile/verify_memory.py "$RUN/formal" | cmp - "$RUN/formal.csv"
+python3 -B "$RUN/formal/summary96.py" "$RUN/formal.csv" | cmp - "$RUN/medians.csv"
+```

@@ -174,15 +174,12 @@ struct SegmentDocsVecFileReader {
     file: File,
     dim: usize,
     slots_end: u64,
-    vec_slots: Vec<i32>,
+    vec_slots: Vec<[u8; 4]>,
+    _slots: crate::runtime::MemoryReservation,
 }
 
 impl SegmentDocsVecFileReader {
-    fn open_if_exists(seg_dir: &Path) -> Result<Option<Self>> {
-        Self::open_path_if_exists(&seg_dir.join(DOCS_VEC_FILE))
-    }
-
-    fn open_path_if_exists(path: &Path) -> Result<Option<Self>> {
+    fn open_path_if_exists(path: &Path, memory: &Arc<MemoryManager>) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -212,17 +209,17 @@ impl SegmentDocsVecFileReader {
                 "truncated docs_vec.bin body".into(),
             ));
         }
-        let mut raw_slots = vec![0u8; slots_bytes];
-        file.read_exact(&mut raw_slots)?;
-        let mut vec_slots = Vec::with_capacity(num_docs);
-        for chunk in raw_slots.as_chunks::<4>().0 {
-            vec_slots.push(i32::from_le_bytes(*chunk));
-        }
+        // Keep just the little-endian table. Decode individual slots instead
+        // of allocating a second full copy alongside the wire bytes.
+        let slots = memory.try_reserve(MemoryPoolKind::CompactionSpill, slots_bytes as u64)?;
+        let mut vec_slots = vec![[0u8; 4]; num_docs];
+        file.read_exact(vec_slots.as_flattened_mut())?;
         Ok(Some(Self {
             file,
             dim,
             slots_end,
             vec_slots,
+            _slots: slots,
         }))
     }
 
@@ -232,14 +229,20 @@ impl SegmentDocsVecFileReader {
     }
 
     #[inline]
-    fn has_vector(&self, doc_idx: u32) -> bool {
+    fn slot(&self, doc_idx: u32) -> Option<i32> {
         self.vec_slots
             .get(doc_idx as usize)
-            .is_some_and(|&slot| slot >= 0)
+            .copied()
+            .map(i32::from_le_bytes)
+    }
+
+    #[inline]
+    fn has_vector(&self, doc_idx: u32) -> bool {
+        self.slot(doc_idx).is_some_and(|slot| slot >= 0)
     }
 
     fn read_raw_vector_bytes(&mut self, doc_idx: u32, buf: &mut [u8]) -> Result<()> {
-        let Some(&slot) = self.vec_slots.get(doc_idx as usize) else {
+        let Some(slot) = self.slot(doc_idx) else {
             return Err(KallimaError::CorruptArtifact(format!(
                 "docs_vec.bin doc_idx {doc_idx} out of range"
             )));
@@ -263,6 +266,39 @@ impl SegmentDocsVecFileReader {
         self.file.read_exact(buf)?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compaction_keeps_one_slot_table_until_file_reader_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(DOCS_VEC_FILE);
+    let mut slots = [-1; 256];
+    slots[255] = 0;
+    let value = 42f32.to_le_bytes();
+    let stream = [Ok(Cow::Borrowed(&value[..]))];
+    assert!(write_docs_vec_bin_streaming(
+        slots.len(),
+        1,
+        &slots,
+        stream,
+        &path
+    )?);
+    let memory = MemoryManager::new(1024);
+    let mut reader = SegmentDocsVecFileReader::open_path_if_exists(&path, &memory)?.unwrap();
+    assert_eq!(memory.pool_bytes(MemoryPoolKind::CompactionSpill), 1024);
+    assert!(!reader.has_vector(0));
+    assert!(reader.has_vector(255));
+    let mut bytes = [0; 4];
+    reader.read_raw_vector_bytes(255, &mut bytes)?;
+    assert_eq!(bytes, value);
+    assert!(matches!(
+        SegmentDocsVecFileReader::open_path_if_exists(&path, &memory),
+        Err(KallimaError::ResourceExhausted { .. })
+    ));
+    drop(reader);
+    assert_eq!(memory.used_bytes(), 0);
+    Ok(())
 }
 
 /// Layer 4 Bounded Tiered-LSM Compactor & Crash-Orphan Sweeper:
@@ -490,7 +526,8 @@ impl Compactor {
                 .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
                 .await?;
             let seg_dir = self.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
-            let docs = MmapDocStore::open(&seg_dir)?;
+            // Only body lookups here. Slot readers below own the selected vector inputs.
+            let docs = MmapDocStore::open_for_compaction(&seg_dir, &self.memory)?;
             let (orig_del, _) = self
                 .cache
                 .load_or_fetch_del_bitmap(&physical, &seg_ref.seg_id, seg_ref.del_gen)
@@ -1242,7 +1279,10 @@ impl Compactor {
             let seg_dir = self
                 .cache
                 .seg_cache_dir(&physical, &working_segs[seg_idx].seg_ref.seg_id);
-            if let Some(reader) = SegmentDocsVecFileReader::open_if_exists(&seg_dir)? {
+            if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
+                &seg_dir.join(DOCS_VEC_FILE),
+                &self.memory,
+            )? {
                 if inferred_dim.is_none() && reader.dim() > 0 {
                     inferred_dim = Some(reader.dim());
                 }
@@ -1256,9 +1296,10 @@ impl Compactor {
                             .and_then(|r| r.strip_suffix(".bin"))
                         {
                             if !sp.is_empty() {
-                                if let Some(reader) =
-                                    SegmentDocsVecFileReader::open_path_if_exists(&entry.path())?
-                                {
+                                if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
+                                    &entry.path(),
+                                    &self.memory,
+                                )? {
                                     if reader.dim() > 0 {
                                         inferred_named_dims
                                             .entry(sp.to_string())
@@ -1333,7 +1374,11 @@ impl Compactor {
             if !ep.exists() {
                 continue;
             }
-            let reader = EdgesKcolReader::open(&ep)?;
+            let reader = EdgesKcolReader::open_accounted(
+                &ep,
+                &self.memory,
+                MemoryPoolKind::CompactionSpill,
+            )?;
             for edge in reader.all_edges() {
                 if seen_edge_ids.insert(edge.id.clone()) {
                     merged_edges_map.insert(edge.id.clone(), edge);
@@ -1388,6 +1433,7 @@ impl Compactor {
             drop(seg_named_vec_readers);
             (Vec::new(), working_segs)
         } else {
+            let kcol_memory = self.memory.clone();
             let ft_backend = self.registry.get_fulltext(&self.ft_engine_id)?;
             let vec_backend = self.registry.get_vector(&self.vec_engine_id)?;
             // Full text, primary vectors and named spaces run sequentially
@@ -1430,7 +1476,8 @@ impl Compactor {
                 crate::runtime::current_exec_context().map(|ctx| ctx.cancel_token.clone()),
             );
             let built = self.executor.spawn_bg_cpu(move || -> Result<_> {
-                let _guards = (build_permit, spill_res);
+                let _permit = build_permit;
+                let mut spill_res = spill_res;
                 let scratch_path = scratch.path.clone();
                 let mut outputs = Vec::new();
                 let source = chunks::Source {
@@ -1452,7 +1499,7 @@ impl Compactor {
                 let mut pending = None;
                 let mut emitted = 0;
                 loop {
-                    let mut chunk = chunks::Chunk::new(&all_named_spaces);
+                    let mut chunk = chunks::Chunk::new(&all_named_spaces, &mut spill_res, spill_est);
                     if let Some(row) = pending.take() {
                         chunk.push(row, limits)?;
                     }
@@ -1462,7 +1509,7 @@ impl Compactor {
                             continue;
                         };
                         let row = vectors.row(
-                            doc.into_owned(),
+                            doc,
                             slot,
                             &seg_vec_readers,
                             &seg_named_vec_readers,
@@ -1478,6 +1525,7 @@ impl Compactor {
                         docs: rows,
                         primary: suffix_vec_sources,
                         named: suffix_named_vec_sources,
+                        lookahead,
                         ..
                     } = chunk;
                     let doc_count = rows.len();
@@ -1653,9 +1701,15 @@ impl Compactor {
                     //     NEITHER `ft.idx` NOR `vec*.idx` overlaps with `Vec<Document>` in RAM!
                     write_kcol_with_catalog(&rows, &kcol_out, Some(&catalog_for_pack))?;
                     drop(rows);
+                    // Only reverse slot maps and the next input survive into the writers.
+                    let retained = staged_named.iter().map(|sp| sp.slot_to_doc_idx.capacity())
+                        .sum::<usize>() + vec_slot_to_doc_idx.capacity();
+                    spill_res.resize(spill_est + lookahead + (retained * size_of::<u32>()) as u64)?;
                     maybe_trim_heap();
 
-                    let kcol_seq = KcolReader::open_sequential(&kcol_out)?;
+                    let kcol_seq = KcolReader::open_accounted(
+                        &kcol_out, false, None, &kcol_memory, MemoryPoolKind::CompactionSpill,
+                    )?;
                     let summary = if scalar_segment_pruning {
                         kcol_seq.scalar_summary(&seg_id_clone)
                     } else {
@@ -1679,6 +1733,7 @@ impl Compactor {
 
                     // 7c. Stream-build primary `vec.idx` and each named space `vec.{space}.idx`
                     //     straight from staged `docs_vec*.bin` reusing zero-heap `kcol_seq`.
+                    let summaries = chunks::Summaries::new(&kcol_seq, &catalog_for_pack);
                     let vec_path_opt = if has_vec_bin {
                         let docs_vec_ref = docs_vec_out.as_path();
                         let slot_to_doc_ref = vec_slot_to_doc_idx.as_slice();
@@ -1692,25 +1747,7 @@ impl Compactor {
                                     &id_lookup,
                                 )?))
                             };
-                        let summary_for_slot = |slot_idx: usize| -> VectorFilterSummaryRecord {
-                            let doc_idx = slot_to_doc_ref[slot_idx];
-                            match kcol_seq.load_doc_projected_with_catalog(
-                                doc_idx,
-                                false,
-                                true,
-                                None,
-                                Some(&catalog_for_pack),
-                            ) {
-                                Ok(Some(doc)) => extract_doc_filter_summary(&doc, Some(&catalog_for_pack)),
-                                _ => {
-                                    let (created_at_ms, _, _) = kcol_seq.timestamps(doc_idx);
-                                    VectorFilterSummaryRecord {
-                                        created_at_ms,
-                                        tokens: Vec::new(),
-                                    }
-                                }
-                            }
-                        };
+                        let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
                         vec_backend.build_streaming_with_summaries(
                             vector_count,
                             dim,
@@ -1720,6 +1757,7 @@ impl Compactor {
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;
+                        summaries.check()?;
                         Some(vec_out.as_path())
                     } else {
                         None
@@ -1748,25 +1786,7 @@ impl Compactor {
                                     dv_ref, sp_vc, &id_lookup,
                                 )?))
                             };
-                        let summary_for_slot = |slot_idx: usize| -> VectorFilterSummaryRecord {
-                            let doc_idx = slot_to_doc_ref[slot_idx];
-                            match kcol_seq.load_doc_projected_with_catalog(
-                                doc_idx,
-                                false,
-                                true,
-                                None,
-                                Some(&catalog_for_pack),
-                            ) {
-                                Ok(Some(doc)) => extract_doc_filter_summary(&doc, Some(&catalog_for_pack)),
-                                _ => {
-                                    let (created_at_ms, _, _) = kcol_seq.timestamps(doc_idx);
-                                    VectorFilterSummaryRecord {
-                                        created_at_ms,
-                                        tokens: Vec::new(),
-                                    }
-                                }
-                            }
-                        };
+                        let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
                         vec_backend.build_streaming_with_summaries(
                             sp.vector_count,
                             sp.dim,
@@ -1776,6 +1796,7 @@ impl Compactor {
                             &stream_factory,
                             Some(&summary_for_slot),
                         )?;
+                        summaries.check()?;
                         named_spaces_meta.insert(
                             sp.space.clone(),
                             NamedVectorSpaceMeta {
@@ -1862,6 +1883,7 @@ impl Compactor {
                     ));
                 }
                 drop(entries);
+                drop(pending);
                 Ok((outputs, working_segs))
             }).await;
             pending_build.0 = None;

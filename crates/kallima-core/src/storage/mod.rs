@@ -10,6 +10,7 @@ pub mod kcol;
 pub mod kseg;
 pub mod layout;
 pub mod manifest;
+mod multipart;
 mod range_cost;
 #[cfg(any(test, feature = "experimental-routing"))]
 pub mod root_chain;
@@ -38,6 +39,7 @@ use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, PutResult};
 
 use crate::config::{IoConfig, StorageConfig};
 use crate::error::{KallimaError, Result};
+use crate::runtime::QueryMemoryGuard;
 pub use crypto::{
     parse_hex_key_32, Aes256Gcm, InMemoryKeyProvider, KencHeader, KeyProvider, WrappedDek,
     KENC_BLOCK_SIZE, KENC_MAGIC, KENC_VERSION,
@@ -292,14 +294,8 @@ enum CachedKencEntry {
     Plaintext,
 }
 
-pub struct StorageClient {
-    store: Arc<dyn ObjectStore>,
-    s3_heads: Option<head::S3Heads>,
-    /// Native adaptive Range GETs only. The scheduler owns their retries.
-    s3_ranges: Option<Arc<dyn ObjectStore>>,
-    prefix: Option<String>,
-    simulated_get_delay: Option<Duration>,
-    io: IoScheduler,
+#[derive(Default)]
+struct TransportCounters {
     gets: AtomicU64,
     range_gets: AtomicU64,
     range_inflight: AtomicU64,
@@ -312,6 +308,17 @@ pub struct StorageClient {
     conflicts: AtomicU64,
     /// Weak per-engine observers notified `(namespace, bytes)` on every download for egress metering.
     egress_observers: Mutex<Vec<Weak<EgressObserver>>>,
+}
+
+pub struct StorageClient {
+    store: Arc<dyn ObjectStore>,
+    s3_heads: Option<head::S3Heads>,
+    /// Native adaptive Range GETs only. The scheduler owns their retries.
+    s3_ranges: Option<Arc<dyn ObjectStore>>,
+    prefix: Option<String>,
+    simulated_get_delay: Option<Duration>,
+    io: IoScheduler,
+    shared: Arc<TransportCounters>,
     /// Optional client-side `KENC v1` BYOK envelope KeyProvider (`None` = zero overhead).
     key_provider: Option<Arc<dyn crypto::KeyProvider>>,
     /// Bounded cache of parsed `KENC v1` headers & unwrapped per-object `Aes256Gcm` schedules.
@@ -516,17 +523,7 @@ impl StorageClient {
             s3_ranges: None,
             simulated_get_delay: None,
             io: IoScheduler::new(io_cfg),
-            gets: AtomicU64::new(0),
-            range_gets: AtomicU64::new(0),
-            range_inflight: AtomicU64::new(0),
-            peak_parallel_ranges: AtomicU64::new(0),
-            bytes_downloaded: AtomicU64::new(0),
-            puts: AtomicU64::new(0),
-            multipart_uploads: AtomicU64::new(0),
-            lists: AtomicU64::new(0),
-            deletes: AtomicU64::new(0),
-            conflicts: AtomicU64::new(0),
-            egress_observers: Mutex::new(Vec::new()),
+            shared: Arc::default(),
             key_provider: None,
             kenc_headers: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
@@ -666,7 +663,9 @@ impl StorageClient {
 
         // 1-RTT speculative prefix read (256B covers the full KENC v1 header for key_ids <= 140B).
         let probe_range = 0..crypto::KENC_INITIAL_HEADER_PROBE_BYTES;
-        let probe_opt = self.get_physical_range(path, probe_range, priority).await?;
+        let probe_opt = self
+            .get_physical_range(path, probe_range, priority, None)
+            .await?;
         let Some(probe) = probe_opt else {
             return Ok(None);
         };
@@ -680,7 +679,9 @@ impl StorageClient {
             probe.to_vec()
         } else {
             let rem_range = (probe.len() as u64)..(header_len as u64);
-            let rem_opt = self.get_physical_range(path, rem_range, priority).await?;
+            let rem_opt = self
+                .get_physical_range(path, rem_range, priority, None)
+                .await?;
             let Some(rem) = rem_opt else {
                 return Ok(None);
             };
@@ -712,6 +713,7 @@ impl StorageClient {
     /// Automatically pruned once the owning engine drops.
     pub fn add_egress_observer(&self, observer: Weak<EgressObserver>) {
         let mut guard = self
+            .shared
             .egress_observers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -743,6 +745,7 @@ impl StorageClient {
         };
         let callbacks: Vec<Arc<EgressObserver>> = {
             let mut guard = self
+                .shared
                 .egress_observers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -794,6 +797,29 @@ impl StorageClient {
         self.s3_heads.is_some()
     }
 
+    /// An externally supplied client may back multiple engines. Do not
+    /// overwrite its active budget when another engine opens on the store.
+    pub(crate) fn for_engine(
+        &self,
+        memory: Arc<crate::runtime::MemoryManager>,
+        observability: Arc<crate::observability::ObservabilityHub>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store: self.store.clone(),
+            s3_heads: self.s3_heads.clone(),
+            s3_ranges: self.s3_ranges.clone(),
+            prefix: self.prefix.clone(),
+            simulated_get_delay: self.simulated_get_delay,
+            io: self.io.for_engine(memory, observability),
+            shared: self.shared.clone(),
+            key_provider: self.key_provider.clone(),
+            kenc_headers: Mutex::default(),
+            generations: Mutex::default(),
+            #[cfg(any(test, feature = "failpoints"))]
+            fault_injector: self.fault_injector.clone(),
+        })
+    }
+
     pub fn io_scheduler(&self) -> &IoScheduler {
         &self.io
     }
@@ -816,20 +842,20 @@ impl StorageClient {
 
     pub fn metrics(&self) -> StorageMetrics {
         StorageMetrics {
-            gets: self.gets.load(Ordering::Relaxed),
-            range_gets: self.range_gets.load(Ordering::Relaxed),
-            bytes_downloaded: self.bytes_downloaded.load(Ordering::Relaxed),
-            puts: self.puts.load(Ordering::Relaxed),
-            lists: self.lists.load(Ordering::Relaxed),
-            deletes: self.deletes.load(Ordering::Relaxed),
-            conditional_conflicts: self.conflicts.load(Ordering::Relaxed),
+            gets: self.shared.gets.load(Ordering::Relaxed),
+            range_gets: self.shared.range_gets.load(Ordering::Relaxed),
+            bytes_downloaded: self.shared.bytes_downloaded.load(Ordering::Relaxed),
+            puts: self.shared.puts.load(Ordering::Relaxed),
+            lists: self.shared.lists.load(Ordering::Relaxed),
+            deletes: self.shared.deletes.load(Ordering::Relaxed),
+            conditional_conflicts: self.shared.conflicts.load(Ordering::Relaxed),
             retries: self.io.retries(),
             bg_io_ops: self.io.bg_io_ops(),
-            peak_parallel_ranges: self.peak_parallel_ranges.load(Ordering::Relaxed),
+            peak_parallel_ranges: self.shared.peak_parallel_ranges.load(Ordering::Relaxed),
             range_dedup_hits: self.io.range_dedup_hits(),
             hedged_reads: self.io.hedged_reads(),
             bg_throttled_us: self.io.bg_throttled_us(),
-            multipart_uploads: self.multipart_uploads.load(Ordering::Relaxed),
+            multipart_uploads: self.shared.multipart_uploads.load(Ordering::Relaxed),
         }
     }
 
@@ -1064,8 +1090,8 @@ impl StorageClient {
             key = path.as_ref(),
             prio = priority.as_str()
         );
-        async move {
-            self.gets.fetch_add(1, Ordering::Relaxed);
+        let request = async move {
+            self.shared.gets.fetch_add(1, Ordering::Relaxed);
             let delay = self.simulated_get_delay;
             let res = self
                 .io
@@ -1081,8 +1107,10 @@ impl StorageClient {
                         Ok(res) => {
                             let metadata = select(&res.meta);
                             let size = res.meta.size;
-                            let bytes = res
-                                .bytes()
+                            // The GET headers provide the exact length without an
+                            // extra HEAD. Admit the body before collecting it.
+                            let (_bytes, memory) = self.io.acquire_inflight_bytes(size).await?;
+                            let (bytes, memory) = range_cost::bounded_body(res, size, memory)
                                 .await
                                 .map_err(|e| KallimaError::Storage(e.to_string()))?;
                             #[cfg(any(test, feature = "failpoints"))]
@@ -1092,13 +1120,18 @@ impl StorageClient {
                                 bytes,
                             );
                             let len = bytes.len() as u64;
-                            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                            self.shared
+                                .bytes_downloaded
+                                .fetch_add(len, Ordering::Relaxed);
                             self.record_egress(path, len);
                             if let Some(prof) = crate::runtime::current_profile() {
                                 prof.add_bytes_downloaded(len);
                             }
                             let metadata = if len == size { metadata } else { T::default() };
-                            Ok(Some((bytes, metadata)))
+                            Ok(Some((
+                                io_scheduler::retain_body(bytes, memory, None)?,
+                                metadata,
+                            )))
                         }
                         Err(object_store::Error::NotFound { .. }) => Ok(None),
                         Err(e) => Err(KallimaError::Storage(e.to_string())),
@@ -1121,14 +1154,39 @@ impl StorageClient {
                         ))
                     })?;
                     let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+                    let header = KencHeader::parse(&raw)?;
+                    let memory =
+                        self.reserve_plain_body(&header, 0, header.plaintext_len, raw.len())?;
                     let plain = crypto::decrypt_kenc_v1(provider.as_ref(), &ns_id, &rel_key, &raw)?;
-                    Ok(Some((Bytes::from(plain), metadata)))
+                    Ok(Some((
+                        io_scheduler::retain_body(plain.into(), memory, None)?,
+                        metadata,
+                    )))
                 }
                 other => Ok(other),
             }
+        };
+        io_scheduler::cancellable_read(Box::pin(request))
+            .instrument(span)
+            .await
+    }
+
+    // Input, output and one decrypted block can coexist. The charge for
+    // temporary scratch space is shed when the exact output is retained.
+    fn reserve_plain_body(
+        &self,
+        header: &KencHeader,
+        first_block: u64,
+        len: u64,
+        physical: usize,
+    ) -> Result<Option<crate::runtime::MemoryReservation>> {
+        if len > physical as u64 {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid KENC payload length".into(),
+            ));
         }
-        .instrument(span)
-        .await
+        let scratch = header.block_plaintext_len(first_block) as u64;
+        self.io.reserve_range_assembly(len.saturating_add(scratch))
     }
 
     /// Bounded HTTP `Range: bytes=start-(end-1)` read universally supported across LocalFS, InMemory,
@@ -1147,6 +1205,18 @@ impl StorageClient {
         path: &ObjPath,
         range: std::ops::Range<u64>,
         priority: IoPriority,
+    ) -> Result<Option<Bytes>> {
+        self.get_range_in_batch(path, range, priority, None).await
+    }
+
+    /// A batch may have admitted the entire plaintext response before
+    /// dispatch. Encrypted input buffers and header probes remain separate.
+    pub(crate) async fn get_range_in_batch(
+        &self,
+        path: &ObjPath,
+        range: Range<u64>,
+        priority: IoPriority,
+        batch: Option<&Arc<QueryMemoryGuard>>,
     ) -> Result<Option<Bytes>> {
         use tracing::Instrument;
         let span = tracing::debug_span!(
@@ -1168,12 +1238,19 @@ impl StorageClient {
                     else {
                         return Ok(Some(Bytes::new()));
                     };
-                    let Some(phys_bytes) =
-                        self.get_physical_range(path, phys_range, priority).await?
+                    let Some(phys_bytes) = self
+                        .get_physical_range(path, phys_range, priority, None)
+                        .await?
                     else {
                         return Ok(None);
                     };
                     let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
+                    let memory = self.reserve_plain_body(
+                        &header,
+                        fb,
+                        clamped_plain.end - clamped_plain.start,
+                        phys_bytes.len(),
+                    )?;
                     let plain = crypto::decrypt_kenc_v1_blocks(
                         &header,
                         &gcm,
@@ -1184,11 +1261,11 @@ impl StorageClient {
                         &phys_bytes,
                         clamped_plain,
                     )?;
-                    return Ok(Some(Bytes::from(plain)));
+                    return Ok(Some(io_scheduler::retain_body(plain.into(), memory, None)?));
                 }
             }
 
-            self.get_physical_range(path, range, priority).await
+            self.get_physical_range(path, range, priority, batch).await
         }
         .instrument(span)
         .await
@@ -1201,6 +1278,7 @@ impl StorageClient {
         path: &ObjPath,
         range: Range<u64>,
         priority: IoPriority,
+        batch: Option<&Arc<QueryMemoryGuard>>,
     ) -> Result<Option<Bytes>> {
         let io = self.io_config();
         let limit = io.max_inflight_bytes;
@@ -1230,17 +1308,18 @@ impl StorageClient {
         }
 
         let bytes = stop - range.start;
-        let _query = crate::runtime::reserve_current_query_memory(bytes)?;
-        let _retained = self.io.reserve_range_assembly(bytes)?;
-        let mut joined = {
-            // The first transfer permit is already released; charge its body
-            // during the copy just like the other chunks during their GETs.
-            let _first = self.io.reserve_range_assembly(limit)?;
-            let mut joined = range_cost::assembly_buffer(bytes)?;
-            joined.extend_from_slice(&first.bytes);
-            drop(first.bytes);
-            joined
+        // This joined buffer is the caller's requested output. Only callers
+        // without a covering batch need another query-level reservation.
+        let query = match batch {
+            Some(held) if held.bytes() >= bytes => Arc::clone(held),
+            _ => Arc::new(crate::runtime::reserve_current_query_memory(bytes)?),
         };
+        let retained = self.io.reserve_range_assembly(bytes)?;
+        // The first body still owns its reservation, even after its I/O
+        // permit was returned. Release it before requesting another chunk.
+        let mut joined = range_cost::assembly_buffer(bytes)?;
+        joined.extend_from_slice(&first.bytes);
+        drop(first.bytes);
         let mut start = first_end;
         while start < stop {
             let end = start.saturating_add(limit).min(stop);
@@ -1255,7 +1334,11 @@ impl StorageClient {
             joined.extend_from_slice(&part.bytes);
             start = end;
         }
-        Ok(Some(joined.into()))
+        Ok(Some(io_scheduler::retain_body(
+            joined.into(),
+            retained,
+            Some(query),
+        )?))
     }
 
     async fn get_physical_chunk(
@@ -1267,40 +1350,48 @@ impl StorageClient {
         let path_key = path.as_ref().to_string();
         let out = self
             .io
-            .execute_chunk_dedup(path_key, range.clone(), priority, true, || async {
-                #[cfg(any(test, feature = "failpoints"))]
-                self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
-                    .await?;
-                self.gets.fetch_add(1, Ordering::Relaxed);
-                self.range_gets.fetch_add(1, Ordering::Relaxed);
-                let now = self.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
-                self.peak_parallel_ranges.fetch_max(now, Ordering::Relaxed);
-                let _inflight = RangeInflightGuard {
-                    inflight: &self.range_inflight,
-                };
-                match self.fetch_range_bytes(path, range.clone()).await {
-                    Ok(range_cost::RangeChunk { bytes, object }) => {
-                        #[cfg(any(test, feature = "failpoints"))]
-                        let bytes = self.maybe_corrupt_read_bytes(
-                            fault_inject::FailpointKind::ReadRange,
-                            path,
-                            bytes,
-                        );
-                        let len = bytes.len() as u64;
-                        self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
-                        self.record_egress(path, len);
-                        if let Some(meta) = &object {
-                            let expected = range.end.min(meta.size).saturating_sub(range.start);
-                            if len != expected {
-                                return Err(KallimaError::CorruptArtifact(
-                                    "invalid Range response length".into(),
-                                ));
+            .execute_chunk_dedup(path_key, range.clone(), priority, true, |memory| {
+                let range = &range;
+                async move {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    self.check_io_fault(fault_inject::FailpointKind::ReadRange, path)
+                        .await?;
+                    self.shared.gets.fetch_add(1, Ordering::Relaxed);
+                    self.shared.range_gets.fetch_add(1, Ordering::Relaxed);
+                    let now = self.shared.range_inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.shared
+                        .peak_parallel_ranges
+                        .fetch_max(now, Ordering::Relaxed);
+                    let _inflight = RangeInflightGuard {
+                        inflight: &self.shared.range_inflight,
+                    };
+                    match self.fetch_range_bytes(path, range.clone(), memory).await {
+                        Ok((range_cost::RangeChunk { bytes, object }, memory)) => {
+                            #[cfg(any(test, feature = "failpoints"))]
+                            let bytes = self.maybe_corrupt_read_bytes(
+                                fault_inject::FailpointKind::ReadRange,
+                                path,
+                                bytes,
+                            );
+                            let len = bytes.len() as u64;
+                            self.shared
+                                .bytes_downloaded
+                                .fetch_add(len, Ordering::Relaxed);
+                            self.record_egress(path, len);
+                            if let Some(meta) = &object {
+                                let expected = range.end.min(meta.size).saturating_sub(range.start);
+                                if len != expected {
+                                    return Err(KallimaError::CorruptArtifact(
+                                        "invalid Range response length".into(),
+                                    ));
+                                }
                             }
+                            Ok(Some((range_cost::RangeChunk { bytes, object }, memory)))
                         }
-                        Ok(Some(range_cost::RangeChunk { bytes, object }))
+
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(KallimaError::Storage(e.to_string())),
                     }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(e) => Err(KallimaError::Storage(e.to_string())),
                 }
             })
             .await?;
@@ -1330,6 +1421,7 @@ impl StorageClient {
             ranges,
             priority,
             self.io.config().range_coalesce_gap_bytes,
+            None,
         )
         .await
     }
@@ -1342,7 +1434,19 @@ impl StorageClient {
         ranges: &[Range<u64>],
         priority: IoPriority,
     ) -> Result<Vec<RangeFetch>> {
-        self.fetch_merged_ranges(path, ranges, priority, 0).await
+        self.fetch_merged_ranges(path, ranges, priority, 0, None)
+            .await
+    }
+
+    pub(crate) async fn get_reserved_ranges_exact(
+        &self,
+        path: &ObjPath,
+        ranges: &[Range<u64>],
+        priority: IoPriority,
+        batch: &Arc<QueryMemoryGuard>,
+    ) -> Result<Vec<RangeFetch>> {
+        self.fetch_merged_ranges(path, ranges, priority, 0, Some(batch))
+            .await
     }
 
     async fn fetch_merged_ranges(
@@ -1351,8 +1455,15 @@ impl StorageClient {
         ranges: &[Range<u64>],
         priority: IoPriority,
         max_gap: u64,
+        batch: Option<&Arc<QueryMemoryGuard>>,
     ) -> Result<Vec<RangeFetch>> {
         let spans = coalesce_ranges(ranges, max_gap);
+        let batch = batch.filter(|held| {
+            spans
+                .iter()
+                .fold(0u64, |n, span| n.saturating_add(span.end - span.start))
+                <= held.bytes()
+        });
         if spans.is_empty() {
             return Ok(Vec::new());
         }
@@ -1360,7 +1471,7 @@ impl StorageClient {
         let mut out: Vec<RangeFetch> = futures::stream::iter(spans.into_iter().map(|span| {
             let path_ref: &ObjPath = path;
             async move {
-                self.get_range_with_priority(path_ref, span.clone(), priority)
+                self.get_range_in_batch(path_ref, span.clone(), priority, batch)
                     .await
                     .map(|data| RangeFetch { span, data })
             }
@@ -1429,7 +1540,7 @@ impl StorageClient {
             prio = priority.as_str()
         );
         async move {
-            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.shared.puts.fetch_add(1, Ordering::Relaxed);
             let res = self
                 .io
                 .execute_with_bytes(priority, len, || async {
@@ -1453,7 +1564,6 @@ impl StorageClient {
     /// Atomic `If-None-Match: *` create. Maps conflicts to `KallimaError::AlreadyExists`, which the
     /// IO scheduler classifies as permanent (never retried or swallowed).
     pub async fn put_create(&self, path: &ObjPath, data: Bytes) -> Result<PutResult> {
-        use tracing::Instrument;
         let payload = if let Some(ref provider) = self.key_provider {
             let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
             Bytes::from(crypto::encrypt_kenc_v1(
@@ -1465,6 +1575,18 @@ impl StorageClient {
         } else {
             data
         };
+        self.create_payload(path, payload, None).await
+    }
+
+    // A staged file already owns its byte window and memory. Both paths
+    // share conditional creation, retries, failpoints and conflict handling.
+    async fn create_payload(
+        &self,
+        path: &ObjPath,
+        payload: Bytes,
+        admitted: Option<(io_scheduler::Transfer, multipart::UploadLease)>,
+    ) -> Result<PutResult> {
+        use tracing::Instrument;
         let priority = current_io_priority();
         let len = payload.len() as u64;
         let span = tracing::debug_span!(
@@ -1474,10 +1596,17 @@ impl StorageClient {
             prio = priority.as_str()
         );
         async move {
-            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.shared.puts.fetch_add(1, Ordering::Relaxed);
+            let (transfer, lease) = match admitted {
+                Some(admitted) => admitted,
+                None => (
+                    self.io.admit_transfer(priority, len).await?,
+                    multipart::UploadLease::default(),
+                ),
+            };
             let res = self
                 .io
-                .execute_with_bytes(priority, len, || async {
+                .execute_admitted(transfer, || async {
                     #[cfg(any(test, feature = "failpoints"))]
                     if let Some(pt) = fault_inject::FaultInjector::classify_put_key(path.as_ref()) {
                         self.check_io_fault(pt, path).await?;
@@ -1491,6 +1620,9 @@ impl StorageClient {
                         .await
                     {
                         Ok(res) => {
+                            // A lost success response must not pin a committed
+                            // object in the engine's transfer pool forever.
+                            lease.commit();
                             #[cfg(any(test, feature = "failpoints"))]
                             {
                                 use fault_inject::FailpointKind as Point;
@@ -1508,7 +1640,7 @@ impl StorageClient {
                             Ok(res)
                         }
                         Err(object_store::Error::AlreadyExists { path, .. }) => {
-                            self.conflicts.fetch_add(1, Ordering::Relaxed);
+                            self.shared.conflicts.fetch_add(1, Ordering::Relaxed);
                             Err(KallimaError::AlreadyExists(path))
                         }
                         Err(e) => Err(KallimaError::Storage(e.to_string())),
@@ -1525,7 +1657,7 @@ impl StorageClient {
     /// Streams a staged local file into object storage without loading the entire object into RAM.
     ///
     /// - Files `<= MULTIPART_UPLOAD_THRESHOLD_BYTES` (`8 MiB`) use single-shot atomic `PutMode::Create`.
-    /// - Files `> MULTIPART_UPLOAD_THRESHOLD_BYTES` stream in `8 MiB` parts via `ObjectStore::put_multipart`
+    /// - Files `> MULTIPART_UPLOAD_THRESHOLD_BYTES` stream in `5 MiB` parts via `ObjectStore::put_multipart`
     ///   with `IoScheduler v2` priority & background bandwidth throttling, calling `abort()` on any error.
     ///   Segment visibility atomicity is strictly guaranteed by Manifest `PutMode::Create` CAS.
     pub async fn put_create_file(
@@ -1543,6 +1675,11 @@ impl StorageClient {
     }
 
     /// Streaming file upload with configurable multipart threshold and part size (for testing & tuning).
+    ///
+    /// The engine budgets staged buffers through acceptance and retries,
+    /// including retained multipart bodies and their completion copy.
+    /// Committed object storage is outside this budget, even when InMemory
+    /// stores the original Bytes in this process. GETs have their own leases.
     pub async fn put_create_file_with_threshold(
         &self,
         path: &ObjPath,
@@ -1553,8 +1690,21 @@ impl StorageClient {
         use tracing::Instrument;
         let file_len = fs::metadata(file_path)?.len();
         if file_len <= threshold_bytes {
-            let raw = tokio::fs::read(file_path).await?;
-            self.put_create(path, Bytes::from(raw)).await?;
+            let file = tokio::fs::File::open(file_path).await?.into_std().await;
+            let input = multipart::Input::new(self, path, file, file_len)?;
+            let layout = input.single_layout()?;
+            let mut transfer = self
+                .io
+                .admit_transfer(current_io_priority(), layout.wire)
+                .await?;
+            if let Some(held) = &mut transfer.memory {
+                held.grow(layout.scratch)?;
+            }
+            let (finished, payload, lease) = input.read(layout, transfer.memory.take()).await?;
+            finished.check_length(file_len)?;
+            drop(finished);
+            self.create_payload(path, payload, Some((transfer, lease)))
+                .await?;
             return Ok(file_len);
         }
 
@@ -1568,11 +1718,9 @@ impl StorageClient {
             prio = priority.as_str()
         );
         async move {
-            use tokio::io::AsyncReadExt;
-
             crate::runtime::context::check_current_interrupt_now()?;
             if self.exists(path).await? {
-                self.conflicts.fetch_add(1, Ordering::Relaxed);
+                self.shared.conflicts.fetch_add(1, Ordering::Relaxed);
                 return Err(KallimaError::AlreadyExists(path.to_string()));
             }
 
@@ -1586,122 +1734,40 @@ impl StorageClient {
                 })
                 .await?;
 
+            let mut pending = Vec::new();
             let upload_res: Result<u64> = async {
-                let mut file = tokio::fs::File::open(file_path).await?;
+                let file = tokio::fs::File::open(file_path).await?.into_std().await;
+                let mut input = multipart::Input::new(self, path, file, file_len)?;
                 let mut uploaded_bytes = 0u64;
-
-                if let Some(ref provider) = self.key_provider {
-                    // Streaming KENC v1 block-by-block encryption into bounded `part_size` multipart buffers!
-                    let (ns_id, rel_key) = self.extract_ns_and_rel_key(path);
-                    let (mut enc, hdr_bytes) = crypto::KencStreamEncryptor::start(
-                        provider.as_ref(),
-                        &ns_id,
-                        &rel_key,
-                        file_len,
-                    )?;
-                    let mut part_buf = Vec::with_capacity(part_size + crypto::KENC_BLOCK_SIZE + 64);
-                    part_buf.extend_from_slice(&hdr_bytes);
-                    let mut plain_blk = vec![0u8; crypto::KENC_BLOCK_SIZE];
-                    loop {
-                        crate::runtime::context::check_current_interrupt_now()?;
-                        let mut filled = 0usize;
-                        while filled < crypto::KENC_BLOCK_SIZE {
-                            let n = file.read(&mut plain_blk[filled..]).await?;
-                            if n == 0 {
-                                break;
-                            }
-                            filled += n;
-                        }
-                        if filled == 0 {
-                            break;
-                        }
-                        enc.encrypt_next_block(&plain_blk[..filled], &mut part_buf)?;
-                        if part_buf.len() >= part_size {
-                            let chunk = std::mem::take(&mut part_buf);
-                            let chunk_len = chunk.len() as u64;
-                            let _permit = self.io.acquire(priority).await?;
-                            self.io
-                                .throttle_background_bytes(priority, chunk_len)
-                                .await?;
-                            #[cfg(any(test, feature = "failpoints"))]
-                            self.check_io_fault(
-                                fault_inject::FailpointKind::SegmentMultipartUpload,
-                                path,
-                            )
-                            .await?;
-                            upload
-                                .put_part(PutPayload::from_bytes(Bytes::from(chunk)))
-                                .await
-                                .map_err(|e| {
-                                    KallimaError::Storage(format!(
-                                        "multipart encrypted put_part failed: {e}"
-                                    ))
-                                })?;
-                            uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
-                            part_buf = Vec::with_capacity(part_size + crypto::KENC_BLOCK_SIZE + 64);
-                        }
+                while input.remaining() > 0 {
+                    crate::runtime::context::check_current_interrupt_now()?;
+                    // Match the GET ordering. Never wait for a priority slot
+                    // while holding the byte permits needed by its owner.
+                    let _permit = self.io.acquire(priority).await?;
+                    let layout = input.layout(part_size)?;
+                    let (_bytes, mut memory) = self.io.acquire_inflight_bytes(layout.wire).await?;
+                    if let Some(guard) = &mut memory {
+                        guard.grow(layout.scratch)?;
                     }
-                    if !part_buf.is_empty() {
-                        let chunk_len = part_buf.len() as u64;
-                        let _permit = self.io.acquire(priority).await?;
-                        self.io
-                            .throttle_background_bytes(priority, chunk_len)
-                            .await?;
-                        #[cfg(any(test, feature = "failpoints"))]
-                        self.check_io_fault(
-                            fault_inject::FailpointKind::SegmentMultipartUpload,
-                            path,
-                        )
+                    let (next, chunk, lease) = input.read(layout, memory).await?;
+                    input = next;
+                    self.io
+                        .throttle_background_bytes(priority, layout.wire)
                         .await?;
-                        upload
-                            .put_part(PutPayload::from_bytes(Bytes::from(part_buf)))
-                            .await
-                            .map_err(|e| {
-                                KallimaError::Storage(format!(
-                                    "multipart encrypted final put_part failed: {e}"
-                                ))
-                            })?;
-                        uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
-                    }
-                } else {
-                    // Read in 256 KiB increments so Tokio's internal fs pool never allocates multi-MiB
-                    // per-thread glibc buffers while assembling each `part_size` (5 MiB) upload part.
-                    const READ_CHUNK: usize = 256 * 1024;
-                    loop {
-                        crate::runtime::context::check_current_interrupt_now()?;
-                        let mut buf = vec![0u8; part_size];
-                        let mut filled = 0usize;
-                        while filled < part_size {
-                            let step = (part_size - filled).min(READ_CHUNK);
-                            let n = file.read(&mut buf[filled..filled + step]).await?;
-                            if n == 0 {
-                                break;
-                            }
-                            filled += n;
-                        }
-                        if filled == 0 {
-                            break;
-                        }
-                        buf.truncate(filled);
-                        let chunk_len = buf.len() as u64;
-                        let _permit = self.io.acquire(priority).await?;
-                        self.io
-                            .throttle_background_bytes(priority, chunk_len)
-                            .await?;
-                        #[cfg(any(test, feature = "failpoints"))]
-                        self.check_io_fault(
-                            fault_inject::FailpointKind::SegmentMultipartUpload,
-                            path,
-                        )
+                    crate::runtime::context::check_current_interrupt_now()?;
+                    #[cfg(any(test, feature = "failpoints"))]
+                    self.check_io_fault(fault_inject::FailpointKind::SegmentMultipartUpload, path)
                         .await?;
-                        upload
-                            .put_part(PutPayload::from_bytes(Bytes::from(buf)))
-                            .await
-                            .map_err(|e| {
-                                KallimaError::Storage(format!("multipart put_part failed: {e}"))
-                            })?;
-                        uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
+                    upload
+                        .put_part(PutPayload::from_bytes(chunk))
+                        .await
+                        .map_err(|e| {
+                            KallimaError::Storage(format!("multipart put_part failed: {e}"))
+                        })?;
+                    if lease.retained() {
+                        pending.push(lease);
                     }
+                    uploaded_bytes = uploaded_bytes.saturating_add(layout.wire);
                 }
 
                 crate::runtime::context::check_current_interrupt_now()?;
@@ -1709,6 +1775,14 @@ impl StorageClient {
                 #[cfg(any(test, feature = "failpoints"))]
                 self.check_io_fault(fault_inject::FailpointKind::SegmentMultipartComplete, path)
                     .await?;
+                // InMemory builds the final contiguous object while all its
+                // inputs are still live. Budget that extra allocation before
+                // complete(). Streaming backends drop the part on acceptance.
+                let _assembly = if pending.iter().any(multipart::UploadLease::retained) {
+                    self.io.reserve_range_assembly(uploaded_bytes)?
+                } else {
+                    None
+                };
                 upload.complete().await.map_err(|e| {
                     KallimaError::Storage(format!("multipart complete failed: {e}"))
                 })?;
@@ -1718,8 +1792,14 @@ impl StorageClient {
 
             match upload_res {
                 Ok(bytes) => {
-                    self.puts.fetch_add(1, Ordering::Relaxed);
-                    self.multipart_uploads.fetch_add(1, Ordering::Relaxed);
+                    drop(upload);
+                    for lease in pending {
+                        lease.commit();
+                    }
+                    self.shared.puts.fetch_add(1, Ordering::Relaxed);
+                    self.shared
+                        .multipart_uploads
+                        .fetch_add(1, Ordering::Relaxed);
                     self.invalidate_kenc_entry(path);
                     Ok(bytes)
                 }
@@ -1743,7 +1823,7 @@ impl StorageClient {
     }
 
     async fn list_metas(&self, prefix: &ObjPath) -> Result<Vec<object_store::ObjectMeta>> {
-        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.shared.lists.fetch_add(1, Ordering::Relaxed);
         self.io
             .execute(current_io_priority(), || async {
                 let metas = self
@@ -1763,7 +1843,7 @@ impl StorageClient {
     }
 
     pub async fn delete_key(&self, path: &ObjPath) -> Result<()> {
-        self.deletes.fetch_add(1, Ordering::Relaxed);
+        self.shared.deletes.fetch_add(1, Ordering::Relaxed);
         let res = self
             .io
             .execute(current_io_priority(), || async {

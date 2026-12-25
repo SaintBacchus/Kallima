@@ -15,8 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::error::Result;
 use crate::runtime::{MemoryEvictor, MemoryManager, MemoryPoolKind, MemoryReservation};
 
 /// Cache key identifying a segment block or `KRBQ` partition blob.
@@ -41,11 +43,25 @@ enum SegmentTier {
     Protected,
 }
 
+// A cache entry and all outstanding readers share one reservation. Even
+// after removing the key, a Bytes clone or slice pins the original charge.
+#[derive(Clone)]
+struct ChargedBlock {
+    data: Bytes,
+    reservation: Arc<MemoryReservation>,
+}
+
+impl AsRef<[u8]> for ChargedBlock {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 struct CacheEntry {
-    data: Arc<[u8]>,
+    data: Bytes,
     tier: SegmentTier,
     last_seq: u64,
-    reservation: MemoryReservation,
+    reservation: Arc<MemoryReservation>,
 }
 
 #[derive(Default)]
@@ -141,6 +157,10 @@ impl SegmentedBlockCache {
         })
     }
 
+    pub(super) fn memory(&self) -> &Arc<MemoryManager> {
+        &self.memory
+    }
+
     #[cfg(feature = "ft-tantivy")]
     pub(super) fn memory_headroom(&self) -> u64 {
         self.memory.available_bytes()
@@ -153,6 +173,13 @@ impl SegmentedBlockCache {
 
     /// Looks up `key`. If `bypass_cache` is `false`, a hit in `Probation` promotes to `Protected`.
     pub fn get(&self, key: &BlockCacheKey, bypass_cache: bool) -> Option<Arc<[u8]>> {
+        // Arc<[u8]> cannot carry a drop hook. Keep this API for external
+        // callers and give them an independent, caller-owned buffer.
+        self.get_leased(key, bypass_cache)
+            .map(|data| Arc::from(data.as_ref()))
+    }
+
+    pub(super) fn get_leased(&self, key: &BlockCacheKey, bypass_cache: bool) -> Option<Bytes> {
         if self.capacity_bytes == 0 {
             return None;
         }
@@ -252,7 +279,18 @@ impl SegmentedBlockCache {
             return false;
         };
 
-        let data = data.into();
+        let data: Arc<[u8]> = data.into();
+        self.publish(
+            key,
+            ChargedBlock {
+                data: Bytes::from_owner(data),
+                reservation: Arc::new(reservation),
+            },
+        )
+    }
+
+    fn publish(&self, key: BlockCacheKey, block: ChargedBlock) -> bool {
+        let len = block.reservation.bytes();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent fill may already have published this immutable
         // block and promoted it. Keep its tier and release our reservation.
@@ -266,7 +304,6 @@ impl SegmentedBlockCache {
             .saturating_add(len)
             > self.capacity_bytes
         {
-            drop(reservation);
             return false;
         }
         st.seq += 1;
@@ -274,13 +311,95 @@ impl SegmentedBlockCache {
         st.link(
             Arc::new(key),
             CacheEntry {
-                data,
+                // Wrap once on admission. A hot hit only clones the Bytes.
+                reservation: block.reservation.clone(),
+                data: Bytes::from_owner(block),
                 tier: SegmentTier::Probation,
                 last_seq: seq,
-                reservation,
             },
         );
         true
+    }
+
+    /// Construct the reader's copy outside the mutex, including when a
+    /// disabled, full or bypassed cache cannot take a reference. Only
+    /// standalone readers without a cache lack an engine budget.
+    pub(super) fn read_block(
+        cache: Option<&Self>,
+        key: BlockCacheKey,
+        bypass: bool,
+        len: usize,
+        read: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<Option<Bytes>> {
+        let reservation = cache
+            .map(|c| {
+                c.memory
+                    .try_reserve(MemoryPoolKind::BlockAndPartitionCache, len as u64)
+            })
+            .transpose()?;
+        let mut data = vec![0; len];
+        if !read(&mut data) {
+            return Ok(None);
+        }
+        let data = Bytes::from(data);
+        let (Some(cache), Some(reservation)) = (cache, reservation) else {
+            return Ok(Some(data));
+        };
+        let block = ChargedBlock {
+            data,
+            reservation: Arc::new(reservation),
+        };
+        if bypass {
+            cache.bypassed_inserts.fetch_add(1, Ordering::Relaxed);
+        } else if cache.can_hold(len as u64) {
+            // Losing an admission race still leaves this reader's own
+            // allocation charged until its final consumer finishes.
+            cache.publish(key, block.clone());
+        }
+        Ok(Some(Bytes::from_owner(block)))
+    }
+
+    /// Split a merged response into separately evictable, bounded blocks.
+    pub(super) fn copy_block(
+        cache: Option<&Self>,
+        key: BlockCacheKey,
+        bypass: bool,
+        bytes: &[u8],
+    ) -> Result<Bytes> {
+        Self::read_block(cache, key, bypass, bytes.len(), |out| {
+            out.copy_from_slice(bytes);
+            true
+        })?
+        .ok_or_else(|| {
+            crate::error::KallimaError::CorruptArtifact("incomplete cache block copy".into())
+        })
+    }
+
+    /// Bound disk reads by the expected layout and charge before allocating.
+    /// A missing or damaged file is a miss. Admission errors propagate.
+    pub(super) fn read_file(
+        cache: Option<&Self>,
+        key: BlockCacheKey,
+        bypass: bool,
+        path: &std::path::Path,
+        min: usize,
+        max: usize,
+    ) -> Result<Option<Bytes>> {
+        use std::io::Read;
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Ok(None);
+        };
+        let Some(len) = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+        else {
+            return Ok(None);
+        };
+        if !(min..=max).contains(&len) {
+            return Ok(None);
+        }
+        Self::read_block(cache, key, bypass, len, |out| file.read_exact(out).is_ok())
     }
 
     /// Removes all cached blocks belonging to segments whose key starts with `seg_prefix`.
@@ -337,7 +456,12 @@ impl MemoryEvictor for SegmentedBlockCache {
                 let Some((_, removed)) = st.pop_oldest(tier) else {
                     break;
                 };
-                freed = freed.saturating_add(removed.reservation.bytes());
+                // Report only charges released by this eviction, never a
+                // pinned reader's bytes. Unlinking alone may reclaim zero.
+                drop(removed.data);
+                if let Ok(charge) = Arc::try_unwrap(removed.reservation) {
+                    freed = freed.saturating_add(charge.bytes());
+                }
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -348,6 +472,99 @@ impl MemoryEvictor for SegmentedBlockCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_blocks_outlive_invalidation_replacement_and_cache() {
+        let memory = MemoryManager::new(1024);
+        let cache = SegmentedBlockCache::new(1024, memory.clone());
+        let key = BlockCacheKey::new("seg", "row");
+        assert!(cache.insert_row(key.clone(), &[4; 8], false));
+        let hit = cache.get_leased(&key, false).unwrap();
+        let tail = hit.slice(4..);
+        drop(hit);
+        assert!(cache.insert(key.clone(), Arc::from([8; 64]), false));
+        let replacement = cache.get_leased(&key, true).unwrap();
+        assert_eq!(memory.used_bytes(), 256 + 64);
+        cache.invalidate_prefix("seg");
+        assert_eq!(cache.stats().entries, 0);
+        drop(cache);
+        assert_eq!(memory.used_bytes(), 256 + 64);
+        assert_eq!(&replacement[..], &[8; 64]);
+        drop(replacement);
+        assert_eq!(memory.used_bytes(), 256);
+        assert_eq!(&tail[..], &[4; 4]);
+        drop(tail);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn eviction_does_not_credit_pinned_bytes_or_admit_an_overcommit() {
+        let memory = MemoryManager::new(1024);
+        let cache = SegmentedBlockCache::new(1024, memory.clone());
+        let evictor: Arc<dyn MemoryEvictor> = cache.clone();
+        memory.register_evictor(Arc::downgrade(&evictor));
+        let key = BlockCacheKey::new("seg", "block");
+        let owner =
+            SegmentedBlockCache::copy_block(Some(&cache), key.clone(), false, &[7; 800]).unwrap();
+        let peer = cache.get_leased(&key, true).unwrap();
+        assert_eq!(owner.as_ptr(), peer.as_ptr());
+        drop(owner);
+        assert_eq!(cache.evict_bytes(u64::MAX), 0);
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(memory.used_bytes(), 800);
+        assert!(memory.try_reserve(MemoryPoolKind::InflightIo, 225).is_err());
+        drop(peer);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn bypass_denied_and_concurrent_fills_keep_their_private_charges() {
+        let memory = MemoryManager::new(2048);
+        let cache = SegmentedBlockCache::new(1024, memory.clone());
+        let hot = BlockCacheKey::new("seg", "hot");
+        let first =
+            SegmentedBlockCache::copy_block(Some(&cache), hot.clone(), false, &[4; 600]).unwrap();
+        let promoted = cache.get_leased(&hot, false).unwrap();
+        let concurrent =
+            SegmentedBlockCache::copy_block(Some(&cache), hot, false, &[4; 600]).unwrap();
+        assert_eq!(memory.used_bytes(), 1200);
+        drop(concurrent);
+        let key = BlockCacheKey::new("seg", "other");
+        let private =
+            SegmentedBlockCache::copy_block(Some(&cache), key.clone(), false, &[1; 500]).unwrap();
+        let bypass =
+            SegmentedBlockCache::copy_block(Some(&cache), key.clone(), true, &[2; 100]).unwrap();
+        assert_eq!(memory.used_bytes(), 1200);
+        assert!(cache.get_leased(&key, false).is_none());
+        assert_eq!(cache.stats().protected_bytes, 600);
+        assert_eq!(cache.stats().bypassed_inserts, 1);
+        drop((private, bypass, promoted, first));
+        assert_eq!(cache.evict_bytes(1), 600);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn disabled_cache_still_charges_reads_and_rejects_before_allocation() {
+        let memory = MemoryManager::new(1024);
+        let cache = SegmentedBlockCache::new(0, memory.clone());
+        let key = BlockCacheKey::new("seg", "block");
+        let block =
+            SegmentedBlockCache::copy_block(Some(&cache), key.clone(), false, &[3; 1024]).unwrap();
+        assert_eq!(memory.used_bytes(), 1024);
+        assert!(
+            SegmentedBlockCache::read_block(Some(&cache), key.clone(), false, 1, |_| panic!(
+                "not admitted"
+            ))
+            .is_err()
+        );
+        drop(block);
+        assert!(
+            SegmentedBlockCache::read_block(Some(&cache), key, false, 1024, |_| false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(memory.used_bytes(), 0);
+    }
 
     #[test]
     fn tiny_row_floor_follows_promotion_and_eviction() {

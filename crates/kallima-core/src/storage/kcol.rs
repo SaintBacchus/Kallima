@@ -1,16 +1,21 @@
+mod decoded;
 mod summary;
+mod text_stream;
+pub(crate) use decoded::DecodedChunk;
 pub use summary::ScalarSummary;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::{DType, ScalarValue};
 use crate::error::{KallimaError, Result};
+use crate::runtime::{MemoryManager, MemoryPoolKind, MemoryReservation};
 use crate::schema::{ColumnCatalog, OVERFLOW_COLUMN_ID, OVERFLOW_COLUMN_NAME};
 use crate::storage::layout::stats::{
     build_column_stats_from_docs, ColumnStats, ColumnStatsBuilder,
@@ -1265,12 +1270,37 @@ impl KcolFooter {
     }
 }
 
-/// Zero-copy `mmap`-backed reader over `docs.kcol` with O(1) open, built-in Bitmap & ZoneMap
+/// Conservative committed charge for a mapping, including its last partial page.
+/// This is an admission bound, not a measurement of resident or shared pages.
+pub(crate) fn mapped_bytes(len: u64) -> u64 {
+    len.div_ceil(4096).saturating_mul(4096)
+}
+
+/// HashMap's 7/8 load factor, power-of-two table, one control byte per bucket,
+/// and individually allocated string keys (including an allocator allowance).
+pub(crate) fn id_index_bytes<V>(rows: usize, key_bytes: u64) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    let buckets = (rows as u64)
+        .saturating_mul(8)
+        .div_ceil(7)
+        .max(4)
+        .checked_next_power_of_two()
+        .unwrap_or(u64::MAX);
+    buckets
+        .saturating_mul(std::mem::size_of::<(String, V)>() as u64 + 1)
+        .saturating_add(16)
+        .saturating_add((rows as u64).saturating_mul(16))
+        .saturating_add(key_bytes)
+}
+
+/// Zero-copy `mmap`-backed reader over `docs.kcol` with built-in Bitmap & ZoneMap
 /// scalar filtering, column-pruned row hydration, and dictionary-accelerated aggregations.
 pub struct KcolReader {
     mmap: Mmap,
     metadata_only: bool,
-    footer: KcolFooter,
+    footer: Box<KcolFooter>,
     num_docs: usize,
     col_by_name: HashMap<String, usize>,
     col_by_id: HashMap<u32, usize>,
@@ -1278,6 +1308,8 @@ pub struct KcolReader {
     id_to_idx: HashMap<String, u32>,
     sorted_ids: bool,
     id_filter: Vec<u64>,
+    // Keep the charge until after the mapping and all heap indices have dropped.
+    accounting: Option<(Arc<MemoryManager>, MemoryReservation)>,
 }
 
 /// A blocked Bloom filter for missing IDs in newer segments. One word per
@@ -1300,7 +1332,7 @@ fn id_probe(id: &str, words: usize) -> (usize, u64) {
 pub(crate) struct DocumentCursor<'a> {
     reader: &'a KcolReader,
     page: Option<usize>,
-    bytes: Vec<u8>,
+    chunk: DecodedChunk,
     #[cfg(test)]
     loads: usize,
 }
@@ -1311,7 +1343,7 @@ impl DocumentCursor<'_> {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.bytes.capacity()
+        self.chunk.bytes.capacity()
     }
 
     pub(crate) fn load(&mut self, idx: u32, catalog: &ColumnCatalog) -> Result<Document> {
@@ -1324,8 +1356,8 @@ impl DocumentCursor<'_> {
             // Release a potentially large page before inflating its successor.
             // An error must not leave the cursor pointing at stale bytes.
             self.page = None;
-            self.bytes = Vec::new();
-            self.bytes = self
+            self.chunk = DecodedChunk::default();
+            self.chunk = self
                 .reader
                 .decode_chunk_bytes(self.reader.footer.text_chunks[page])?;
             self.page = Some(page);
@@ -1335,27 +1367,57 @@ impl DocumentCursor<'_> {
             }
         }
         let count = (self.reader.len() - page * KCOL_BLOCK_SIZE).min(KCOL_BLOCK_SIZE);
-        doc.text = KcolReader::text_at(&self.bytes, count, idx as usize % KCOL_BLOCK_SIZE)?;
+        doc.text = KcolReader::text_at(&self.chunk, count, idx as usize % KCOL_BLOCK_SIZE)?;
         Ok(doc)
     }
 }
 
 impl KcolReader {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_internal(path, true, None)
+        Self::open_internal(path, true, None, None)
     }
 
     /// Opens `docs.kcol` without building the in-memory `id_to_idx: HashMap<String, u32>` lookup table.
     /// Ideal for streaming compaction passes that access rows strictly by `doc_idx` with ~0 heap overhead.
     pub fn open_sequential(path: &Path) -> Result<Self> {
-        Self::open_internal(path, false, None)
+        Self::open_internal(path, false, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_metadata(path: &Path, frame_lengths: &[u64]) -> Result<Self> {
-        Self::open_internal(path, true, Some(frame_lengths))
+        Self::open_internal(path, true, Some(frame_lengths), None)
     }
 
-    fn open_internal(path: &Path, build_id_index: bool, frames: Option<&[u64]>) -> Result<Self> {
+    pub(crate) fn open_accounted(
+        path: &Path,
+        build_id_index: bool,
+        frames: Option<&[u64]>,
+        memory: &Arc<MemoryManager>,
+        pool: MemoryPoolKind,
+    ) -> Result<Self> {
+        Self::open_internal(path, build_id_index, frames, Some((memory, pool)))
+    }
+
+    pub(crate) fn memory(&self) -> Option<&Arc<MemoryManager>> {
+        self.accounting.as_ref().map(|(memory, _)| memory)
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.accounting
+            .as_ref()
+            .map_or(0, |(_, guard)| guard.bytes())
+    }
+
+    pub(crate) fn id_bytes(&self) -> u64 {
+        self.footer.ids.len - (self.num_docs as u64 + 1) * 4
+    }
+
+    fn open_internal(
+        path: &Path,
+        build_id_index: bool,
+        frames: Option<&[u64]>,
+        budget: Option<(&Arc<MemoryManager>, MemoryPoolKind)>,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         if len < KCOL_HEADER_LEN {
@@ -1363,6 +1425,14 @@ impl KcolReader {
                 "truncated docs.kcol header".into(),
             ));
         }
+        let mut accounting = if let Some((memory, pool)) = budget {
+            Some((
+                memory.clone(),
+                memory.try_reserve(pool, mapped_bytes(len as u64))?,
+            ))
+        } else {
+            None
+        };
         // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
         if &mmap[0..4] != KCOL_MAGIC {
@@ -1412,6 +1482,11 @@ impl KcolReader {
             return Err(KallimaError::CorruptArtifact(
                 "docs.kcol footer CRC32 mismatch".into(),
             ));
+        }
+        if let Some((_, guard)) = &mut accounting {
+            // Decoded chunks, column statistics, names and lookup tables are heap
+            // allocations in addition to the original mapped footer.
+            guard.grow((footer_len as u64).saturating_mul(3))?;
         }
         let mut footer: KcolFooter = serde_json::from_slice(footer_slice).map_err(|e| {
             KallimaError::CorruptArtifact(format!("corrupt docs.kcol footer JSON: {e}"))
@@ -1493,10 +1568,10 @@ impl KcolReader {
             }
         }
 
-        // Partial readers already map the entire ID column. Validate its
+        // Full and partial readers already map the entire ID column. Validate its
         // order during the UTF-8 pass and use it directly when strictly sorted.
         // Unsorted files and duplicates retain the original last-row-wins map.
-        let mut sorted_ids = frames.is_some() && build_id_index;
+        let mut sorted_ids = build_id_index;
         let mut id_to_idx = HashMap::new();
         if build_id_index {
             let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
@@ -1510,18 +1585,22 @@ impl KcolReader {
                 std::str::from_utf8(id)
                     .map_err(|err| KallimaError::CorruptArtifact(format!("invalid id utf8: {err}")))
             };
-            if sorted_ids {
-                let mut previous = None;
-                for i in 0..num_docs {
-                    let id = checked_id(i)?;
-                    if previous.is_some_and(|prev| prev >= id) {
-                        sorted_ids = false;
-                        break;
-                    }
-                    previous = Some(id);
+            let mut previous = None;
+            for i in 0..num_docs {
+                let id = checked_id(i)?;
+                if previous.is_some_and(|prev| prev >= id) {
+                    sorted_ids = false;
+                    break;
                 }
+                previous = Some(id);
             }
             if !sorted_ids {
+                if let Some((_, guard)) = &mut accounting {
+                    guard.grow(id_index_bytes::<u32>(
+                        num_docs,
+                        (ids_slice.len() - str_base) as u64,
+                    ))?;
+                }
                 id_to_idx.reserve(num_docs);
                 for i in 0..num_docs {
                     id_to_idx.insert(checked_id(i)?.to_owned(), i as u32);
@@ -1532,7 +1611,7 @@ impl KcolReader {
         Ok(Self {
             mmap,
             metadata_only: frames.is_some(),
-            footer,
+            footer: Box::new(footer),
             num_docs,
             col_by_name,
             col_by_id,
@@ -1540,6 +1619,7 @@ impl KcolReader {
             id_to_idx,
             sorted_ids,
             id_filter: Vec::new(),
+            accounting,
         })
     }
 
@@ -1555,16 +1635,21 @@ impl KcolReader {
 
     /// Point lookups need no filter construction on cold open or restart.
     /// A search reader checks many missing IDs against every newer segment.
-    pub(crate) fn prepare_id_filter(&mut self) {
+    pub(crate) fn prepare_id_filter(&mut self) -> Result<()> {
         if !self.sorted_ids || !self.id_filter.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut filter = vec![0; self.num_docs.div_ceil(4)];
+        let words = self.num_docs.div_ceil(4);
+        if let Some((_, guard)) = &mut self.accounting {
+            guard.grow(words as u64 * 8)?;
+        }
+        let mut filter = vec![0; words];
         for (id, _) in self.iter_ids() {
-            let (word, mask) = id_probe(id, filter.len());
+            let (word, mask) = id_probe(id, words);
             filter[word] |= mask;
         }
         self.id_filter = filter;
+        Ok(())
     }
 
     #[inline]
@@ -3055,22 +3140,12 @@ impl KcolReader {
         &self.mmap[s..e]
     }
 
-    fn decode_chunk_bytes(&self, span: ChunkSpan) -> Result<Vec<u8>> {
+    fn decode_chunk_bytes(&self, span: ChunkSpan) -> Result<DecodedChunk> {
         let bounds = || KallimaError::CorruptArtifact("docs.kcol chunk out of bounds".into());
         let start = usize::try_from(span.offset).map_err(|_| bounds())?;
         let end = start.checked_add(span.len as usize).ok_or_else(bounds)?;
         let bytes = self.mmap.get(start..end).ok_or_else(bounds)?;
-        Self::decode_payload(bytes, span.compressed)
-    }
-
-    fn decode_payload(raw: &[u8], compressed: bool) -> Result<Vec<u8>> {
-        if compressed {
-            zstd::stream::decode_all(raw).map_err(|err| {
-                KallimaError::CorruptArtifact(format!("corrupt kcol zstd chunk: {err}"))
-            })
-        } else {
-            Ok(raw.to_vec())
-        }
+        DecodedChunk::decode(bytes, span.compressed, self.memory())
     }
 
     fn decode_mixed_chunk(&self, span: ChunkSpan) -> Result<Vec<Option<AttrValue>>> {
@@ -3102,7 +3177,7 @@ impl KcolReader {
         Ok(DocumentCursor {
             reader: self,
             page: None,
-            bytes: Vec::new(),
+            chunk: DecodedChunk::default(),
             #[cfg(test)]
             loads: 0,
         })
@@ -3201,9 +3276,22 @@ impl KcolReader {
             .filter(|s| s.len as usize == raw.len())
             .ok_or_else(|| KallimaError::CorruptArtifact("unexpected KCOL text frame".into()))?;
         let count = (self.num_docs - page * KCOL_BLOCK_SIZE).min(KCOL_BLOCK_SIZE);
-        Self::decode_text_rows(raw, span.compressed, count, rows, out)
+        if !span.compressed {
+            return Self::copy_text_rows(raw, count, rows, out);
+        }
+        if Self::needs_stream(
+            zstd::zstd_safe::get_frame_content_size(raw)
+                .ok()
+                .flatten()
+                .unwrap_or(u64::MAX),
+        ) {
+            return self.stream_text_rows(page, raw.len() as u64, raw, rows, out);
+        }
+        let buf = DecodedChunk::decode(raw, true, self.memory())?;
+        Self::copy_text_rows(&buf, count, rows, out)
     }
 
+    #[cfg(any(test, feature = "experimental-routing"))]
     pub(crate) fn decode_text_rows(
         raw: &[u8],
         compressed: bool,
@@ -3211,9 +3299,18 @@ impl KcolReader {
         rows: &[(usize, u32)],
         out: &mut [Option<String>],
     ) -> Result<()> {
-        let buf = Self::decode_payload(raw, compressed)?;
+        let buf = DecodedChunk::decode(raw, compressed, None)?;
+        Self::copy_text_rows(&buf, count, rows, out)
+    }
+
+    fn copy_text_rows(
+        buf: &[u8],
+        count: usize,
+        rows: &[(usize, u32)],
+        out: &mut [Option<String>],
+    ) -> Result<()> {
         for &(slot, idx) in rows {
-            out[slot] = Self::text_at(&buf, count, idx as usize % KCOL_BLOCK_SIZE)?;
+            out[slot] = Self::text_at(buf, count, idx as usize % KCOL_BLOCK_SIZE)?;
         }
         Ok(())
     }
@@ -4308,14 +4405,34 @@ mod tests {
         compact.extend_from_slice(&raw[last.end as usize..]);
         compact.extend_from_slice(&crc32fast::hash(&compact).to_le_bytes());
         fs::write(&meta, &compact)?;
-        let mut reader = KcolReader::open_metadata(&meta, &lengths)?;
+        let memory = MemoryManager::new(4 << 20);
+        let mut reader = KcolReader::open_accounted(
+            &meta,
+            true,
+            Some(&lengths),
+            &memory,
+            MemoryPoolKind::HotReaders,
+        )?;
         assert!(reader.sorted_ids && reader.id_to_idx.is_empty());
         assert!(reader.id_filter.is_empty());
         assert_eq!(reader.get_idx("doc_0699"), Some(699));
         assert_eq!(reader.get_idx("doc_0001a"), None);
         assert!(reader.id_filter.is_empty());
-        reader.prepare_id_filter();
+        let before = memory.used_bytes();
+        reader.prepare_id_filter()?;
+        reader.prepare_id_filter()?;
         assert_eq!(reader.id_filter.len(), docs.len().div_ceil(4));
+        assert_eq!(
+            memory.used_bytes(),
+            before + reader.id_filter.len() as u64 * 8
+        );
+        assert_eq!(reader.reserved_bytes(), memory.used_bytes());
+        assert_eq!(
+            reader.reserved_bytes(),
+            mapped_bytes(compact.len() as u64)
+                + u64::from(read_u32_le(&compact, 24)) * 3
+                + reader.id_filter.len() as u64 * 8
+        );
         reader.check_replay_layout()?;
         assert_eq!(reader.iter_ids().count(), docs.len());
         for (id, idx) in reader.iter_ids() {
@@ -4351,6 +4468,7 @@ mod tests {
             [docs[512].text.clone(), None, docs[699].text.clone()]
         );
         drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
         lengths[1] += 1;
         lengths[2] -= 1;
         assert!(KcolReader::open_metadata(&meta, &lengths).is_err());

@@ -19,7 +19,7 @@ use crate::runtime::{
 };
 
 const WINDOW: usize = 64;
-type Block = Arc<[u8]>;
+type Block = bytes::Bytes;
 
 fn backend(err: impl std::fmt::Display) -> KallimaError {
     // Demand reads cross Tantivy's io::Error boundary. Preserve the active
@@ -147,7 +147,7 @@ impl Batch {
         self.scoped(false, op)
     }
 
-    // Keep these Arcs until replay even if RAM admission fails or the disk
+    // Pin these blocks until replay even if RAM admission fails or the disk
     // evicts a block mid-batch. Oversized windows use ordinary demand reads.
     fn fetch(&self) -> Result<bool> {
         check_current_interrupt_now()?;
@@ -164,11 +164,12 @@ impl Batch {
         let Ok(reservation) = reserve_current_query_memory(2 * bytes) else {
             return Ok(false);
         };
-        let blocks = match w.fetcher.fetch_block_set(&ids) {
+        let blocks = match w.fetcher.fetch_leased_block_set(&ids) {
             // Other queries may consume the available memory while we wait.
-            // Retry smaller, ordinary reads only for IO pool pressure.
+            // Retry smaller demand reads for transport or block pressure.
             Err(KallimaError::ResourceExhausted { pool, .. })
-                if pool == crate::runtime::MemoryPoolKind::InflightIo.as_str() =>
+                if pool == crate::runtime::MemoryPoolKind::InflightIo.as_str()
+                    || pool == crate::runtime::MemoryPoolKind::BlockAndPartitionCache.as_str() =>
             {
                 return Ok(false)
             }

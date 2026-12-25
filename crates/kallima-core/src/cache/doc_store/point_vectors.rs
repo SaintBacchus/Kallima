@@ -2,6 +2,7 @@
 //! independent of document order, even when every document has a vector.
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use object_store::path::Path as ObjPath;
 use tokio::sync::Mutex;
@@ -102,7 +103,9 @@ impl RawColumn {
             // for a cache fill while holding an I/O permit.
             let mut cached = self.lock_slots().await?;
             check_current_interrupt_now()?;
-            let _meta_memory = reserve_current_query_memory(HEADER + batch.len() as u64 * 4)?;
+            let meta_memory = Arc::new(reserve_current_query_memory(
+                HEADER + batch.len() as u64 * 4,
+            )?);
             let header = entry.offset..entry.offset + HEADER;
             let slot_range = |row: u32| {
                 let start = header.end + u64::from(row) * 4;
@@ -120,7 +123,7 @@ impl RawColumn {
             let fresh_slots = missing.len() - usize::from(cached.is_empty());
             let meta = manager
                 .storage
-                .get_ranges_exact(key, &missing, current_io_priority())
+                .get_reserved_ranges_exact(key, &missing, current_io_priority(), &meta_memory)
                 .await?;
             check_current_interrupt_now()?;
             if cached.is_empty() {
@@ -150,16 +153,18 @@ impl RawColumn {
                     docs_vec_row_byte_range(entry.offset, docs, shape.vector_dim, slot as usize);
                 let cache_key =
                     BlockCacheKey::new(key.as_ref(), format!("rerank/{}-{}", span.start, span.end));
-                let hit = manager.block_cache.get(&cache_key, bypass);
+                let hit = manager.block_cache.get_leased(&cache_key, bypass);
                 if hit.is_none() {
                     missing.push(span.clone());
                 }
                 plan.push((row, span, cache_key, hit));
             }
-            let _memory = reserve_current_query_memory(missing.len() as u64 * width as u64)?;
+            let memory = Arc::new(reserve_current_query_memory(
+                missing.len() as u64 * width as u64,
+            )?);
             let data = manager
                 .storage
-                .get_ranges_exact(key, &missing, current_io_priority())
+                .get_reserved_ranges_exact(key, &missing, current_io_priority(), &memory)
                 .await?;
             check_current_interrupt_now()?;
             let mut fills = Vec::new();

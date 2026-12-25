@@ -16,7 +16,9 @@ use tantivy::schema::Field;
 use tantivy::{ReloadPolicy, Searcher, SegmentReader};
 use tantivy_fst::raw::Fst;
 
-use super::tantivy_hotcache::{Ksp2BlockFetcher, FT_RANGE_BLOCK_SIZE as BLOCK};
+use super::tantivy_hotcache::{
+    retained_reader_bytes, Ksp2BlockFetcher, FT_RANGE_BLOCK_SIZE as BLOCK,
+};
 use super::term_hotcache::Window;
 use super::term_info;
 use crate::error::{KallimaError, Result};
@@ -402,9 +404,11 @@ impl Pages<'_> {
 
     fn load_batch(&mut self, ids: &[u64]) -> io::Result<()> {
         let batched = if ids.len() as u64 * BLOCK <= self.source.prefetch_budget() {
-            match self.source.fetch_block_set(ids) {
+            match self.source.fetch_leased_block_set(ids) {
                 Err(KallimaError::ResourceExhausted { pool, .. })
-                    if pool == crate::runtime::MemoryPoolKind::InflightIo.as_str() =>
+                    if pool == crate::runtime::MemoryPoolKind::InflightIo.as_str()
+                        || pool
+                            == crate::runtime::MemoryPoolKind::BlockAndPartitionCache.as_str() =>
                 {
                     None
                 }
@@ -418,7 +422,10 @@ impl Pages<'_> {
         } else {
             ids.iter()
                 .map(|&id| {
-                    let mut blocks = self.source.fetch_blocks(id, id).map_err(io::Error::other)?;
+                    let mut blocks = self
+                        .source
+                        .fetch_leased_blocks(id, id)
+                        .map_err(io::Error::other)?;
                     if blocks.len() != 1 {
                         return Err(invalid());
                     }
@@ -453,6 +460,16 @@ fn project(
     hot: Window<'_>,
 ) -> io::Result<OwnedBytes> {
     let len = (range.end - range.start) as usize;
+    // The query guard limits a single request. The global charge covers
+    // every concurrently live projection, including slices held by Tantivy.
+    // This is an optional plan. Admission pressure falls back to direct reads.
+    let reserve = |bytes| {
+        source.reserve_reader_bytes(bytes).map_err(|e| match e {
+            KallimaError::ResourceExhausted { .. } => io::Error::other(Stop::Full),
+            other => io::Error::other(other),
+        })
+    };
+    let output = reserve((len + tail) as u64)?;
     let mut pages = Pages {
         source,
         hot: None,
@@ -559,6 +576,9 @@ fn project(
     // Older splits already loaded it with the root: always check those bytes.
     let body_empty = hits.is_empty();
     if !body_empty || pages.hot.is_none() || probe.keep_empty {
+        // The packed directory's 39-byte records bound its temporary
+        // Vec<Range<usize>>. Transport blocks have independent leases.
+        let _directory = reserve(expected as u64)?;
         if paged {
             let directory = len..len + expected;
             pages.load(std::slice::from_ref(&directory))?;
@@ -613,6 +633,9 @@ fn project(
     // Never expose a map with missing pages. Emit a complete query-only FST
     // with original ordinals. Keep the FileSlice length by putting unused
     // padding after the header: v2 edges are relative, except the null edge.
+    // The builder's node registry and compact FST coexist with the pages.
+    // Reserve only for this phase, after all remote blocks were released.
+    let _builder = reserve(SCRATCH)?;
     let mut builder = tantivy_fst::MapBuilder::memory();
     for &(key, ord) in &hits {
         builder.insert(key, ord).map_err(|_| invalid())?;
@@ -632,7 +655,7 @@ fn project(
     {
         return Err(io::Error::other(Stop::Full));
     }
-    let bytes = OwnedBytes::new(pages.bytes);
+    let bytes = retained_reader_bytes(pages.bytes, output);
     probe.info = Some((pages.range.end, bytes.slice(len..len + tail)));
     Ok(bytes.slice(0..len))
 }
@@ -643,13 +666,28 @@ mod tests {
 
     // Exercise the real Tantivy writer and reader, including the inline
     // reference ordinal of a block, a distant ordinal and the short tail.
-    #[derive(Debug)]
     struct Dictionary {
         data: Vec<u8>,
         reads: std::sync::Mutex<Vec<Range<u64>>>,
+        memory: Arc<crate::runtime::MemoryManager>,
+    }
+
+    impl std::fmt::Debug for Dictionary {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Dictionary")
+        }
     }
 
     impl Ksp2BlockFetcher for Dictionary {
+        fn reserve_reader_bytes(
+            &self,
+            n: u64,
+        ) -> Result<Option<crate::runtime::MemoryReservation>> {
+            self.memory
+                .try_reserve(crate::runtime::MemoryPoolKind::HotReaders, n)
+                .map(Some)
+        }
+
         fn total_len(&self) -> u64 {
             self.data.len() as u64
         }
@@ -696,9 +734,11 @@ mod tests {
             let size = u64::from_le_bytes(data[end..end + 8].try_into().unwrap()) as usize;
             assert_eq!(size.cmp(&term_info::MAX_STORE), n.cmp(&103_713));
             let map = end - size;
+            let memory = crate::runtime::MemoryManager::new(end as u64 + SCRATCH);
             let source = Arc::new(Dictionary {
                 data,
                 reads: Default::default(),
+                memory: memory.clone(),
             });
             let mut probe = Probe {
                 fetcher: source.clone(),
@@ -716,10 +756,24 @@ mod tests {
                 start: 0,
                 slices: &[],
             };
+            memory.inject_oom_after(0);
+            let err = project(source.as_ref(), 0..map as u64, &mut probe, size, hot).unwrap_err();
+            assert!(matches!(
+                err.get_ref().and_then(|e| e.downcast_ref::<Stop>()),
+                Some(Stop::Full)
+            ));
+            assert!(source.reads.lock().unwrap().is_empty());
+            assert_eq!(memory.used_bytes(), 0);
             let fst = project(source.as_ref(), 0..map as u64, &mut probe, size, hot)?;
             let (_, info) = probe.info.take().unwrap();
+            assert_eq!(memory.stats().peak_bytes, end as u64 + SCRATCH);
+            assert_eq!(memory.used_bytes(), end as u64);
             let mut bytes = fst.as_slice().to_vec();
+            drop(fst);
+            assert_eq!(memory.used_bytes(), end as u64);
             bytes.extend_from_slice(&info);
+            drop(info);
+            assert_eq!(memory.used_bytes(), 0);
             bytes.extend_from_slice(&source.data[end..]);
             let full = TermDictionary::open(FileSlice::from(source.data.clone()))?;
             let sparse = TermDictionary::open(FileSlice::from(bytes))?;
@@ -744,8 +798,10 @@ mod tests {
                 let damaged = Dictionary {
                     data: corrupt,
                     reads: Default::default(),
+                    memory: memory.clone(),
                 };
                 assert!(project(&damaged, 0..map as u64, &mut probe, size, hot).is_err());
+                assert_eq!(memory.used_bytes(), 0);
             } else {
                 // A legacy split without optional hot slices keeps the old
                 // root + whole small-store plan through the exact boundary.

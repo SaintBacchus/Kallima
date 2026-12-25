@@ -99,7 +99,7 @@ impl DocsFrame {
         Ok(raw)
     }
 
-    pub(crate) fn decode_into(&self, bytes: &[u8], raw: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn reader<'a>(&self, bytes: &'a [u8]) -> Result<impl Read + 'a> {
         if bytes.is_empty()
             || self.range.end.checked_sub(self.range.start) != Some(bytes.len() as u64)
         {
@@ -123,6 +123,11 @@ impl DocsFrame {
         let mut decoder =
             zstd::Decoder::with_buffer(bytes).map_err(|_| corrupt("invalid Zstd header"))?;
         decoder.window_log_max(23)?;
+        Ok(decoder)
+    }
+
+    pub(crate) fn decode_into(&self, bytes: &[u8], raw: &mut Vec<u8>) -> Result<()> {
+        let decoder = self.reader(bytes)?;
         let decoded = decoder
             .take(self.raw_len + 1)
             .read_to_end(raw)

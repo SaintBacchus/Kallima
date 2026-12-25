@@ -27,7 +27,9 @@ use crate::error::{KallimaError, Result};
 use crate::observability::ObservabilityHub;
 use crate::runtime::context::RangeWindow;
 use crate::runtime::context::{check_current_interrupt_now, current_exec_context, current_profile};
-use crate::runtime::{ExecutionContext, MemoryManager, MemoryPoolKind, MemoryReservation};
+use crate::runtime::{
+    ExecutionContext, MemoryManager, MemoryPoolKind, MemoryReservation, QueryMemoryGuard,
+};
 
 tokio::task_local! {
     static CURRENT_IO_PRIORITY: IoPriority;
@@ -213,7 +215,69 @@ impl TokenBucketLimiter {
 // Raw scheduler callers return only bytes. Never let them lead a split
 // storage read, which needs object metadata even for a full-sized chunk.
 type RangeDedupKey = (String, Range<u64>, bool);
-type SharedRangeResult = std::result::Result<Option<RangeChunk>, String>;
+type SharedRangeResult = std::result::Result<Option<RangeChunk>, SharedRangeError>;
+
+enum SharedRangeError {
+    Storage(String),
+    Exhausted(&'static str, u64, u64),
+}
+
+// The transfer semaphore limits active I/O only. The memory charge belongs to
+// the backing allocation, including clones, single-flight waiters and slices.
+struct RetainedBody {
+    bytes: Bytes,
+    _memory: Option<MemoryReservation>,
+    _query: Option<Arc<QueryMemoryGuard>>,
+}
+
+impl AsRef<[u8]> for RetainedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub(super) fn retain_body(
+    bytes: Bytes,
+    mut memory: Option<MemoryReservation>,
+    query: Option<Arc<QueryMemoryGuard>>,
+) -> Result<Bytes> {
+    if bytes.is_empty() {
+        return Ok(Bytes::new());
+    }
+    if let Some(held) = &mut memory {
+        // A short final chunk releases the unused part of its estimate.
+        let unused = held
+            .bytes()
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact("response exceeded its admitted length".into())
+            })?;
+        held.shrink(unused);
+    } else if query.as_ref().is_none_or(|q| q.bytes() == 0) {
+        return Ok(bytes);
+    }
+    Ok(Bytes::from_owner(RetainedBody {
+        bytes,
+        _memory: memory,
+        _query: query,
+    }))
+}
+
+// Keep transport permits separate from the backing allocation. A staged
+// upload moves memory into the blocking reader, then the payload's owner.
+// Normal PUTs keep their original admission through the retry loop.
+pub(super) struct Transfer {
+    _permit: IoPermit,
+    _byte_permit: Option<OwnedSemaphorePermit>,
+    pub(super) memory: Option<MemoryReservation>,
+    priority: IoPriority,
+    bytes: u64,
+    started: Instant,
+}
+
+// Each physical attempt takes its own reservation, including local readers
+// which may outlive the async request after cancellation or a losing hedge.
+pub(super) type PendingRange = (RangeChunk, Option<MemoryReservation>);
 
 struct InflightRangeEntry {
     tx: watch::Sender<Option<SharedRangeResult>>,
@@ -257,6 +321,14 @@ const RECOVERY_MASK: u64 = 0xff;
 
 /// Per-`StorageClient` scheduler v2.
 pub struct IoScheduler {
+    pub(super) shared: Arc<SharedIo>,
+    range_dedup: Mutex<HashMap<RangeDedupKey, Arc<InflightRangeEntry>>>,
+    runtime_hooks: RwLock<Option<RuntimeHooks>>,
+}
+
+/// Transport admission and statistics remain shared across engines.
+/// In-flight response owners and their memory budgets never cross engines.
+pub(super) struct SharedIo {
     cfg: IoConfig,
     crit: Arc<Semaphore>,
     fg: Arc<Semaphore>,
@@ -273,7 +345,6 @@ pub struct IoScheduler {
     standalone_window: RangeWindow,
     recovery_state: AtomicU64,
     bg_limiter: TokenBucketLimiter,
-    range_dedup: Mutex<HashMap<RangeDedupKey, Arc<InflightRangeEntry>>>,
     hedge_credits: AtomicI64,
     retries: AtomicU64,
     bg_io_ops: AtomicU64,
@@ -282,20 +353,22 @@ pub struct IoScheduler {
     bg_throttled_us: AtomicU64,
     injected_transient_failures: AtomicU64,
     jitter_state: AtomicU64,
-    runtime_hooks: RwLock<Option<RuntimeHooks>>,
 }
 
 impl std::fmt::Debug for IoScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IoScheduler")
-            .field("cfg", &self.cfg)
-            .field("retries", &self.retries.load(Ordering::Relaxed))
-            .field("bg_io_ops", &self.bg_io_ops.load(Ordering::Relaxed))
+            .field("cfg", &self.shared.cfg)
+            .field("retries", &self.shared.retries.load(Ordering::Relaxed))
+            .field("bg_io_ops", &self.shared.bg_io_ops.load(Ordering::Relaxed))
             .field(
                 "range_dedup_hits",
-                &self.range_dedup_hits.load(Ordering::Relaxed),
+                &self.shared.range_dedup_hits.load(Ordering::Relaxed),
             )
-            .field("hedged_reads", &self.hedged_reads.load(Ordering::Relaxed))
+            .field(
+                "hedged_reads",
+                &self.shared.hedged_reads.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -323,38 +396,55 @@ impl IoScheduler {
         .clamp(1, max_units) as usize;
 
         Self {
-            crit: Arc::new(Semaphore::new(crit_conc)),
-            fg: Arc::new(Semaphore::new(fg_conc)),
-            prewarm: Arc::new(Semaphore::new(prewarm_conc)),
-            bg: Arc::new(Semaphore::new(bg_conc)),
-            crit_inflight: Arc::new(AtomicU64::new(0)),
-            fg_inflight: Arc::new(AtomicU64::new(0)),
-            prewarm_inflight: Arc::new(AtomicU64::new(0)),
-            bg_inflight: Arc::new(AtomicU64::new(0)),
-            inflight_byte_sem: Arc::new(Semaphore::new(max_permits)),
-            inflight_byte_max_permits: max_permits as u32,
-            byte_unit,
-            range_cost: RangeCost::default(),
-            standalone_window: RangeWindow::default(),
-            recovery_state: AtomicU64::new(0),
-            bg_limiter: TokenBucketLimiter::new(cfg.max_bg_bytes_per_sec),
+            shared: Arc::new(SharedIo {
+                crit: Arc::new(Semaphore::new(crit_conc)),
+                fg: Arc::new(Semaphore::new(fg_conc)),
+                prewarm: Arc::new(Semaphore::new(prewarm_conc)),
+                bg: Arc::new(Semaphore::new(bg_conc)),
+                crit_inflight: Arc::new(AtomicU64::new(0)),
+                fg_inflight: Arc::new(AtomicU64::new(0)),
+                prewarm_inflight: Arc::new(AtomicU64::new(0)),
+                bg_inflight: Arc::new(AtomicU64::new(0)),
+                inflight_byte_sem: Arc::new(Semaphore::new(max_permits)),
+                inflight_byte_max_permits: max_permits as u32,
+                byte_unit,
+                range_cost: RangeCost::default(),
+                standalone_window: RangeWindow::default(),
+                recovery_state: AtomicU64::new(0),
+                bg_limiter: TokenBucketLimiter::new(cfg.max_bg_bytes_per_sec),
+                // Start with 1 hedge credit (= 20 units) so the first slow tail read can hedge while
+                // enforcing <= 5% steady-state overhead thereafter (+1 per fg range, -20 per hedge).
+                hedge_credits: AtomicI64::new(HEDGE_TOKEN_COST),
+                cfg,
+                retries: AtomicU64::new(0),
+                bg_io_ops: AtomicU64::new(0),
+                range_dedup_hits: AtomicU64::new(0),
+                hedged_reads: AtomicU64::new(0),
+                bg_throttled_us: AtomicU64::new(0),
+                injected_transient_failures: AtomicU64::new(0),
+                jitter_state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            }),
             range_dedup: Mutex::new(HashMap::new()),
-            // Start with 1 hedge credit (= 20 units) so the first slow tail read can hedge while
-            // enforcing <= 5% steady-state overhead thereafter (+1 per fg range, -20 per hedge).
-            hedge_credits: AtomicI64::new(HEDGE_TOKEN_COST),
-            cfg,
-            retries: AtomicU64::new(0),
-            bg_io_ops: AtomicU64::new(0),
-            range_dedup_hits: AtomicU64::new(0),
-            hedged_reads: AtomicU64::new(0),
-            bg_throttled_us: AtomicU64::new(0),
-            injected_transient_failures: AtomicU64::new(0),
-            jitter_state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
             runtime_hooks: RwLock::new(None),
         }
     }
 
     /// Attaches [`MemoryManager`] (`InflightIo` pool) and [`ObservabilityHub`] (storage & queue-wait histograms).
+    pub(super) fn for_engine(
+        &self,
+        memory: Arc<MemoryManager>,
+        observability: Arc<ObservabilityHub>,
+    ) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            range_dedup: Mutex::new(HashMap::new()),
+            runtime_hooks: RwLock::new(Some(RuntimeHooks {
+                memory,
+                observability,
+            })),
+        }
+    }
+
     pub fn attach_runtime(&self, memory: Arc<MemoryManager>, observability: Arc<ObservabilityHub>) {
         let mut guard = self
             .runtime_hooks
@@ -374,62 +464,67 @@ impl IoScheduler {
     }
 
     pub fn config(&self) -> &IoConfig {
-        &self.cfg
+        &self.shared.cfg
     }
 
     pub fn retries(&self) -> u64 {
-        self.retries.load(Ordering::Relaxed)
+        self.shared.retries.load(Ordering::Relaxed)
     }
 
     pub fn bg_io_ops(&self) -> u64 {
-        self.bg_io_ops.load(Ordering::Relaxed)
+        self.shared.bg_io_ops.load(Ordering::Relaxed)
     }
 
     pub fn range_dedup_hits(&self) -> u64 {
-        self.range_dedup_hits.load(Ordering::Relaxed)
+        self.shared.range_dedup_hits.load(Ordering::Relaxed)
     }
 
     pub fn hedged_reads(&self) -> u64 {
-        self.hedged_reads.load(Ordering::Relaxed)
+        self.shared.hedged_reads.load(Ordering::Relaxed)
     }
 
     pub fn bg_throttled_us(&self) -> u64 {
-        self.bg_throttled_us.load(Ordering::Relaxed)
+        self.shared.bg_throttled_us.load(Ordering::Relaxed)
     }
 
     /// Number of operations currently holding a permit in `priority`'s pool.
     pub fn inflight(&self, priority: IoPriority) -> u64 {
         match priority {
-            IoPriority::Critical => self.crit_inflight.load(Ordering::Relaxed),
-            IoPriority::Foreground => self.fg_inflight.load(Ordering::Relaxed),
-            IoPriority::Prewarm => self.prewarm_inflight.load(Ordering::Relaxed),
-            IoPriority::Background => self.bg_inflight.load(Ordering::Relaxed),
+            IoPriority::Critical => self.shared.crit_inflight.load(Ordering::Relaxed),
+            IoPriority::Foreground => self.shared.fg_inflight.load(Ordering::Relaxed),
+            IoPriority::Prewarm => self.shared.prewarm_inflight.load(Ordering::Relaxed),
+            IoPriority::Background => self.shared.bg_inflight.load(Ordering::Relaxed),
         }
     }
 
     /// Deterministic fault injection: the next `n` storage operations each fail once with a
     /// transient `503` before their real work runs.
     pub fn inject_transient_failures(&self, n: u64) {
-        self.injected_transient_failures
+        self.shared
+            .injected_transient_failures
             .fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn remaining_injected_failures(&self) -> u64 {
-        self.injected_transient_failures.load(Ordering::Relaxed)
+        self.shared
+            .injected_transient_failures
+            .load(Ordering::Relaxed)
     }
 
     fn take_injected_failure(&self) -> bool {
-        let mut cur = self.injected_transient_failures.load(Ordering::Relaxed);
+        let mut cur = self
+            .shared
+            .injected_transient_failures
+            .load(Ordering::Relaxed);
         loop {
             if cur == 0 {
                 return false;
             }
-            match self.injected_transient_failures.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .shared
+                .injected_transient_failures
+                .compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
@@ -439,10 +534,10 @@ impl IoScheduler {
     pub async fn acquire(&self, priority: IoPriority) -> Result<IoPermit> {
         check_current_interrupt_now()?;
         let (sem, gauge) = match priority {
-            IoPriority::Critical => (&self.crit, &self.crit_inflight),
-            IoPriority::Foreground => (&self.fg, &self.fg_inflight),
-            IoPriority::Prewarm => (&self.prewarm, &self.prewarm_inflight),
-            IoPriority::Background => (&self.bg, &self.bg_inflight),
+            IoPriority::Critical => (&self.shared.crit, &self.shared.crit_inflight),
+            IoPriority::Foreground => (&self.shared.fg, &self.shared.fg_inflight),
+            IoPriority::Prewarm => (&self.shared.prewarm, &self.shared.prewarm_inflight),
+            IoPriority::Background => (&self.shared.bg, &self.shared.bg_inflight),
         };
         let t_wait = Instant::now();
         let permit = if let Some(ctx) = current_exec_context() {
@@ -469,21 +564,22 @@ impl IoScheduler {
         })
     }
 
-    async fn acquire_inflight_bytes(
+    pub(super) async fn acquire_inflight_bytes(
         &self,
         est_bytes: u64,
     ) -> Result<(Option<OwnedSemaphorePermit>, Option<MemoryReservation>)> {
         if est_bytes == 0 {
             return Ok((None, None));
         }
-        let byte_permit = if self.cfg.max_inflight_bytes > 0 {
+        let byte_permit = if self.shared.cfg.max_inflight_bytes > 0 {
             let units = est_bytes
-                .div_ceil(self.byte_unit)
-                .clamp(1, self.inflight_byte_max_permits as u64) as u32;
+                .div_ceil(self.shared.byte_unit)
+                .clamp(1, self.shared.inflight_byte_max_permits as u64)
+                as u32;
             let t_wait = Instant::now();
             let p = if let Some(ctx) = current_exec_context() {
                 tokio::select! {
-                    res = self.inflight_byte_sem.clone().acquire_many_owned(units) => {
+                    res = self.shared.inflight_byte_sem.clone().acquire_many_owned(units) => {
                         res.map_err(|_| KallimaError::Storage("inflight byte semaphore closed".into()))?
                     }
                     _ = ctx.cancel_token.cancelled() => {
@@ -491,7 +587,8 @@ impl IoScheduler {
                     }
                 }
             } else {
-                self.inflight_byte_sem
+                self.shared
+                    .inflight_byte_sem
                     .clone()
                     .acquire_many_owned(units)
                     .await
@@ -503,30 +600,25 @@ impl IoScheduler {
             None
         };
 
-        let mem_res = if let Some((mem, _)) = self.runtime_hooks() {
-            // The semaphore limits concurrent transfers. A single large buffer still
-            // needs a reservation for its entire estimated size.
-            let reserve_bytes = est_bytes;
-            if reserve_bytes > 0 {
-                Some(mem.try_reserve(MemoryPoolKind::InflightIo, reserve_bytes)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // A single transfer can exceed the I/O window. Always charge its full size.
+        let mem_res = self.reserve_range_assembly(est_bytes)?;
         Ok((byte_permit, mem_res))
     }
 
     /// Smoothly paces background/prewarm transfer bandwidth according to `io.max_bg_bytes_per_sec`.
     pub async fn throttle_background_bytes(&self, priority: IoPriority, bytes: u64) -> Result<()> {
-        if !priority.is_background_class() || self.cfg.max_bg_bytes_per_sec == 0 || bytes == 0 {
+        if !priority.is_background_class()
+            || self.shared.cfg.max_bg_bytes_per_sec == 0
+            || bytes == 0
+        {
             return Ok(());
         }
-        let wait = self.bg_limiter.reserve_wait(bytes);
+        let wait = self.shared.bg_limiter.reserve_wait(bytes);
         if !wait.is_zero() {
             let wait_us = wait.as_micros() as u64;
-            self.bg_throttled_us.fetch_add(wait_us, Ordering::Relaxed);
+            self.shared
+                .bg_throttled_us
+                .fetch_add(wait_us, Ordering::Relaxed);
             self.record_io_queue_wait(wait_us);
             self.sleep_cancellable(wait).await?;
         }
@@ -551,11 +643,13 @@ impl IoScheduler {
     async fn backoff(&self, attempt: usize) -> Result<()> {
         let exp = 1u64.checked_shl(attempt.min(16) as u32).unwrap_or(u64::MAX);
         let base = self
+            .shared
             .cfg
             .retry_base_ms
             .saturating_mul(exp)
             .min(MAX_BACKOFF_MS);
         let state = self
+            .shared
             .jitter_state
             .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
         let mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -603,23 +697,54 @@ impl IoScheduler {
         &self,
         priority: IoPriority,
         est_bytes: u64,
+        op: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let transfer = self.admit_transfer(priority, est_bytes).await?;
+        self.execute_admitted(transfer, op).await
+    }
+
+    pub(super) async fn admit_transfer(
+        &self,
+        priority: IoPriority,
+        bytes: u64,
+    ) -> Result<Transfer> {
+        check_current_interrupt_now()?;
+        let started = Instant::now();
+        let permit = self.acquire(priority).await?;
+        let (byte_permit, memory) = self.acquire_inflight_bytes(bytes).await?;
+        Ok(Transfer {
+            _permit: permit,
+            _byte_permit: byte_permit,
+            memory,
+            priority,
+            bytes,
+            started,
+        })
+    }
+
+    pub(super) async fn execute_admitted<T, F, Fut>(
+        &self,
+        transfer: Transfer,
         mut op: F,
     ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        check_current_interrupt_now()?;
-        let t0 = Instant::now();
-        let _permit = self.acquire(priority).await?;
-        let (_byte_permit, _mem_res) = self.acquire_inflight_bytes(est_bytes).await?;
-        self.throttle_background_bytes(priority, est_bytes).await?;
+        let priority = transfer.priority;
+        let t0 = transfer.started;
+        self.throttle_background_bytes(priority, transfer.bytes)
+            .await?;
 
         if priority == IoPriority::Background {
-            self.bg_io_ops.fetch_add(1, Ordering::Relaxed);
+            self.shared.bg_io_ops.fetch_add(1, Ordering::Relaxed);
         }
 
-        let max_retries = self.cfg.max_retries;
+        let max_retries = self.shared.cfg.max_retries;
         let mut attempt = 0usize;
         let result = loop {
             check_current_interrupt_now()?;
@@ -627,7 +752,7 @@ impl IoScheduler {
                 if attempt >= max_retries {
                     break Err(injected_transient_error());
                 }
-                self.retries.fetch_add(1, Ordering::Relaxed);
+                self.shared.retries.fetch_add(1, Ordering::Relaxed);
                 self.backoff(attempt).await?;
                 attempt += 1;
                 continue;
@@ -635,7 +760,7 @@ impl IoScheduler {
             match op().await {
                 Ok(v) => break Ok(v),
                 Err(e) if attempt < max_retries && is_transient_storage_error(&e) => {
-                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    self.shared.retries.fetch_add(1, Ordering::Relaxed);
                     self.backoff(attempt).await?;
                     attempt += 1;
                 }
@@ -648,12 +773,12 @@ impl IoScheduler {
     }
 
     fn try_consume_hedge_credit(&self) -> bool {
-        let mut cur = self.hedge_credits.load(Ordering::Acquire);
+        let mut cur = self.shared.hedge_credits.load(Ordering::Acquire);
         loop {
             if cur < HEDGE_TOKEN_COST {
                 return false;
             }
-            match self.hedge_credits.compare_exchange_weak(
+            match self.shared.hedge_credits.compare_exchange_weak(
                 cur,
                 cur - HEDGE_TOKEN_COST,
                 Ordering::AcqRel,
@@ -666,12 +791,12 @@ impl IoScheduler {
     }
 
     fn earn_hedge_credit(&self) {
-        let mut cur = self.hedge_credits.load(Ordering::Relaxed);
+        let mut cur = self.shared.hedge_credits.load(Ordering::Relaxed);
         loop {
             if cur >= HEDGE_TOKEN_MAX {
                 return;
             }
-            match self.hedge_credits.compare_exchange_weak(
+            match self.shared.hedge_credits.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::Relaxed,
@@ -699,11 +824,19 @@ impl IoScheduler {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Option<Bytes>>>,
     {
-        self.execute_chunk_dedup(path_key, range, priority, false, || async {
-            Ok(op().await?.map(|bytes| RangeChunk {
-                bytes,
-                object: None,
-            }))
+        self.execute_chunk_dedup(path_key, range, priority, false, |memory| {
+            let read = op();
+            async move {
+                Ok(read.await?.map(|bytes| {
+                    (
+                        RangeChunk {
+                            bytes,
+                            object: None,
+                        },
+                        memory,
+                    )
+                }))
+            }
         })
         .await
         .map(|out| out.map(|chunk| chunk.bytes))
@@ -718,12 +851,12 @@ impl IoScheduler {
         op: F,
     ) -> Result<Option<RangeChunk>>
     where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<Option<RangeChunk>>>,
+        F: Fn(Option<MemoryReservation>) -> Fut,
+        Fut: Future<Output = Result<Option<PendingRange>>>,
     {
         let requested = range.end.saturating_sub(range.start);
-        let available = self.cfg.max_inflight_bytes;
-        if self.cfg.adaptive_ranges && available != 0 && requested > available {
+        let available = self.shared.cfg.max_inflight_bytes;
+        if self.shared.cfg.adaptive_ranges && available != 0 && requested > available {
             // The StorageClient splits such reads before they enter single-flight.
             return Err(KallimaError::ResourceExhausted {
                 pool: "inflight range",
@@ -734,16 +867,8 @@ impl IoScheduler {
         // Keep the retry and hedge futures off the caller's stack. A routed
         // read can nest several Range futures under its own cancellation guards.
         let request = Box::pin(self.run_range_dedup((path_key, range, from_store), priority, op));
-        let Some(ctx) = current_exec_context() else {
-            return request.await;
-        };
-        // Cover followers, admission, active requests and retry sleeps with one
-        // cancellation boundary. Dropping a leader lets unrelated followers retry.
-        tokio::select! {
-            biased;
-            err = range_interrupt(&ctx) => Err(err),
-            result = request => result,
-        }
+        // Dropping a cancelled leader lets unrelated followers retry.
+        cancellable_read(request).await
     }
 
     async fn run_range_dedup<F, Fut>(
@@ -753,8 +878,8 @@ impl IoScheduler {
         op: F,
     ) -> Result<Option<RangeChunk>>
     where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<Option<RangeChunk>>>,
+        F: Fn(Option<MemoryReservation>) -> Fut,
+        Fut: Future<Output = Result<Option<PendingRange>>>,
     {
         let range = &dedup_key.1;
         loop {
@@ -780,11 +905,22 @@ impl IoScheduler {
                 Role::Follower(mut rx) => {
                     match rx.wait_for(|v| v.is_some()).await {
                         Ok(guard) => {
-                            self.range_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                            self.shared.range_dedup_hits.fetch_add(1, Ordering::Relaxed);
                             if let Some(res) = guard.as_ref() {
                                 return match res {
                                     Ok(b) => Ok(b.clone()),
-                                    Err(msg) => Err(KallimaError::Storage(msg.clone())),
+                                    Err(SharedRangeError::Storage(msg)) => {
+                                        Err(KallimaError::Storage(msg.clone()))
+                                    }
+                                    Err(SharedRangeError::Exhausted(
+                                        pool,
+                                        requested,
+                                        available,
+                                    )) => Err(KallimaError::ResourceExhausted {
+                                        pool,
+                                        requested: *requested,
+                                        available: *available,
+                                    }),
                                 };
                             }
                         }
@@ -811,7 +947,14 @@ impl IoScheduler {
                             | KallimaError::DeadlineExceeded { .. }
                             | KallimaError::CircuitBreakerTripped { .. },
                         ) => return res,
-                        Err(e) => Err(e.to_string()),
+                        // Optional wider reads fall back on admission pressure.
+                        // Followers must see the same typed failure as the leader.
+                        Err(KallimaError::ResourceExhausted {
+                            pool,
+                            requested,
+                            available,
+                        }) => Err(SharedRangeError::Exhausted(pool, *requested, *available)),
+                        Err(e) => Err(SharedRangeError::Storage(e.to_string())),
                     };
                     let _ = entry.tx.send(Some(shared));
                     guard.completed = true;
@@ -839,15 +982,16 @@ impl IoScheduler {
     // reads. A throttled client admits a single new read per query until it
     // has seen enough successful attempts to drain the previous wave.
     fn range_width(&self, priority: IoPriority, bytes: u64) -> usize {
-        let limit = self.cfg.max_parallel_ranges.max(1);
-        if !self.cfg.adaptive_ranges {
+        let limit = self.shared.cfg.max_parallel_ranges.max(1);
+        if !self.shared.cfg.adaptive_ranges {
             return limit;
         }
-        if self.recovery_state.load(Ordering::Relaxed) & RECOVERY_MASK != 0 {
+        if self.shared.recovery_state.load(Ordering::Relaxed) & RECOVERY_MASK != 0 {
             return 1;
         }
-        if self.cfg.max_inflight_bytes != 0 {
-            let remaining = self.inflight_byte_sem.available_permits() as u64 * self.byte_unit;
+        if self.shared.cfg.max_inflight_bytes != 0 {
+            let remaining =
+                self.shared.inflight_byte_sem.available_permits() as u64 * self.shared.byte_unit;
             if remaining < bytes {
                 return 1;
             }
@@ -860,10 +1004,10 @@ impl IoScheduler {
         // Do not fill the foreground FIFO with another wave of ranges
         // while reads and writes already occupy all slots. The last
         // leader always makes progress through the fair hard semaphore.
-        if priority == IoPriority::Foreground && self.fg.available_permits() == 0 {
+        if priority == IoPriority::Foreground && self.shared.fg.available_permits() == 0 {
             return 1;
         }
-        self.range_cost.window(limit)
+        self.shared.range_cost.window(limit)
     }
 
     async fn execute_range_maybe_hedged<F, Fut>(
@@ -873,21 +1017,21 @@ impl IoScheduler {
         op: &F,
     ) -> Result<Option<RangeChunk>>
     where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<Option<RangeChunk>>>,
+        F: Fn(Option<MemoryReservation>) -> Fut,
+        Fut: Future<Output = Result<Option<PendingRange>>>,
     {
         // Acquire after single-flight election and before global IO permits.
         // Independent segment batches must share the query's fan-out budget.
         let ctx = current_exec_context();
         let slots = ctx
             .as_ref()
-            .map(|c| c.range_slots(self.cfg.max_parallel_ranges));
+            .map(|c| c.range_slots(self.shared.cfg.max_parallel_ranges));
         // Standalone calls have no query semaphore. Share one client window
         // across batches and hedges, also when using a fixed fan-out.
         let window = match &ctx {
-            Some(ctx) if self.cfg.adaptive_ranges => Some(&ctx.range_window),
+            Some(ctx) if self.shared.cfg.adaptive_ranges => Some(&ctx.range_window),
             Some(_) => None,
-            None => Some(&self.standalone_window),
+            None => Some(&self.shared.standalone_window),
         };
         let start = Instant::now();
         let _slot = match slots {
@@ -907,7 +1051,7 @@ impl IoScheduler {
         if let Some(prof) = profile {
             if window_permit
                 .as_ref()
-                .is_some_and(|p| p.1 < self.cfg.max_parallel_ranges)
+                .is_some_and(|p| p.1 < self.shared.cfg.max_parallel_ranges)
             {
                 prof.record_narrow_window();
             }
@@ -918,26 +1062,29 @@ impl IoScheduler {
         check_current_interrupt_now()?;
         // Observe every physical attempt, including retries and hedges. Neither
         // a queue wait nor retry backoff contributes to the latency estimate.
-        let attempt = || async {
-            let generation = if self.cfg.adaptive_ranges {
-                self.recovery_state.load(Ordering::Relaxed) & !RECOVERY_MASK
+        let attempt = |memory| async move {
+            let generation = if self.shared.cfg.adaptive_ranges {
+                self.shared.recovery_state.load(Ordering::Relaxed) & !RECOVERY_MASK
             } else {
                 0
             };
             let _active = profile.map(|prof| prof.start_range(est_bytes));
-            let result = op().await;
-            if self.cfg.adaptive_ranges {
+            let result = op(memory).await;
+            if self.shared.cfg.adaptive_ranges {
                 match &result {
                     Err(e) if is_transient_storage_error(e) => {
-                        let reads = self.cfg.max_parallel_ranges.clamp(1, 16) as u64;
-                        self.recovery_state
-                            .update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                        let reads = self.shared.cfg.max_parallel_ranges.clamp(1, 16) as u64;
+                        self.shared.recovery_state.update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |state| {
                                 let next = (state & !RECOVERY_MASK).wrapping_add(RECOVERY_MASK + 1);
                                 next | (2 * reads)
-                            });
+                            },
+                        );
                     }
-                    Ok(Some(chunk)) if chunk.bytes.len() as u64 == est_bytes => {
-                        let _ = self.recovery_state.try_update(
+                    Ok(Some((chunk, _))) if chunk.bytes.len() as u64 == est_bytes => {
+                        let _ = self.shared.recovery_state.try_update(
                             Ordering::Relaxed,
                             Ordering::Relaxed,
                             |state| {
@@ -951,24 +1098,32 @@ impl IoScheduler {
             }
             result
         };
-        let hedge_delay = self.cfg.hedged_read_delay_ms;
+        let hedge_delay = self.shared.cfg.hedged_read_delay_ms;
         let can_hedge = hedge_delay > 0
-            && self.cfg.max_parallel_ranges > 1
+            && self.shared.cfg.max_parallel_ranges > 1
             && priority == IoPriority::Foreground
             && est_bytes > 0
             && est_bytes < HEDGED_MAX_RANGE_BYTES;
 
-        if !can_hedge {
-            return self.execute_with_bytes(priority, est_bytes, attempt).await;
+        if can_hedge {
+            self.earn_hedge_credit();
         }
-
-        self.earn_hedge_credit();
-        check_current_interrupt_now()?;
         let t0 = Instant::now();
         let _permit = self.acquire(priority).await?;
-        let (_byte_permit, _mem_res) = self.acquire_inflight_bytes(est_bytes).await?;
+        let (_byte_permit, memory) = self.acquire_inflight_bytes(est_bytes).await?;
+        self.throttle_background_bytes(priority, est_bytes).await?;
+        if priority == IoPriority::Background {
+            self.shared.bg_io_ops.fetch_add(1, Ordering::Relaxed);
+        }
 
-        let fut1 = self.run_with_retries(&attempt);
+        // Each replica owns its reservation. Only the winner transfers it
+        // into the result, before the leader publishes to other queries.
+        let fut1 = self.run_range_with_retries(&attempt, est_bytes, memory);
+        if !can_hedge {
+            let result = fut1.await;
+            self.record_storage_latency(priority, t0.elapsed().as_micros() as u64);
+            return result;
+        }
         tokio::pin!(fut1);
 
         let res = tokio::select! {
@@ -977,7 +1132,9 @@ impl IoScheduler {
                 // A hedge must never queue behind its own primary.
                 use futures::FutureExt;
                 let extra = (|| {
-                    if self.hedge_credits.load(Ordering::Relaxed) < HEDGE_TOKEN_COST {
+                    if self.shared.hedge_credits.load(Ordering::Relaxed) < HEDGE_TOKEN_COST
+                        || self.available_range_memory() < est_bytes
+                    {
                         return None;
                     }
                     let slot = slots.map(Semaphore::try_acquire).transpose().ok()?;
@@ -989,13 +1146,19 @@ impl IoScheduler {
                     let bytes = self.acquire_inflight_bytes(est_bytes).now_or_never()?.ok()?;
                     self.try_consume_hedge_credit().then_some((slot, adaptive, permit, bytes))
                 })();
-                if let Some(_permits) = extra {
-                    self.hedged_reads.fetch_add(1, Ordering::Relaxed);
-                    let fut2 = self.run_with_retries(&attempt);
+                if let Some((_slot, _window, _permit, (_bytes, memory))) = extra {
+                    self.shared.hedged_reads.fetch_add(1, Ordering::Relaxed);
+                    let fut2 = self.run_range_with_retries(&attempt, est_bytes, memory);
                     tokio::pin!(fut2);
                     tokio::select! {
-                        r1 = &mut fut1 => r1,
-                        r2 = &mut fut2 => r2,
+                        r1 = &mut fut1 => match r1 {
+                            Err(KallimaError::ResourceExhausted { .. }) => fut2.await,
+                            other => other,
+                        },
+                        r2 = &mut fut2 => match r2 {
+                            Err(KallimaError::ResourceExhausted { .. }) => fut1.await,
+                            other => other,
+                        },
                     }
                 } else {
                     fut1.await
@@ -1007,38 +1170,63 @@ impl IoScheduler {
         res
     }
 
-    async fn run_with_retries<T, F, Fut>(&self, op: &F) -> Result<T>
+    async fn run_range_with_retries<F, Fut>(
+        &self,
+        op: &F,
+        est_bytes: u64,
+        mut memory: Option<MemoryReservation>,
+    ) -> Result<Option<RangeChunk>>
     where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<T>>,
+        F: Fn(Option<MemoryReservation>) -> Fut,
+        Fut: Future<Output = Result<Option<PendingRange>>>,
     {
-        let max_retries = self.cfg.max_retries;
-        let mut attempt = 0usize;
+        let mut attempt = 0;
         loop {
             check_current_interrupt_now()?;
-            if self.take_injected_failure() {
-                if attempt >= max_retries {
-                    return Err(injected_transient_error());
+            let result = if self.take_injected_failure() {
+                Err(injected_transient_error())
+            } else {
+                if attempt > 0 {
+                    memory = self.reserve_range_assembly(est_bytes)?;
                 }
-                self.retries.fetch_add(1, Ordering::Relaxed);
-                self.backoff(attempt).await?;
-                attempt += 1;
-                continue;
-            }
-            match op().await {
-                Ok(v) => return Ok(v),
-                Err(e) if attempt < max_retries && is_transient_storage_error(&e) => {
-                    self.retries.fetch_add(1, Ordering::Relaxed);
+                op(memory.take()).await
+            };
+            match result {
+                Ok(Some((mut chunk, memory))) => {
+                    chunk.bytes = retain_body(chunk.bytes, memory, None)?;
+                    return Ok(Some(chunk));
+                }
+                Err(e)
+                    if attempt < self.shared.cfg.max_retries && is_transient_storage_error(&e) =>
+                {
+                    // No response survives a failed attempt. Keep the transport
+                    // slot, but release memory during backoff and readmit on retry.
+                    drop(memory.take());
+                    self.shared.retries.fetch_add(1, Ordering::Relaxed);
                     self.backoff(attempt).await?;
                     attempt += 1;
                 }
-                Err(e) => return Err(e),
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(err),
             }
         }
     }
 }
 
-async fn range_interrupt(ctx: &ExecutionContext) -> KallimaError {
+// Cover admission, body collection, retries and waiter cancellation. Never
+// race conditional writes here: their remote commit outcome can be unknown.
+pub(super) async fn cancellable_read<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(ctx) = current_exec_context() else {
+        return request.await;
+    };
+    tokio::select! {
+        biased;
+        err = read_interrupt(&ctx) => Err(err),
+        result = request => result,
+    }
+}
+
+async fn read_interrupt(ctx: &ExecutionContext) -> KallimaError {
     while let Some(ms) = ctx.remaining_ms() {
         if let Err(err) = ctx.check_interrupt_now() {
             return err;
@@ -1049,7 +1237,7 @@ async fn range_interrupt(ctx: &ExecutionContext) -> KallimaError {
         }
     }
     ctx.cancel_token.cancelled().await;
-    KallimaError::Cancelled("Range read cancelled".into())
+    KallimaError::Cancelled("storage read cancelled".into())
 }
 
 pub fn injected_transient_error() -> KallimaError {
@@ -1058,6 +1246,9 @@ pub fn injected_transient_error() -> KallimaError {
 
 #[cfg(test)]
 mod adaptive_tests;
+
+#[cfg(test)]
+mod retained_tests;
 
 #[cfg(test)]
 mod tests {

@@ -108,7 +108,7 @@ impl StorageClient {
             .filter_map(|p| journal_prefix(&root, p))
             .collect();
         for prefix in prefixes {
-            self.lists.fetch_add(1, Ordering::Relaxed);
+            self.shared.lists.fetch_add(1, Ordering::Relaxed);
             let fresh = self
                 .io
                 .execute(current_io_priority(), || async {

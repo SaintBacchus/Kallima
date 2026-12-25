@@ -69,7 +69,7 @@ pub async fn ensure_ksp2_hotcache(
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
 ) -> Result<bool> {
-    hydrate_ksp2_hotcache(storage, seg_key, ft_entry, seg_dir, None).await
+    hydrate_ksp2_hotcache(storage, seg_key, ft_entry, seg_dir, None, None).await
 }
 
 /// For consecutive KSEG opens on one cut, a large validated bundle is
@@ -107,6 +107,7 @@ pub(super) async fn hydrate_ksp2_hotcache(
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
     prefetched: Option<JoinedProbe<'_>>,
+    memory: Option<&Arc<crate::runtime::MemoryManager>>,
 ) -> Result<bool> {
     if ft_entry.encoding != EntryEncoding::Raw || ft_entry.compressed_len != ft_entry.raw_len {
         return Err(KallimaError::CorruptArtifact(
@@ -161,6 +162,9 @@ pub(super) async fn hydrate_ksp2_hotcache(
         )));
     }
 
+    let mut scratch = memory
+        .map(|m| m.try_reserve(crate::runtime::MemoryPoolKind::HotReaders, bundle_len))
+        .transpose()?;
     let bundle_bytes: Vec<u8> = if bundle_len <= probe.len() as u64 {
         let start = probe.len() - bundle_len as usize;
         probe[start..].to_vec()
@@ -181,7 +185,7 @@ pub(super) async fn hydrate_ksp2_hotcache(
     };
 
     // Validate trailer CRC32 + zstd Hotcache integrity before persisting to local disk.
-    let _ = Ksp2HotcacheBundle::from_bundle_bytes(&bundle_bytes)?;
+    let _ = Ksp2HotcacheBundle::from_budgeted_bundle(&bundle_bytes, scratch.as_mut())?;
     write_file_atomic(storage, &hot_path, &bundle_bytes)?;
     if let Some(hint) = hint {
         hint.0
@@ -208,7 +212,7 @@ pub(super) async fn hydrate_ksp2_hotcache(
 #[derive(Default)]
 struct InflightResult {
     done: bool,
-    bytes: Option<Arc<[u8]>>,
+    bytes: Option<bytes::Bytes>,
 }
 
 #[cfg(feature = "ft-tantivy")]
@@ -252,6 +256,7 @@ pub struct KsegFtBlockFetcher {
     rt_handle: tokio::runtime::Handle,
     inflight: InflightMap,
     disk: Option<LazyDiskTracker>,
+    _hotcache: Option<crate::runtime::MemoryReservation>,
 }
 
 #[cfg(feature = "ft-tantivy")]
@@ -284,28 +289,29 @@ impl KsegFtBlockFetcher {
         block_disk_path(&self.seg_dir, block_idx)
     }
 
-    fn try_read_local(&self, block_idx: u64, bypass_cache: bool) -> Option<Arc<[u8]>> {
+    fn try_read_local(&self, block_idx: u64, bypass_cache: bool) -> Result<Option<bytes::Bytes>> {
         let expected = self.block_len(block_idx) as usize;
         let key = block_cache_key(&self.seg_key_str, block_idx);
-        if let Some(hit) = self.block_cache.get(&key, bypass_cache) {
+        if let Some(hit) = self.block_cache.get_leased(&key, bypass_cache) {
             if hit.len() == expected {
-                return Some(hit);
+                return Ok(Some(hit));
             }
         }
         let disk_path = self.block_disk_path(block_idx);
-        if let Ok(bytes) = fs::read(&disk_path) {
-            if bytes.len() == expected {
-                if !bypass_cache {
-                    if let Some(disk) = &self.disk {
-                        disk.touch(&disk_path);
-                    }
-                }
-                let arc: Arc<[u8]> = Arc::from(bytes);
-                self.block_cache.insert(key, arc.clone(), bypass_cache);
-                return Some(arc);
+        let block = SegmentedBlockCache::read_file(
+            Some(&self.block_cache),
+            key,
+            bypass_cache,
+            &disk_path,
+            expected,
+            expected,
+        )?;
+        if block.is_some() && !bypass_cache {
+            if let Some(disk) = &self.disk {
+                disk.touch(&disk_path);
             }
         }
-        None
+        Ok(block)
     }
 
     /// Both entry points validate their block IDs before allocating result slots or doing I/O.
@@ -314,7 +320,7 @@ impl KsegFtBlockFetcher {
         count: usize,
         block_at: impl Fn(usize) -> u64,
         exact: bool,
-    ) -> Result<Vec<Arc<[u8]>>> {
+    ) -> Result<Vec<bytes::Bytes>> {
         if self
             .ft_entry_offset
             .checked_add(self.ft_entry_len)
@@ -325,7 +331,7 @@ impl KsegFtBlockFetcher {
             ));
         }
         let bypass = current_bypass_cache();
-        let mut results: Vec<Option<Arc<[u8]>>> = vec![None; count];
+        let mut results: Vec<Option<bytes::Bytes>> = vec![None; count];
 
         // Loop handles the rare case where a peer inflight fetch failed and we take over cleanly.
         for _attempt in 0..3 {
@@ -336,7 +342,7 @@ impl KsegFtBlockFetcher {
                     continue;
                 }
                 let b = block_at(slot);
-                if let Some(local) = self.try_read_local(b, bypass) {
+                if let Some(local) = self.try_read_local(b, bypass)? {
                     *res = Some(local);
                 } else {
                     missing.push((slot, b));
@@ -428,16 +434,16 @@ impl KsegFtBlockFetcher {
                             disk.published(path);
                         }
                     }
-                    let arc: Arc<[u8]> = Arc::from(blk_bytes);
-                    self.block_cache.insert(
+                    let block = SegmentedBlockCache::copy_block(
+                        Some(&self.block_cache),
                         block_cache_key(&self.seg_key_str, b),
-                        arc.clone(),
                         bypass,
-                    );
+                        blk_bytes,
+                    )?;
                     // A tight budget may evict this block immediately, even before
                     // peers wake up. Hand them the same bytes without a cache reread.
-                    notify.0.lock().unwrap_or_else(|e| e.into_inner()).bytes = Some(arc.clone());
-                    results[slot] = Some(arc);
+                    notify.0.lock().unwrap_or_else(|e| e.into_inner()).bytes = Some(block.clone());
+                    results[slot] = Some(block);
                 }
             }
 
@@ -477,11 +483,29 @@ impl KsegFtBlockFetcher {
 
 #[cfg(feature = "ft-tantivy")]
 impl Ksp2BlockFetcher for KsegFtBlockFetcher {
+    fn reserve_reader_bytes(
+        &self,
+        bytes: u64,
+    ) -> Result<Option<crate::runtime::MemoryReservation>> {
+        self.block_cache
+            .memory()
+            .try_reserve(crate::runtime::MemoryPoolKind::HotReaders, bytes)
+            .map(Some)
+    }
+
     fn total_len(&self) -> u64 {
         self.ft_entry_len
     }
 
     fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>> {
+        Ok(self
+            .fetch_leased_blocks(first_block, last_block)?
+            .into_iter()
+            .map(|b| Arc::from(b.as_ref()))
+            .collect())
+    }
+
+    fn fetch_leased_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<bytes::Bytes>> {
         check_current_interrupt_now()?;
         if first_block > last_block {
             return Ok(Vec::new());
@@ -503,6 +527,14 @@ impl Ksp2BlockFetcher for KsegFtBlockFetcher {
     }
 
     fn fetch_block_set(&self, blocks: &[u64]) -> Result<Vec<Arc<[u8]>>> {
+        Ok(self
+            .fetch_leased_block_set(blocks)?
+            .into_iter()
+            .map(|b| Arc::from(b.as_ref()))
+            .collect())
+    }
+
+    fn fetch_leased_block_set(&self, blocks: &[u64]) -> Result<Vec<bytes::Bytes>> {
         check_current_interrupt_now()?;
         // Headroom is a planning hint and may change between probe and fetch.
         let mut remaining = self.prefetch_limit();
@@ -558,8 +590,15 @@ pub(super) fn open_tracked_lazy_ft(
     rt_handle: tokio::runtime::Handle,
     disk: Option<LazyDiskTracker>,
 ) -> Result<Box<dyn FullTextReader>> {
-    let hot_bytes = fs::read(seg_dir.join(FT_HOTCACHE_FILE))?;
-    let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&hot_bytes)?;
+    let path = seg_dir.join(FT_HOTCACHE_FILE);
+    let len = fs::metadata(&path)?.len();
+    let mut charge = block_cache
+        .memory()
+        .try_reserve(crate::runtime::MemoryPoolKind::HotReaders, len)?;
+    let hot_bytes = fs::read(&path)?;
+    let bundle = Ksp2HotcacheBundle::from_budgeted_bundle(&hot_bytes, Some(&mut charge))?;
+    drop(hot_bytes);
+    charge.shrink(len);
     let seg_key_str = seg_key.to_string();
     let fetcher = Arc::new(KsegFtBlockFetcher {
         seg_dir,
@@ -572,6 +611,7 @@ pub(super) fn open_tracked_lazy_ft(
         rt_handle,
         inflight: Mutex::new(HashMap::new()),
         disk,
+        _hotcache: Some(charge),
     });
     open_lazy_tantivy_split_v2(bundle, fetcher, tokenizer_id)
 }
@@ -624,6 +664,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             inflight: Mutex::new(HashMap::new()),
             disk: None,
+            _hotcache: None,
         }
     }
 
@@ -654,7 +695,7 @@ mod tests {
                 assert!(f.fetch_block_set(&[0]).is_err());
             }
             assert_eq!(f.storage.metrics().range_gets, 0);
-            let blocks = f.fetch_block_set(&[0, 1, 3])?;
+            let blocks = f.fetch_leased_block_set(&[0, 1, 3])?;
             assert_eq!(blocks.len(), 3);
             assert_eq!(blocks[0].as_ref(), vec![0; b as usize]);
             assert_eq!(blocks[1].as_ref(), vec![1; b as usize]);
@@ -662,7 +703,7 @@ mod tests {
             assert_eq!(f.storage.metrics().range_gets, 2);
             assert_eq!(f.storage.metrics().bytes_downloaded, 2 * b + 7);
             assert!(!f.block_disk_path(2).exists());
-            assert!(Arc::ptr_eq(&blocks[0], &f.fetch_blocks(0, 0)?[0]));
+            assert_eq!(blocks[0].as_ptr(), f.fetch_leased_blocks(0, 0)?[0].as_ptr());
 
             f.storage.fault_injector().add_rule(FaultRule::once(
                 FailpointKind::ReadRange,
@@ -693,7 +734,7 @@ mod tests {
             .await?;
         let permit = f.storage.acquire_io_permit(IoPriority::Foreground).await?;
         let owner = f.clone();
-        let leader = tokio::task::spawn_blocking(move || owner.fetch_block_set(&[0, 2]));
+        let leader = tokio::task::spawn_blocking(move || owner.fetch_leased_block_set(&[0, 2]));
         let wait_for_claims = |refs| {
             let f = f.clone();
             tokio::time::timeout(Duration::from_secs(5), async move {
@@ -710,7 +751,7 @@ mod tests {
         };
         wait_for_claims(2).await.unwrap(); // map and owner
         let reader = f.clone();
-        let follower = tokio::task::spawn_blocking(move || reader.fetch_blocks(0, 0));
+        let follower = tokio::task::spawn_blocking(move || reader.fetch_leased_blocks(0, 0));
         let ctx = ExecutionContext::default_system();
         let token = ctx.cancel_token.clone();
         let other = f.clone();
@@ -728,7 +769,14 @@ mod tests {
         drop(permit);
         let fetched = leader.await.unwrap()?;
         let shared = follower.await.unwrap()?;
-        assert!(Arc::ptr_eq(&fetched[0], &shared[0]));
+        assert_eq!(fetched[0].as_ptr(), shared[0].as_ptr());
+        f.block_cache.invalidate_prefix("");
+        let memory = f.block_cache.memory();
+        assert_eq!(memory.used_bytes(), 2 * FT_RANGE_BLOCK_SIZE);
+        drop(fetched);
+        assert_eq!(memory.used_bytes(), FT_RANGE_BLOCK_SIZE);
+        drop(shared);
+        assert_eq!(memory.used_bytes(), 0);
         assert!(f.inflight.lock().unwrap().is_empty());
         assert_eq!(f.storage.metrics().range_gets, 2);
         Ok(())
@@ -794,11 +842,11 @@ mod tests {
         assert!(!f.block_disk_path(1).exists()); // probe starts 127 bytes into block 1
         let start = (entry.offset + 2 * b) as usize;
         assert_eq!(
-            f.try_read_local(2, false).unwrap().as_ref(),
+            f.try_read_local(2, false)?.unwrap().as_ref(),
             &data[start..start + b as usize]
         );
         assert_eq!(
-            f.try_read_local(3, false).unwrap().as_ref(),
+            f.try_read_local(3, false)?.unwrap().as_ref(),
             &data[start + b as usize..]
         );
 
@@ -870,6 +918,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             inflight: Mutex::new(HashMap::new()),
             disk: Some(LazyDiskTracker::new(&cache.residency, ns)),
+            _hotcache: None,
         };
         tokio::task::spawn_blocking(move || -> Result<()> {
             storage.fault_injector().add_rule(FaultRule::once(

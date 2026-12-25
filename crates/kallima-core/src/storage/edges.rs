@@ -373,10 +373,32 @@ pub struct EdgesKcolReader {
     doc_ids_off: usize,
     bitemp_off: usize,
     tomb_off: usize,
+    reservation: Option<crate::runtime::MemoryReservation>,
 }
 
 impl EdgesKcolReader {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    pub(crate) fn open_accounted(
+        path: &Path,
+        memory: &std::sync::Arc<crate::runtime::MemoryManager>,
+        pool: crate::runtime::MemoryPoolKind,
+    ) -> Result<Self> {
+        let reservation =
+            memory.try_reserve(pool, super::kcol::mapped_bytes(fs::metadata(path)?.len()))?;
+        Self::open_inner(path, Some(reservation))
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reservation.as_ref().map_or(0, |guard| guard.bytes())
+    }
+
+    fn open_inner(
+        path: &Path,
+        reservation: Option<crate::runtime::MemoryReservation>,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         if len < KEDG_HEADER_LEN + KEDG_TRAILER_LEN {
@@ -476,6 +498,7 @@ impl EdgesKcolReader {
             doc_ids_off: offs[8],
             bitemp_off: offs[9],
             tomb_off: offs[10],
+            reservation,
         })
     }
 

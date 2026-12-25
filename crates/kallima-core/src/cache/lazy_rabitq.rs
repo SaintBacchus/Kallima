@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use tokio::sync::OnceCell;
 use ulid::Ulid;
@@ -46,6 +47,7 @@ use crate::observability::lazy::{LazyQueryTimer, Rerank};
 use crate::runtime::context::{
     check_current_interrupt, check_current_interrupt_now, current_bypass_cache, current_profile,
 };
+use crate::runtime::{MemoryPoolKind, MemoryReservation};
 use crate::schema::{ColumnCatalog, NamespaceSchema};
 use crate::storage::kcol::{KcolReader, RowBitset};
 use crate::storage::kseg::{
@@ -364,7 +366,8 @@ pub struct LazyRabitqHandle {
     vector_count: usize,
     vector_dim: usize,
     nprobe: usize,
-    slots_map: OnceCell<VecSlotsMapping>,
+    slots_map: OnceCell<(VecSlotsMapping, Option<MemoryReservation>)>,
+    coarse_reservation: Option<MemoryReservation>,
 }
 
 impl super::NamespaceCacheManager {
@@ -455,8 +458,35 @@ impl LazyRabitqHandle {
     ) -> Result<Self> {
         check_vec_entry(&vec_entry)?;
         let header_path = seg_dir.join(vec_header_cache_file_for(space.as_deref()));
+        // The input and decoded centroid/directory arrays coexist while opening.
+        let mut coarse_reservation = block_cache
+            .as_ref()
+            .map(|cache| {
+                cache.memory().try_reserve(
+                    MemoryPoolKind::HotReaders,
+                    fs::metadata(&header_path)?.len().saturating_mul(3),
+                )
+            })
+            .transpose()?;
         let bytes = fs::read(&header_path)?;
         let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
+        drop(bytes);
+        if let Some(guard) = &mut coarse_reservation {
+            fn bytes<T>(v: &Vec<T>) -> u64 {
+                (v.capacity() * std::mem::size_of::<T>()) as u64
+            }
+            guard.resize(
+                bytes(&coarse.rot_centroids_f16)
+                    + bytes(&coarse.centroid_norm_sq)
+                    + bytes(&coarse.directory)
+                    + bytes(&coarse.summaries)
+                    + bytes(&coarse.l1_rot_centroids_f16)
+                    + bytes(&coarse.l1_centroid_norm_sq)
+                    + bytes(&coarse.l1_groups)
+                    + bytes(&coarse.l1_summaries)
+                    + std::mem::size_of::<Self>() as u64,
+            )?;
+        }
         coarse.header.id_bytes_len(vec_entry.raw_len)?;
         if coarse.header.num_vecs != vector_count || coarse.header.dim != vector_dim {
             return Err(KallimaError::CorruptArtifact(
@@ -500,7 +530,19 @@ impl LazyRabitqHandle {
             vector_dim,
             nprobe,
             slots_map: OnceCell::new(),
+            coarse_reservation,
         })
+    }
+
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        self.coarse_reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::bytes)
+            + self
+                .slots_map
+                .get()
+                .and_then(|(_, reservation)| reservation.as_ref())
+                .map_or(0, MemoryReservation::bytes)
     }
 
     #[inline]
@@ -536,7 +578,7 @@ impl LazyRabitqHandle {
         wrote_cache: &mut bool,
         verify_dense: bool,
     ) -> Result<Option<&VecSlotsMapping>> {
-        if let Some(map) = self.slots_map.get() {
+        if let Some((map, _)) = self.slots_map.get() {
             return Ok(Some(map));
         }
         if self.is_dense_vectors() && !verify_dense {
@@ -554,13 +596,28 @@ impl LazyRabitqHandle {
                     .seg_dir
                     .join(docs_vec_slots_cache_file_for(self.space.as_deref()));
                 let cached = cache_path.exists();
+                let raw_len = (DOCS_VEC_HEADER_SIZE + self.doc_count * 4) as u64;
+                if cached && fs::metadata(&cache_path)?.len() != raw_len {
+                    return Err(KallimaError::CorruptArtifact(
+                        "invalid vector slots cache length".into(),
+                    ));
+                }
+                let retained = (self.doc_count as u64 + self.vector_count as u64) * 4;
+                let mut reservation = self
+                    .block_cache
+                    .as_ref()
+                    .map(|cache| {
+                        cache
+                            .memory()
+                            .try_reserve(MemoryPoolKind::HotReaders, retained + raw_len)
+                    })
+                    .transpose()?;
                 let raw = if cached {
                     fs::read(&cache_path)?
                 } else {
-                    let hdr_len = (DOCS_VEC_HEADER_SIZE + self.doc_count * 4) as u64;
                     let bytes = self
                         .storage
-                        .get_range(&self.seg_key, dv_entry.offset..dv_entry.offset + hdr_len)
+                        .get_range(&self.seg_key, dv_entry.offset..dv_entry.offset + raw_len)
                         .await?
                         .ok_or_else(|| {
                             KallimaError::CorruptArtifact(format!(
@@ -580,10 +637,14 @@ impl LazyRabitqHandle {
                     write_atomic_file(&self.storage, &cache_path, &raw)?;
                     *wrote_cache = true;
                 }
-                Ok::<_, KallimaError>(map)
+                drop(raw);
+                if let Some(guard) = &mut reservation {
+                    guard.shrink(raw_len);
+                }
+                Ok::<_, KallimaError>((map, reservation))
             })
             .await?;
-        Ok(Some(map))
+        Ok(Some(&map.0))
     }
 
     /// Resolves ranked leaf partitions for either flat `KRBQ v1` or 2-level hierarchical `KRBQ v2`:
@@ -681,14 +742,14 @@ impl LazyRabitqHandle {
             Some(s) => BlockCacheKey::new(seg_key_str, format!("{s}/l2_g_{gid:04}")),
         };
         let bypass = current_bypass_cache();
-        let mut raw_blocks: Vec<Option<Arc<[u8]>>> = vec![None; groups.len()];
+        let mut raw_blocks: Vec<Option<Bytes>> = vec![None; groups.len()];
         let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
 
         for (i, &(gid, _)) in groups.iter().enumerate() {
             let ge = self.coarse.l1_groups[gid];
             let block_key = make_block_key(gid);
             if let Some(ref bc) = self.block_cache {
-                if let Some(bytes) = bc.get(&block_key, bypass) {
+                if let Some(bytes) = bc.get_leased(&block_key, bypass) {
                     if bytes.len() == ge.l2_block_len as usize {
                         raw_blocks[i] = Some(bytes);
                         continue;
@@ -696,17 +757,17 @@ impl LazyRabitqHandle {
                 }
             }
             let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
-            if l2_path.exists() {
-                if let Ok(bytes) = fs::read(&l2_path) {
-                    if bytes.len() == ge.l2_block_len as usize {
-                        let shared: Arc<[u8]> = Arc::from(bytes);
-                        if let Some(ref bc) = self.block_cache {
-                            bc.insert(block_key, shared.clone(), bypass);
-                        }
-                        raw_blocks[i] = Some(shared);
-                        continue;
-                    }
-                }
+            let len = ge.l2_block_len as usize;
+            if let Some(bytes) = SegmentedBlockCache::read_file(
+                self.block_cache.as_deref(),
+                block_key,
+                bypass,
+                &l2_path,
+                len,
+                len,
+            )? {
+                raw_blocks[i] = Some(bytes);
+                continue;
             }
             let start = self.vec_entry.offset.saturating_add(ge.l2_block_off);
             let end = start.saturating_add(ge.l2_block_len as u64);
@@ -747,10 +808,12 @@ impl LazyRabitqHandle {
                 let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
                 write_atomic_file(&self.storage, &l2_path, slice)?;
                 *wrote_cache = true;
-                let shared: Arc<[u8]> = Arc::from(slice);
-                if let Some(ref bc) = self.block_cache {
-                    bc.insert(make_block_key(gid), shared.clone(), bypass);
-                }
+                let shared = SegmentedBlockCache::copy_block(
+                    self.block_cache.as_deref(),
+                    make_block_key(gid),
+                    bypass,
+                    slice,
+                )?;
                 raw_blocks[slot_i] = Some(shared);
             }
         }
@@ -1608,7 +1671,7 @@ impl LazyRabitqHandle {
         &self,
         wave: &[RankedLeafPartition],
         wrote_cache: &mut bool,
-    ) -> Result<Vec<Arc<[u8]>>> {
+    ) -> Result<Vec<Bytes>> {
         self.fetch_partition_prefixes(wave, None, wrote_cache).await
     }
 
@@ -1617,7 +1680,7 @@ impl LazyRabitqHandle {
         wave: &[RankedLeafPartition],
         lengths: Option<&[usize]>,
         wrote_cache: &mut bool,
-    ) -> Result<Vec<Arc<[u8]>>> {
+    ) -> Result<Vec<Bytes>> {
         let parts_dir = self
             .seg_dir
             .join(partitions_cache_dir_for(self.space.as_deref()));
@@ -1633,7 +1696,7 @@ impl LazyRabitqHandle {
         };
         let bypass = current_bypass_cache();
         let profile = current_profile();
-        let mut results: Vec<Option<Arc<[u8]>>> = vec![None; wave.len()];
+        let mut results: Vec<Option<Bytes>> = vec![None; wave.len()];
         let mut missing: Vec<(usize, usize, Range<u64>)> = Vec::new();
         let mut cache_hits = 0u64;
 
@@ -1642,7 +1705,7 @@ impl LazyRabitqHandle {
             let dir = item.dir;
             let block_key = make_block_key(pid);
             if let Some(ref bc) = self.block_cache {
-                if let Some(bytes) = bc.get(&block_key, bypass) {
+                if let Some(bytes) = bc.get_leased(&block_key, bypass) {
                     if bytes.len() == dir.byte_len as usize {
                         results[i] = Some(bytes);
                         cache_hits += 1;
@@ -1662,7 +1725,7 @@ impl LazyRabitqHandle {
                 if let Some(bytes) = self
                     .block_cache
                     .as_ref()
-                    .and_then(|bc| bc.get(&key, bypass))
+                    .and_then(|bc| bc.get_leased(&key, bypass))
                 {
                     if (need..full).contains(&bytes.len()) {
                         results[i] = Some(bytes);
@@ -1675,28 +1738,29 @@ impl LazyRabitqHandle {
                 }
             }
             let p_path = partition_cache_path(&parts_dir, pid);
-            if p_path.exists() {
-                if let Ok(bytes) = fs::read(&p_path) {
-                    if bytes.len() == dir.byte_len as usize {
-                        let shared: Arc<[u8]> = Arc::from(bytes);
-                        if let Some(ref bc) = self.block_cache {
-                            bc.insert(block_key, shared.clone(), bypass);
-                        }
-                        results[i] = Some(shared);
-                        cache_hits += 1;
-                        continue;
-                    }
-                }
+            if let Some(bytes) = SegmentedBlockCache::read_file(
+                self.block_cache.as_deref(),
+                block_key,
+                bypass,
+                &p_path,
+                full,
+                full,
+            )? {
+                results[i] = Some(bytes);
+                cache_hits += 1;
+                continue;
             }
             if let Some(key) = disk_prefix {
                 let disk = p_path.with_extension("prefix");
-                if let Some(bytes) = sparse::cached_prefix(&disk, 1, full - 1) {
+                if let Some(bytes) = SegmentedBlockCache::read_file(
+                    self.block_cache.as_deref(),
+                    key,
+                    bypass,
+                    &disk,
+                    1,
+                    full - 1,
+                )? {
                     if bytes.len() >= need {
-                        // Admit a disk hit under the same bounded key as a
-                        // fresh Range fill. Repeated queries reuse this Arc.
-                        if let Some(bc) = &self.block_cache {
-                            bc.insert(key, bytes.clone(), bypass);
-                        }
                         results[i] = Some(bytes);
                         cache_hits += 1;
                         continue;
@@ -1787,18 +1851,19 @@ impl LazyRabitqHandle {
                 }
                 let slice = &buf[s..e];
                 let p_path = partition_cache_path(&parts_dir, pid);
-                let shared: Arc<[u8]> = Arc::from(slice);
-                if slice.len() == wave[slot_i].dir.byte_len as usize {
+                let key = if slice.len() == wave[slot_i].dir.byte_len as usize {
                     write_atomic_file(&self.storage, &p_path, slice)?;
-                    if let Some(ref bc) = self.block_cache {
-                        bc.insert(make_block_key(pid), shared.clone(), bypass);
-                    }
+                    make_block_key(pid)
                 } else {
                     write_atomic_file(&self.storage, &p_path.with_extension("prefix"), slice)?;
-                    if let Some(bc) = &self.block_cache {
-                        bc.insert(make_prefix_key(pid), shared.clone(), bypass);
-                    }
-                }
+                    make_prefix_key(pid)
+                };
+                let shared = SegmentedBlockCache::copy_block(
+                    self.block_cache.as_deref(),
+                    key,
+                    bypass,
+                    slice,
+                )?;
                 *wrote_cache = true;
                 results[slot_i] = Some(shared);
             }
@@ -1806,7 +1871,7 @@ impl LazyRabitqHandle {
 
         let mut out = Vec::with_capacity(wave.len());
         for opt in results {
-            out.push(opt.unwrap_or_else(|| Arc::from(&[][..])));
+            out.push(opt.unwrap_or_default());
         }
         Ok(out)
     }
@@ -1896,7 +1961,7 @@ impl LazyRabitqHandle {
         }
 
         enum Row {
-            Hit(Arc<[u8]>),
+            Hit(Bytes),
             Miss(Range<u64>, Option<BlockCacheKey>),
         }
 
@@ -1934,7 +1999,7 @@ impl LazyRabitqHandle {
                     self.seg_key.as_ref(),
                     format!("rerank/{}-{}", range.start, range.end),
                 );
-                if let Some(bytes) = bc.get(&key, bypass) {
+                if let Some(bytes) = bc.get_leased(&key, bypass) {
                     if bytes.len() != row_bytes {
                         return Err(KallimaError::CorruptArtifact(
                             "invalid cached vector row length".into(),
@@ -1948,9 +2013,8 @@ impl LazyRabitqHandle {
                 }
                 if let Some(disk) = disk {
                     let _io = timer.start(Rerank::Io);
-                    if let Some(raw) = disk.load(self, &key, row_bytes) {
-                        bc.insert_row(key, &raw, false);
-                        plan.push(Row::Hit(raw.into()));
+                    if let Some(raw) = disk.load(self, bc, &key, row_bytes)? {
+                        plan.push(Row::Hit(raw));
                         continue;
                     }
                 }
@@ -2156,6 +2220,36 @@ fn parse_vec_slots_mapping(
 
 #[cfg(test)]
 mod row_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn slots_reject_and_retry_then_stay_charged_once_until_final_drop() -> Result<()> {
+    let mut fixture = row_tests::Fixture::new(16)?;
+    let handle = fixture.add_space(None, 1.)?;
+    fixture.put(&handle.seg_key, &fixture.bytes).await?;
+    let memory = handle.block_cache.as_ref().unwrap().memory().clone();
+    let coarse = memory.used_bytes();
+    assert!(coarse > 0);
+    memory.inject_oom_after(0);
+    let mut wrote = false;
+    assert!(matches!(
+        handle.ensure_slots_map(&mut wrote, true).await,
+        Err(KallimaError::ResourceExhausted { .. })
+    ));
+    assert!(handle.slots_map.get().is_none());
+    assert_eq!(memory.used_bytes(), coarse);
+    let retained = (handle.doc_count + handle.vector_count) as u64 * 4;
+    let mut other_wrote = false;
+    let (a, b) = tokio::join!(
+        handle.ensure_slots_map(&mut wrote, true),
+        handle.ensure_slots_map(&mut other_wrote, true),
+    );
+    assert!(std::ptr::eq(a?.unwrap(), b?.unwrap()));
+    assert_eq!(memory.used_bytes(), coarse + retained);
+    drop(handle);
+    assert_eq!(memory.used_bytes(), 0);
+    Ok(())
+}
 
 #[cfg(test)]
 mod krbq_ids {

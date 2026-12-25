@@ -5,9 +5,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use object_store::GetOptions;
+use futures::StreamExt;
+use object_store::{GetOptions, GetResult, GetResultPayload};
 
+use super::io_scheduler::PendingRange;
 use super::{ObjPath, StorageClient};
+use crate::runtime::MemoryReservation;
 
 const MIN_BODY_BYTES: usize = 32 * 1024;
 const MAX_STARTUP_US: u64 = 500_000;
@@ -40,6 +43,88 @@ pub(super) fn assembly_buffer(bytes: u64) -> crate::error::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(size).map_err(|_| exhausted())?;
     Ok(buffer)
+}
+
+// GetResult::bytes uses the returned range as a capacity hint. Reject an
+// oversized response before it can grow the admitted assembly buffer.
+pub(super) async fn bounded_body(
+    mut response: GetResult,
+    limit: u64,
+    memory: Option<MemoryReservation>,
+) -> object_store::Result<(Bytes, Option<MemoryReservation>)> {
+    let invalid = || object_store::Error::Generic {
+        store: "kallima",
+        source: "body exceeds declared response length".into(),
+    };
+    let mut left = response
+        .range
+        .end
+        .checked_sub(response.range.start)
+        .filter(|&n| n <= limit && n <= isize::MAX as u64)
+        .ok_or_else(invalid)?;
+    let expected = left;
+    // GetResult::bytes() offloads File reads internally. Dropping its
+    // future can detach that work, so move admission into our own worker.
+    if let GetResultPayload::File(mut file, path) = response.payload {
+        use std::io::{Read, Seek, SeekFrom};
+        let offset = response.range.start;
+        let read = move || {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: format!("Error seeking file {}: {e}", path.display()).into(),
+                })?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(expected as usize)
+                .map_err(|e| object_store::Error::Generic {
+                    store: "kallima",
+                    source: Box::new(e),
+                })?;
+            buf.resize(expected as usize, 0);
+            file.read_exact(&mut buf).map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => object_store::Error::Generic {
+                    store: "kallima",
+                    source: "unexpected EOF while reading response body".into(),
+                },
+                _ => object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: format!("Unable to read data from file {}: {e}", path.display()).into(),
+                },
+            })?;
+            Ok((Bytes::from(buf), memory))
+        };
+        return match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle
+                    .spawn_blocking(read)
+                    .await
+                    .map_err(|err| object_store::Error::Generic {
+                        store: "kallima",
+                        source: Box::new(err),
+                    })?
+            }
+            Err(_) => read(),
+        };
+    }
+    if let GetResultPayload::Stream(stream) = response.payload {
+        response.payload = GetResultPayload::Stream(
+            stream
+                .map(move |part| {
+                    let part = part?;
+                    left = left.checked_sub(part.len() as u64).ok_or_else(invalid)?;
+                    Ok(part)
+                })
+                .boxed(),
+        );
+    }
+    let body = response.bytes().await?;
+    if body.len() as u64 != expected {
+        return Err(object_store::Error::Generic {
+            store: "kallima",
+            source: "unexpected EOF while reading response body".into(),
+        });
+    }
+    Ok((body, memory))
 }
 
 #[derive(Default)]
@@ -110,7 +195,7 @@ impl RangeCost {
 impl StorageClient {
     /// Smoothed request startup in microseconds and body throughput in bytes/second.
     pub(crate) fn range_cost(&self) -> Option<(u64, u64)> {
-        self.io.range_cost.estimate()
+        self.io.shared.range_cost.estimate()
     }
 
     /// Called per physical attempt, inside scheduler admission, dedup and retry.
@@ -118,18 +203,24 @@ impl StorageClient {
         &self,
         path: &ObjPath,
         range: Range<u64>,
-    ) -> object_store::Result<RangeChunk> {
+        memory: Option<MemoryReservation>,
+    ) -> object_store::Result<PendingRange> {
         let start = Instant::now();
         if let Some(delay) = self.simulated_get_delay {
             tokio::time::sleep(delay).await;
         }
         let native = self.s3_heads.is_some();
         let adaptive = self.io_config().adaptive_ranges;
-        if !native && !adaptive {
-            return Ok(RangeChunk {
-                bytes: self.store.get_range(path, range).await?,
-                object: None,
-            });
+        // A tracked fixed-width local read must expose the File too.
+        // ObjectStore::get_range can detach its own uncharged blocking work.
+        if !native && !adaptive && memory.is_none() {
+            return Ok((
+                RangeChunk {
+                    bytes: self.store.get_range(path, range).await?,
+                    object: None,
+                },
+                memory,
+            ));
         }
         // A bounded GET supplies the full object size without a separate HEAD.
         let opts = GetOptions {
@@ -145,22 +236,24 @@ impl StorageClient {
             etag: response.meta.e_tag.take(),
             version: response.meta.version.take(),
         });
-        let bytes = response.bytes().await?;
+        let (bytes, memory) =
+            bounded_body(response, range.end.saturating_sub(range.start), memory).await?;
         if complete && !bytes.is_empty() && bytes.len() as u64 == range.end - range.start {
             if native {
-                self.io.range_cost.record(
+                self.io.shared.range_cost.record(
                     headers.duration_since(start),
                     headers.elapsed(),
                     bytes.len(),
                 );
-            } else if bytes.len() <= 512 * 1024 {
+            } else if adaptive && bytes.len() <= 512 * 1024 {
                 // Only native S3 has a meaningful header timestamp.
                 self.io
+                    .shared
                     .range_cost
                     .record(start.elapsed(), Duration::ZERO, 0);
             }
         }
-        Ok(RangeChunk { bytes, object })
+        Ok((RangeChunk { bytes, object }, memory))
     }
 }
 

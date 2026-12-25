@@ -68,26 +68,29 @@ impl Policy {
     pub(super) fn load(
         &self,
         h: &LazyRabitqHandle,
+        cache: &super::SegmentedBlockCache,
         key: &BlockCacheKey,
         size: usize,
-    ) -> Option<Vec<u8>> {
+    ) -> crate::error::Result<Option<bytes::Bytes>> {
         let (path, tag) = self.file(h, key);
-        let mut file = File::open(&path).ok()?;
-        // Bound reads by the expected row size, even on corrupt local files.
-        let mut row = vec![0; size];
-        let mut stored = [0; 8];
-        let mut crc = [0; 4];
-        if file.metadata().ok()?.len() != size as u64 + 12
-            || file.read_exact(&mut stored).is_err()
-            || stored != tag.to_le_bytes()
-            || file.read_exact(&mut row).is_err()
-            || file.read_exact(&mut crc).is_err()
-            || u32::from_le_bytes(crc) != crc32fast::hash(&row)
-        {
-            let _ = fs::remove_file(path);
-            return None;
-        }
-        Some(row)
+        let Ok(mut file) = File::open(&path) else {
+            return Ok(None);
+        };
+        super::SegmentedBlockCache::read_block(Some(cache), key.clone(), false, size, |row| {
+            let mut stored = [0; 8];
+            let mut crc = [0; 4];
+            if file.metadata().map(|m| m.len()).ok() != Some(size as u64 + 12)
+                || file.read_exact(&mut stored).is_err()
+                || stored != tag.to_le_bytes()
+                || file.read_exact(row).is_err()
+                || file.read_exact(&mut crc).is_err()
+                || u32::from_le_bytes(crc) != crc32fast::hash(row)
+            {
+                let _ = fs::remove_file(path);
+                return false;
+            }
+            true
+        })
     }
 
     pub(super) fn save(&self, h: &LazyRabitqHandle, key: &BlockCacheKey, row: &[u8]) -> bool {

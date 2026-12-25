@@ -23,12 +23,18 @@ impl LazyRabitqHandle {
                     .enumerate()
                     .all(|(i, b)| i32::from_le_bytes(*b) == i as i32);
             if !identity {
-                self.slots_map = OnceCell::new_with(Some(parse_vec_slots_mapping(
+                // The mapped source is already charged to the document reader.
+                let retained = (self.doc_count as u64 + self.vector_count as u64) * 4;
+                let reservation = manager
+                    .memory
+                    .try_reserve(MemoryPoolKind::HotReaders, retained)?;
+                let map = parse_vec_slots_mapping(
                     bytes,
                     self.doc_count,
                     self.vector_count,
                     self.vector_dim,
-                )?));
+                )?;
+                self.slots_map = OnceCell::new_with(Some((map, Some(reservation))));
             }
             // Include a custom nprobe ratio in shared planning and admission.
             self.nprobe = manager.fusion_nprobe(&self)?;

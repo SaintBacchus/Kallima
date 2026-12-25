@@ -42,7 +42,7 @@ async fn delayed_ranges_share_one_window_across_segments_and_prefetch() -> Resul
         if adaptive {
             assert_eq!(io.range_width(FG, 1), cap);
         } else {
-            assert_eq!(io.range_cost.window(16), 4);
+            assert_eq!(io.shared.range_cost.window(16), 4);
         }
         let ranges = (0..8).map(|n| 2 * n..2 * n + 1).collect::<Vec<_>>();
         let ctx = ExecutionContext::default_system();
@@ -100,8 +100,8 @@ async fn cancellation_releases_active_and_waiting_ranges_in_both_modes(
         assert_eq!(mem.used_bytes(), 0);
         assert!(io.range_dedup.lock().is_ok_and(|g| g.is_empty()));
         assert_eq!(
-            io.inflight_byte_sem.available_permits(),
-            io.inflight_byte_max_permits as usize
+            io.shared.inflight_byte_sem.available_permits(),
+            io.shared.inflight_byte_max_permits as usize
         );
         assert!(ctx.range_window.try_enter(1).is_some());
     }
@@ -186,9 +186,9 @@ async fn remaining_bytes_and_memory_bound_admission_and_oversize_reads() -> Resu
     }));
     assert!(futures::poll!(&mut batch).is_pending());
     assert_eq!(io.inflight(FG), 2);
-    assert_eq!(io.inflight_byte_sem.available_permits(), 0);
+    assert_eq!(io.shared.inflight_byte_sem.available_permits(), 0);
     drop(batch);
-    assert_eq!(io.inflight_byte_sem.available_permits(), 9);
+    assert_eq!(io.shared.inflight_byte_sem.available_permits(), 9);
     assert_eq!(ctx.range_slots(16).available_permits(), 16);
     let key = client.key("bytes");
     let data = Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz");
@@ -210,8 +210,8 @@ async fn remaining_bytes_and_memory_bound_admission_and_oversize_reads() -> Resu
     assert_eq!(mem.used_bytes(), 0);
     assert_eq!(io.inflight(FG), 0);
     assert_eq!(
-        io.inflight_byte_sem.available_permits(),
-        io.inflight_byte_max_permits as usize
+        io.shared.inflight_byte_sem.available_permits(),
+        io.shared.inflight_byte_max_permits as usize
     );
     assert_eq!(ctx.range_slots(8).available_permits(), 8);
     Ok(())
@@ -239,12 +239,12 @@ async fn cancelling_a_live_hedge_returns_both_slots_and_byte_charges() {
     }
     assert_eq!(io.hedged_reads(), 1);
     assert_eq!(ctx.range_slots(2).available_permits(), 0);
-    assert_eq!(io.inflight_byte_sem.available_permits(), 0);
+    assert_eq!(io.shared.inflight_byte_sem.available_permits(), 0);
     assert_eq!(mem.used_bytes(), 8);
     ctx.cancel_token.cancel();
     assert!(matches!(request.await, Err(KallimaError::Cancelled(_))));
     assert_eq!(ctx.range_slots(2).available_permits(), 2);
-    assert_eq!(io.inflight_byte_sem.available_permits(), 8);
+    assert_eq!(io.shared.inflight_byte_sem.available_permits(), 8);
     assert_eq!(io.inflight(FG), 0);
     assert_eq!(mem.used_bytes(), 0);
 }
@@ -323,7 +323,10 @@ async fn split_buffer_reserves_exactly_the_returned_length_and_one_chunk() -> Re
         }
         assert_eq!(mem.used_bytes(), 0);
         assert_eq!(io.inflight(FG), 0);
-        assert_eq!(io.inflight_byte_sem.available_permits() as u64, LIMIT);
+        assert_eq!(
+            io.shared.inflight_byte_sem.available_permits() as u64,
+            LIMIT
+        );
     }
     Ok(())
 }
@@ -388,10 +391,10 @@ async fn dropping_standalone_hedge_and_waiter_releases_fixed_window() -> Result<
     drop(primary);
     assert_eq!(io.inflight(FG), 0);
     assert_eq!(mem.used_bytes(), 0);
-    assert!(io.standalone_window.try_enter(1).is_some());
+    assert!(io.shared.standalone_window.try_enter(1).is_some());
     assert_eq!(
-        io.inflight_byte_sem.available_permits(),
-        io.inflight_byte_max_permits as usize
+        io.shared.inflight_byte_sem.available_permits(),
+        io.shared.inflight_byte_max_permits as usize
     );
     Ok(())
 }
@@ -400,7 +403,8 @@ async fn dropping_standalone_hedge_and_waiter_releases_fixed_window() -> Result<
 fn latency_jump_shrinks_only_new_work_then_recovers() {
     let io = IoScheduler::new(config(4));
     let sample = |ms| {
-        io.range_cost
+        io.shared
+            .range_cost
             .record(Duration::from_millis(ms), Duration::ZERO, 1)
     };
     sample(20);

@@ -1250,7 +1250,7 @@ impl KallimaEngine {
             Some(observability.clone()),
         )?);
 
-        storage.attach_runtime(memory.clone(), observability.clone());
+        let storage = storage.for_engine(memory.clone(), observability.clone());
 
         let registry = Arc::new(registry);
         let cache = Arc::new(NamespaceCacheManager::new_with_runtime(
@@ -3932,7 +3932,8 @@ impl KallimaEngine {
             return Ok((Vec::new(), false, snapshot.epoch));
         }
 
-        let mut all_ids = collect_matching_live_ids(
+        let matches = collect_matching_live_ids(
+            self.memory_manager(),
             &segments,
             &delta,
             None,
@@ -3941,6 +3942,7 @@ impl KallimaEngine {
             validity,
             Some(&catalog),
         )?;
+        let mut all_ids = matches.rows;
         all_ids.sort_unstable();
 
         let mut expr_cols = std::collections::BTreeSet::new();
@@ -6154,7 +6156,8 @@ impl KallimaEngine {
         }
 
         // General analytical path: Filter + Kleene 3-valued Expr + Count/Sum/Avg/Min/Max metrics.
-        let matched_ids = collect_matching_live_ids(
+        let matches = collect_matching_live_ids(
+            self.memory_manager(),
             &segments,
             &delta,
             req.filter.as_ref(),
@@ -6163,6 +6166,7 @@ impl KallimaEngine {
             req.validity,
             Some(&catalog),
         )?;
+        let matched_ids = matches.rows;
         let mut needed_cols: HashSet<String> = req.group_by.iter().cloned().collect();
         for m in &req.metrics {
             if let Some(ref f) = m.field {
@@ -6608,7 +6612,8 @@ impl KallimaEngine {
         } else {
             None
         };
-        let mut matched_ids = collect_matching_live_ids(
+        let matches = collect_matching_live_ids(
+            self.memory_manager(),
             &segments,
             &delta,
             req.filter.as_ref(),
@@ -6617,6 +6622,7 @@ impl KallimaEngine {
             req.validity,
             Some(&catalog),
         )?;
+        let mut matched_ids = matches.rows;
         matched_ids.sort_unstable();
 
         // Build effective attribute projection covering requested projection + `expr` + `order_by` fields.
@@ -10088,7 +10094,50 @@ fn count_matching_live_docs(
     Ok(count)
 }
 
+// The ID vector is already live before the first projected document or
+// decompression buffer is requested. Keep both guards through consumption.
+struct MatchedIds {
+    rows: Vec<String>,
+    id_bytes: u64,
+    global: MemoryReservation,
+    query: crate::runtime::QueryMemoryGuard,
+}
+
+impl MatchedIds {
+    fn push(&mut self, id: &str) -> Result<()> {
+        check_current_interrupt(self.rows.len())?;
+        let cap = self.rows.capacity();
+        let next = if self.rows.len() == cap {
+            cap.saturating_mul(2).max(4)
+        } else {
+            cap
+        };
+        self.id_bytes = self.id_bytes.saturating_add(id.len() as u64);
+        let bytes = self
+            .id_bytes
+            .saturating_add(next.saturating_mul(std::mem::size_of::<String>()) as u64);
+        if bytes > self.global.bytes() {
+            // Amortize admission for short IDs. Keep small scans precise.
+            let target = if bytes > 4096 {
+                bytes.saturating_add(4095) & !4095
+            } else {
+                bytes
+            };
+            let growth = target - self.global.bytes();
+            self.query.grow(growth)?;
+            self.global.grow(growth)?;
+        }
+        if next > cap {
+            self.rows.reserve_exact(next - cap);
+        }
+        self.rows.push(id.to_owned());
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_matching_live_ids(
+    memory: &Arc<MemoryManager>,
     segments: &[ActiveSegment],
     delta: &DeltaOverlay,
     filter: Option<&Filter>,
@@ -10096,8 +10145,13 @@ fn collect_matching_live_ids(
     now_ms: i64,
     validity: ValidityScope,
     catalog: Option<&ColumnCatalog>,
-) -> Result<Vec<String>> {
-    let mut ids_out = Vec::new();
+) -> Result<MatchedIds> {
+    let mut ids_out = MatchedIds {
+        rows: Vec::new(),
+        id_bytes: 0,
+        global: memory.try_reserve(MemoryPoolKind::HotReaders, 0)?,
+        query: reserve_current_query_memory(0)?,
+    };
     let pass_cursor = |id: &str| after_id.is_none_or(|cur| id > cur);
 
     for (idx, seg) in segments.iter().enumerate().rev() {
@@ -10110,7 +10164,7 @@ fn collect_matching_live_ids(
             for row_idx in bs.iter_ones() {
                 let id = kcol.doc_id(row_idx);
                 if pass_cursor(id) {
-                    ids_out.push(id.to_string());
+                    ids_out.push(id)?;
                 }
             }
             continue;
@@ -10131,7 +10185,7 @@ fn collect_matching_live_ids(
             None => {
                 for (id, meta) in seg.reader.docs.iter_meta() {
                     if is_visible(id, meta) {
-                        ids_out.push(id.to_string());
+                        ids_out.push(id)?;
                     }
                 }
             }
@@ -10141,7 +10195,7 @@ fn collect_matching_live_ids(
                     DocFilterSet::All => {
                         for (id, meta) in seg.reader.docs.iter_meta() {
                             if is_visible(id, meta) {
-                                ids_out.push(id.to_string());
+                                ids_out.push(id)?;
                             }
                         }
                     }
@@ -10149,7 +10203,7 @@ fn collect_matching_live_ids(
                         for id in ids {
                             if let Some(meta) = seg.reader.docs.get_meta(&id) {
                                 if is_visible(&id, meta) {
-                                    ids_out.push(id);
+                                    ids_out.push(&id)?;
                                 }
                             }
                         }
@@ -10164,7 +10218,7 @@ fn collect_matching_live_ids(
             && doc.is_alive_and_valid(validity, now_ms)
             && filter.is_none_or(|f| f.matches_attrs(&doc.attributes))
         {
-            ids_out.push(doc.id.clone());
+            ids_out.push(&doc.id)?;
         }
     }
     Ok(ids_out)

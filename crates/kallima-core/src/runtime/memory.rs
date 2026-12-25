@@ -449,6 +449,11 @@ impl MemoryReservation {
         self.pool
     }
 
+    #[cfg(unix)]
+    pub(crate) fn belongs_to(&self, manager: &Arc<MemoryManager>) -> bool {
+        Arc::ptr_eq(&self.mgr, manager)
+    }
+
     /// Atomically grows this reservation by `delta` bytes (running the eviction ladder if needed).
     pub fn grow(&mut self, delta: u64) -> Result<()> {
         if delta == 0 {

@@ -4,24 +4,10 @@
 use super::*;
 use crate::index::vector::ivf_rabitq::{KRBQ_FLAG_HAS_SLOT_MAP, KRBQ_VERSION};
 use crate::runtime::{reserve_current_query_memory, QueryMemoryGuard};
-use std::io::Read;
 
 pub(super) struct Batch {
-    pub(super) blocks: Vec<Arc<[u8]>>,
+    pub(super) blocks: Vec<Bytes>,
     _extra: QueryMemoryGuard,
-}
-
-// Cached hints can disappear under the disk LRU. Open once and bound any read
-// by the known layout, including when another writer replaces a file.
-pub(super) fn cached_prefix(path: &Path, min: usize, max: usize) -> Option<Arc<[u8]>> {
-    let file = fs::File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if !(min..=max).contains(&len) {
-        return None;
-    }
-    let mut bytes = vec![0; len];
-    (&file).read_exact(&mut bytes).ok()?;
-    Some(Arc::from(bytes))
 }
 
 const MAX_MAP: usize = 2 << 20;
@@ -83,14 +69,18 @@ impl LazyRabitqHandle {
         let cached = self
             .block_cache
             .as_ref()
-            .and_then(|bc| bc.get(&key, false))
+            .and_then(|bc| bc.get_leased(&key, false))
             .filter(|b| b.len() == map_bytes);
         let map = if let Some(bytes) = cached {
             bytes
-        } else if let Some(bytes) = cached_prefix(&path, map_bytes, map_bytes) {
-            if let Some(bc) = &self.block_cache {
-                bc.insert(key, bytes.clone(), false);
-            }
+        } else if let Some(bytes) = SegmentedBlockCache::read_file(
+            self.block_cache.as_deref(),
+            key.clone(),
+            false,
+            &path,
+            map_bytes,
+            map_bytes,
+        )? {
             bytes
         } else {
             if possible[..first]
@@ -112,11 +102,7 @@ impl LazyRabitqHandle {
             }
             write_atomic_file(&self.storage, &path, &bytes)?;
             *wrote_cache = true;
-            let shared: Arc<[u8]> = Arc::from(bytes.as_ref());
-            if let Some(bc) = &self.block_cache {
-                bc.insert(key, shared.clone(), false);
-            }
-            shared
+            SegmentedBlockCache::copy_block(self.block_cache.as_deref(), key, false, &bytes)?
         };
         let Some(lengths) = plan(h, possible, rows, &map, first, min_hits, gap) else {
             return Ok(None);

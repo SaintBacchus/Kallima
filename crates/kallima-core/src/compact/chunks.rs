@@ -135,6 +135,87 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The vector SPI accepts an infallible callback. Never publish a partition
+/// Bloom filter missing tokens because a KCOL page could not be admitted.
+pub(super) struct Summaries<'a> {
+    reader: &'a KcolReader,
+    catalog: &'a ColumnCatalog,
+    failure: std::cell::RefCell<Option<KallimaError>>,
+}
+
+impl<'a> Summaries<'a> {
+    pub(super) fn new(reader: &'a KcolReader, catalog: &'a ColumnCatalog) -> Self {
+        Self {
+            reader,
+            catalog,
+            failure: Default::default(),
+        }
+    }
+
+    pub(super) fn read(&self, idx: u32) -> VectorFilterSummaryRecord {
+        let mut failure = self.failure.borrow_mut();
+        if failure.is_none() {
+            *failure = Some(
+                match self.reader.load_doc_projected_with_catalog(
+                    idx,
+                    false,
+                    true,
+                    None,
+                    Some(self.catalog),
+                ) {
+                    Ok(Some(doc)) => return extract_doc_filter_summary(&doc, Some(self.catalog)),
+                    Ok(None) => {
+                        KallimaError::CorruptArtifact(format!("missing staged KCOL row {idx}"))
+                    }
+                    Err(e) => e,
+                },
+            );
+        }
+        VectorFilterSummaryRecord {
+            created_at_ms: 0,
+            tokens: Vec::new(),
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn summary_failure_blocks_publication_after_transient_page_oom() -> Result<()> {
+    use crate::types::AttrValue;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("docs.kcol");
+    let docs = [AttrValue::I64(1), AttrValue::Bool(true)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| Document {
+            id: i.to_string(),
+            attributes: BTreeMap::from([("k".into(), value)]),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    write_kcol_with_catalog(&docs, &path, None)?;
+    let memory = MemoryManager::new(1 << 20);
+    let reader =
+        KcolReader::open_accounted(&path, false, None, &memory, MemoryPoolKind::CompactionSpill)?;
+    let catalog = ColumnCatalog::default();
+    let summaries = Summaries::new(&reader, &catalog);
+    let before = memory.used_bytes();
+    memory.inject_oom_after(0);
+    assert!(summaries.read(0).tokens.is_empty());
+    assert!(summaries.read(1).tokens.is_empty());
+    assert!(matches!(
+        summaries.check(),
+        Err(KallimaError::ResourceExhausted { .. })
+    ));
+    assert_eq!(memory.used_bytes(), before);
+    assert!(!summaries.read(0).tokens.is_empty());
+    summaries.check()
+}
+
 pub(super) struct Vectors<'a> {
     pub primary: &'a HashMap<String, VectorSource>,
     pub named: &'a HashMap<String, BTreeMap<String, VectorSource>>,
@@ -144,8 +225,8 @@ pub(super) struct Vectors<'a> {
     pub spaces: &'a BTreeSet<String>,
 }
 
-pub(super) struct Row {
-    doc: Document,
+pub(super) struct Row<'a> {
+    doc: Cow<'a, Document>,
     primary: VectorSource,
     named: Vec<VectorSource>,
     bytes: u64,
@@ -188,13 +269,13 @@ fn from_slot(slot: Slot) -> VectorSource {
 }
 
 impl Vectors<'_> {
-    pub fn row(
+    pub fn row<'a>(
         &self,
-        doc: Document,
+        doc: Cow<'a, Document>,
         slot: Slot,
         primary_readers: &HashMap<usize, SegmentDocsVecFileReader>,
         named_readers: &HashMap<(usize, String), SegmentDocsVecFileReader>,
-    ) -> Result<Row> {
+    ) -> Result<Row<'a>> {
         let mut counter = Counter(0);
         serde_json::to_writer(&mut counter, &doc)
             .map_err(|e| KallimaError::Serialization(e.to_string()))?;
@@ -238,23 +319,46 @@ impl Vectors<'_> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Chunk {
+pub(super) struct Chunk<'a> {
     pub docs: Vec<Document>,
     pub primary: Vec<VectorSource>,
     pub named: BTreeMap<String, Vec<VectorSource>>,
+    pub lookahead: u64,
     bytes: u64,
+    heap: u64,
+    writer: u64,
+    held: &'a mut crate::runtime::MemoryReservation,
 }
 
-impl Chunk {
-    pub fn new(spaces: &BTreeSet<String>) -> Self {
+impl<'a> Chunk<'a> {
+    pub fn new(
+        spaces: &BTreeSet<String>,
+        held: &'a mut crate::runtime::MemoryReservation,
+        writer: u64,
+    ) -> Self {
         Self {
+            docs: Vec::new(),
+            primary: Vec::new(),
             named: spaces.iter().cloned().map(|s| (s, Vec::new())).collect(),
-            ..Self::default()
+            bytes: 0,
+            heap: 0,
+            lookahead: 0,
+            writer,
+            held,
         }
     }
 
-    pub fn push(&mut self, row: Row, limits: Limits) -> Result<Option<Row>> {
+    // Writers start after dropping the input, so reuse their allowance.
+    // Charge vector source descriptors and slot tables, not spilled payloads.
+    fn admit(&mut self, cap: usize, heap: u64) -> Result<()> {
+        let width = size_of::<Document>()
+            + size_of::<i32>()
+            + (1 + self.named.len()) * (size_of::<VectorSource>() + 2 * size_of::<u32>());
+        let live = heap + cap.max(2) as u64 * width as u64 + self.lookahead;
+        self.held.resize(self.writer.max(live))
+    }
+
+    pub fn push<'d>(&mut self, row: Row<'d>, limits: Limits) -> Result<Option<Row<'d>>> {
         if row.bytes > limits.bytes {
             return Err(KallimaError::ResourceExhausted {
                 pool: "compaction_row",
@@ -262,15 +366,97 @@ impl Chunk {
                 available: limits.bytes,
             });
         }
+        let owned = crate::cache::delta::estimate_document_heap_bytes(&row.doc);
+        let cap = self.docs.capacity();
         if self.docs.len() >= limits.rows || self.bytes > limits.bytes - row.bytes {
+            let pending_heap = if matches!(&row.doc, Cow::Owned(_)) {
+                owned
+            } else {
+                0
+            };
+            self.lookahead =
+                (pending_heap + row.named.capacity() * size_of::<VectorSource>()) as u64;
+            self.admit(cap, self.heap)?;
             return Ok(Some(row));
         }
+        let heap = self.heap + (owned - size_of::<Document>()) as u64;
+        if self.docs.len() == cap {
+            let next = (cap * 2).max(4).min(limits.rows);
+            self.admit(next, heap)?;
+            self.docs.reserve_exact(next - cap);
+            self.primary.reserve_exact(next - cap);
+            for col in self.named.values_mut() {
+                col.reserve_exact(next - cap);
+            }
+        } else {
+            self.admit(cap, heap)?;
+        }
+        self.heap = heap;
         self.bytes += row.bytes;
-        self.docs.push(row.doc);
+        // Clone borrowed WAL documents only after their batch has been admitted.
+        self.docs.push(row.doc.into_owned());
         self.primary.push(row.primary);
         for (col, src) in self.named.values_mut().zip(row.named) {
             col.push(src);
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(len: usize) -> Row<'static> {
+        Row {
+            doc: Cow::Owned(Document {
+                text: Some("x".repeat(len)),
+                ..Default::default()
+            }),
+            primary: VectorSource::SpillOffset {
+                offset: 0,
+                dim: 16_384,
+            },
+            named: vec![],
+            bytes: (len + 65_536) as u64,
+        }
+    }
+
+    #[test]
+    fn input_reuses_writer_and_counts_pending_but_not_spilled_values() -> Result<()> {
+        let memory = MemoryManager::new(16_384);
+        let mut guard = memory.try_reserve(MemoryPoolKind::CompactionSpill, 4096)?;
+        let mut chunk = Chunk::new(&BTreeSet::new(), &mut guard, 4096);
+        let limits = Limits::new(1, 1 << 20)?;
+        assert!(chunk.push(row(100), limits)?.is_none());
+        assert_eq!(memory.used_bytes(), 4096);
+        let pending = chunk.push(row(6000), limits)?.unwrap();
+        assert!(memory.used_bytes() > 6000);
+        drop(chunk);
+        let mut next = Chunk::new(&BTreeSet::new(), &mut guard, 4096);
+        assert!(next.push(pending, limits)?.is_none());
+        assert!(memory.used_bytes() < 8192);
+        drop(next);
+        drop(guard);
+        assert_eq!(memory.used_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_growth_leaves_input_empty_and_drops_on_error() -> Result<()> {
+        let memory = MemoryManager::new(16_384);
+        let mut guard = memory.try_reserve(MemoryPoolKind::CompactionSpill, 1024)?;
+        let mut chunk = Chunk::new(&BTreeSet::new(), &mut guard, 1024);
+        memory.inject_oom_after(0);
+        assert!(matches!(
+            chunk.push(row(8000), Limits::default()),
+            Err(KallimaError::ResourceExhausted { .. })
+        ));
+        assert_eq!(chunk.docs.capacity(), 0);
+        assert_eq!(memory.used_bytes(), 1024);
+        drop(chunk);
+        drop(guard);
+        assert_eq!(memory.used_bytes(), 0);
+        Ok(())
     }
 }

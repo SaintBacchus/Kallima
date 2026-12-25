@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,9 +17,9 @@ use super::{
 use crate::error::{KallimaError, Result};
 use crate::runtime::{
     check_current_interrupt_now, current_bypass_cache, current_guardrails,
-    reserve_current_query_memory,
+    reserve_current_query_memory, MemoryManager,
 };
-use crate::storage::kcol::{KcolReader, KCOL_BLOCK_SIZE};
+use crate::storage::kcol::{DecodedChunk, KcolReader, KCOL_BLOCK_SIZE};
 use crate::storage::kseg::{DocsFrame, KsegV2Footer, DOCS_KCOL_FILE};
 use crate::storage::{current_io_priority, RangeFetch, StorageClient};
 
@@ -121,6 +122,18 @@ fn range_bytes<'a>(spans: &'a [RangeFetch], range: &Range<u64>) -> Result<&'a [u
         })
 }
 
+fn decode_frame(
+    frame: &DocsFrame,
+    wire: &[u8],
+    memory: Option<&Arc<MemoryManager>>,
+) -> Result<DecodedChunk> {
+    // Leave a byte for the decoder's overflow check, avoiding a Vec doubling
+    // on the final read. The response is separately owned by the I/O path.
+    let mut chunk = DecodedChunk::allocate(memory, frame.raw_len.saturating_add(1))?;
+    frame.decode_into(wire, &mut chunk.bytes)?;
+    Ok(chunk)
+}
+
 pub(super) fn metadata_cached(dir: &Path) -> bool {
     dir.join(DOCS_KCOL_FILE).exists() || dir.join(META_FILE).exists()
 }
@@ -178,6 +191,7 @@ impl<'a> MetadataRead<'a> {
         key: &ObjPath,
         dir: &Path,
         joined: Option<Range<u64>>,
+        memory: &Arc<MemoryManager>,
     ) -> Result<bytes::Bytes> {
         let mut ranges = vec![joined.unwrap_or_else(|| self.first.range.clone())];
         if !self.missing.is_empty() {
@@ -187,23 +201,37 @@ impl<'a> MetadataRead<'a> {
             .get_ranges_exact(key, &ranges, current_io_priority())
             .await?;
         check_current_interrupt_now()?;
-        let mut data = self.first.decode(frame_bytes(&spans, &self.first)?)?;
+        let len = self
+            .first
+            .raw_len
+            .checked_add(self.last.raw_len)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| KallimaError::CorruptArtifact("KCOL metadata length overflow".into()))?;
+        let mut scratch = DecodedChunk::reader_metadata(memory, len)?;
+        let data = &mut scratch.bytes;
+        self.first
+            .decode_into(frame_bytes(&spans, &self.first)?, data)?;
         if self.missing.is_empty() {
-            self.last.decode_into(self.suffix, &mut data)?;
+            self.last.decode_into(self.suffix, data)?;
         } else {
             let rest = range_bytes(&spans, &self.missing)?;
             if self.suffix.is_empty() {
-                self.last.decode_into(rest, &mut data)?;
+                self.last.decode_into(rest, data)?;
             } else {
                 // A short probe may already have part of the frame. Reassemble
                 // before CRC and Zstd validation, without re-reading the overlap.
-                self.last
-                    .decode_into(&[rest, self.suffix].concat(), &mut data)?;
+                let mut joined = DecodedChunk::reader_metadata(
+                    memory,
+                    self.last.range.end - self.last.range.start,
+                )?;
+                joined.bytes.extend_from_slice(rest);
+                joined.bytes.extend_from_slice(self.suffix);
+                self.last.decode_into(&joined, data)?;
             }
         }
         check_current_interrupt_now()?;
-        data.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
-        write_file_atomic(storage, &dir.join(META_FILE), &data)?;
+        data.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        write_file_atomic(storage, &dir.join(META_FILE), data)?;
         // frame_bytes already checked that the first frame lies inside this
         // response, including the bytes up to its starting offset.
         let index_len = self.first.range.start - ranges[0].start;
@@ -261,9 +289,23 @@ impl LazyDocs {
         self.frames.get(page + 1).cloned()
     }
 
-    pub(super) fn open_metadata(&self, dir: &Path) -> Result<KcolReader> {
+    pub(super) fn frame_bytes(&self) -> u64 {
+        (self.frames.capacity() * std::mem::size_of::<DocsFrame>()) as u64
+    }
+
+    pub(super) fn open_metadata(
+        &self,
+        dir: &Path,
+        memory: &Arc<crate::runtime::MemoryManager>,
+    ) -> Result<KcolReader> {
         let lengths: Vec<_> = self.frames.iter().map(|f| f.raw_len).collect();
-        let reader = KcolReader::open_metadata(&dir.join(META_FILE), &lengths)?;
+        let reader = KcolReader::open_accounted(
+            &dir.join(META_FILE),
+            true,
+            Some(&lengths),
+            memory,
+            crate::runtime::MemoryPoolKind::HotReaders,
+        )?;
         if reader.len() != self.doc_count {
             return Err(KallimaError::CorruptArtifact(
                 "docs.kcol row count differs from segment metadata".into(),
@@ -280,22 +322,64 @@ impl LazyDocs {
         BlockCacheKey::new(self.key.as_ref(), format!("docs_{page:08}"))
     }
 
-    fn cached(&self, page: usize) -> Option<Arc<[u8]>> {
+    fn cached(
+        &self,
+        page: usize,
+        reader: &KcolReader,
+        rows: &[(usize, u32)],
+        out: &mut [Option<String>],
+    ) -> Result<bool> {
+        let memory = reader.memory();
         let key = self.cache_key(page);
         let bypass = current_bypass_cache();
-        if let Some(chunk) = self.cache.get(&key, bypass) {
-            return Some(chunk);
+        if let Some(chunk) = self.cache.get_leased(&key, bypass) {
+            reader.text_rows(page, &chunk, rows, out)?;
+            return Ok(true);
         }
         let path = self.page_path(page);
-        // Disk stores the original checksummed frame. Refetch a damaged cache
-        // page, but propagate any error in newly downloaded data.
-        let bytes = fs::read(&path).ok()?;
-        let chunk: Arc<[u8]> = self.frames[page + 1].decode(&bytes).ok()?.into();
+        let frame = &self.frames[page + 1];
+        let len = frame.range.end - frame.range.start;
+        // Do not read an unbounded damaged file or turn admission failures
+        // into cache misses. Pin both buffers only during outer decompression.
+        let chunk = {
+            let Ok(mut file) = fs::File::open(&path) else {
+                return Ok(false);
+            };
+            if file.metadata().map(|m| m.len()).ok() != Some(len) {
+                return Ok(false);
+            }
+            let mut wire = DecodedChunk::allocate(memory, len)?;
+            wire.bytes.resize(len as usize, 0);
+            if file.read_exact(&mut wire.bytes).is_err() {
+                return Ok(false);
+            }
+            if KcolReader::needs_stream(frame.raw_len.saturating_add(1)) {
+                let result = frame.reader(&wire).and_then(|stream| {
+                    reader.stream_text_rows(page, frame.raw_len, stream, rows, out)
+                });
+                match result {
+                    Err(KallimaError::CorruptArtifact(_)) => return Ok(false),
+                    Err(e) => return Err(e),
+                    Ok(()) => {
+                        if !bypass {
+                            self.disk.touch(&path);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            match decode_frame(frame, &wire, memory) {
+                Ok(chunk) => chunk,
+                Err(KallimaError::CorruptArtifact(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        };
+        reader.text_rows(page, &chunk, rows, out)?;
         if !bypass {
             self.disk.touch(&path);
-            self.cache.insert(key, chunk.clone(), false);
+            self.cache.insert_row(key, &chunk, false);
         }
-        Some(chunk)
+        Ok(true)
     }
 
     fn batch_limit(&self) -> u64 {
@@ -339,9 +423,8 @@ impl LazyDocs {
         let mut cached = Vec::new();
         for (page, rows) in groups {
             check_current_interrupt_now()?;
-            if let Some(chunk) = self.cached(page) {
+            if self.cached(page, reader, &rows, out)? {
                 cached.push(self.frames[page + 1].range.start);
-                reader.text_rows(page, &chunk, &rows, out)?;
             } else {
                 pages.push_back((page, rows));
             }
@@ -418,16 +501,30 @@ impl TextRead<'_> {
             check_current_interrupt_now()?;
             let frame = &self.source.frames[*page + 1];
             let wire = frame_bytes(std::slice::from_ref(&response), frame)?;
-            let chunk = frame.decode(wire)?;
-            self.reader.text_rows(*page, &chunk, rows, out)?;
+            let chunk = if KcolReader::needs_stream(frame.raw_len.saturating_add(1)) {
+                self.reader.stream_text_rows(
+                    *page,
+                    frame.raw_len,
+                    frame.reader(wire)?,
+                    rows,
+                    out,
+                )?;
+                None
+            } else {
+                let chunk = decode_frame(frame, wire, self.reader.memory())?;
+                self.reader.text_rows(*page, &chunk, rows, out)?;
+                Some(chunk)
+            };
             if !current_bypass_cache() {
                 let path = self.source.page_path(*page);
                 if write_file_atomic(&self.source.storage, &path, wire).is_ok() {
                     self.source.disk.published(path);
                 }
-                self.source
-                    .cache
-                    .insert(self.source.cache_key(*page), chunk.into(), false);
+                if let Some(chunk) = chunk {
+                    self.source
+                        .cache
+                        .insert_row(self.source.cache_key(*page), &chunk, false);
+                }
             }
         }
         Ok(())
@@ -478,7 +575,8 @@ pub(super) async fn fetch_text_reads_async(
             bytes = next;
             count += 1;
         }
-        let _reservation = reserve_current_query_memory(bytes)?;
+        let reservation = Arc::new(reserve_current_query_memory(bytes)?);
+        let batch_guard = &reservation;
         let (batch, rest) = reads.split_at(count);
         {
             let mut pending = futures::stream::iter(batch.iter().map(|read| async move {
@@ -487,7 +585,7 @@ pub(super) async fn fetch_text_reads_async(
                 let data = read
                     .source
                     .storage
-                    .get_range_with_priority(&read.source.key, span.clone(), priority)
+                    .get_range_in_batch(&read.source.key, span.clone(), priority, Some(batch_guard))
                     .await?;
                 Ok::<_, KallimaError>((read, RangeFetch { span, data }))
             }))
@@ -507,6 +605,36 @@ mod tests {
     use crate::storage::coalesce_ranges;
 
     const FAST: Option<(u64, u64)> = Some((20_000, 100_000_000));
+
+    #[test]
+    fn nested_decoding_pins_each_live_buffer_once() -> Result<()> {
+        let raw = vec![42; 4096];
+        let inner = zstd::bulk::compress(&raw, 3)?;
+        let wire = zstd::bulk::compress(&inner, 3)?;
+        let mut frame = DocsFrame {
+            range: 0..wire.len() as u64,
+            raw_len: inner.len() as u64,
+            crc32: crc32fast::hash(&wire),
+        };
+        let memory = MemoryManager::new(raw.len() as u64);
+        let page = decode_frame(&frame, &wire, Some(&memory))?;
+        assert_eq!(memory.used_bytes(), frame.raw_len + 1);
+        assert_eq!(&*page, inner);
+        assert!(matches!(
+            DecodedChunk::decode(&page, true, Some(&memory)),
+            Err(KallimaError::ResourceExhausted { .. })
+        ));
+        assert_eq!(memory.used_bytes(), frame.raw_len + 1);
+        drop(page);
+        assert_eq!(memory.used_bytes(), 0);
+        frame.crc32 ^= 1;
+        assert!(matches!(
+            decode_frame(&frame, &wire, Some(&memory)),
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+        assert_eq!(memory.used_bytes(), 0);
+        Ok(())
+    }
 
     #[test]
     fn pay_for_only_the_cheapest_complete_rounds() {

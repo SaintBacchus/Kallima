@@ -3,6 +3,7 @@ mod point_vectors;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 use serde::Deserialize;
@@ -11,7 +12,8 @@ use tokio::sync::OnceCell;
 use super::lazy_docs::{LazyDocs, TextRead};
 use super::{parse_named_docs_vec_space_from_file, NamespaceCacheManager, OpenedSegment};
 use crate::error::{KallimaError, Result};
-use crate::storage::kcol::KcolReader;
+use crate::runtime::{MemoryManager, MemoryPoolKind, MemoryReservation};
+use crate::storage::kcol::{id_index_bytes, mapped_bytes, KcolReader};
 use crate::storage::kseg::{EntryEncoding, KsegEntrySpec, KsegV2Footer};
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
 use crate::types::{is_valid_at, Document, ValidityScope};
@@ -30,24 +32,57 @@ pub struct DocMetaSlot {
 
 struct MmapVecSidecar {
     mmap: Mmap,
+    #[cfg(unix)]
+    identity: (u64, u64),
     dim: usize,
     num_docs: usize,
     slots_end: usize,
+    reservation: Option<MemoryReservation>,
 }
 
 impl MmapVecSidecar {
-    fn open(path: &Path) -> Result<Option<Self>> {
+    fn open(
+        path: &Path,
+        memory: Option<&Arc<MemoryManager>>,
+        previous: Option<&Arc<Self>>,
+    ) -> Result<Option<Arc<Self>>> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let len = file.metadata()?.len() as usize;
+        let metadata = file.metadata()?;
+        let len = metadata.len() as usize;
+        // The old mmap pins its inode. Compare the open file, never just its
+        // path: pruning or an atomic repair can replace it during an upgrade.
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let identity = (metadata.dev(), metadata.ino());
+            if let (Some(old), Some(manager)) = (previous, memory) {
+                if old.identity == identity
+                    && old.mmap.len() == len
+                    && old
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|r| r.belongs_to(manager))
+                {
+                    return Ok(Some(old.clone()));
+                }
+            }
+            identity
+        };
+        // Retain independent mappings when file identity is unavailable.
+        #[cfg(not(unix))]
+        let _ = previous;
         if len < 20 {
             return Err(KallimaError::CorruptArtifact(
                 "truncated docs_vec.bin header".into(),
             ));
         }
+        let reservation = memory
+            .map(|m| m.try_reserve(MemoryPoolKind::HotReaders, mapped_bytes(len as u64)))
+            .transpose()?;
         // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
         if &mmap[0..4] != DOCS_VEC_MAGIC {
@@ -64,12 +99,15 @@ impl MmapVecSidecar {
                 "truncated docs_vec.bin body".into(),
             ));
         }
-        Ok(Some(Self {
+        Ok(Some(Arc::new(Self {
             mmap,
+            #[cfg(unix)]
+            identity,
             dim,
             num_docs,
             slots_end,
-        }))
+            reservation,
+        })))
     }
 
     fn raw_vector_bytes(&self, doc_idx: usize) -> Option<&[u8]> {
@@ -144,13 +182,17 @@ pub struct MmapDocStore {
     // generation. Point reads need neither the full footer nor an ANN reader.
     deferred: Option<Box<DeferredVectors>>,
     backend: DocStoreBackend,
-    vec_sidecar: Option<MmapVecSidecar>,
-    named_vec_sidecars: std::collections::BTreeMap<String, MmapVecSidecar>,
+    vec_sidecar: Option<Arc<MmapVecSidecar>>,
+    named_vec_sidecars: std::collections::BTreeMap<String, Arc<MmapVecSidecar>>,
+    // One owner per opened segment, even across shared live and snapshot views.
+    reservation: Option<MemoryReservation>,
 }
 
 fn open_materialized_named_vec_sidecars(
     seg_dir: &Path,
-) -> Result<std::collections::BTreeMap<String, MmapVecSidecar>> {
+    memory: Option<&Arc<MemoryManager>>,
+    previous: Option<&MmapDocStore>,
+) -> Result<std::collections::BTreeMap<String, Arc<MmapVecSidecar>>> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(seg_dir) else {
         return Ok(out);
@@ -163,7 +205,8 @@ fn open_materialized_named_vec_sidecars(
         if let Some(rest) = fname.strip_prefix("docs_vec.") {
             if let Some(space) = rest.strip_suffix(".bin") {
                 if !space.is_empty() && !space.contains('.') {
-                    if let Some(sc) = MmapVecSidecar::open(&entry.path())? {
+                    let old = previous.and_then(|docs| docs.sidecar(fname));
+                    if let Some(sc) = MmapVecSidecar::open(&entry.path(), memory, old)? {
                         out.insert(space.to_string(), sc);
                     }
                 }
@@ -174,19 +217,79 @@ fn open_materialized_named_vec_sidecars(
 }
 
 impl MmapDocStore {
+    // A previously deferred compressed column may already have been
+    // materialized by a point read. An in-progress fill remains isolated.
+    fn sidecar(&self, name: &str) -> Option<&Arc<MmapVecSidecar>> {
+        let mapped = if name == DOCS_VEC_FILE {
+            self.vec_sidecar.as_ref()
+        } else {
+            self.named_vec_sidecars
+                .get(parse_named_docs_vec_space_from_file(name)?)
+        };
+        mapped.or_else(|| {
+            self.deferred
+                .as_ref()?
+                .entries
+                .iter()
+                .find_map(|(entry, column)| match column {
+                    ColumnReader::Local(cell) if entry.name == name => cell.get(),
+                    _ => None,
+                })
+        })
+    }
+
     pub fn open(seg_dir: &Path) -> Result<Self> {
-        let vec_sidecar = MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?;
-        let named_vec_sidecars = open_materialized_named_vec_sidecars(seg_dir)?;
+        Self::open_local(seg_dir, None, MemoryPoolKind::HotReaders, None)
+    }
+
+    pub(crate) fn open_for_compaction(seg_dir: &Path, memory: &Arc<MemoryManager>) -> Result<Self> {
+        Self::open_local(seg_dir, Some(memory), MemoryPoolKind::CompactionSpill, None)
+    }
+
+    pub(super) fn open_tracked(
+        seg_dir: &Path,
+        memory: &Arc<MemoryManager>,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        Self::open_local(seg_dir, Some(memory), MemoryPoolKind::HotReaders, previous)
+    }
+
+    fn open_local(
+        seg_dir: &Path,
+        memory: Option<&Arc<MemoryManager>>,
+        pool: MemoryPoolKind,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let mut reservation = memory
+            .map(|m| m.try_reserve(pool, std::mem::size_of::<Self>() as u64))
+            .transpose()?;
+        let (vec_sidecar, named_vec_sidecars) = if pool == MemoryPoolKind::CompactionSpill {
+            (None, Default::default())
+        } else {
+            (
+                MmapVecSidecar::open(
+                    &seg_dir.join(DOCS_VEC_FILE),
+                    memory,
+                    previous.and_then(|docs| docs.sidecar(DOCS_VEC_FILE)),
+                )?,
+                open_materialized_named_vec_sidecars(seg_dir, memory, previous)?,
+            )
+        };
 
         let kcol_path = seg_dir.join(DOCS_KCOL_FILE);
         if kcol_path.exists() {
-            let reader = KcolReader::open(&kcol_path)?;
+            let reader = if let Some(memory) = memory {
+                KcolReader::open_accounted(&kcol_path, true, None, memory, pool)?
+            } else {
+                KcolReader::open(&kcol_path)?
+            };
             return Ok(Self {
                 remote: None,
                 deferred: None,
                 backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
                 named_vec_sidecars,
+                reservation,
             });
         }
 
@@ -203,6 +306,7 @@ impl MmapDocStore {
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
+                reservation,
             });
         }
         let file = File::open(&path)?;
@@ -214,13 +318,24 @@ impl MmapDocStore {
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
+                reservation,
             });
         }
 
+        if let Some(guard) = &mut reservation {
+            guard.grow(mapped_bytes(file_len))?;
+        }
         // SAFETY: Unpacked segment directories are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
-        let mut index = HashMap::new();
         let bytes = &mmap[..];
+        let rows = bytes
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .count();
+        if let Some(guard) = &mut reservation {
+            guard.grow(id_index_bytes::<DocMetaSlot>(rows, 0))?;
+        }
+        let mut index = HashMap::with_capacity(rows);
         let mut start = 0usize;
         let mut doc_idx = 0u32;
 
@@ -234,6 +349,9 @@ impl MmapDocStore {
                 let hdr: DocHeaderOnly = serde_json::from_slice(line).map_err(|e| {
                     KallimaError::CorruptArtifact(format!("corrupt docs.jsonl header: {e}"))
                 })?;
+                if let Some(guard) = &mut reservation {
+                    guard.grow(hdr.id.capacity() as u64)?;
+                }
                 index.insert(
                     hdr.id,
                     DocMetaSlot {
@@ -258,18 +376,117 @@ impl MmapDocStore {
             backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
             named_vec_sidecars,
+            reservation,
         })
     }
 
-    pub(super) fn open_lazy(seg_dir: &Path, source: LazyDocs) -> Result<Self> {
-        let reader = source.open_metadata(seg_dir)?;
+    pub(super) fn open_lazy(
+        seg_dir: &Path,
+        source: LazyDocs,
+        memory: &Arc<MemoryManager>,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let reservation = memory.try_reserve(
+            MemoryPoolKind::HotReaders,
+            source
+                .frame_bytes()
+                .saturating_add(std::mem::size_of::<Self>() as u64),
+        )?;
+        let reader = source.open_metadata(seg_dir, memory)?;
         Ok(Self {
             backend: DocStoreBackend::Kcol(Box::new(reader)),
             remote: Some(source),
             deferred: None,
-            vec_sidecar: MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?,
-            named_vec_sidecars: open_materialized_named_vec_sidecars(seg_dir)?,
+            vec_sidecar: MmapVecSidecar::open(
+                &seg_dir.join(DOCS_VEC_FILE),
+                Some(memory),
+                previous.and_then(|docs| docs.sidecar(DOCS_VEC_FILE)),
+            )?,
+            named_vec_sidecars: open_materialized_named_vec_sidecars(
+                seg_dir,
+                Some(memory),
+                previous,
+            )?,
+            reservation: Some(reservation),
         })
+    }
+
+    pub(super) fn grow_reader(&mut self, bytes: u64) -> Result<()> {
+        if let Some(guard) = &mut self.reservation {
+            guard.grow(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_local_vector_index(&mut self, path: &Path, count: usize) -> Result<()> {
+        use crate::index::vector::ivf_rabitq::{
+            KrbqHeader, KRBQ_HEADER_SIZE, KRBQ_MAGIC, KRBQ_VERSION_3,
+        };
+        use std::io::Read;
+        let metadata = std::fs::metadata(path)?;
+        let mut bytes = mapped_bytes(metadata.len());
+        if metadata.is_dir() {
+            // Directory-backed optional ANN engines retain their child files.
+            for entry in std::fs::read_dir(path)? {
+                let child = entry?.metadata()?;
+                if child.is_file() {
+                    bytes = bytes.saturating_add(mapped_bytes(child.len()));
+                }
+            }
+        } else if metadata.len() >= KRBQ_HEADER_SIZE as u64 {
+            let mut header = [0; KRBQ_HEADER_SIZE];
+            File::open(path)?.read_exact(&mut header)?;
+            if &header[..4] == KRBQ_MAGIC {
+                let h = KrbqHeader::parse(&header)?;
+                let id_len = h.id_bytes_len(metadata.len())?;
+                let lookup = if h.version == KRBQ_VERSION_3 {
+                    h.num_vecs as u64 * 4
+                } else {
+                    id_index_bytes::<usize>(h.num_vecs, id_len)
+                };
+                // The full reader also expands the coarse directory into owned arrays.
+                return self.grow_reader(
+                    bytes
+                        .saturating_add(lookup)
+                        .saturating_add(h.partitions_off),
+                );
+            }
+        }
+        // Flat and IVF-SQ8 build String -> slot maps. For sparse
+        // columns use the full ID payload as a bound without scanning all rows.
+        let keys = match &self.backend {
+            DocStoreBackend::Kcol(reader) => reader.id_bytes(),
+            DocStoreBackend::Jsonl { index, .. } => index.keys().map(|s| s.len() as u64).sum(),
+            DocStoreBackend::Empty => 0,
+        };
+        self.grow_reader(bytes.saturating_add(id_index_bytes::<usize>(count, keys)))
+    }
+
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        let deferred = self
+            .deferred
+            .iter()
+            .flat_map(|d| &d.entries)
+            .filter_map(|(_, reader)| match reader {
+                ColumnReader::Local(cell) => cell.get(),
+                ColumnReader::Raw(_) => None,
+            });
+        let maps = self
+            .vec_sidecar
+            .iter()
+            .chain(self.named_vec_sidecars.values())
+            .chain(deferred)
+            // Evicting a view cannot reclaim a mapping still pinned by an
+            // older query or another snapshot. The last owner releases its charge.
+            .filter(|v| Arc::strong_count(v) == 1)
+            .filter_map(|v| v.reservation.as_ref())
+            .map(MemoryReservation::bytes)
+            .sum::<u64>();
+        self.reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::bytes)
+            + self.kcol().map_or(0, KcolReader::reserved_bytes)
+            + maps
     }
 
     pub(crate) fn is_lazy(&self) -> bool {
@@ -301,7 +518,7 @@ impl MmapDocStore {
         Ok(out[0].take())
     }
 
-    pub(super) fn defer_vectors(&mut self, ns: &str, footer: &KsegV2Footer) {
+    pub(super) fn defer_vectors(&mut self, ns: &str, footer: &KsegV2Footer) -> Result<()> {
         let entries: Vec<_> = footer
             .entries
             .iter()
@@ -323,11 +540,18 @@ impl MmapDocStore {
             })
             .collect();
         if !entries.is_empty() {
+            // Each Raw point column retains at most 256 cached BTreeMap slots.
+            let raw = entries
+                .iter()
+                .filter(|(_, r)| matches!(r, ColumnReader::Raw(_)))
+                .count();
+            self.grow_reader(std::mem::size_of_val(entries.as_slice()) as u64 + raw as u64 * 8192)?;
             self.deferred = Some(Box::new(DeferredVectors {
                 ns: ns.to_string(),
                 entries,
             }));
         }
+        Ok(())
     }
 
     pub(crate) fn needs_point_vectors(&self) -> bool {
@@ -369,10 +593,11 @@ impl MmapDocStore {
         Ok(reads)
     }
 
-    pub(super) fn prepare_id_filter(&mut self) {
+    pub(super) fn prepare_id_filter(&mut self) -> Result<()> {
         if let DocStoreBackend::Kcol(reader) = &mut self.backend {
-            reader.prepare_id_filter();
+            reader.prepare_id_filter()?;
         }
+        Ok(())
     }
 
     #[inline]
@@ -770,7 +995,7 @@ struct DeferredVectors {
 
 enum ColumnReader {
     Raw(point_vectors::RawColumn),
-    Local(OnceCell<MmapVecSidecar>),
+    Local(OnceCell<Arc<MmapVecSidecar>>),
 }
 
 impl NamespaceCacheManager {
@@ -801,7 +1026,7 @@ impl NamespaceCacheManager {
             let sidecar = cell
                 .get_or_try_init(|| async {
                     let path = reader.seg_dir.join(&entry.name);
-                    let mut opened = MmapVecSidecar::open(&path)?;
+                    let mut opened = MmapVecSidecar::open(&path, Some(&self.memory), None)?;
                     // A manifest refresh may prune the directory between publish
                     // and open. Retry only that missing file, in the original generation.
                     for _ in 0..2 {
@@ -815,7 +1040,7 @@ impl NamespaceCacheManager {
                         )
                         .await?;
                         self.record_disk_usage(&source.ns);
-                        opened = MmapVecSidecar::open(&path)?;
+                        opened = MmapVecSidecar::open(&path, Some(&self.memory), None)?;
                     }
                     let sidecar = opened.ok_or_else(|| {
                         KallimaError::CorruptArtifact(format!(

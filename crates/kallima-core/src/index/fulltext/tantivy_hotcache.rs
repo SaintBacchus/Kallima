@@ -79,6 +79,33 @@ pub trait Ksp2BlockFetcher: Send + Sync + std::fmt::Debug {
     /// Each returned `Arc<[u8]>` covers `[b * 16 KiB .. min((b + 1) * 16 KiB, total_len)]`.
     fn fetch_blocks(&self, first_block: u64, last_block: u64) -> Result<Vec<Arc<[u8]>>>;
 
+    /// Implementations with a memory budget can attach a lease to each
+    /// returned buffer. Existing external fetchers retain their Arc storage.
+    fn fetch_leased_blocks(&self, first: u64, last: u64) -> Result<Vec<bytes::Bytes>> {
+        Ok(self
+            .fetch_blocks(first, last)?
+            .into_iter()
+            .map(bytes::Bytes::from_owner)
+            .collect())
+    }
+
+    fn fetch_leased_block_set(&self, blocks: &[u64]) -> Result<Vec<bytes::Bytes>> {
+        Ok(self
+            .fetch_block_set(blocks)?
+            .into_iter()
+            .map(bytes::Bytes::from_owner)
+            .collect())
+    }
+
+    /// Global charge for reader-owned buffers distinct from the source blocks.
+    /// Standalone fetchers without an engine budget keep their existing behavior.
+    fn reserve_reader_bytes(
+        &self,
+        _bytes: u64,
+    ) -> Result<Option<crate::runtime::MemoryReservation>> {
+        Ok(None)
+    }
+
     /// Maximum logical bytes pinned by one query batch. Zero disables planning.
     fn prefetch_budget(&self) -> u64 {
         0
@@ -171,6 +198,13 @@ impl Ksp2HotcacheBundle {
     /// Parses and CRC32-verifies a `[SplitV2Footer JSON][hotcache_zstd][32B KSP2 trailer]` bundle
     /// (the exact bytes stored in `seg_dir/ft_hotcache.bin`).
     pub fn from_bundle_bytes(bundle: &[u8]) -> Result<Self> {
+        Self::from_budgeted_bundle(bundle, None)
+    }
+
+    pub(crate) fn from_budgeted_bundle(
+        bundle: &[u8],
+        mut reservation: Option<&mut crate::runtime::MemoryReservation>,
+    ) -> Result<Self> {
         let trailer = parse_ksp2_trailer(bundle).ok_or_else(|| {
             KallimaError::CorruptArtifact("invalid or missing KSP2 trailer".into())
         })?;
@@ -195,13 +229,46 @@ impl Ksp2HotcacheBundle {
             )));
         }
         let fl = trailer.footer_len as usize;
+        if let Some(guard) = &mut reservation {
+            guard.grow(trailer.footer_len.saturating_mul(3))?;
+        }
         let footer: SplitV2Footer = serde_json::from_slice(&payload[..fl])
             .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt KSP2 footer JSON: {e}")))?;
         let hotcache_zstd = &payload[fl..];
-        let hot_raw = zstd::stream::decode_all(hotcache_zstd).map_err(|e| {
-            KallimaError::CorruptArtifact(format!("corrupt KSP2 zstd hotcache: {e}"))
-        })?;
+        // Do not trust a declared uncompressed length. Charge decoded bytes
+        // before Vec growth, with room for realloc and the final Arc slices.
+        let corrupt = |e| KallimaError::CorruptArtifact(format!("corrupt KSP2 zstd hotcache: {e}"));
+        let mut decoder = zstd::stream::Decoder::new(hotcache_zstd).map_err(corrupt)?;
+        let mut hot_raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = decoder.read(&mut buf).map_err(corrupt)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(guard) = &mut reservation {
+                guard.grow(n as u64 * 4)?;
+            }
+            hot_raw.extend_from_slice(&buf[..n]);
+        }
+        if let Some(guard) = &mut reservation {
+            let count = hot_raw
+                .get(8..12)
+                .map(|n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize)
+                .unwrap_or(0);
+            if count > hot_raw.len() / 14 {
+                return Err(KallimaError::CorruptArtifact(
+                    "invalid KHOT slice count".into(),
+                ));
+            }
+            guard.grow(count as u64 * 192)?;
+        }
         let hot_slices = decode_hotcache_blob(&hot_raw)?;
+        let raw_len = hot_raw.len() as u64;
+        drop(hot_raw);
+        if let Some(guard) = reservation {
+            guard.shrink(raw_len * 3);
+        }
         Ok(Self {
             footer,
             hot_slices: Arc::new(hot_slices),
@@ -863,15 +930,46 @@ fn encode_bundle(
 // Lazy RangeCachedDirectory & LazyTantivyHandle
 // ============================================================================
 
-struct ArcSliceRef(Arc<[u8]>, usize, usize);
+struct ArcSliceRef<T>(T, usize, usize);
 
-unsafe impl stable_deref_trait::StableDeref for ArcSliceRef {}
+// Both immutable buffers retain a stable backing address across moves.
+// For demand reads the Bytes owner also pins the cache reservation.
+unsafe impl stable_deref_trait::StableDeref for ArcSliceRef<Arc<[u8]>> {}
+unsafe impl stable_deref_trait::StableDeref for ArcSliceRef<bytes::Bytes> {}
 
-impl Deref for ArcSliceRef {
+impl<T: AsRef<[u8]>> Deref for ArcSliceRef<T> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0[self.1..self.2]
+        &self.0.as_ref()[self.1..self.2]
     }
+}
+
+// OwnedBytes slices can outlive both the source blocks and their reader.
+// Attach the charge to the contiguous allocation instead of its first user.
+struct ReaderBuffer {
+    data: Vec<u8>,
+    _charge: crate::runtime::MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReaderBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub(super) fn retained_reader_bytes(
+    data: Vec<u8>,
+    reservation: Option<crate::runtime::MemoryReservation>,
+) -> OwnedBytes {
+    let Some(charge) = reservation else {
+        return OwnedBytes::new(data);
+    };
+    let len = data.len();
+    let bytes = bytes::Bytes::from_owner(ReaderBuffer {
+        data,
+        _charge: charge,
+    });
+    OwnedBytes::new(ArcSliceRef(bytes, 0, len))
 }
 
 #[derive(Debug, Clone)]
@@ -1032,16 +1130,22 @@ impl RangeCachedFileHandle {
 
         let first_block = abs_start / FT_RANGE_BLOCK_SIZE;
         let last_block = (abs_end - 1) / FT_RANGE_BLOCK_SIZE;
-        let blocks = match super::query_ranges::intercept(
-            &self.fetcher,
-            &self.name,
-            first_block,
-            last_block,
-        )? {
+        let replay =
+            super::query_ranges::intercept(&self.fetcher, &self.name, first_block, last_block)?;
+        // A planning probe returned above. Admit a real multi-block copy
+        // before issuing reads. Single-block slices already own a lease.
+        let output = if first_block == last_block {
+            None
+        } else {
+            self.fetcher
+                .reserve_reader_bytes(range.len() as u64)
+                .map_err(std::io::Error::other)?
+        };
+        let blocks = match replay {
             Some(blocks) => blocks,
             None => self
                 .fetcher
-                .fetch_blocks(first_block, last_block)
+                .fetch_leased_blocks(first_block, last_block)
                 .map_err(|e| std::io::Error::other(e.to_string()))?,
         };
 
@@ -1091,7 +1195,7 @@ impl RangeCachedFileHandle {
             }
             out.extend_from_slice(&blk[slice_start..slice_end]);
         }
-        Ok(OwnedBytes::new(out))
+        Ok(retained_reader_bytes(out, output))
     }
 }
 
@@ -1218,6 +1322,59 @@ pub fn open_lazy_tantivy_split_v2(
 #[cfg(test)]
 mod hotcache_tests {
     use super::*;
+
+    #[test]
+    fn stitched_output_pins_only_its_own_bytes_through_the_last_slice() -> std::io::Result<()> {
+        use crate::runtime::{MemoryManager, MemoryPoolKind, MemoryReservation};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Blocks(Arc<MemoryManager>, AtomicUsize);
+        impl std::fmt::Debug for Blocks {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Blocks")
+            }
+        }
+        impl Ksp2BlockFetcher for Blocks {
+            fn total_len(&self) -> u64 {
+                2 * FT_RANGE_BLOCK_SIZE
+            }
+
+            fn reserve_reader_bytes(&self, n: u64) -> Result<Option<MemoryReservation>> {
+                self.0.try_reserve(MemoryPoolKind::HotReaders, n).map(Some)
+            }
+
+            fn fetch_blocks(&self, first: u64, last: u64) -> Result<Vec<Arc<[u8]>>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok((first..=last)
+                    .map(|i| Arc::<[u8]>::from(vec![i as u8; FT_RANGE_BLOCK_SIZE as usize]))
+                    .collect())
+            }
+        }
+
+        let n = FT_RANGE_BLOCK_SIZE as usize;
+        let memory = MemoryManager::new(n as u64);
+        let blocks = Arc::new(Blocks(memory.clone(), AtomicUsize::new(0)));
+        let file = RangeCachedFileHandle {
+            name: "a.idx".into(),
+            file_offset: 0,
+            file_len: 2 * n,
+            hot_slices: None,
+            fetcher: blocks.clone(),
+        };
+        assert!(file.read_bytes(0..n + 1).is_err());
+        assert_eq!(blocks.1.load(Ordering::Relaxed), 0);
+        let one = file.read_bytes(0..n)?;
+        assert_eq!(memory.used_bytes(), 0);
+        let data = file.read_bytes(1..n + 1)?;
+        let last = data.slice(n - 1..n);
+        assert_eq!(memory.used_bytes(), n as u64);
+        drop((one, file, data, blocks));
+        assert_eq!(last.as_slice(), &[1]);
+        assert_eq!(memory.used_bytes(), n as u64);
+        drop(last);
+        assert_eq!(memory.used_bytes(), 0);
+        Ok(())
+    }
 
     #[test]
     fn whole_fast_file_replaces_metadata_only_if_the_bundle_still_fits() -> Result<()> {

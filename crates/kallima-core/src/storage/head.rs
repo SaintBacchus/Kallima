@@ -83,11 +83,12 @@ impl WalPrefix {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct S3Heads {
     client: Arc<dyn PaginatedListStore>,
     ordered: bool,
     // Bounded performance hints only. They never contain authoritative state.
-    large: Mutex<HashSet<String>>,
+    large: Arc<Mutex<HashSet<String>>>,
 }
 
 impl S3Heads {
@@ -95,7 +96,7 @@ impl S3Heads {
         Self {
             client,
             ordered,
-            large: Mutex::default(),
+            large: Arc::default(),
         }
     }
 
@@ -123,7 +124,7 @@ impl S3Heads {
         if store.io_config().s3_compact_head {
             options.extensions.insert(super::head_http::HeadPageRequest);
         }
-        store.lists.fetch_add(1, Ordering::Relaxed);
+        store.shared.lists.fetch_add(1, Ordering::Relaxed);
         store
             .io
             .execute(current_io_priority(), || async {
@@ -199,7 +200,7 @@ impl StorageClient {
         suffix: &str,
     ) -> Result<Vec<u64>> {
         let strip = format!("{prefix}/");
-        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.shared.lists.fetch_add(1, Ordering::Relaxed);
         self.io
             .execute(current_io_priority(), || async {
                 let mut objects = match &offset {
@@ -231,7 +232,7 @@ impl StorageClient {
     async fn head_control(&self, ns: &str) -> Result<(Option<String>, bool)> {
         // With a delimiter, no segment, WAL or retired data subtrees are listed.
         let prefix = self.ns_prefix(ns);
-        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.shared.lists.fetch_add(1, Ordering::Relaxed);
         let control = self
             .io
             .execute(current_io_priority(), || async {

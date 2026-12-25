@@ -155,7 +155,7 @@ async fn disk_prefix_fills_ram_before_a_wider_filter_needs_the_whole_leaf() -> R
     let hot = h
         .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
         .await?;
-    assert!(Arc::ptr_eq(&first[0], &hot[0]));
+    assert_eq!(first[0].as_ptr(), hot[0].as_ptr());
     assert!(!wrote);
     assert_eq!(f.store.metrics().range_gets, before.range_gets);
     fs::remove_file(&path)?;
@@ -172,7 +172,7 @@ async fn disk_prefix_fills_ram_before_a_wider_filter_needs_the_whole_leaf() -> R
     let hot = h
         .fetch_partition_prefixes(&wave, Some(&short), &mut wrote)
         .await?;
-    assert!(Arc::ptr_eq(&full[0], &hot[0]));
+    assert_eq!(full[0].as_ptr(), hot[0].as_ptr());
     assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
     assert_eq!(
         f.store.metrics().bytes_downloaded - before.bytes_downloaded,
@@ -595,13 +595,31 @@ async fn joined_leaf_reads_validate_before_publish_and_restore_logical_order() -
     assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
     assert_eq!(h.fetch_partitions_batch(&wave, &mut wrote).await?, leaves);
     assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
-    // Serial 130 kB GETs fit while one joined 270 kB GET cannot.
+    // Both unjoined responses are live until the whole wave is validated.
     let limited = f.add_space(Some("limited"), 1.)?;
     let mut object = vec![0; limited.vec_entry.offset as usize];
     object.extend_from_slice(&blob);
     f.put(&limited.seg_key, &object).await?;
     // Apply the read limit after the fixture's whole-object upload.
     let memory = MemoryManager::new(250_000);
+    f.store.attach_runtime(
+        memory.clone(),
+        crate::observability::ObservabilityHub::new(&Default::default(), Arc::new(SystemClock)),
+    );
+    // A 250 kB limit cannot hold both 130 kB spans, even if
+    // they finish serially. No partial batch may be published.
+    wrote = false;
+    assert!(matches!(
+        limited.fetch_partitions_batch(&wave, &mut wrote).await,
+        Err(KallimaError::ResourceExhausted {
+            pool: "inflight_io",
+            ..
+        })
+    ));
+    assert!(!wrote);
+    assert_eq!(memory.used_bytes(), 0);
+    // At 260 kB the two spans fit, but the 270 kB joined span does not.
+    let memory = MemoryManager::new(260_000);
     f.store.attach_runtime(
         memory.clone(),
         crate::observability::ObservabilityHub::new(&Default::default(), Arc::new(SystemClock)),

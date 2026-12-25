@@ -1,16 +1,13 @@
 //! Optional gap budget for one cold batch of full IVF leaves. Never wait
 //! for another segment, wave, or query to make a larger batch.
 use super::*;
-use crate::runtime::{
-    current_guardrails, reserve_current_query_memory, MemoryReservation, QueryMemoryGuard,
-};
+use crate::runtime::{current_guardrails, reserve_current_query_memory, QueryMemoryGuard};
 use crate::storage::coalesce_ranges;
 
 pub(super) struct Plan {
     pub spans: Vec<Range<u64>>,
     pub extra: u64,
     _query: QueryMemoryGuard,
-    _retained: Option<MemoryReservation>,
 }
 
 pub(super) fn plan(storage: &StorageClient, ranges: &[Range<u64>]) -> Option<Plan> {
@@ -38,12 +35,9 @@ pub(super) fn plan(storage: &StorageClient, ranges: &[Range<u64>]) -> Option<Pla
         n => n.min(1 << 20),
     };
     let extra = bridge(&mut spans, (bytes / 25).min(256 << 10), limit);
-    // The gaps are retained *in addition* to scheduler transfer buffers.
-    // Under pressure, keep the original smaller reads instead of risking
-    // a rejection for an optional join. Budget for the whole wave at once.
-    if extra == 0
-        || bytes.saturating_add(extra * 2) > storage.io_scheduler().available_range_memory()
-    {
+    // The returned Bytes retain the complete span, including gaps.
+    // Under pressure skip the optional join before issuing the first GET.
+    if extra == 0 || bytes.saturating_add(extra) > storage.io_scheduler().available_range_memory() {
         return None;
     }
     if let Some(g) = current_guardrails() {
@@ -52,15 +46,12 @@ pub(super) fn plan(storage: &StorageClient, ranges: &[Range<u64>]) -> Option<Pla
             return None;
         }
     }
-    // Scheduler permits cover the transfer. Hold the extra retained bytes
-    // through cache admission too. Failure releases both and uses old spans.
+    // Keep the separate per-query overfetch limit through cache admission.
     let query = reserve_current_query_memory(extra).ok()?;
-    let retained = storage.io_scheduler().reserve_range_assembly(extra).ok()?;
     Some(Plan {
         spans,
         extra,
         _query: query,
-        _retained: retained,
     })
 }
 

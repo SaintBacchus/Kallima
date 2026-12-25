@@ -455,7 +455,24 @@ async fn execute_single_directive(
     rest: &str,
     out: &mut Vec<String>,
 ) -> kallima_core::Result<()> {
-    match cmd {
+    // Debug builds reserve poll-frame space for every await in a match,
+    // including mutually exclusive commands. Keep the handlers as
+    // siblings so the engine has stack space left while either one runs.
+    if try_execute_write(session, cmd, rest, out).await?
+        || try_execute_control(session, cmd, rest, out).await?
+    {
+        return Ok(());
+    }
+    execute_read_directive(session, cmd, rest, out).await
+}
+
+async fn try_execute_write(
+    session: &mut KtestSession,
+    cmd: &str,
+    rest: &str,
+    out: &mut Vec<String>,
+) -> kallima_core::Result<bool> {
+    let result: kallima_core::Result<()> = match cmd {
         "@clock" => {
             if let Some(delta) = rest.strip_prefix('+') {
                 let ms: i64 = delta
@@ -634,6 +651,18 @@ async fn execute_single_directive(
             }
             Ok(())
         }
+        _ => return Ok(false),
+    };
+    result.map(|()| true)
+}
+
+async fn try_execute_control(
+    session: &mut KtestSession,
+    cmd: &str,
+    rest: &str,
+    out: &mut Vec<String>,
+) -> kallima_core::Result<bool> {
+    let result: kallima_core::Result<()> = match cmd {
         "@ddl" => {
             let (ns, after_ns) = split_first_word(rest);
             let (op, payload) = split_first_word(after_ns);
@@ -940,6 +969,18 @@ async fn execute_single_directive(
             out.push(format!("EGRESS_OK {} <= {:.1}%", ns, max_pct));
             Ok(())
         }
+        _ => return Ok(false),
+    };
+    result.map(|()| true)
+}
+
+async fn execute_read_directive(
+    session: &mut KtestSession,
+    cmd: &str,
+    rest: &str,
+    out: &mut Vec<String>,
+) -> kallima_core::Result<()> {
+    match cmd {
         "@get" => {
             session.maybe_apply_matrix_cold_tier().await;
             let (ns, after_ns) = split_first_word(rest);

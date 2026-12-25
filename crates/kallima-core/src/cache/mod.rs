@@ -20,7 +20,7 @@ pub use crate::cache::block_cache::{BlockCacheKey, BlockCacheStats, SegmentedBlo
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::{DocMetaSlot, MmapDocStore};
 #[cfg(feature = "ft-tantivy")]
-use crate::cache::lazy_ft::{ensure_ksp2_hotcache, open_tracked_lazy_ft};
+use crate::cache::lazy_ft::open_tracked_lazy_ft;
 use crate::cache::lazy_ft::{FT_BLOCKS_CACHE_DIR, FT_HOTCACHE_FILE};
 use crate::cache::lazy_rabitq::{
     ensure_header_with_probe, primary_probe, vec_header_cache_file_for, LazyRabitqHandle,
@@ -233,7 +233,6 @@ pub enum CacheStatus {
 pub struct OpenedSegment {
     pub seg_id: String,
     pub seg_dir: PathBuf,
-    pub docs: MmapDocStore,
     pub ft_reader: Option<Box<dyn FullTextReader>>,
     /// True when `ft_reader` is a lazy `KSPL v2` `Hotcache` HTTP-Range handle (`ft.idx` not fully downloaded).
     pub ft_is_lazy: bool,
@@ -252,6 +251,8 @@ pub struct OpenedSegment {
     pub has_remote_edges: bool,
     pub remote_named_vec_spaces: BTreeSet<String>,
     pub remote_named_lossless_spaces: BTreeSet<String>,
+    // Drop the boxed local index readers before their segment-owned charge.
+    pub docs: MmapDocStore,
 }
 
 impl OpenedSegment {
@@ -381,6 +382,31 @@ pub struct ActiveSegment {
     pub del_bitmap: Arc<DeletionBitmap>,
 }
 
+/// Report only bytes that dropping this view can actually release. A cloned
+/// reader, ANN cursor or graph reader can outlive either namespace LRU.
+fn reclaimable_readers(segments: &[ActiveSegment]) -> u64 {
+    segments
+        .iter()
+        .map(|seg| &seg.reader)
+        .filter(|reader| Arc::strong_count(reader) == 1)
+        .map(|reader| {
+            let lazy = reader
+                .lazy_rabitq
+                .iter()
+                .chain(reader.named_lazy_rabitq.values())
+                .filter(|h| Arc::strong_count(h) == 1)
+                .map(|h| h.reserved_bytes())
+                .sum::<u64>();
+            let graph = reader
+                .edges
+                .as_ref()
+                .filter(|h| Arc::strong_count(h) == 1)
+                .map_or(0, |h| h.reserved_bytes());
+            reader.docs.reserved_bytes() + lazy + graph
+        })
+        .sum()
+}
+
 impl ActiveSegment {
     #[inline]
     pub fn is_idx_deleted(&self, doc_idx: u32) -> bool {
@@ -470,7 +496,7 @@ impl NamespaceState {
 /// Zero-IO plan for one immutable segment.
 enum SegmentSource {
     Reused(Arc<OpenedSegment>),
-    Fetch(SegmentNeeds),
+    Fetch(SegmentNeeds, Option<Arc<OpenedSegment>>),
 }
 
 struct SegmentPlan<'a> {
@@ -669,7 +695,7 @@ impl HotNamespace {
     #[inline]
     pub fn reserved_mem_bytes(&self) -> u64 {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        st.hot_res.bytes() + st.delta_res.bytes()
+        st.hot_res.bytes() + st.delta_res.bytes() + reclaimable_readers(&st.segments)
     }
 
     /// Records query recalls in RAM (0 OSS PUTs; bounded to `MAX_ACCESS_BUFFER_ENTRIES`).
@@ -830,7 +856,21 @@ fn detect_segment_kcol_edition(seg_dir: &Path) -> u64 {
 type SnapshotInflightMap = Mutex<HashMap<(String, u64), Weak<tokio::sync::Mutex<()>>>>;
 
 const HOT_HANDLE_ESTIMATED_BYTES: u64 = 16 * 1024;
-const HOT_SEGMENT_ESTIMATED_BYTES: u64 = 16 * 1024;
+
+/// Handle-owned vectors and segment descriptors only. Reader allocations
+/// have their own lifetime, distinct from both live and snapshot handles.
+fn handle_bytes(manifest: &Manifest, segments: &[ActiveSegment]) -> u64 {
+    let mut bytes = HOT_HANDLE_ESTIMATED_BYTES
+        + std::mem::size_of_val(segments) as u64
+        + (manifest.segments.capacity() * std::mem::size_of::<SegmentRef>()) as u64;
+    for s in &manifest.segments {
+        bytes += (s.seg_id.capacity()
+            + s.fulltext_engine.capacity()
+            + s.vector_engine.capacity()
+            + s.tokenizer_id.capacity()) as u64;
+    }
+    bytes
+}
 
 // Physical generation paths share the logical namespace's disk quota and pin.
 fn logical_namespace(ns: &str) -> &str {
@@ -1335,7 +1375,7 @@ impl NamespaceCacheManager {
             .filter(|h| h.namespace == ns)
             .cloned()?;
         let key = self.pruning_root_key(ns, hint.generation.as_deref(), hint.epoch);
-        let bytes = self.block_cache.get(&key, false)?;
+        let bytes = self.block_cache.get_leased(&key, false)?;
         if crc32fast::hash(&bytes) != hint.checksum {
             return None;
         }
@@ -1628,8 +1668,7 @@ impl NamespaceCacheManager {
             }
         }
 
-        let est_mem = HOT_HANDLE_ESTIMATED_BYTES
-            .saturating_add((segments.len() as u64).saturating_mul(HOT_SEGMENT_ESTIMATED_BYTES));
+        let est_mem = handle_bytes(&manifest, &segments);
         let mem_res = self
             .memory
             .try_reserve(MemoryPoolKind::HotReaders, est_mem)?;
@@ -1705,7 +1744,12 @@ impl NamespaceCacheManager {
                 None => needs.clone(),
             };
             let (opened, w) = self
-                .load_or_open_segment_with(&physical, seg_ref, combined_needs)
+                .load_segment_reusing_sidecars(
+                    &physical,
+                    seg_ref,
+                    combined_needs,
+                    existing.map(|a| a.reader.as_ref()),
+                )
                 .await?;
             if !w {
                 all_warm = false;
@@ -2004,10 +2048,8 @@ impl NamespaceCacheManager {
                         (new_delta.estimated_heap_bytes as u64)
                             .saturating_sub(st.delta_res.bytes()),
                     )?;
-                    st.hot_res.resize(
-                        HOT_HANDLE_ESTIMATED_BYTES
-                            + HOT_SEGMENT_ESTIMATED_BYTES * new_segments.len() as u64,
-                    )?;
+                    st.hot_res
+                        .resize(handle_bytes(&new_manifest, &new_segments))?;
                     st.delta_res.absorb(growth);
                     st.delta_res.resize(new_delta.estimated_heap_bytes as u64)?;
                     st.manifest_persisted = true;
@@ -2124,8 +2166,10 @@ impl NamespaceCacheManager {
                     Some(a) if a.reader.satisfies(&needs) => {
                         SegmentSource::Reused(a.reader.clone())
                     }
-                    Some(a) => SegmentSource::Fetch(a.reader.upgrade_needs(&needs)),
-                    None => SegmentSource::Fetch(needs.clone()),
+                    Some(a) => {
+                        SegmentSource::Fetch(a.reader.upgrade_needs(&needs), Some(a.reader.clone()))
+                    }
+                    None => SegmentSource::Fetch(needs.clone(), None),
                 };
                 let reuse_del = prev
                     .filter(|a| a.del_gen == seg_ref.del_gen)
@@ -2176,9 +2220,14 @@ impl NamespaceCacheManager {
     ) -> Result<HydratedSegment> {
         let (reader, seg_warm) = match &plan.source {
             SegmentSource::Reused(reader) => (reader.clone(), true),
-            SegmentSource::Fetch(fetch_needs) => {
+            SegmentSource::Fetch(fetch_needs, previous) => {
                 let (opened, warm) = self
-                    .load_or_open_segment_with(ns, plan.seg_ref, fetch_needs.clone())
+                    .load_segment_reusing_sidecars(
+                        ns,
+                        plan.seg_ref,
+                        fetch_needs.clone(),
+                        previous.as_deref(),
+                    )
                     .await?;
                 (Arc::new(opened), warm)
             }
@@ -2253,17 +2302,13 @@ impl NamespaceCacheManager {
         Ok(())
     }
 
-    // Budget retained responses separately from the scheduler's transfer
-    // buffer. Both reservations survive subsequent awaits and release on cancel.
-    fn reserve_metadata_probe(&self, bytes: u64) -> Option<(QueryMemoryGuard, MemoryReservation)> {
+    // Transfer-backed Bytes now carry their global reservation through
+    // parsing. Keep the query limit and conservative headroom preflight.
+    fn reserve_metadata_probe(&self, bytes: u64) -> Option<QueryMemoryGuard> {
         self.reserve_probe(bytes, MAX_METADATA_PROBE_BYTES)
     }
 
-    fn reserve_probe(
-        &self,
-        bytes: u64,
-        ceiling: u64,
-    ) -> Option<(QueryMemoryGuard, MemoryReservation)> {
+    fn reserve_probe(&self, bytes: u64, ceiling: u64) -> Option<QueryMemoryGuard> {
         let limit = self.storage.io_config().max_inflight_bytes;
         if bytes > ceiling
             || (limit != 0 && bytes > limit)
@@ -2281,12 +2326,7 @@ impl NamespaceCacheManager {
                 return None;
             }
         }
-        let query = reserve_current_query_memory(bytes).ok()?;
-        let retained = self
-            .memory
-            .try_reserve(MemoryPoolKind::InflightIo, bytes)
-            .ok()?;
-        Some((query, retained))
+        reserve_current_query_memory(bytes).ok()
     }
 
     /// Ensures the requested components (`docs.kcol`, optional `ft.idx`, `vec.idx`, `docs_vec.bin`)
@@ -2650,7 +2690,7 @@ impl NamespaceCacheManager {
             for space in spaces {
                 let name = space.map(named_vec_artifact_file);
                 if let Some(entry) = footer.entry(name.as_deref().unwrap_or(VEC_ARTIFACT_FILE)) {
-                    // Hold the memory reservations across the GET and parse.
+                    // Hold the query charge across the GET and parse.
                     // A named index never inherits the primary leaf count.
                     let probe = primary
                         .filter(|_| {
@@ -2662,7 +2702,10 @@ impl NamespaceCacheManager {
                         .filter(|_| !seg_dir.join(VEC_HEADER_CACHE_FILE).exists())
                         .and_then(|n| self.reserve_probe(n, 2 << 20).map(|guard| (n, guard)))
                         // Leave the full transport window for overlapping metadata.
-                        .filter(|_| self.memory.available_bytes() >= io.max_inflight_bytes);
+                        .filter(|(n, _)| {
+                            self.memory.available_bytes().saturating_sub(*n)
+                                >= io.max_inflight_bytes
+                        });
                     let (_, cached) = ensure_header_with_probe(
                         &self.storage,
                         key,
@@ -2737,7 +2780,9 @@ impl NamespaceCacheManager {
                     .and_then(|_| reserve(initial))
             });
             if let Some((span, _reservation, _probe_len)) = joined {
-                let bytes = docs.fetch(&self.storage, key, seg_dir, Some(span)).await?;
+                let bytes = docs
+                    .fetch(&self.storage, key, seg_dir, Some(span), &self.memory)
+                    .await?;
                 #[cfg(feature = "ft-tantivy")]
                 if lazy_ft.is_some() {
                     lazy_ft::hydrate_ksp2_hotcache(
@@ -2750,6 +2795,7 @@ impl NamespaceCacheManager {
                             len: _probe_len,
                             hint: self.ft_tail.as_ref(),
                         }),
+                        Some(&self.memory),
                     )
                     .await?;
                     return Ok(false);
@@ -2762,7 +2808,8 @@ impl NamespaceCacheManager {
         let entries_read = self.fetch_kseg_v2_entries_coalesced(key, entries, seg_dir);
         let docs = async {
             if let Some(read) = metadata {
-                read.fetch(&self.storage, key, seg_dir, None).await?;
+                read.fetch(&self.storage, key, seg_dir, None, &self.memory)
+                    .await?;
                 return Ok(false);
             }
             Ok(true)
@@ -2770,7 +2817,15 @@ impl NamespaceCacheManager {
         let hotcache = async {
             #[cfg(feature = "ft-tantivy")]
             if let Some(ft) = lazy_ft {
-                return ensure_ksp2_hotcache(&self.storage, key, ft, seg_dir).await;
+                return lazy_ft::hydrate_ksp2_hotcache(
+                    &self.storage,
+                    key,
+                    ft,
+                    seg_dir,
+                    None,
+                    Some(&self.memory),
+                )
+                .await;
             }
             #[cfg(not(feature = "ft-tantivy"))]
             let _ = lazy_ft;
@@ -2856,6 +2911,20 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
     ) -> Result<(OpenedSegment, bool)> {
+        self.load_segment_reusing_sidecars(ns, seg_ref, needs, None)
+            .await
+    }
+
+    // Keep upgrades atomic: old queries retain their view while the new
+    // one opens. Share only unchanged KDVC mappings from the same physical
+    // namespace and immutable segment, never an unrelated generation.
+    async fn load_segment_reusing_sidecars(
+        &self,
+        ns: &str,
+        seg_ref: &SegmentRef,
+        needs: SegmentNeeds,
+        previous: Option<&OpenedSegment>,
+    ) -> Result<(OpenedSegment, bool)> {
         let is_warm = self
             .materialize_segment_components(ns, seg_ref, needs.clone())
             .await?;
@@ -2866,6 +2935,9 @@ impl NamespaceCacheManager {
             &seg_dir,
             seg_ref,
             &needs,
+            previous
+                .filter(|old| old.seg_id == seg_ref.seg_id && old.seg_dir == seg_dir)
+                .map(|old| &old.docs),
         )?;
         self.record_disk_usage(ns);
         Ok((opened, is_warm))
@@ -2877,7 +2949,7 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         seg_ref: &SegmentRef,
     ) -> Result<OpenedSegment> {
-        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &SegmentNeeds::ALL)
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &SegmentNeeds::ALL, None)
     }
 
     pub fn open_local_segment_dir_with(
@@ -2887,7 +2959,7 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
     ) -> Result<OpenedSegment> {
-        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &needs)
+        self.open_local_segment_dir_for_ns(None, seg_id, seg_dir, seg_ref, &needs, None)
     }
 
     fn open_local_segment_dir_for_ns(
@@ -2897,6 +2969,7 @@ impl NamespaceCacheManager {
         seg_dir: &Path,
         seg_ref: &SegmentRef,
         needs: &SegmentNeeds,
+        previous: Option<&MmapDocStore>,
     ) -> Result<OpenedSegment> {
         let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
         let mut docs = match (ns_opt, cached_footer.as_ref()) {
@@ -2906,16 +2979,21 @@ impl NamespaceCacheManager {
                     && !seg_dir.join(DOCS_KCOL_FILE).exists() =>
             {
                 let source = lazy_docs::LazyDocs::new(self, ns, seg_id, seg_dir, footer)?;
-                MmapDocStore::open_lazy(seg_dir, source)?
+                MmapDocStore::open_lazy(seg_dir, source, &self.memory, previous)?
             }
-            _ => MmapDocStore::open(seg_dir)?,
+            _ => MmapDocStore::open_tracked(seg_dir, &self.memory, previous)?,
         };
+        docs.grow_reader(
+            (std::mem::size_of::<OpenedSegment>() - std::mem::size_of::<MmapDocStore>()
+                + seg_dir.as_os_str().len()
+                + seg_id.len()) as u64,
+        )?;
         if let (Some(ns), Some(footer)) = (ns_opt, cached_footer.as_ref()) {
-            docs.defer_vectors(ns, footer);
+            docs.defer_vectors(ns, footer)?;
         }
 
         if needs.fulltext || needs.vector || !needs.named_vectors.is_empty() {
-            docs.prepare_id_filter();
+            docs.prepare_id_filter()?;
         }
         if needs.fulltext {
             crate::types::validate_tokenizer_id(&seg_ref.tokenizer_id)?;
@@ -2923,6 +3001,9 @@ impl NamespaceCacheManager {
         let ft_path = ft_artifact_path(seg_dir);
         let (ft_reader, ft_is_lazy) = if needs.fulltext && ft_path.exists() {
             let backend = self.registry.get_fulltext(&seg_ref.fulltext_engine)?;
+            docs.grow_reader(crate::storage::kcol::mapped_bytes(
+                fs::metadata(&ft_path)?.len(),
+            ))?;
             (
                 Some(backend.open_with_tokenizer(&ft_path, &seg_ref.tokenizer_id)?),
                 false,
@@ -2986,6 +3067,10 @@ impl NamespaceCacheManager {
         let vec_path = vec_artifact_path(seg_dir);
         let vec_reader = if needs.vector && vec_path.exists() {
             let backend = self.registry.get_vector(&seg_ref.vector_engine)?;
+            let count = cached_footer
+                .as_ref()
+                .map_or(seg_ref.doc_count, |f| f.meta.vector_count);
+            docs.reserve_local_vector_index(&vec_path, count)?;
             Some(backend.open(&vec_path)?)
         } else {
             None
@@ -3029,7 +3114,11 @@ impl NamespaceCacheManager {
         // Open optional `edges.kcol` (`KEDG v1`) CSR reader only when graph hydration was requested.
         let edges_path = edges_kcol_path(seg_dir);
         let edges = if needs.graph && edges_path.exists() {
-            Some(Arc::new(EdgesKcolReader::open(&edges_path)?))
+            Some(Arc::new(EdgesKcolReader::open_accounted(
+                &edges_path,
+                &self.memory,
+                MemoryPoolKind::HotReaders,
+            )?))
         } else {
             None
         };
@@ -3058,6 +3147,11 @@ impl NamespaceCacheManager {
             let sp_path = named_vec_artifact_path(seg_dir, space);
             if sp_path.exists() {
                 let backend = self.registry.get_vector(&seg_ref.vector_engine)?;
+                let count = cached_footer
+                    .as_ref()
+                    .and_then(|f| f.meta.named_vector_spaces.get(space))
+                    .map_or(seg_ref.doc_count, |v| v.vector_count);
+                docs.reserve_local_vector_index(&sp_path, count)?;
                 named_vec_readers.insert(space.clone(), backend.open(&sp_path)?);
             } else if seg_ref.vector_engine.starts_with("ivf-rabitq")
                 && seg_dir
@@ -3290,7 +3384,7 @@ impl NamespaceCacheManager {
         let handle = Arc::new(SnapshotHandle {
             _mem_res: self.memory.try_reserve(
                 MemoryPoolKind::HotReaders,
-                HOT_HANDLE_ESTIMATED_BYTES + HOT_SEGMENT_ESTIMATED_BYTES * segments.len() as u64,
+                handle_bytes(&manifest, &segments),
             )?,
             namespace_id: ns.to_string(),
             epoch: manifest.epoch,
@@ -3327,7 +3421,12 @@ impl NamespaceCacheManager {
                 None => needs.clone(),
             };
             let (opened, w) = self
-                .load_or_open_segment_with(&physical, seg_ref, combined_needs)
+                .load_segment_reusing_sidecars(
+                    &physical,
+                    seg_ref,
+                    combined_needs,
+                    existing.map(|a| a.reader.as_ref()),
+                )
                 .await?;
             if !w {
                 all_warm = false;
@@ -3666,21 +3765,23 @@ impl MemoryEvictor for NamespaceCacheManager {
     fn evict_bytes(&self, target_bytes: u64) -> u64 {
         let mut freed = 0u64;
         // 1. Evict coldest historical snapshot handles first.
-        {
-            let mut snaps = self.residency.snapshots();
-            while freed < target_bytes {
+        while freed < target_bytes {
+            let removed = {
+                let mut snaps = self.residency.snapshots();
                 let victim = snaps
                     .iter()
+                    .filter(|(_, h)| Arc::strong_count(h) == 1)
                     .min_by_key(|(_, h)| h.last_access_ms.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone());
-                let Some(k) = victim else {
-                    break;
-                };
-                if let Some(h) = snaps.remove(&k) {
-                    if Arc::strong_count(&h) == 1 {
-                        freed = freed.saturating_add(h._mem_res.bytes());
-                    }
-                }
+                victim.and_then(|k| snaps.remove(&k))
+            };
+            let Some(handle) = removed else {
+                break;
+            };
+            if Arc::strong_count(&handle) == 1 {
+                let segments = handle.segments.read().unwrap_or_else(|e| e.into_inner());
+                freed =
+                    freed.saturating_add(handle._mem_res.bytes() + reclaimable_readers(&segments));
             }
         }
         // 2. Evict coldest UNPINNED Hot namespace handles (releasing their RAII MemoryReservation on drop).
@@ -3904,6 +4005,8 @@ fn missing_entries_for_needs(
 
 #[cfg(test)]
 mod range_tests;
+#[cfg(test)]
+mod reader_memory_tests;
 
 #[cfg(test)]
 mod generation_tests {

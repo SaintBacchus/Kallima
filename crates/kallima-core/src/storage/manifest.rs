@@ -462,6 +462,7 @@ pub async fn commit_next_manifest(
         || listing.latest_manifest_epoch.unwrap_or(0) != expected_prev_epoch
     {
         store
+            .shared
             .conflicts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Err(KallimaError::PreconditionFailed(format!(
