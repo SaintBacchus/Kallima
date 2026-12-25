@@ -4635,20 +4635,6 @@ impl KallimaEngine {
             + usize::from(req.vector.is_some())
             + req.multi_vectors.len();
         let fusion = active_branches > 1;
-        // Apply the same eligibility test before choosing a cached or Range
-        // reader. Visibility and TTL are checked separately on both paths.
-        let adaptive = self.inner.cfg.adaptive_ivf_probes
-            && !fusion
-            && req.vector.is_some()
-            && req.filter.is_none()
-            && segments.len() == 1
-            && segments[0].del_bitmap.is_empty()
-            && delta.is_empty()
-            && self
-                .inner
-                .cache
-                .supports_adaptive_probes(&segments[0].reader);
-
         // All vector spaces use the same immutable view, visibility clock and Range budget.
         let timer = crate::observability::lazy::LazyQueryTimer::new(Some(collector.clone()));
         let search = lazy_vectors::LazyVectorQuery {
@@ -4665,13 +4651,22 @@ impl KallimaEngine {
             fusion,
             timer: &timer,
         };
+        let probes = search.primary_probes()?;
         let lazy_vec_hits = match &req.vector {
-            Some(q) => search.search(None, q, adaptive).await?,
+            Some(q) => search.search(None, q, &probes).await?,
             None => Vec::new(),
         };
         let mut lazy_named_vec_hits = Vec::with_capacity(req.multi_vectors.len());
         for nv in &req.multi_vectors {
-            lazy_named_vec_hits.push(search.search(Some(&nv.name), &nv.vector, false).await?);
+            lazy_named_vec_hits.push(
+                search
+                    .search(
+                        Some(&nv.name),
+                        &nv.vector,
+                        &lazy_vectors::ProbePlan::Disabled,
+                    )
+                    .await?,
+            );
         }
         let (lazy_query_us, lazy_fetch_us) = timer.phases();
         let docs_gap_limit = self.inner.storage.io_config().docs_range_overfetch_bytes;
@@ -4844,12 +4839,14 @@ impl KallimaEngine {
                                 && seg.reader.docs.has_lossless_vectors()
                                 && vr.engine_id() != "flat-f32-v1";
                             let t_s1 = Instant::now();
-                            let stage1 = if adaptive && matches!(base_allow, DocFilterSet::All) {
-                                vr.search_adaptive(
-                                    q_vec,
-                                    vector_stage1_k(candidate_k, should_rerank),
-                                    &pred,
-                                )?
+                            let extra = probes.limit(idx);
+                            let stage1 = if extra > 0 && matches!(base_allow, DocFilterSet::All) {
+                                let limit = vector_stage1_k(candidate_k, should_rerank);
+                                if matches!(probes, lazy_vectors::ProbePlan::Single) {
+                                    vr.search_adaptive(q_vec, limit, &pred)?
+                                } else {
+                                    vr.search_with_extra_probes(q_vec, limit, &pred, extra)?
+                                }
                             } else {
                                 search_stage1(vr.as_ref(), q_vec, should_rerank, &pred)?
                             };

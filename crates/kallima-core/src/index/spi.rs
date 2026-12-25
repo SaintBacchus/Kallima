@@ -406,6 +406,25 @@ pub trait VectorReader: Send + Sync {
         self.search(query, top_k, Some(predicate))
     }
 
+    /// Return the descending cosine scores of optional partitions after
+    /// the normal prefix, using only the in-memory coarse index. Empty by
+    /// default so backends must explicitly support shared probe budgets.
+    fn extra_probe_scores(&self, _query: &[f32]) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+
+    /// Allow up to max_extra additional probes from the prefix proposed by
+    /// extra_probe_scores. Visibility and candidate-shortfall rules still apply.
+    fn search_with_extra_probes(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        predicate: &dyn DocIdPredicate,
+        _max_extra: usize,
+    ) -> Result<Vec<VectorHit>> {
+        self.search(query, top_k, Some(predicate))
+    }
+
     /// Produce one branch of a multi-branch query before exact rescoring.
     /// Readers with a Range counterpart can match its partition selection.
     /// The predicate remains authoritative, even when summaries are available.

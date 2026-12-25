@@ -6,6 +6,8 @@
 
 [Review-8 至 11 与 Slice-69 至 78 进展](docs/REMOTE_RESULTS.md)包含真实多段召回、MinIO 每请求加 20 ms 的 LanceDB 冷热查与换题对照、TrajectDB 本地索引、全文和流式导入验证。未通过项在[路线图](docs/ROADMAP.md)保留。
 
+[Slice-79 的多段探测对照](docs/REMOTE_RESULTS.md#slice-79)复用两套 99,000 行索引，单列原版、每段固定扩探与共享预算的召回、冷查和热查。
+
 ## 1. 测试机资源与运行档位
 
 在仓库根目录运行 `python3 scripts/dev.py` 查看有效 CPU、内存和默认设置。Linux 下综合 CPU 亲和性、主机资源和 cgroup v1/v2 限额。每个构建任务或 Rust 测试线程按一个可见 CPU 和 1 GiB 内存估算，取较小的并发数，至少 1。用 `CARGO_BUILD_JOBS` 和 `RUST_TEST_THREADS` 分别覆盖。引擎的运行时配置独立生效。

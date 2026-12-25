@@ -41,7 +41,8 @@ pub struct EngineConfig {
     #[serde(default = "default_vector_engine")]
     pub default_vector_engine: String,
     /// Allow extra IVF probes for ambiguous high-dimensional cosine queries.
-    /// Off by default because a wider search can require additional Range reads.
+    /// Multiple segments share up to 24 optional probes beyond their normal
+    /// prefixes. Off by default because wider searches may need more Range reads.
     #[serde(default)]
     pub adaptive_ivf_probes: bool,
     /// Maximum simultaneous lazy IVF segment searches (1, 2 or 4). All segments

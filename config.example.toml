@@ -5,6 +5,9 @@ default_tokenizer = "bilingual-bigram-v1" # "bilingual-bigram-v1" | "en-stem-v1"
 # Optional controls for remote immutable segments. Benchmark them independently.
 # One query still shares the configured Range and memory limits across all segments.
 lazy_vector_concurrency = 1 # 1, 2 or 4
+# For unfiltered high-dimensional cosine queries, allow up to 24 optional
+# probes shared across segments. Single segments keep their own adaptive limit.
+adaptive_ivf_probes = false
 # Raw vector rows may be stored in the local cache as plaintext when enabled.
 # Use a private cache. Disabled for encrypted stores and custom storage clients.
 rerank_disk_cache = "off" # "off", "always" or "repeated"

@@ -230,6 +230,15 @@ pub struct KrbqHeader {
 }
 
 impl KrbqHeader {
+    fn can_expand(&self, base: usize) -> bool {
+        self.version == KRBQ_VERSION
+            && self.bits == RabitqBits::Bits4
+            && self.metric == DistanceMetric::Cosine
+            && self.dim >= 1536
+            && self.nlist > 160
+            && (2..52).contains(&base)
+    }
+
     /// Choose a prefix of already ranked non-empty leaves, before any leaf
     /// reads. For cosine, the ranking score is the query/centroid dot product.
     /// Use the runner-up so a single exceptional centroid cannot hide a
@@ -243,14 +252,7 @@ impl KrbqHeader {
         score: impl Fn(usize) -> f32,
     ) -> usize {
         let base = base.min(available);
-        if self.version != KRBQ_VERSION
-            || self.bits != RabitqBits::Bits4
-            || self.metric != DistanceMetric::Cosine
-            || self.dim < 1536
-            || self.nlist <= 160
-            || !(2..52).contains(&base)
-            || base == available
-        {
+        if !self.can_expand(base) || base == available {
             return base;
         }
         let reference = score(1);
@@ -1435,6 +1437,20 @@ impl KrbqCoarseIndex {
         }
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    /// Plan one segment at a time. Only the additional scores survive this
+    /// pass so planning never pins a rotated query or a directory per segment.
+    pub(crate) fn extra_probe_scores(&self, query: &[f32], base: usize) -> Result<Vec<f32>> {
+        if !self.header.can_expand(base) {
+            return Ok(Vec::new());
+        }
+        let pq = self.prepare_query(query)?;
+        let ranked = self.rank_partitions(&pq);
+        let end = self
+            .header
+            .adaptive_nprobe(base, ranked.len(), |i| ranked[i].1);
+        Ok(ranked[base.min(end)..end].iter().map(|r| r.1).collect())
     }
 
     /// Ranks all non-empty partitions while pruning partitions whose [`KrbqPartitionSummary`]
@@ -3178,7 +3194,7 @@ impl VectorReader for IvfRabitqVectorReader {
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
     ) -> Result<Vec<VectorHit>> {
-        self.search_partitions(query, top_k, filter, false)
+        self.search_partitions(query, top_k, filter, 0)
     }
 
     fn search_adaptive(
@@ -3187,7 +3203,21 @@ impl VectorReader for IvfRabitqVectorReader {
         top_k: usize,
         predicate: &dyn DocIdPredicate,
     ) -> Result<Vec<VectorHit>> {
-        self.search_partitions(query, top_k, Some(predicate), true)
+        self.search_partitions(query, top_k, Some(predicate), usize::MAX)
+    }
+
+    fn extra_probe_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
+        self.coarse.extra_probe_scores(query, self.nprobe)
+    }
+
+    fn search_with_extra_probes(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        predicate: &dyn DocIdPredicate,
+        max_extra: usize,
+    ) -> Result<Vec<VectorHit>> {
+        self.search_partitions(query, top_k, Some(predicate), max_extra)
     }
 }
 
@@ -3197,7 +3227,7 @@ impl IvfRabitqVectorReader {
         query: &[f32],
         top_k: usize,
         filter: Option<&dyn DocIdPredicate>,
-        adaptive: bool,
+        max_extra: usize,
     ) -> Result<Vec<VectorHit>> {
         if query.len() != self.coarse.header.dim {
             return Err(KallimaError::DimensionMismatch {
@@ -3264,10 +3294,11 @@ impl IvfRabitqVectorReader {
         } else {
             0
         };
-        let mut target_probes = if adaptive {
+        let mut target_probes = if max_extra != 0 {
             self.coarse
                 .header
                 .adaptive_nprobe(self.nprobe, ranked.len(), |i| ranked[i].1)
+                .min(self.nprobe.saturating_add(max_extra))
         } else {
             self.nprobe.min(ranked.len())
         };
@@ -4287,6 +4318,56 @@ mod krbq_ids {
             .build(&records, 3, DistanceMetric::Dot, path, &budget)
             .unwrap();
         records
+    }
+
+    #[test]
+    fn shared_probe_proposals_stop_at_the_last_nonempty_leaf() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("vec");
+        build(&path, false, false);
+        let mut coarse = KrbqCoarseIndex::from_prefix_bytes(&fs::read(path)?)?;
+        // Construct only a coarse directory. No data partition is needed
+        // to decide whether extra probes are worthwhile.
+        let dim = 1536;
+        let nlist = 200;
+        coarse.header.dim = dim;
+        coarse.header.metric = DistanceMetric::Cosine;
+        coarse.header.padded_dim = fwht_padded_dim(dim);
+        coarse.header.nlist = nlist;
+        let mut query = vec![0.0; dim];
+        query[0] = 1.0;
+        let pq = coarse.prepare_query(&query)?;
+        let centroid: Vec<_> = pq
+            .q_rot
+            .iter()
+            .flat_map(|v| f16::from_f32(*v).to_le_bytes())
+            .collect();
+        coarse.rot_centroids_f16 = centroid.repeat(nlist);
+        coarse.centroid_norm_sq = vec![1.0; nlist];
+        coarse.directory = vec![
+            KrbqPartitionDirEntry {
+                offset: 0,
+                byte_len: 0,
+                count: 1
+            };
+            nlist
+        ];
+        let base = coarse.default_nprobe(0.16);
+        let scores = coarse.extra_probe_scores(&query, base)?;
+        assert_eq!((base, scores.len()), (23, 18));
+        assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
+        for entry in &mut coarse.directory[base + 2..] {
+            entry.count = 0;
+        }
+        assert_eq!(coarse.extra_probe_scores(&query, base)?, scores[..2]);
+        coarse.directory[base - 1..].fill(KrbqPartitionDirEntry {
+            offset: 0,
+            byte_len: 0,
+            count: 0,
+        });
+        assert!(coarse.extra_probe_scores(&query, base)?.is_empty());
+        assert!(coarse.extra_probe_scores(&query[1..], base).is_err());
+        Ok(())
     }
 
     #[test]

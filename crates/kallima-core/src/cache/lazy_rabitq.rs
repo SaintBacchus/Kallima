@@ -728,6 +728,10 @@ impl LazyRabitqHandle {
         Ok(parsed)
     }
 
+    pub(crate) fn extra_probe_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
+        self.coarse.extra_probe_scores(query, self.nprobe)
+    }
+
     /// Executes partition-level HTTP `Range` vector search (1-level `KRBQ v1` or 2-level
     /// hierarchical `KRBQ v2`) + optional `KRBQ` Flag `1 << 3` zero-false-negative Bloom pruning
     /// + selectivity-aware filtered wave probing + error-bound-pruned exact `f32` rerank.
@@ -756,7 +760,7 @@ impl LazyRabitqHandle {
             top_k,
             rerank_exact,
             None,
-            false,
+            0,
             docs,
             LazyPredicate::Ids(pred),
             filter,
@@ -799,7 +803,7 @@ impl LazyRabitqHandle {
                 limit,
                 true,
                 None,
-                false,
+                0,
                 docs,
                 LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
@@ -825,7 +829,7 @@ impl LazyRabitqHandle {
         top_k: usize,
         rerank_exact: bool,
         fusion_nprobe: Option<usize>,
-        adaptive: bool,
+        max_extra: usize,
         docs: &MmapDocStore,
         pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
@@ -1010,10 +1014,17 @@ impl LazyRabitqHandle {
         } else {
             fusion_limit.unwrap_or_else(|| top_k.saturating_mul(6).max(48))
         };
-        let nprobe = if adaptive && !is_filtered && !fusion && matches!(pred, LazyPredicate::All) {
+        // An older segment always checks newer IDs, even on an otherwise
+        // unfiltered view. Never discard its Overlay when widening the prefix.
+        let nprobe = if max_extra != 0
+            && !is_filtered
+            && !fusion
+            && matches!(pred, LazyPredicate::All | LazyPredicate::Overlay { .. })
+        {
             self.coarse
                 .header
                 .adaptive_nprobe(nprobe, ranked.len(), |i| ranked[i].c_base)
+                .min(nprobe.saturating_add(max_extra))
         } else {
             nprobe
         };

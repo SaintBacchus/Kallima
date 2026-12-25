@@ -1953,8 +1953,10 @@ def open(
     """Opens an in-process embedded `KallimaClient`.
 
     `adaptive_ivf_probes=True` lets an unfiltered primary vector query on
-    one fully visible high-dimensional cosine segment probe more IVF cells
-    when centroid scores cluster closely. This may increase Range traffic.
+    high-dimensional cosine data probe more IVF cells when centroid scores
+    cluster closely. Multiple segments share up to 24 additional probes.
+    A single segment keeps its own adaptive limit. This may increase Range
+    traffic. Disabled by default.
 
     `lazy_vector_concurrency` limits simultaneous lazy IVF segment searches
     to 1 (default), 2 or 4. All segments share the same Range budget.

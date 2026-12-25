@@ -651,7 +651,7 @@ Kallima/
 ```toml
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"
-adaptive_ivf_probes = false  # 高维 ivf-rabitq-v1 可按质心分数增加探测分区
+adaptive_ivf_probes = false  # 高维余弦 ivf-rabitq-v1 按质心分数扩探，多段共享最多 24 个额外分区
 
 [storage]
 # 支持 "local"、"oss"、"cos"、"s3" 或 "memory"
