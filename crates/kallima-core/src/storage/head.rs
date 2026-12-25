@@ -3,7 +3,7 @@
 use super::{current_io_priority, generation_ns, NamespaceRemoteListing, ObjPath, StorageClient};
 use crate::error::{KallimaError, Result};
 use futures::TryStreamExt;
-use object_store::list::{PaginatedListOptions, PaginatedListStore};
+use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::ObjectMeta;
 use std::collections::HashSet;
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -26,6 +26,14 @@ pub(super) struct WalPrefix {
     marker: ObjectMeta,
     after: ObjPath,
     seqs: Vec<u64>,
+}
+
+fn canonical_wal(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("wal/")?.strip_suffix(".wal")?;
+    if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 impl WalPrefix {
@@ -57,11 +65,7 @@ impl WalPrefix {
             if name.starts_with("manifests/") || name.starts_with("segments/") {
                 continue;
             }
-            let digits = name.strip_prefix("wal/")?.strip_suffix(".wal")?;
-            if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let seq = digits.parse::<u64>().ok()?;
+            let seq = canonical_wal(name)?;
             if seq >= OFFSET_LIMIT {
                 return None;
             }
@@ -102,6 +106,35 @@ impl S3Heads {
             .contains(ns)
     }
 
+    async fn page(
+        &self,
+        store: &StorageClient,
+        prefix: &str,
+        group_wals: bool,
+    ) -> Result<PaginatedListResult> {
+        let mut options = PaginatedListOptions {
+            // g/ is the first relevant subtree, before generation,
+            // incarnations/, manifests/, tombstone.json and wal/.
+            offset: self.ordered.then(|| format!("{prefix}g")),
+            delimiter: group_wals.then(|| ".wal".into()),
+            max_keys: Some(store.io_config().s3_head_page_keys),
+            ..Default::default()
+        };
+        if store.io_config().s3_compact_head {
+            options.extensions.insert(super::head_http::HeadPageRequest);
+        }
+        store.lists.fetch_add(1, Ordering::Relaxed);
+        store
+            .io
+            .execute(current_io_priority(), || async {
+                self.client
+                    .list_paginated(Some(prefix), options.clone())
+                    .await
+                    .map_err(|e| KallimaError::Storage(e.to_string()))
+            })
+            .await
+    }
+
     pub(super) async fn small_head(
         &self,
         store: &StorageClient,
@@ -112,25 +145,7 @@ impl S3Heads {
             return Ok(HeadPage::Logs(None));
         }
         let page_keys = store.io_config().s3_head_page_keys;
-        store.lists.fetch_add(1, Ordering::Relaxed);
-        let page = store
-            .io
-            .execute(current_io_priority(), || async {
-                self.client
-                    .list_paginated(
-                        Some(prefix),
-                        PaginatedListOptions {
-                            // g/ is the first relevant subtree, before generation,
-                            // incarnations/, manifests/, tombstone.json and wal/.
-                            offset: self.ordered.then(|| format!("{prefix}g")),
-                            max_keys: Some(page_keys),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| KallimaError::Storage(e.to_string()))
-            })
-            .await?;
+        let page = self.page(store, prefix, false).await?;
         // A full page can be complete. Only trust an undelimited result
         // without a continuation, never infer completeness from its length.
         let flat = page.result.common_prefixes.is_empty();
@@ -151,6 +166,27 @@ impl S3Heads {
         hints.insert(ns.to_owned());
         Ok(HeadPage::Logs(wal))
     }
+}
+
+// ListObjectsV2 returns keys ending in the delimiter as CommonPrefixes
+// or Contents, depending on the store. Both must be covered by our cursor.
+// Do not infer order across the two arrays or completeness from their size.
+fn covered_wal_groups(page: &PaginatedListResult, prefix: &str, seq: u64, limit: usize) -> bool {
+    let result = &page.result;
+    if page.page_token.is_some() || result.objects.len() + result.common_prefixes.len() > limit {
+        return false;
+    }
+    let covered = |name: &str| canonical_wal(name).is_some_and(|n| n > 0 && n <= seq);
+    result
+        .common_prefixes
+        .iter()
+        .all(|key| key.as_ref().strip_prefix(prefix).is_some_and(covered))
+        && result.objects.iter().all(|meta| {
+            meta.location
+                .as_ref()
+                .strip_prefix(prefix)
+                .is_some_and(|name| !name.starts_with("wal/") || covered(name))
+        })
 }
 
 impl StorageClient {
@@ -267,6 +303,57 @@ impl StorageClient {
         Ok(Some((generation, first.seqs)))
     }
 
+    /// Only the read refresh may use a negative result. A common prefix
+    /// could come from "NNN.wal.tmp": it can rule out a newer WAL, but it
+    /// cannot prove that a WAL exists, authorize a write or supply a replay.
+    pub(crate) async fn inspect_read_head(
+        &self,
+        ns: &str,
+        generation: Option<&str>,
+        epoch: Option<u64>,
+        seq: u64,
+    ) -> Result<Option<NamespaceRemoteListing>> {
+        if let Some(s3) = self.s3_heads.as_ref().filter(|s| {
+            self.io_config().s3_compact_head
+                && s.ordered
+                && epoch.is_some()
+                && generation.is_some_and(|g| !g.starts_with("r-"))
+                && seq > 0
+                && !s.large(ns)
+        }) {
+            let prefix = format!("{}/", self.ns_prefix(ns));
+            // Some S3-compatible endpoints support only '/' as a delimiter.
+            // A rejected or ambiguous probe never grants reuse of a view.
+            match s3.page(self, &prefix, true).await {
+                Ok(page)
+                    if covered_wal_groups(
+                        &page,
+                        &prefix,
+                        seq,
+                        self.io_config().s3_head_page_keys,
+                    ) =>
+                {
+                    let head = self
+                        .inventory_from_keys(ns, prefix, page.result.objects, false)
+                        .await?
+                        .head;
+                    if !head.has_tombstone
+                        && head.generation.as_deref() == generation
+                        && head.latest_manifest_epoch == epoch
+                        && head.wal_seqs.last().is_none_or(|&n| n <= seq)
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(_) | Err(KallimaError::Storage(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.inspect_hot_namespace(ns, generation, epoch, seq)
+            .await
+            .map(Some)
+    }
+
     /// Only hot refresh and post-append verification accept partial log tails.
     /// A new manifest can still require WALs before the old local cursor.
     pub(crate) async fn inspect_hot_namespace(
@@ -364,7 +451,19 @@ mod tests {
 
     const NS: &str = "logs";
 
-    struct MemoryPages(Arc<dyn ObjectStore>);
+    #[derive(Clone, Copy)]
+    enum Delimiter {
+        Forbidden,
+        Group,
+        Ignore,
+        Reject,
+    }
+
+    struct MemoryPages {
+        store: Arc<dyn ObjectStore>,
+        mode: Delimiter,
+        compact: bool,
+    }
 
     impl PaginatedListStore for MemoryPages {
         fn list_paginated<'a, 'b, 'f>(
@@ -378,21 +477,63 @@ mod tests {
             Self: 'f,
         {
             assert_eq!(prefix, Some("db/ns/logs/"));
-            assert_eq!(opts.offset.as_deref(), Some("db/ns/logs/g"));
-            assert!(opts.page_token.is_none() && opts.delimiter.is_none());
-            let limit = opts.max_keys.unwrap();
-            let stream = self.0.list_with_offset(
-                Some(&ObjPath::from(prefix.unwrap())),
-                &ObjPath::from(opts.offset.unwrap()),
+            assert!(opts.page_token.is_none());
+            assert_eq!(
+                opts.extensions
+                    .get::<crate::storage::head_http::HeadPageRequest>()
+                    .is_some(),
+                self.compact,
             );
+            let grouped = if let Some(delimiter) = opts.delimiter {
+                assert_eq!(delimiter, ".wal");
+                match self.mode {
+                    Delimiter::Forbidden => panic!("unexpected compact LIST"),
+                    Delimiter::Reject => {
+                        return Box::pin(async { Err(object_store::Error::NotImplemented) })
+                    }
+                    Delimiter::Group => true,
+                    Delimiter::Ignore => false,
+                }
+            } else {
+                false
+            };
+            let limit = opts.max_keys.unwrap();
+            let root = ObjPath::from(prefix.unwrap());
+            let mut stream = match opts.offset {
+                Some(offset) => {
+                    assert_eq!(offset, "db/ns/logs/g");
+                    self.store
+                        .list_with_offset(Some(&root), &ObjPath::from(offset))
+                }
+                None => self.store.list(Some(&root)),
+            };
             Box::pin(async move {
-                let mut objects: Vec<_> = stream.try_collect().await?;
-                let page_token = (objects.len() > limit).then(|| "more".to_owned());
-                objects.truncate(limit);
+                let mut objects = Vec::new();
+                let mut common_prefixes = Vec::new();
+                let mut page_token = None;
+                while let Some(meta) = stream.try_next().await? {
+                    let group = meta
+                        .location
+                        .as_ref()
+                        .split_once(".wal")
+                        .filter(|_| grouped)
+                        .map(|(name, _)| ObjPath::from(format!("{name}.wal")));
+                    if group.is_some() && group.as_ref() == common_prefixes.last() {
+                        continue;
+                    }
+                    if objects.len() + common_prefixes.len() == limit {
+                        page_token = Some("more".to_owned());
+                        break;
+                    }
+                    match group {
+                        Some(path) => common_prefixes.push(path),
+                        None => objects.push(meta),
+                    }
+                }
                 Ok(PaginatedListResult {
                     result: ListResult {
                         objects,
-                        common_prefixes: vec![],
+                        common_prefixes,
                     },
                     page_token,
                 })
@@ -401,7 +542,15 @@ mod tests {
     }
 
     fn reader(writer: &StorageClient, io: IoConfig) -> StorageClient {
-        let pages = Arc::new(MemoryPages(writer.store.clone()));
+        paged_reader(writer, io, Delimiter::Forbidden)
+    }
+
+    fn paged_reader(writer: &StorageClient, io: IoConfig, delimiter: Delimiter) -> StorageClient {
+        let pages = Arc::new(MemoryPages {
+            store: writer.store.clone(),
+            mode: delimiter,
+            compact: io.s3_compact_head,
+        });
         let mut reader = StorageClient::new_with_io(writer.store.clone(), Some("db".into()), io);
         reader.s3_heads = Some(S3Heads::new(pages, true));
         reader
@@ -427,6 +576,163 @@ mod tests {
 
     fn first(keys: &[ObjectMeta]) -> Option<WalPrefix> {
         WalPrefix::from_truncated(true, "db/ns/logs/", keys, LARGE_HEAD_KEYS)
+    }
+
+    fn compact_io() -> IoConfig {
+        IoConfig {
+            s3_compact_head: true,
+            s3_head_page_keys: 256,
+            ..Default::default()
+        }
+    }
+
+    async fn read_after(
+        reader: &StorageClient,
+        prior: &NamespaceRemoteListing,
+    ) -> Result<Option<NamespaceRemoteListing>> {
+        reader
+            .inspect_read_head(
+                NS,
+                prior.generation.as_deref(),
+                prior.latest_manifest_epoch,
+                *prior.wal_seqs.last().unwrap(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn compact_read_checks_grouped_and_plain_wals() -> Result<()> {
+        for mode in [Delimiter::Group, Delimiter::Ignore] {
+            let (writer, _) = fixture().await?;
+            let reader = paged_reader(&writer, compact_io(), mode);
+            let head = reader.inspect_namespace(NS).await?;
+            let before = reader.metrics();
+            let same = read_after(&reader, &head).await?;
+            assert!(same.is_none());
+            assert_eq!(reader.metrics().lists - before.lists, 1);
+            assert_eq!(reader.metrics().gets, before.gets);
+
+            writer
+                .put_create(&writer.wal_key(NS, 141), Bytes::new())
+                .await?;
+            let changed = read_after(&reader, &head).await?.unwrap();
+            assert_eq!(changed.wal_seqs, (1..=141).collect::<Vec<_>>());
+            assert_eq!(reader.metrics().lists - before.lists, 3);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_read_rechecks_epoch_tombstone_and_incarnation() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        let reader = paged_reader(&writer, compact_io(), Delimiter::Group);
+        let head = reader.inspect_namespace(NS).await?;
+        writer
+            .put_create(&writer.manifest_epoch_key(NS, 2), Bytes::new())
+            .await?;
+        let changed = read_after(&reader, &head).await?.unwrap();
+        assert_eq!(changed.latest_manifest_epoch, Some(2));
+        assert_eq!(changed.wal_seqs, head.wal_seqs);
+        writer
+            .put_create(&writer.tombstone_key(NS), Bytes::new())
+            .await?;
+        let deleted = read_after(&reader, &changed).await?.unwrap();
+        assert!(deleted.has_tombstone);
+
+        // Both generations have epoch 2. The fence alone invalidates the cursor.
+        writer.delete_key(&writer.tombstone_key(NS)).await?;
+        writer
+            .put_create(
+                &writer.key("ns/logs/incarnations/00000000000000000001"),
+                Bytes::new(),
+            )
+            .await?;
+        let physical = generation_ns(NS, Some("r-1"));
+        writer
+            .put_create(&writer.manifest_epoch_key(&physical, 2), Bytes::new())
+            .await?;
+        let fresh = read_after(&reader, &changed).await?.unwrap();
+        assert_eq!(fresh.generation.as_deref(), Some("r-1"));
+        assert_eq!(fresh.latest_manifest_epoch, Some(2));
+        assert!(fresh.wal_seqs.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_read_rejects_ambiguous_groups_and_unsupported_delimiters() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        let head = writer.inspect_namespace(NS).await?;
+        for name in [
+            "segments/stray.wal",
+            "wal/+00000000100.wal",
+            "wal/000000000000.wal",
+            "wal/0000000000100.wal",
+            // A grouped prefix cannot prove that WAL 141 actually exists.
+            "wal/000000000141.wal",
+        ] {
+            let key = writer.key(&format!("ns/logs/{name}.tmp"));
+            writer.put_create(&key, Bytes::new()).await?;
+            let reader = paged_reader(&writer, compact_io(), Delimiter::Group);
+            let actual = read_after(&reader, &head).await?.unwrap();
+            assert_eq!(actual.wal_seqs, head.wal_seqs, "{name}");
+            assert_eq!(reader.metrics().lists, 2, "{name}");
+            writer.delete_key(&key).await?;
+        }
+        let reader = paged_reader(&writer, compact_io(), Delimiter::Reject);
+        let actual = read_after(&reader, &head).await?.unwrap();
+        assert_eq!(actual.wal_seqs, head.wal_seqs);
+        assert_eq!(reader.metrics().lists, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_read_never_skips_a_wal_beyond_the_first_page() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        let mut io = compact_io();
+        io.s3_head_page_keys = 142;
+        let reader = paged_reader(&writer, io, Delimiter::Group);
+        let head = reader.inspect_namespace(NS).await?;
+        writer
+            .put_create(&writer.wal_key(NS, 141), Bytes::new())
+            .await?;
+        let changed = read_after(&reader, &head).await?.unwrap();
+        assert_eq!(changed.wal_seqs.last(), Some(&141));
+        let before = reader.metrics();
+        let tail = read_after(&reader, &changed).await?.unwrap();
+        assert_eq!(tail.wal_seqs, [141]);
+        assert_eq!(reader.metrics().lists - before.lists, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_read_requires_an_opted_in_stable_cursor() -> Result<()> {
+        let (writer, _) = fixture().await?;
+        let mut enabled = reader(&writer, compact_io());
+        let head = enabled.inspect_namespace(NS).await?;
+        let g = head.generation.as_deref();
+        for (generation, epoch, seq) in [
+            (None, Some(1), 140),
+            (Some("r-1"), Some(1), 140),
+            (g, None, 140),
+            (g, Some(1), 0),
+        ] {
+            assert!(enabled
+                .inspect_read_head(NS, generation, epoch, seq)
+                .await?
+                .is_some());
+        }
+        enabled.s3_heads.as_mut().unwrap().ordered = false;
+        assert!(read_after(&enabled, &head).await?.is_some());
+        let disabled = reader(
+            &writer,
+            IoConfig {
+                s3_head_page_keys: 256,
+                ..Default::default()
+            },
+        );
+        assert!(!disabled.io_config().s3_compact_head);
+        assert!(read_after(&disabled, &head).await?.is_some());
+        Ok(())
     }
 
     #[tokio::test]

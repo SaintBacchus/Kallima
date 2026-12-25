@@ -1786,10 +1786,18 @@ impl NamespaceCacheManager {
             )
         };
 
-        let pre_listing = self
+        let Some(pre_listing) = self
             .storage
-            .inspect_hot_namespace(ns, handle.generation.as_deref(), pre_epoch, pre_wal_seq)
-            .await?;
+            .inspect_read_head(ns, handle.generation.as_deref(), pre_epoch, pre_wal_seq)
+            .await?
+        else {
+            handle
+                .state
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_sync_ms = now;
+            return Ok(());
+        };
         self.check_generation(handle, &pre_listing)?;
         let remote_epoch = pre_listing.latest_manifest_epoch;
         let remote_max_wal = pre_listing.wal_seqs.last().copied().unwrap_or(0);

@@ -1933,6 +1933,7 @@ def open(
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
     s3_head_page_keys: int = 128,
+    s3_compact_head: bool = False,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
@@ -1972,6 +1973,10 @@ def open(
     `s3_head_page_keys` sets the native S3 namespace head LIST limit (1–1000,
     default 128). A larger page can save round trips on high-latency stores
     at the cost of listing more keys per refresh. Truncated pages use log scans.
+
+    `s3_compact_head=True` negotiates gzip on S3 head pages and uses the
+    ".wal" LIST delimiter for unchanged hot reads on ordered buckets. Endpoints
+    can return plain XML. A changed or ambiguous page triggers normal discovery.
 
     `adaptive_ranges=True` allows each query to vary its Range concurrency with
     measured request latency and available memory. `max_parallel_ranges` remains
@@ -2109,6 +2114,7 @@ def open(
         },
         "io": {
             "s3_head_page_keys": s3_head_page_keys,
+            "s3_compact_head": bool(s3_compact_head),
             "max_parallel_ranges": int(max_parallel_ranges),
             "adaptive_ranges": bool(adaptive_ranges),
             "docs_range_overfetch_bytes": int(docs_range_overfetch_bytes),

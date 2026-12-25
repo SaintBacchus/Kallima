@@ -631,6 +631,10 @@ pub struct IoConfig {
     /// refresh. Does not cap maintenance inventories or individual log scans.
     #[serde(default = "default_s3_head_page_keys")]
     pub s3_head_page_keys: usize,
+    /// Negotiate gzip for native S3 namespace head pages and group old WAL
+    /// names on eligible hot reads. No change to Range GETs or log publication.
+    #[serde(default)]
+    pub s3_compact_head: bool,
     /// Max concurrent Range reads per execution context, shared across segments and prefetch batches (default: 4).
     #[serde(default = "default_max_parallel_ranges")]
     pub max_parallel_ranges: usize,
@@ -714,6 +718,7 @@ impl Default for IoConfig {
             max_prewarm_concurrency: default_prewarm_io_concurrency(),
             max_background_concurrency: default_bg_io_concurrency(),
             s3_head_page_keys: default_s3_head_page_keys(),
+            s3_compact_head: false,
             max_parallel_ranges: default_max_parallel_ranges(),
             adaptive_ranges: false,
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
@@ -1129,10 +1134,19 @@ mod tests {
                 128
             );
         }
-        let cfg = EngineConfig::from_toml_str("[io]\ns3_head_page_keys = 256").unwrap();
+        assert!(
+            !EngineConfig::from_toml_str("[io]")
+                .unwrap()
+                .io
+                .s3_compact_head
+        );
+        let cfg =
+            EngineConfig::from_toml_str("[io]\ns3_head_page_keys = 256\ns3_compact_head = true")
+                .unwrap();
         let restored: EngineConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(restored.io.s3_head_page_keys, 256);
+        assert!(restored.io.s3_compact_head);
         assert_eq!(restored.io.max_parallel_ranges, 4);
     }
 

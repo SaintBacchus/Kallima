@@ -4,6 +4,7 @@ pub mod edges;
 #[cfg(any(test, feature = "failpoints"))]
 pub mod fault_inject;
 mod head;
+mod head_http;
 pub mod io_scheduler;
 pub mod kcol;
 pub mod kseg;
@@ -465,6 +466,9 @@ impl StorageClient {
                     .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Express)
                     .is_some_and(|v| v == "false");
                 let range_builder = io_cfg.adaptive_ranges.then(|| builder.clone());
+                if io_cfg.s3_compact_head {
+                    builder = builder.with_http_connector(head_http::HeadConnector);
+                }
                 let s3 = builder
                     .build()
                     .map_err(|e| KallimaError::Storage(e.to_string()))?;
@@ -941,6 +945,17 @@ impl StorageClient {
             },
             _ => self.list_metas(&prefix).await?,
         };
+        self.inventory_from_keys(ns, strip, keys, include_objects)
+            .await
+    }
+
+    async fn inventory_from_keys(
+        &self,
+        ns: &str,
+        strip: String,
+        keys: Vec<object_store::ObjectMeta>,
+        include_objects: bool,
+    ) -> Result<NamespaceInventory> {
         let current = keys
             .iter()
             .filter_map(|m| fence_number(m.location.as_ref().strip_prefix(&strip)?))

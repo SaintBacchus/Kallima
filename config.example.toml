@@ -83,6 +83,9 @@ max_background_concurrency = 2    # Max concurrent background IO calls (2C2G-saf
 # Native S3 head discovery only, 1..1000. Try 256 for latency-sensitive
 # namespaces with 129..256 matching keys if extra LIST bytes are acceptable.
 s3_head_page_keys = 128
+# Negotiate gzip for head LIST pages. On ordered S3, group WAL names when
+# checking an existing read view. Test your endpoint's delimiter support first.
+s3_compact_head = false
 max_parallel_ranges = 4           # Max concurrent Range GETs per query across segments and prefetch batches
 adaptive_ranges = false          # Enable latency-based scheduling within max_parallel_ranges (e.g. 16 for remote S3)
 range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB

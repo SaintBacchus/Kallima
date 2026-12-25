@@ -14,6 +14,8 @@ license = "Apache-2.0"
 repository = "https://github.com/SaintBacchus/Kallima"
 
 [workspace.dependencies]
+async-trait = "0.1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.5"

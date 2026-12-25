@@ -777,6 +777,7 @@ def open(
     auto_orphan_sweep: bool = False,
     tick_interval_ms: int = 500,
     s3_head_page_keys: int = 128,
+    s3_compact_head: bool = False,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,

@@ -17,6 +17,8 @@ experimental-routing = ["dep:tempfile"]
 
 [dependencies]
 tempfile = { workspace = true, optional = true }
+async-trait.workspace = true
+flate2.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
