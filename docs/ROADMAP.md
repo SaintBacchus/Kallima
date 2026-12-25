@@ -153,6 +153,16 @@
 - [x] **Slice-82**　[强一致读的 S3 单页探测](COW_MANIFEST_DESIGN.md#s3-head-page)。DBpedia 热查从 3 次 LIST 减为 1 次，P95 配对改善 30.79%，单题多下载 51,329 B。[同参验证](REMOTE_RESULTS.md#slice-82)后默认仍为 128 键。
 - [x] **Slice-83**　[强一致热查减少元数据下载](COW_MANIFEST_DESIGN.md#compact-s3-head)。相同 256 键页长下，DBpedia 热查保持 1 次 LIST，下载从 53,560 B 降至 1,283 B。部分 P95 超出预算，保留显式开关。[验证与回退成本](REMOTE_RESULTS.md#slice-83)。
 
+### [后续规划与准入标准](SCALE_AND_SEARCH_PLAN.md#slice-84-90)
+
+- [ ] **Slice-84**　隔离强一致热查的 LIST 与向量扫描开销，降低尾延迟。
+- [ ] **Slice-85**　按请求来源优化冷查 Range 数量与过读。
+- [ ] **Slice-86**　在并发和内存上限内自适应调度。
+- [ ] **Slice-87**　百万级公开向量与精确真值对照。
+- [ ] **Slice-88**　千万级全文和向量混合读写。
+- [ ] **Slice-89**　亿级并行构建和跨机吞吐。
+- [ ] **Slice-90**　固定单机预算的十亿级实测。
+
 ---
 
 ## P2：Phase 4 生态拓展（按需推进）
