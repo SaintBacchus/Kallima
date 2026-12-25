@@ -155,7 +155,7 @@
 
 ### [后续规划与准入标准](SCALE_AND_SEARCH_PLAN.md#slice-84-90)
 
-- [ ] **Slice-84**　隔离强一致热查的 LIST 与向量扫描开销，降低尾延迟。
+- [x] **Slice-84**　[同题复用共享精排候选](COW_MANIFEST_DESIGN.md#reuse-ivf-window)。DBpedia 强一致热查 P95 六轮配对改善 29.53%，仍为一次 LIST。[分组、压缩、换题与重开对照](REMOTE_RESULTS.md#slice-84)中部分场景超过预算，保留显式开关。
 - [ ] **Slice-85**　按请求来源优化冷查 Range 数量与过读。
 - [ ] **Slice-86**　在并发和内存上限内自适应调度。
 - [ ] **Slice-87**　百万级公开向量与精确真值对照。

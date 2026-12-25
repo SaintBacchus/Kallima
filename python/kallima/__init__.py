@@ -1938,6 +1938,7 @@ def open(
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
     shared_ivf_rerank: bool = False,
+    reuse_ivf_window: bool = False,
     lazy_vector_concurrency: int = 1,
     docs_range_overfetch_bytes: int = 384 * 1024,
     io_max_retries: int = 3,
@@ -1966,6 +1967,11 @@ def open(
     across remote 2-bit IVF segments. Segments restricted by TTL or validity
     rerank independently. Requires exact reranking. Approximate candidate
     selection may affect recall. Disabled by default.
+
+    `reuse_ivf_window=True` retains one query vector and the corresponding
+    shared IVF candidates in memory until replacement or engine drop. Requires
+    `shared_ivf_rerank=True`. Repeats recheck visibility and rerun exact scoring.
+    Disabled by default.
 
     `lazy_vector_concurrency` limits simultaneous lazy IVF segment searches
     to 1 (default), 2 or 4. All segments share the same Range budget.
@@ -2140,6 +2146,7 @@ def open(
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
         "shared_ivf_rerank": bool(shared_ivf_rerank),
+        "reuse_ivf_window": bool(reuse_ivf_window),
         "lazy_vector_concurrency": lazy_vector_concurrency,
         "default_tokenizer": default_tokenizer,
     }

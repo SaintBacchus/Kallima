@@ -49,6 +49,15 @@ pub struct QueryProfile {
     pub cpu_queue_wait_us: u64,
 
     // --- Pruning & IO Cost Bill ---
+    /// Time spent inflating successful S3 namespace LIST responses, included in manifest_us.
+    #[serde(default)]
+    pub head_gzip_ns: u64,
+    /// Compressed response bytes passed to the namespace LIST decoder.
+    #[serde(default)]
+    pub head_gzip_bytes: u64,
+    /// Reused shared candidate windows. Probed partitions count fresh scans only.
+    #[serde(default)]
+    pub ivf_window_hits: u64,
     pub partitions_probed: u64,
     pub partitions_pruned: u64,
     pub partitions_cache_hit: u64,
@@ -85,6 +94,9 @@ impl Default for QueryProfile {
             snippet_us: 0,
             io_queue_wait_us: 0,
             cpu_queue_wait_us: 0,
+            head_gzip_ns: 0,
+            head_gzip_bytes: 0,
+            ivf_window_hits: 0,
             partitions_probed: 0,
             partitions_pruned: 0,
             partitions_cache_hit: 0,
@@ -121,6 +133,9 @@ pub struct QueryProfileCollector {
     io_queue_wait_us: AtomicU64,
     cpu_queue_wait_us: AtomicU64,
 
+    head_gzip_ns: AtomicU64,
+    head_gzip_bytes: AtomicU64,
+    ivf_window_hits: AtomicU64,
     partitions_probed: AtomicU64,
     partitions_pruned: AtomicU64,
     partitions_cache_hit: AtomicU64,
@@ -152,6 +167,9 @@ impl QueryProfileCollector {
             snippet_us: AtomicU64::new(0),
             io_queue_wait_us: AtomicU64::new(0),
             cpu_queue_wait_us: AtomicU64::new(0),
+            head_gzip_ns: AtomicU64::new(0),
+            head_gzip_bytes: AtomicU64::new(0),
+            ivf_window_hits: AtomicU64::new(0),
             partitions_probed: AtomicU64::new(0),
             partitions_pruned: AtomicU64::new(0),
             partitions_cache_hit: AtomicU64::new(0),
@@ -234,6 +252,15 @@ impl QueryProfileCollector {
         self.cpu_queue_wait_us.fetch_add(us, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_head_gzip(&self, ns: u64, bytes: u64) {
+        self.head_gzip_ns.fetch_add(ns, Ordering::Relaxed);
+        self.head_gzip_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_ivf_window_hit(&self) {
+        self.ivf_window_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[inline]
     pub fn add_partitions_probed(&self, n: u64) {
         self.partitions_probed.fetch_add(n, Ordering::Relaxed);
@@ -310,6 +337,9 @@ impl QueryProfileCollector {
             snippet_us: self.snippet_us.load(Ordering::Relaxed),
             io_queue_wait_us: self.io_queue_wait_us.load(Ordering::Relaxed),
             cpu_queue_wait_us: self.cpu_queue_wait_us.load(Ordering::Relaxed),
+            head_gzip_ns: self.head_gzip_ns.load(Ordering::Relaxed),
+            head_gzip_bytes: self.head_gzip_bytes.load(Ordering::Relaxed),
+            ivf_window_hits: self.ivf_window_hits.load(Ordering::Relaxed),
             partitions_probed: self.partitions_probed.load(Ordering::Relaxed),
             partitions_pruned: self.partitions_pruned.load(Ordering::Relaxed),
             partitions_cache_hit: self.partitions_cache_hit.load(Ordering::Relaxed),

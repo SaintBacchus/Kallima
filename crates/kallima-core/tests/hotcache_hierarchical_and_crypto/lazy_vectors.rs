@@ -410,3 +410,150 @@ async fn shared_ivf_rerank_bounds_physical_rows_across_lazy_segments() -> kallim
     assert!(hits.iter().all(|hit| hit.id != "032-000"));
     Ok(())
 }
+
+#[tokio::test]
+async fn ivf_window_reuse_tracks_the_query_view_and_visibility() -> kallima_core::Result<()> {
+    const NS: &str = "ivf-window";
+    const DIM: usize = 1024;
+    const NOW: i64 = 1_700_000_000_000;
+    let dir = tempdir()?;
+    let clock = Arc::new(ManualClock::new(NOW));
+    let storage = Arc::new(StorageClient::new(
+        Arc::new(RecordingObjectStore::new()),
+        None,
+    ));
+    let mut cfg = EngineConfig {
+        storage: StorageConfig::Memory,
+        default_vector_engine: "ivf-rabitq-2bit-v1".into(),
+        lazy_vector_concurrency: 2,
+        shared_ivf_rerank: true,
+        ..Default::default()
+    };
+    assert!(!cfg.reuse_ivf_window);
+    cfg.compaction.tier_size_ratio = 2;
+    cfg.compaction.wal_count_threshold = 0;
+    cfg.compaction.wal_bytes_threshold = 0;
+    let open = |name: &str, reuse: bool| {
+        let mut config = cfg.clone();
+        config.cache.dir = dir.path().join(name);
+        config.reuse_ivf_window = reuse;
+        KallimaEngine::open_with(config, default_registry(), clock.clone(), storage.clone())
+    };
+    let writer = open("writer", false)?;
+    let docs = |tier: usize| {
+        (0..tier)
+            .map(|i| UpsertDoc {
+                id: format!("{tier:03}-{i:03}"),
+                text: Some("match".into()),
+                attributes: BTreeMap::from([("row".into(), AttrValue::I64(i as i64))]),
+                vector: Some(make_unit_vec(if i < 2 { 0 } else { tier + i }, DIM)),
+                ttl_secs: (tier == 32 && i == 0).then_some(1),
+                valid_until_ms: (tier == 32 && i == 1).then_some(NOW + 2_000),
+                ..Default::default()
+            })
+            .collect()
+    };
+    for tier in [128, 64] {
+        writer.upsert(NS, docs(tier)).await?;
+        writer.compact(NS).await?;
+    }
+    let reader = open("cached", true)?;
+    let control = open("uncached", false)?;
+    let check = async |req: &QueryRequest, hits: u64| {
+        let expected = control.query(NS, req.clone()).await?;
+        let actual = reader.query(NS, req.clone()).await?;
+        assert_eq!(
+            serde_json::to_string(&actual.results).unwrap(),
+            serde_json::to_string(&expected.results).unwrap()
+        );
+        let base = expected.profile.unwrap();
+        let p = actual.profile.unwrap();
+        assert_eq!(base.ivf_window_hits, 0);
+        assert_eq!(p.ivf_window_hits, hits);
+        assert_eq!(p.reranked_exact, base.reranked_exact);
+        if hits == 1 {
+            assert!(base.partitions_probed > 0 && base.candidates_stage1 > 0);
+            assert!(p.reranked_exact > 0);
+            assert_eq!((p.partitions_probed, p.candidates_stage1), (0, 0));
+            assert_eq!((p.partitions_cache_hit, p.partitions_fetched), (0, 0));
+        }
+        Ok::<_, KallimaError>(actual.results)
+    };
+    let req = QueryRequest {
+        vector: Some(make_unit_vec(0, DIM)),
+        profile: true,
+        ..Default::default()
+    };
+    check(&req, 0).await?;
+    check(&req, 1).await?;
+    let bypass = ExecutionContext::builder(clock.clone())
+        .bypass_cache(true)
+        .build();
+    let result = reader.query_with_context(NS, req.clone(), bypass).await?;
+    assert_eq!(result.profile.unwrap().ivf_window_hits, 0);
+    // Even a one-bit change must replace the single entry. Returning to the
+    // previous vector must miss even if the selected rows happen to coincide.
+    let mut changed = req.clone();
+    let first = &mut changed.vector.as_mut().unwrap()[0];
+    *first = f32::from_bits(first.to_bits() ^ 1);
+    check(&changed, 0).await?;
+    check(&changed, 1).await?;
+    check(&req, 0).await?;
+    let smaller = QueryRequest {
+        top_k: 5,
+        ..req.clone()
+    };
+    check(&smaller, 0).await?;
+    check(&smaller, 1).await?;
+    let large = QueryRequest {
+        top_k: 129,
+        ..req.clone()
+    };
+    let filtered = QueryRequest {
+        filter: Some(Filter::Eq {
+            field: "row".into(),
+            value: AttrValue::I64(0),
+        }),
+        ..req.clone()
+    };
+    for query in [&large, &filtered] {
+        check(query, 0).await?;
+        check(query, 0).await?;
+    }
+
+    // Keep the original window live across an external append. Both the
+    // overlay and its eventual publication as a third segment change the view.
+    check(&req, 0).await?;
+    check(&req, 1).await?;
+    writer.upsert(NS, docs(32)).await?;
+    let pending = check(&req, 0).await?;
+    assert!(pending.iter().any(|hit| hit.id == "032-000"));
+    writer.compact(NS).await?;
+    let manifest = load_latest_manifest(&storage, NS).await?.unwrap();
+    assert_eq!(manifest.segments.len(), 3);
+    check(&req, 0).await?;
+    let live = check(&req, 1).await?;
+    for id in ["032-000", "032-001"] {
+        assert!(live.iter().any(|hit| hit.id == id));
+    }
+
+    // With the same query and immutable segments, time alone invalidates a
+    // winner. The event-time upper bound and TTL have independent clocks.
+    let future = QueryRequest {
+        validity: kallima_core::types::ValidityScope::AtMs(NOW + 2_000),
+        ..req.clone()
+    };
+    let at = check(&future, 0).await?;
+    assert!(at.iter().any(|hit| hit.id == "032-000"));
+    assert!(at.iter().all(|hit| hit.id != "032-001"));
+    clock.advance_ms(1_000);
+    let expired = check(&req, 0).await?;
+    assert!(expired.iter().all(|hit| hit.id != "032-000"));
+    assert!(expired.iter().any(|hit| hit.id == "032-001"));
+    clock.advance_ms(1_000);
+    let ended = check(&req, 0).await?;
+    assert!(ended
+        .iter()
+        .all(|hit| hit.id != "032-000" && hit.id != "032-001"));
+    Ok(())
+}

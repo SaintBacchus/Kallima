@@ -82,12 +82,16 @@ impl HttpService for HeadService {
         let mut xml = Vec::new();
         // Read to EOF so a truncated stream or damaged CRC cannot yield a
         // seemingly complete list. The extra byte distinguishes excess data.
+        let start = std::time::Instant::now();
         MultiGzDecoder::new(wire.as_slice())
             .take(MAX_PAGE_BYTES as u64 + 1)
             .read_to_end(&mut xml)
             .map_err(|e| HttpError::new(HttpErrorKind::Decode, e))?;
         if xml.len() > MAX_PAGE_BYTES {
             return Err(invalid("oversized decoded S3 head response"));
+        }
+        if let Some(profile) = crate::runtime::current_profile() {
+            profile.record_head_gzip(start.elapsed().as_nanos() as u64, wire.len() as u64);
         }
         parts.headers.remove("content-encoding");
         parts.headers.remove("content-length");

@@ -49,6 +49,10 @@ pub struct EngineConfig {
     /// Opt in only after measuring recall with the target embedding model.
     #[serde(default)]
     pub shared_ivf_rerank: bool,
+    /// Keep at most one shared IVF candidate window per engine. The exact
+    /// query vector stays in memory until replacement or engine drop.
+    #[serde(default)]
+    pub reuse_ivf_window: bool,
     /// Maximum simultaneous lazy IVF segment searches (1, 2 or 4). All segments
     /// share one query's Range slots, byte limits and CPU coordinator.
     #[serde(default = "default_lazy_vector_concurrency")]
@@ -147,6 +151,7 @@ impl Default for EngineConfig {
             default_vector_engine: default_vector_engine(),
             adaptive_ivf_probes: false,
             shared_ivf_rerank: false,
+            reuse_ivf_window: false,
             lazy_vector_concurrency: default_lazy_vector_concurrency(),
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
@@ -1107,19 +1112,22 @@ mod tests {
         assert_eq!(restored.lazy_vector_concurrency, 4);
         assert!(!restored.adaptive_ivf_probes);
         assert!(!restored.shared_ivf_rerank);
+        assert!(!restored.reuse_ivf_window);
     }
 
     #[test]
     fn adaptive_ivf_probes_require_opt_in() {
         let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
         assert!(!legacy.adaptive_ivf_probes);
-        let cfg =
-            EngineConfig::from_toml_str("adaptive_ivf_probes = true\nshared_ivf_rerank = true")
-                .unwrap();
+        let cfg = EngineConfig::from_toml_str(
+            "adaptive_ivf_probes = true\nshared_ivf_rerank = true\nreuse_ivf_window = true",
+        )
+        .unwrap();
         let restored: EngineConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(restored.adaptive_ivf_probes);
         assert!(restored.shared_ivf_rerank);
+        assert!(restored.reuse_ivf_window);
         assert!(!restored.io.adaptive_ranges);
     }
 

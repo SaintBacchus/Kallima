@@ -782,6 +782,7 @@ def open(
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
     shared_ivf_rerank: bool = False,
+    reuse_ivf_window: bool = False,
     lazy_vector_concurrency: int = 1,
     docs_range_overfetch_bytes: int = 393216,
     io_max_retries: int = 3,

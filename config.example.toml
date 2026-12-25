@@ -13,6 +13,8 @@ adaptive_ivf_probes = false
 # Share the exact reranking window across eligible remote 2-bit IVF segments.
 # Check recall on representative unfiltered cosine queries before enabling.
 shared_ivf_rerank = false
+# Retain one query vector and its candidate rows in RAM for repeated shared reranking.
+reuse_ivf_window = false
 # Raw vector rows may be stored in the local cache as plaintext when enabled.
 # Use a private cache. Disabled for encrypted stores and custom storage clients.
 rerank_disk_cache = "off" # "off", "always" or "repeated"

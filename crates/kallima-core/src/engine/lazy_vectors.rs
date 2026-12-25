@@ -2,6 +2,9 @@
 //! are spawned, so they share the caller's range semaphore and cancellation
 //! context, and at most one segment can do CPU work at a time.
 
+mod reuse;
+pub(super) use reuse::CachedWindow;
+
 use std::mem::size_of;
 use std::time::Instant;
 
@@ -228,7 +231,7 @@ impl LazyVectorQuery<'_> {
         let mut hits = Vec::new();
         if width == 1 && !share {
             for (idx, lazy) in jobs {
-                let (_, batch) = self
+                let (_, batch, _) = self
                     .segment(idx, lazy, q, prepared, probes.limit(idx), None)
                     .await?;
                 hits.extend(batch);
@@ -240,41 +243,58 @@ impl LazyVectorQuery<'_> {
         // idle. Dropping this set on failure also drops all outstanding reads.
         let mut active = FuturesUnordered::new();
         let mut complete = Vec::new();
-        loop {
-            while active.len() < width {
-                let Some((idx, lazy)) = jobs.next() else {
+        let mut reusable = share && self.may_reuse_window(q);
+        let reused = match &mut window {
+            Some(w) if reusable => self.restore_window(q, probes, w)?,
+            _ => false,
+        };
+        if !reused {
+            loop {
+                while active.len() < width {
+                    let Some((idx, lazy)) = jobs.next() else {
+                        break;
+                    };
+                    active.push(async move {
+                        let mut rows = Vec::new();
+                        let batch = self
+                            .segment(
+                                idx,
+                                lazy,
+                                q,
+                                prepared,
+                                probes.limit(idx),
+                                share.then_some(&mut rows),
+                            )
+                            .await?;
+                        Ok::<_, crate::error::KallimaError>((batch, rows))
+                    });
+                }
+                let Some(batch) = active.next().await else {
                     break;
                 };
-                active.push(async move {
-                    let mut rows = Vec::new();
-                    let batch = self
-                        .segment(
-                            idx,
-                            lazy,
-                            q,
-                            prepared,
-                            probes.limit(idx),
-                            share.then_some(&mut rows),
-                        )
-                        .await?;
-                    Ok::<_, crate::error::KallimaError>((batch, rows))
-                });
-            }
-            let Some(batch) = active.next().await else {
-                break;
-            };
-            let ((idx, batch), rows) = batch?;
-            check_current_interrupt_now()?;
-            if !batch.is_empty() {
-                complete.push((idx, batch));
-            }
-            if let Some(w) = &mut window {
-                w.offer(idx, rows);
+                let ((idx, batch, unrestricted), rows) = batch?;
+                reusable &= unrestricted && batch.is_empty();
+                check_current_interrupt_now()?;
+                if !batch.is_empty() {
+                    complete.push((idx, batch));
+                }
+                if let Some(w) = &mut window {
+                    w.offer(idx, rows);
+                }
             }
         }
         if let Some(mut window) = window {
-            self.finish_rerank(&mut window, prepared, width, &mut complete)
+            if !reused {
+                window.prune_tail();
+                window
+                    .rows
+                    .sort_unstable_by_key(|(idx, row)| (std::cmp::Reverse(*idx), row.slot));
+            }
+            self.finish_rerank(&window, prepared, width, &mut complete)
                 .await?;
+            if reusable && !reused {
+                self.remember_window(q, probes, &window);
+            }
         }
         // Keep serial newest-first order for first-wins merges and ties.
         complete.sort_unstable_by_key(|(idx, _)| std::cmp::Reverse(*idx));
@@ -310,16 +330,12 @@ impl LazyVectorQuery<'_> {
 
     async fn finish_rerank(
         &self,
-        window: &mut RerankWindow,
+        window: &RerankWindow,
         prepared: &[f32],
         width: usize,
         complete: &mut Vec<(usize, Vec<VectorHit>)>,
     ) -> Result<()> {
         check_current_interrupt_now()?;
-        window.prune_tail();
-        window
-            .rows
-            .sort_unstable_by_key(|(idx, row)| (std::cmp::Reverse(*idx), row.slot));
         let mut groups = window.rows.chunk_by(|a, b| a.0 == b.0);
         let mut active = FuturesUnordered::new();
         loop {
@@ -421,7 +437,7 @@ impl LazyVectorQuery<'_> {
         prepared: &[f32],
         max_extra: usize,
         deferred: Option<&mut Vec<RerankRow>>,
-    ) -> Result<(usize, Vec<VectorHit>)> {
+    ) -> Result<(usize, Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
         let seg = &self.segments[idx];
         let start = Instant::now();
@@ -437,6 +453,7 @@ impl LazyVectorQuery<'_> {
         if let Some(profile) = &self.timer.profile {
             profile.add_filter_us(start.elapsed().as_micros() as u64);
         }
+        let unrestricted = reuse::unrestricted(&pred);
         let (hits, wrote_cache) = lazy
             .search_impl(
                 q,
@@ -462,7 +479,7 @@ impl LazyVectorQuery<'_> {
         if wrote_cache {
             self.engine.inner.cache.record_disk_usage(self.ns);
         }
-        Ok((idx, hits))
+        Ok((idx, hits, unrestricted))
     }
 }
 
