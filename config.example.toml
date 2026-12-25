@@ -1,6 +1,8 @@
 # Kallima Embedded Engine Configuration
 default_fulltext_engine = "tantivy-split-v1"
-default_vector_engine = "flat-sq8-v1"        # "flat-sq8-v1" | "flat-f16-v1" | "flat-f32-v1" | "ivf-sq8-v1" | "ivf-rabitq-v1" | "ivf-rabitq-1bit-v1"
+# Upgrade all readers before building ivf-rabitq-2bit-v1 segments.
+# Use exact reranking for high recall with 2-bit residuals.
+default_vector_engine = "flat-sq8-v1"        # "flat-sq8-v1" | "flat-f16-v1" | "flat-f32-v1" | "ivf-sq8-v1" | "ivf-rabitq-v1" | "ivf-rabitq-2bit-v1" | "ivf-rabitq-1bit-v1"
 default_tokenizer = "bilingual-bigram-v1" # "bilingual-bigram-v1" | "en-stem-v1" | "jieba-v1" (with feature tokenizer-jieba)
 # Optional controls for remote immutable segments. Benchmark them independently.
 # One query still shares the configured Range and memory limits across all segments.

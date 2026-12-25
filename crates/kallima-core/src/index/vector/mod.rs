@@ -16,7 +16,9 @@ use ivf_rabitq::{l2_block_byte_len, KrbqHeader, KRBQ_FLAG_HAS_FILTER_SUMMARIES, 
 /// reader (which can materialize centroids, slot maps and IDs).
 pub(crate) fn artifact_nlist(engine: &str, path: &Path) -> Result<Option<usize>> {
     match engine {
-        "ivf-rabitq-v1" | "ivf-rabitq-1bit-v1" => rabitq_nlist(engine, path, false).map(Some),
+        "ivf-rabitq-v1" | "ivf-rabitq-2bit-v1" | "ivf-rabitq-1bit-v1" => {
+            rabitq_nlist(engine, path, false).map(Some)
+        }
         "ivf-sq8-v1" => ivf_sq8::artifact_nlist(path).map(Some),
         _ => Ok(None),
     }

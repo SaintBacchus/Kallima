@@ -6,7 +6,8 @@ import kallima
 
 
 @pytest.mark.parametrize(
-    "engine,expected", [("ivf-rabitq-v1", 1), ("ivf-rabitq-1bit-v1", 1), ("flat-sq8-v1", 0)]
+    "engine,expected",
+    [("ivf-rabitq-v1", 1), ("ivf-rabitq-2bit-v1", 1), ("ivf-rabitq-1bit-v1", 1), ("flat-sq8-v1", 0)],
 )
 def test_vector_nlist_survives_cold_reopen(tmp_path, engine, expected):
     root = str(tmp_path / "objects")

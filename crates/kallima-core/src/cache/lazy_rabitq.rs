@@ -1,6 +1,6 @@
 //! Layer 3 Partition-Level HTTP `Range` Cold Vector Query & Random-Row `docs_vec.bin` Rerank.
 //!
-//! For large `.kseg v2` segments built with `ivf-rabitq-v1` / `ivf-rabitq-1bit-v1` (where `vec.idx`
+//! For large `.kseg v2` segments built with `ivf-rabitq-*` (where `vec.idx`
 //! and `docs_vec.bin` are stored `EntryEncoding::Raw`), this module avoids downloading the full
 //! `vec.idx` or multi-GiB `docs_vec.bin` on cold vector wakeup:
 //! 1. Fetches ONLY `KRBQ` `[Header + f16 Centroids + Partition Directory]` -> cached in `vec_header.bin`
@@ -38,6 +38,7 @@ use crate::index::vector::ivf_rabitq::fusion::{direct_limit, ProbeWaves};
 use crate::index::vector::ivf_rabitq::{
     adaptive_filtered_target_probes, KrbqCoarseIndex, KrbqHeader, KrbqL2Block,
     KrbqPartitionSummary, RabitqBits, RabitqCandidate, RabitqPreparedQuery, RankedLeafPartition,
+    KRBQ_VERSION,
 };
 use crate::observability::lazy::{LazyQueryTimer, Rerank};
 use crate::runtime::context::{
@@ -207,7 +208,8 @@ pub(super) fn primary_probe(
     meta: &crate::storage::kseg::SegmentMeta,
     entry: &KsegEntrySpec,
 ) -> Option<u64> {
-    if segment.vector_engine != RabitqBits::Bits4.engine_id()
+    if (segment.vector_engine != RabitqBits::Bits4.engine_id()
+        && segment.vector_engine != RabitqBits::Bits2.engine_id())
         || meta.vector_engine != segment.vector_engine
         || meta.seg_id != segment.seg_id
         || meta.doc_count != segment.doc_count
@@ -431,7 +433,7 @@ impl LazyRabitqHandle {
             ));
         }
         let ratio = match coarse.header.bits {
-            RabitqBits::Bits4 => 0.16,
+            RabitqBits::Bits4 | RabitqBits::Bits2 => 0.16,
             RabitqBits::Bits1 => 0.18,
         };
         let nprobe = coarse.default_nprobe(ratio);
@@ -1198,10 +1200,20 @@ impl LazyRabitqHandle {
 
         // Subcase 3b: Remote `Raw` `docs_vec.bin` -> error-bound prune + ONE coalesced row-Range batch!
         if self.docs_vec_entry.is_some() {
-            let kth_lower = kth_lower_bound(&candidates, top_k);
-
             let min_rerank = (top_k.saturating_mul(3)).max(24).min(candidates.len());
-            let rerank_cap = if is_filtered {
+            // A 2-bit residual has a wider error interval. Extending the
+            // ordinary prefix up to the error cutoff can double isolated
+            // row GETs. On this opt-in codec, budget just that prefix for
+            // the high-dimensional primary cosine path. Fusion, routed
+            // reads and named spaces retain their own candidate windows.
+            let bounded = partial_rerank
+                && self.coarse.header.bits == RabitqBits::Bits2
+                && self.coarse.header.version == KRBQ_VERSION
+                && self.vector_dim >= 1024
+                && metric == DistanceMetric::Cosine;
+            let rerank_cap = if bounded {
+                min_rerank
+            } else if is_filtered {
                 96.max(top_k.saturating_mul(6))
             } else {
                 64.max(top_k.saturating_mul(4))
@@ -1209,7 +1221,12 @@ impl LazyRabitqHandle {
             let max_rerank = (candidate_k.max(top_k.saturating_mul(6)))
                 .min(rerank_cap)
                 .min(candidates.len());
-
+            let kth_lower = if bounded {
+                // Every retained estimate will be rescored from f32.
+                f32::NEG_INFINITY
+            } else {
+                kth_lower_bound(&candidates, top_k)
+            };
             if partial_rerank {
                 select_remote_rerank(&mut candidates, min_rerank, max_rerank, kth_lower);
             }

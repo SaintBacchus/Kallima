@@ -37,6 +37,7 @@ pub fn default_registry() -> EngineRegistry {
     reg.register_vector(Arc::new(FlatVectorBackend::new(FlatQuant::Sq8)));
     reg.register_vector(Arc::new(IvfSq8VectorBackend::default()));
     reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_4bit()));
+    reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_2bit()));
     reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_1bit()));
 
     #[cfg(feature = "ann-usearch")]

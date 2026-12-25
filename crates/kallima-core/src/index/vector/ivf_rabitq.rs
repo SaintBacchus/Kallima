@@ -1,6 +1,6 @@
 //! Layer 2 Pure-Rust `ivf-rabitq-v1` Vector Backend:
 //! - Deterministic 2-round FWHT orthogonal rotation (`0` bytes of rotation matrix)
-//! - Extended 4-bit RaBitQ FastScan (`AVX2 _mm256_shuffle_epi8` / `NEON vqtbl1q_u8` / scalar parity)
+//! - Extended 4-bit and 2-bit RaBitQ FastScan (`AVX2 _mm256_shuffle_epi8` / `NEON vqtbl1q_u8` / scalar parity)
 //!   with optional 1-bit `u64` POPCNT 32x ultra-compact mode (`ivf-rabitq-1bit-v1`)
 //! - Self-describing partition-addressable `KRBQ` v1/v2/v3 binary layout so Layer 3 can fetch ONLY
 //!   `[Header + f16 Centroids + Partition Directory]` + `nprobe` hit partitions via HTTP `Range`
@@ -68,6 +68,8 @@ const RABITQ_ERROR_T_CONF: f32 = 3.2;
 pub enum RabitqBits {
     /// 4-bit Extended RaBitQ with AVX2/NEON FastScan LUT (`8x` compression).
     Bits4,
+    /// 2-bit FastScan with two bit planes and the same rotation as Bits4.
+    Bits2,
     /// 1-bit Classic RaBitQ with `u64` POPCNT (`32x` ultra-compact compression).
     Bits1,
 }
@@ -77,13 +79,23 @@ impl RabitqBits {
     pub fn as_u8(self) -> u8 {
         match self {
             RabitqBits::Bits4 => 4,
+            RabitqBits::Bits2 => 2,
             RabitqBits::Bits1 => 1,
+        }
+    }
+
+    /// On-disk size of a 16-row FastScan block, including a short final block.
+    pub(crate) fn block_bytes(self, padded_dim: usize) -> Option<usize> {
+        match self {
+            Self::Bits1 => None,
+            Self::Bits2 | Self::Bits4 => padded_dim.checked_mul(2 * self.as_u8() as usize),
         }
     }
 
     pub fn from_u8(v: u8) -> Result<Self> {
         match v {
             4 => Ok(RabitqBits::Bits4),
+            2 => Ok(RabitqBits::Bits2),
             1 => Ok(RabitqBits::Bits1),
             _ => Err(KallimaError::CorruptArtifact(format!(
                 "unsupported KRBQ bit width: {v}"
@@ -95,12 +107,13 @@ impl RabitqBits {
     pub fn engine_id(self) -> &'static str {
         match self {
             RabitqBits::Bits4 => "ivf-rabitq-v1",
+            RabitqBits::Bits2 => "ivf-rabitq-2bit-v1",
             RabitqBits::Bits1 => "ivf-rabitq-1bit-v1",
         }
     }
 }
 
-/// Pure-Rust IVF-RaBitQ vector backend supporting 4-bit FastScan SIMD (default), 1-bit POPCNT
+/// Pure-Rust IVF-RaBitQ vector backend supporting 4-bit (default) and 2-bit FastScan SIMD, 1-bit POPCNT
 /// (with AVX-512 VPOPCNTDQ), multi-thread Pass 2, and automatic 2-level hierarchical `KRBQ v2`.
 pub struct IvfRabitqVectorBackend {
     bits: RabitqBits,
@@ -134,6 +147,14 @@ impl IvfRabitqVectorBackend {
 
     pub fn new_4bit() -> Self {
         Self::default()
+    }
+
+    /// Optional lower-bandwidth index. Use the same probe policy as 4-bit.
+    pub fn new_2bit() -> Self {
+        Self {
+            bits: RabitqBits::Bits2,
+            ..Self::default()
+        }
     }
 
     pub fn new_1bit() -> Self {
@@ -232,7 +253,7 @@ pub struct KrbqHeader {
 impl KrbqHeader {
     fn can_expand(&self, base: usize) -> bool {
         self.version == KRBQ_VERSION
-            && self.bits == RabitqBits::Bits4
+            && matches!(self.bits, RabitqBits::Bits4 | RabitqBits::Bits2)
             && self.metric == DistanceMetric::Cosine
             && self.dim >= 1536
             && self.nlist > 160
@@ -543,7 +564,7 @@ pub struct RabitqPreparedQuery {
     pub q_rot: Vec<f32>,
     pub q_sum: f32,
     pub q_norm_sq: f32,
-    /// 4-bit FastScan `u8` LUT (`(padded_dim / 4) * 16` bytes); empty in 1-bit mode.
+    /// FastScan `u8` LUT (`(padded_dim / 4) * 16` bytes); empty in 1-bit mode.
     pub lut4: Vec<u8>,
     pub lut_delta: f32,
     pub q_const_bias: f32,
@@ -1329,11 +1350,12 @@ impl KrbqCoarseIndex {
         let q_norm_sq = norm_sq_f32(&q_rot);
 
         match self.header.bits {
-            RabitqBits::Bits4 => {
+            RabitqBits::Bits4 | RabitqBits::Bits2 => {
                 let num_groups = pad / 4;
                 let mut lut4 = vec![0u8; num_groups * 16];
                 let (sum_min, lut_delta) = rabitq_build_lut4(&q_rot, &mut lut4);
-                let q_const_bias = 15.0 * sum_min - 7.5 * q_sum;
+                let max_code = ((1u32 << self.header.bits.as_u8()) - 1) as f32;
+                let q_const_bias = max_code * sum_min - (max_code * 0.5) * q_sum;
                 Ok(RabitqPreparedQuery {
                     q_rot,
                     q_sum,
@@ -1636,7 +1658,7 @@ impl KrbqCoarseIndex {
     }
 
     /// Scores all allowed vectors in a single contiguous partition byte slice using AVX2/NEON
-    /// FastScan (`Bits4`) or `u64` POPCNT (`Bits1`), appending candidates with theoretical error bounds.
+    /// FastScan (`Bits4` or `Bits2`) or `u64` POPCNT (`Bits1`), appending candidates with theoretical error bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn score_partition_bytes(
         &self,
@@ -1662,7 +1684,7 @@ impl KrbqCoarseIndex {
         self.score_partition_prefix(part_bytes, count, pq, c_base, q_res_norm, allow_fn, out)
     }
 
-    /// A Range reader can omit trailing 4-bit code blocks only if no
+    /// A Range reader can omit trailing FastScan blocks only if no
     /// authoritative slot in those blocks passes the predicate.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_partition_prefix(
@@ -1676,7 +1698,7 @@ impl KrbqCoarseIndex {
         out: &mut Vec<RabitqCandidate>,
     ) -> Result<()> {
         let minimum = match self.header.bits {
-            RabitqBits::Bits4 => count
+            RabitqBits::Bits4 | RabitqBits::Bits2 => count
                 .checked_mul(16)
                 .ok_or_else(|| KallimaError::CorruptArtifact("KRBQ prefix overflow".into()))?,
             RabitqBits::Bits1 => {
@@ -1692,11 +1714,12 @@ impl KrbqCoarseIndex {
         let codes_off = factors_off + count * 12;
 
         match self.header.bits {
-            RabitqBits::Bits4 => {
+            RabitqBits::Bits4 | RabitqBits::Bits2 => {
                 let pad = self.header.padded_dim;
                 let num_groups = pad / 4;
                 let plane_bytes = (num_groups / 2) * 16;
-                let block_bytes = 4 * plane_bytes;
+                let planes = self.header.bits.as_u8() as usize;
+                let block_bytes = planes * plane_bytes;
                 let num_blocks = count.div_ceil(16);
 
                 let mut s0 = [0u32; 16];
@@ -1742,18 +1765,20 @@ impl KrbqCoarseIndex {
                         num_groups,
                         &mut s1,
                     );
-                    rabitq4_lut_scan_block16(
-                        &part_bytes[b_base + 2 * plane_bytes..b_base + 3 * plane_bytes],
-                        &pq.lut4,
-                        num_groups,
-                        &mut s2,
-                    );
-                    rabitq4_lut_scan_block16(
-                        &part_bytes[b_base + 3 * plane_bytes..b_base + 4 * plane_bytes],
-                        &pq.lut4,
-                        num_groups,
-                        &mut s3,
-                    );
+                    if planes == 4 {
+                        rabitq4_lut_scan_block16(
+                            &part_bytes[b_base + 2 * plane_bytes..b_base + 3 * plane_bytes],
+                            &pq.lut4,
+                            num_groups,
+                            &mut s2,
+                        );
+                        rabitq4_lut_scan_block16(
+                            &part_bytes[b_base + 3 * plane_bytes..b_base + 4 * plane_bytes],
+                            &pq.lut4,
+                            num_groups,
+                            &mut s3,
+                        );
+                    }
 
                     for j in 0..valid {
                         if ((mask >> j) & 1) == 0 {
@@ -1846,18 +1871,19 @@ impl KrbqCoarseIndex {
         let f_error = le_f32(part_bytes, f_off + 8);
 
         let q_dot_bar = match self.header.bits {
-            RabitqBits::Bits4 => {
+            RabitqBits::Bits4 | RabitqBits::Bits2 => {
                 let pad = self.header.padded_dim;
                 let num_groups = pad / 4;
                 let pairs = num_groups / 2;
                 let plane_bytes = pairs * 16;
-                let block_bytes = 4 * plane_bytes;
+                let planes = self.header.bits.as_u8() as usize;
+                let block_bytes = planes * plane_bytes;
                 let block = in_part_idx / 16;
                 let lane = in_part_idx % 16;
                 let b_base = codes_off + block * block_bytes;
 
                 let mut total = 0u32;
-                for p in 0..4usize {
+                for p in 0..planes {
                     let p_off = b_base + p * plane_bytes;
                     let mut acc = 0u32;
                     for k in 0..pairs {
@@ -1909,10 +1935,10 @@ pub fn partition_byte_len(bits: RabitqBits, padded_dim: usize, count: usize) -> 
         .checked_mul(12)
         .ok_or_else(|| KallimaError::CorruptArtifact("partition factors overflow".into()))?;
     let code_bytes = match bits {
-        RabitqBits::Bits4 => {
+        RabitqBits::Bits4 | RabitqBits::Bits2 => {
             let num_blocks = count.div_ceil(16);
-            let block_bytes = 8usize
-                .checked_mul(padded_dim)
+            let block_bytes = bits
+                .block_bytes(padded_dim)
                 .ok_or_else(|| KallimaError::CorruptArtifact("block_bytes overflow".into()))?;
             num_blocks
                 .checked_mul(block_bytes)
@@ -2066,9 +2092,15 @@ impl VectorBackend for IvfRabitqVectorBackend {
         }
 
         let padded_dim = fwht_padded_dim(dim);
+        // Keep trained partitions and coarse scores identical across FastScan widths.
+        // The legacy sign-only codec has a different on-disk rotation seed.
+        let rotation_tag = match self.bits {
+            RabitqBits::Bits4 | RabitqBits::Bits2 => 4u64,
+            RabitqBits::Bits1 => 1u64,
+        };
         let seed_lo = 0x517C_C1B7_2722_0A95u64
             ^ (dim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ ((self.bits.as_u8() as u64) << 48);
+            ^ (rotation_tag << 48);
         let seed_hi = 0x9E37_79B9_7F4A_7C15u64
             ^ (padded_dim as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ ((metric_tag(metric) as u64) << 40);
@@ -2246,7 +2278,9 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let _spill_guard = SpillDirGuard(spill_dir.clone());
 
         let spill_code_bytes = match self.bits {
-            RabitqBits::Bits4 => padded_dim / 2,
+            // Both FastScan builders stage nibbles. Only the selected planes
+            // are transposed and persisted during the final streaming pass.
+            RabitqBits::Bits4 | RabitqBits::Bits2 => padded_dim / 2,
             RabitqBits::Bits1 => padded_dim.div_ceil(64) * 8,
         };
         let spill_rec_bytes = 16 + spill_code_bytes;
@@ -2709,11 +2743,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
         let mut slot_to_part: Vec<(u32, u32)> = vec![(0u32, 0u32); n];
         let mut part_records_buf: Vec<u8> = Vec::new();
-        let mut block_scratch: Vec<u8> = if self.bits == RabitqBits::Bits4 {
-            vec![0u8; 8 * padded_dim]
-        } else {
-            Vec::new()
-        };
+        let mut block_scratch = vec![0u8; self.bits.block_bytes(padded_dim).unwrap_or(0)];
 
         for p in 0..nlist {
             crate::runtime::check_current_interrupt_now()?;
@@ -2762,7 +2792,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
             // 3. Write quantized codes
             match self.bits {
-                RabitqBits::Bits4 => {
+                RabitqBits::Bits4 | RabitqBits::Bits2 => {
                     let num_groups = padded_dim / 4;
                     let pairs = num_groups / 2;
                     let plane_bytes = pairs * 16;
@@ -2777,7 +2807,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
                             let code_off = (start + j) * spill_rec_bytes + 16;
                             let packed_vec =
                                 &part_records_buf[code_off..code_off + spill_code_bytes];
-                            // Unpack 4-bit code for each dim `d` and transpose into 4 bit-planes
+                            // Unpack each nibble and transpose into the selected bit planes
                             // of 4-dim nibbles paired `(2k, 2k+1)` per 16-vector block.
                             for k in 0..pairs {
                                 let d_base = k * 8;
@@ -2797,7 +2827,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
                                     b3 >> 4,
                                 ];
 
-                                for plane in 0..4usize {
+                                for plane in 0..self.bits.as_u8() as usize {
                                     let lo_nib = ((c[0] >> plane) & 1)
                                         | (((c[1] >> plane) & 1) << 1)
                                         | (((c[2] >> plane) & 1) << 2)
@@ -3354,10 +3384,10 @@ impl IvfRabitqVectorReader {
     }
 }
 
-/// 4-bit Extended RaBitQ quantization of rotated residual `o` against rotated centroid `c_rot`.
-/// Writes packed 2-dims-per-byte 4-bit codes (`out_packed.len() == o.len() / 2`) and returns
+/// Uniform extended RaBitQ quantization of rotated residual `o` against rotated centroid `c_rot`.
+/// Writes packed two codes per byte (`out_packed.len() == o.len() / 2`) and returns
 /// `(f_add, f_rescale, f_error)`.
-fn quantize_rabitq4(
+fn quantize_fastscan<const MAX_CODE: u8>(
     o: &[f32],
     c_rot: &[f32],
     metric: DistanceMetric,
@@ -3374,11 +3404,14 @@ fn quantize_rabitq4(
     let inv_r = 1.0 / r;
     let sqrt_pad = (pad as f32).sqrt();
 
-    // After 2-round randomized FWHT, coordinates of `o / r` follow N(0, 1/pad) tightly for
-    // `pad >= 64`. The analytically optimal 4-bit clipped uniform threshold is `2.80 * sigma`,
-    // eliminating the multi-pass grid search (~3.5x faster build at identical ~0.9952 SQNR!).
+    let limit = MAX_CODE as f32;
+    let center = 0.5 * limit;
+    // Rotated residuals are approximately Gaussian. Use a one-sigma
+    // decision boundary between inner and outer levels for two bits.
+    // Preserve the original 4-bit clipping and small-dimension search.
+    let clip = if MAX_CODE == 3 { 1.5 } else { 2.80 };
     let best_t = if pad >= 64 {
-        (7.5 * sqrt_pad / 2.80) * inv_r
+        (center * sqrt_pad / clip) * inv_r
     } else {
         let mut max_abs = 0.0f32;
         for &x in o {
@@ -3388,15 +3421,19 @@ fn quantize_rabitq4(
             }
         }
         let max_unit = (max_abs * inv_r).max(1e-12);
-        let candidate_ts = [(7.5 * sqrt_pad / 2.75) * inv_r, (7.5 / max_unit) * inv_r];
+        let small_clip = if MAX_CODE == 3 { 1.5 } else { 2.75 };
+        let candidate_ts = [
+            (center * sqrt_pad / small_clip) * inv_r,
+            (center / max_unit) * inv_r,
+        ];
         let mut chosen = candidate_ts[1];
         let mut best_cos = -1.0f32;
         for &t in &candidate_ts {
             let mut dot_ou = 0.0f32;
             let mut norm_u_sq = 0.0f32;
             for &x in o {
-                let code = (x * t + 7.5).round().clamp(0.0, 15.0);
-                let bar = code - 7.5;
+                let code = (x * t + center).round().clamp(0.0, limit);
+                let bar = code - center;
                 dot_ou += x * bar;
                 norm_u_sq += bar * bar;
             }
@@ -3417,12 +3454,12 @@ fn quantize_rabitq4(
     for (i, out_b) in out_packed.iter_mut().enumerate().take(pad / 2) {
         let d0 = i * 2;
         let d1 = d0 + 1;
-        let c0 = (o[d0] * best_t + 7.5).round().clamp(0.0, 15.0) as u8;
-        let c1 = (o[d1] * best_t + 7.5).round().clamp(0.0, 15.0) as u8;
+        let c0 = (o[d0] * best_t + center).round().clamp(0.0, limit) as u8;
+        let c1 = (o[d1] * best_t + center).round().clamp(0.0, limit) as u8;
         *out_b = c0 | (c1 << 4);
 
-        let b0 = (c0 as f32) - 7.5;
-        let b1 = (c1 as f32) - 7.5;
+        let b0 = (c0 as f32) - center;
+        let b1 = (c1 as f32) - center;
         dot_ou += o[d0] * b0 + o[d1] * b1;
         norm_u_sq += b0 * b0 + b1 * b1;
         dot_cu += c_rot[d0] * b0 + c_rot[d1] * b1;
@@ -4027,7 +4064,8 @@ fn quantize_single_vector_into(
         residual[d] = v_rot[d] - c_rot[d];
     }
     let (f_add, f_rescale, f_error) = match bits {
-        RabitqBits::Bits4 => quantize_rabitq4(residual, c_rot, metric, raw_code_buf),
+        RabitqBits::Bits4 => quantize_fastscan::<15>(residual, c_rot, metric, raw_code_buf),
+        RabitqBits::Bits2 => quantize_fastscan::<3>(residual, c_rot, metric, raw_code_buf),
         RabitqBits::Bits1 => quantize_rabitq1(residual, c_rot, metric, raw_code_buf),
     };
     (best_c, f_add, f_rescale, f_error)
@@ -4239,9 +4277,109 @@ mod krbq_ids {
     use super::*;
 
     #[test]
+    fn two_bit_codes_use_four_levels_and_half_the_block_bytes() -> Result<()> {
+        let bits = RabitqBits::Bits2;
+        assert_eq!(bits.engine_id(), "ivf-rabitq-2bit-v1");
+        assert_eq!(RabitqBits::from_u8(2)?, bits);
+        assert!(RabitqBits::from_u8(3).is_err());
+        assert!(partition_byte_len(bits, usize::MAX, 17).is_err());
+        for count in [0usize, 1, 15, 16, 17, 32, 33] {
+            assert_eq!(
+                partition_byte_len(bits, 2048, count)?,
+                count * 16 + count.div_ceil(16) * 8192
+            );
+        }
+        let mut packed = [0xffu8; 32];
+        let metric = DistanceMetric::Cosine;
+        let residual = [-1.5f32, -0.5, 0.5, 1.5].repeat(16);
+        let (bias, scale, err) = quantize_fastscan::<3>(&residual, &[0.; 64], metric, &mut packed);
+        assert_eq!(packed, [0x10, 0x32].repeat(16).as_slice());
+        assert_eq!(bias, 0.);
+        assert!((scale - 1.).abs() < 1e-5 && err < 0.01);
+        let factors = quantize_fastscan::<3>(&[0.; 64], &[0.; 64], metric, &mut packed);
+        assert_eq!(factors, (0., 0., 0.));
+        assert_eq!(packed, [0; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_bit_fastscan_matches_single_slots_and_preserves_ivf_layout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let records: Vec<_> = (0..513)
+            .map(|i| VectorRecord {
+                doc_id: format!("r{i}"),
+                vector: (0..67)
+                    .map(|j| ((i * 19 + j * 7 + i * j) % 103) as f32 - 51.)
+                    .collect(),
+            })
+            .collect();
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::Dot,
+            DistanceMetric::L2,
+        ] {
+            let open = |backend: IvfRabitqVectorBackend| -> Result<_> {
+                let path = tmp.path().join(backend.engine_id());
+                backend.build(&records, 67, metric, &path, &BuildBudget::default())?;
+                IvfRabitqVectorReader::open(&path, 1.0)
+            };
+            let before = open(IvfRabitqVectorBackend::new_4bit())?;
+            let after = open(IvfRabitqVectorBackend::new_2bit())?;
+            assert_eq!(after.mmap[6], 2);
+            assert!(after.mmap.len() < before.mmap.len());
+            assert_eq!(
+                before.coarse.rot_centroids_f16,
+                after.coarse.rot_centroids_f16
+            );
+            assert_eq!(
+                &before.mmap[before.slot_map_start..],
+                &after.mmap[after.slot_map_start..]
+            );
+            let c = &after.coarse;
+            let pq = c.prepare_query(&records[17].vector)?;
+            let mut seen = 0;
+            for (p, base, norm) in c.rank_partitions(&pq) {
+                let d = c.directory[p];
+                let count = d.count as usize;
+                let part = &after.mmap[d.offset as usize..][..d.byte_len as usize];
+                let mut hits = Vec::new();
+                c.score_partition_bytes(part, count, &pq, base, norm, |_| true, &mut hits)?;
+                assert_eq!(hits.len(), count);
+                seen += count;
+                for (i, hit) in hits.iter().enumerate() {
+                    let row = c.score_single_in_partition(part, count, i, &pq, base, norm);
+                    assert_eq!(hit.vec_slot, row.vec_slot);
+                    assert_eq!(hit.est_score, row.est_score);
+                    assert_eq!(hit.upper_bound, row.upper_bound);
+                    assert_eq!(hit.lower_bound, row.lower_bound);
+                }
+                let short = &part[..part.len() - 1];
+                let mut out = Vec::new();
+                assert!(c
+                    .score_partition_prefix(short, count, &pq, base, norm, |_| true, &mut out)
+                    .is_err());
+                out.clear();
+                c.score_partition_prefix(
+                    &part[..count * 16],
+                    count,
+                    &pq,
+                    base,
+                    norm,
+                    |_| false,
+                    &mut out,
+                )?;
+                assert!(out.is_empty());
+            }
+            assert_eq!(seen, records.len());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hierarchical_switch_counts_rows_per_physical_segment() {
         for backend in [
             IvfRabitqVectorBackend::new_4bit(),
+            IvfRabitqVectorBackend::new_2bit(),
             IvfRabitqVectorBackend::new_1bit(),
         ] {
             assert!(!backend.use_hierarchical(500_000));
@@ -4373,6 +4511,7 @@ mod krbq_ids {
     #[test]
     fn adaptive_probes_preserve_explicit_backend_ratios() {
         assert!(IvfRabitqVectorBackend::new_4bit().supports_adaptive_probes());
+        assert!(IvfRabitqVectorBackend::new_2bit().supports_adaptive_probes());
         assert!(!IvfRabitqVectorBackend::new_1bit().supports_adaptive_probes());
         for ratio in [0.02, 0.16, 1.0] {
             let backend = IvfRabitqVectorBackend::new(RabitqBits::Bits4, ratio);
@@ -4409,6 +4548,11 @@ mod krbq_ids {
         };
         assert_eq!(gap_at(29), 29);
         assert_eq!(gap_at(41), 41);
+        let two = KrbqHeader {
+            bits: RabitqBits::Bits2,
+            ..h
+        };
+        assert_eq!(two.adaptive_nprobe(23, 315, |_| 0.5), 41);
         assert_eq!(gap_at(90), 52);
         assert_eq!(h.adaptive_nprobe(29, 35, |_| 0.5), 35);
         assert_eq!(h.adaptive_nprobe(24, 315, |_| 0.5), 43);

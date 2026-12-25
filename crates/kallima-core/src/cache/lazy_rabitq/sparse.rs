@@ -36,11 +36,13 @@ impl LazyRabitqHandle {
         wrote_cache: &mut bool,
     ) -> Result<Option<Batch>> {
         let h = &self.coarse.header;
+        let Some(block) = h.bits.block_bytes(h.padded_dim) else {
+            return Ok(None);
+        };
         if current_bypass_cache()
             || self.space.is_some()
             || h.version != KRBQ_VERSION
             || h.flags & KRBQ_FLAG_HAS_SLOT_MAP == 0
-            || h.bits != RabitqBits::Bits4
             || h.num_vecs != rows.len()
             || h.num_vecs > MAX_MAP / 8
             || h.nlist > 4096
@@ -128,7 +130,7 @@ impl LazyRabitqHandle {
         // speculation and replay ordinary full reads if a prefix is too short.
         for (leaf, bytes) in batch.iter().zip(&blocks) {
             if bytes.len() < leaf.dir.byte_len as usize
-                && !covers_visible(bytes, leaf.dir.count as usize, h.padded_dim, rows)
+                && !covers_visible(bytes, leaf.dir.count as usize, block, rows)
             {
                 return Ok(None);
             }
@@ -140,11 +142,11 @@ impl LazyRabitqHandle {
     }
 }
 
-fn covers_visible(bytes: &[u8], count: usize, pad: usize, rows: &RowBitset) -> bool {
+fn covers_visible(bytes: &[u8], count: usize, block: usize, rows: &RowBitset) -> bool {
     let Some(codes) = bytes.len().checked_sub(count * 16) else {
         return false;
     };
-    let covered = codes / (pad * 8) * 16;
+    let covered = codes / block * 16;
     bytes[..count * 4]
         .as_chunks::<4>()
         .0
@@ -203,7 +205,7 @@ fn plan(
         {
             full
         } else {
-            count * 16 + live.div_ceil(16) * (h.padded_dim * 8)
+            count * 16 + live.div_ceil(16) * h.bits.block_bytes(h.padded_dim)?
         };
         next_start = Some(p.dir.offset);
     }
@@ -217,9 +219,14 @@ mod tests {
 
     #[test]
     fn trim_only_the_last_leaf_in_physical_order_across_waves() {
+        check_trim(RabitqBits::Bits4, 8192);
+        check_trim(RabitqBits::Bits2, 4096);
+    }
+
+    fn check_trim(bits: RabitqBits, block: usize) {
         let h = KrbqHeader {
             version: 1,
-            bits: RabitqBits::Bits4,
+            bits,
             metric: DistanceMetric::Cosine,
             dim: 1024,
             padded_dim: 1024,
@@ -234,7 +241,17 @@ mod tests {
             flags: KRBQ_FLAG_HAS_SLOT_MAP,
         };
         let metadata = 100 * 16;
-        let block = 8 * h.padded_dim;
+        let mut bytes = vec![0; metadata + 2 * block];
+        let mut rows = RowBitset::empty(500);
+        rows.set(7);
+        bytes[16 * 4..17 * 4].copy_from_slice(&7u32.to_le_bytes());
+        assert!(covers_visible(&bytes, 100, block, &rows));
+        assert!(!covers_visible(
+            &bytes[..metadata + block],
+            100,
+            block,
+            &rows
+        ));
         let full = metadata + 7 * block;
         let leaf = |leaf_id, offset| RankedLeafPartition {
             leaf_id,

@@ -148,6 +148,7 @@
 - [ ] **Slice-75 / 76**　提供可恢复的分组导入与隔离 KSEG 的带索引首次发布。检查点规模、直接从 KRUN 并行建全文与向量索引、GC 并发仍需验证。
 - [ ] **Slice-77 / 78**　已复测千万条加万个沉睡空间的有限混写与进程接管。更长的混合负载、亿级和十亿级档、真实跨机故障域待补。
 - [x] **Slice-79**　[跨段共享扩探预算](COW_MANIFEST_DESIGN.md#shared-ivf)。DBpedia 自动三段的主集与确认集召回均达到 95%，中文维基和过滤组结果不变。[同参对照](REMOTE_RESULTS.md#slice-79)后保留显式开关。
+- [x] **Slice-80**　[2 位 FastScan 与远程精排上限](COW_MANIFEST_DESIGN.md#two-bit-fastscan)。DBpedia 维持 95% 以上的精排召回，冷查下载低于 18 MiB。[同参对照](REMOTE_RESULTS.md#slice-80)同时记录关闭精排的召回损失。新编码需显式启用并重新建段。
 
 ---
 

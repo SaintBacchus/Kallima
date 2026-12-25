@@ -8,6 +8,8 @@
 
 [Slice-79 的多段探测对照](docs/REMOTE_RESULTS.md#slice-79)复用两套 99,000 行索引，单列原版、每段固定扩探与共享预算的召回、冷查和热查。
 
+[Slice-80 的 4 位和 2 位 FastScan 对照](docs/REMOTE_RESULTS.md#slice-80)复用上轮输入和探测预算，分别核对索引体积、实际分区下载、原向量精排和关闭精排时的召回。
+
 ## 1. 测试机资源与运行档位
 
 在仓库根目录运行 `python3 scripts/dev.py` 查看有效 CPU、内存和默认设置。Linux 下综合 CPU 亲和性、主机资源和 cgroup v1/v2 限额。每个构建任务或 Rust 测试线程按一个可见 CPU 和 1 GiB 内存估算，取较小的并发数，至少 1。用 `CARGO_BUILD_JOBS` 和 `RUST_TEST_THREADS` 分别覆盖。引擎的运行时配置独立生效。

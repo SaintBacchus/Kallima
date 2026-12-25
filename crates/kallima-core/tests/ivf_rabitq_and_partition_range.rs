@@ -926,6 +926,75 @@ async fn test_live_aliyun_oss_ivf_rabitq_partition_range_if_env_present() {
     test_res.unwrap();
 }
 
+/// Exercise the real Range reader. The high-dimensional, single-branch
+/// two-bit path has a fixed prefix even if estimates overlap heavily.
+#[tokio::test]
+async fn two_bit_primary_limits_row_fetches_and_keeps_exact_scores() -> kallima_core::Result<()> {
+    let root = tempdir()?;
+    let open = |cache: &str, engine: &str| -> kallima_core::Result<_> {
+        let mut cfg = EngineConfig {
+            storage: StorageConfig::Local {
+                local_root: root.path().join("store"),
+            },
+            default_vector_engine: engine.into(),
+            ..Default::default()
+        };
+        cfg.cache.dir = root.path().join(cache);
+        cfg.compaction.wal_count_threshold = 0;
+        cfg.compaction.wal_bytes_threshold = 0;
+        let storage = Arc::new(StorageClient::from_config(&cfg.storage)?);
+        KallimaEngine::open_with(
+            cfg,
+            default_registry(),
+            Arc::new(ManualClock::new(42)),
+            storage,
+        )
+    };
+    let (records, _) = generate_clustered(512, 1024, 16, 1, 80);
+    let ns = "two-bit";
+    let writer = open("writer", "ivf-rabitq-2bit-v1")?;
+    writer
+        .upsert(
+            ns,
+            records
+                .iter()
+                .map(|row| UpsertDoc {
+                    id: row.doc_id.clone(),
+                    vector: Some(row.vector.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await?;
+    assert!(writer.compact_full(ns).await?.performed);
+    drop(writer);
+
+    // Reader defaults must not override the persisted codec.
+    let reader = open("reader", "ivf-rabitq-v1")?;
+    let request = QueryRequest {
+        vector: Some(records[0].vector.clone()),
+        top_k: 10,
+        rerank_exact: true,
+        profile: true,
+        ..Default::default()
+    };
+    let cold = reader.query(ns, request.clone()).await?;
+    let profile = cold.profile.as_ref().unwrap();
+    assert!(profile.partitions_fetched > 0 && profile.candidates_stage1 > 30);
+    assert_eq!(profile.reranked_exact, 30);
+    assert_eq!(cold.results.len(), 10);
+    assert_eq!(cold.results[0].id, records[0].doc_id);
+    assert!((cold.results[0].vector_score.unwrap() - 1.).abs() < 1e-5);
+    let hot = reader.query(ns, request).await?;
+    assert_eq!(hot.profile.as_ref().unwrap().partitions_fetched, 0);
+    assert!(cold
+        .results
+        .iter()
+        .zip(&hot.results)
+        .all(|(a, b)| a.id == b.id && a.vector_score == b.vector_score));
+    Ok(())
+}
+
 /// Reproduce the cache transition from the public SDK. The reference uses
 /// pure ANN with exact reranking off, then independently rescores the first
 /// 128 rows. RRF must see vector ranks 45 and 64 but not rank 65 for K=10.
@@ -944,6 +1013,10 @@ async fn hybrid_rrf_keeps_branch_tail_across_lossless_scan() -> kallima_core::Re
 
     for (id, backend) in [
         ("ivf-rabitq-v1", IvfRabitqVectorBackend::new_4bit()),
+        (
+            "ivf-rabitq-2bit-v1",
+            IvfRabitqVectorBackend::new_2bit().with_hierarchical_threshold(0),
+        ),
         (
             "ivf-rabitq-1bit-v1",
             IvfRabitqVectorBackend::new_1bit().with_hierarchical_threshold(0),

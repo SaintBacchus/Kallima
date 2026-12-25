@@ -1,0 +1,5 @@
+dim,arm,n,approximate
+1536,base,100,0.935
+1536,candidate,100,0.889
+1024,base,100,0.929
+1024,candidate,100,0.829
