@@ -318,6 +318,17 @@ pub struct LazyRabitqQueryStats {
     pub exact_reranked: usize,
 }
 
+/// Compact reference into the immutable segment. Resolve IDs only after the
+/// coordinator has selected the rows that need their original vectors.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RerankRow {
+    pub estimate: f32,
+    pub lower: f32,
+    pub upper: f32,
+    pub slot: u32,
+    pub doc_idx: u32,
+}
+
 /// Partition-addressable lazy reader for a large `ivf-rabitq-*` `.kseg v2` segment
 /// (primary vector space or an independent named multi-vector space).
 pub struct LazyRabitqHandle {
@@ -769,6 +780,7 @@ impl LazyRabitqHandle {
             catalog,
             schema,
             None,
+            None,
             &LazyQueryTimer::new(current_profile()),
         )
         .await
@@ -815,6 +827,7 @@ impl LazyRabitqHandle {
                 None,
                 None,
                 Some(&mut direct),
+                None,
                 &LazyQueryTimer::new(current_profile()),
             )
             .await?;
@@ -838,6 +851,7 @@ impl LazyRabitqHandle {
         catalog: Option<&ColumnCatalog>,
         schema: Option<&NamespaceSchema>,
         mut direct_rows: Option<&mut usize>,
+        deferred: Option<&mut Vec<RerankRow>>,
         timer: &LazyQueryTimer,
     ) -> Result<(Vec<VectorHit>, bool)> {
         check_current_interrupt_now()?;
@@ -1134,13 +1148,11 @@ impl LazyRabitqHandle {
                 fusion_limit.or_else(|| (routed || !rerank_exact).then_some(candidate_k)),
             );
         }
-        let slot_to_doc_id = |vec_slot: u32| {
-            let doc_idx = match slots_map {
-                None => vec_slot,
-                Some(m) => m.slot_to_doc_idx[vec_slot as usize],
-            };
-            kcol.doc_id(doc_idx)
+        let doc_idx = |slot: u32| match slots_map {
+            None => slot,
+            Some(m) => m.slot_to_doc_idx[slot as usize],
         };
+        let slot_to_doc_id = |slot| kcol.doc_id(doc_idx(slot));
 
         // =====================================================================
         // Step 3: Optional Exact `f32` Rerank with RaBitQ Error-Bound Pruning
@@ -1206,11 +1218,7 @@ impl LazyRabitqHandle {
             // row GETs. On this opt-in codec, budget just that prefix for
             // the high-dimensional primary cosine path. Fusion, routed
             // reads and named spaces retain their own candidate windows.
-            let bounded = partial_rerank
-                && self.coarse.header.bits == RabitqBits::Bits2
-                && self.coarse.header.version == KRBQ_VERSION
-                && self.vector_dim >= 1024
-                && metric == DistanceMetric::Cosine;
+            let bounded = partial_rerank && self.bounded_rerank(metric);
             let rerank_cap = if bounded {
                 min_rerank
             } else if is_filtered {
@@ -1229,6 +1237,18 @@ impl LazyRabitqHandle {
             };
             if partial_rerank {
                 select_remote_rerank(&mut candidates, min_rerank, max_rerank, kth_lower);
+            }
+            // Keep the exact same local prefix, after applying visibility.
+            // A TTL/validity restriction still uses the per-segment path.
+            if let Some(out) = deferred.filter(|_| bounded && !filtered) {
+                out.extend(candidates.iter().map(|c| RerankRow {
+                    estimate: c.est_score,
+                    lower: c.lower_bound,
+                    upper: c.upper_bound,
+                    slot: c.vec_slot,
+                    doc_idx: doc_idx(c.vec_slot),
+                }));
+                return Ok((Vec::new(), wrote_cache));
             }
             let mut survivors: Vec<(String, usize)> =
                 Vec::with_capacity(max_rerank.min(candidates.len()));
@@ -1680,6 +1700,45 @@ impl LazyRabitqHandle {
             None,
         )
         .await
+    }
+
+    pub(crate) fn bounded_rerank(&self, metric: DistanceMetric) -> bool {
+        self.space.is_none()
+            && self.docs_vec_entry.is_some()
+            && self.coarse.header.bits == RabitqBits::Bits2
+            && self.coarse.header.version == KRBQ_VERSION
+            && self.vector_dim >= 1024
+            && metric == DistanceMetric::Cosine
+    }
+
+    /// Resume the ordinary row cache, coalescing and exact scoring path.
+    pub(crate) async fn score_deferred(
+        &self,
+        docs: &MmapDocStore,
+        rows: &[(usize, RerankRow)],
+        prepared: &[f32],
+        timer: &LazyQueryTimer,
+    ) -> Result<(Vec<VectorHit>, bool)> {
+        let kcol = docs.kcol().ok_or_else(|| {
+            KallimaError::CorruptArtifact("missing docs.kcol for IVF rerank".into())
+        })?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (i, (_, row)) in rows.iter().enumerate() {
+            check_current_interrupt(i)?;
+            ids.push((kcol.doc_id(row.doc_idx).to_owned(), row.slot as usize));
+        }
+        let mut dirty = false;
+        let hits = self
+            .score_rows_timed(
+                &ids,
+                prepared,
+                DistanceMetric::Cosine,
+                false,
+                timer,
+                Some(&mut dirty),
+            )
+            .await?;
+        Ok((hits, dirty))
     }
 
     async fn score_rows_timed(

@@ -1935,6 +1935,7 @@ def open(
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
+    shared_ivf_rerank: bool = False,
     lazy_vector_concurrency: int = 1,
     docs_range_overfetch_bytes: int = 384 * 1024,
     io_max_retries: int = 3,
@@ -1957,6 +1958,12 @@ def open(
     cluster closely. Multiple segments share up to 24 additional probes.
     A single segment keeps its own adaptive limit. This may increase Range
     traffic. Disabled by default.
+
+    `shared_ivf_rerank=True` lets unfiltered, high-dimensional cosine queries
+    share a window of up to max(5 * top_k, 32) candidates for exact scoring
+    across remote 2-bit IVF segments. Segments restricted by TTL or validity
+    rerank independently. Requires exact reranking. Approximate candidate
+    selection may affect recall. Disabled by default.
 
     `lazy_vector_concurrency` limits simultaneous lazy IVF segment searches
     to 1 (default), 2 or 4. All segments share the same Range budget.
@@ -2118,6 +2125,7 @@ def open(
         "scalar_segment_pruning": bool(scalar_segment_pruning),
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
+        "shared_ivf_rerank": bool(shared_ivf_rerank),
         "lazy_vector_concurrency": lazy_vector_concurrency,
         "default_tokenizer": default_tokenizer,
     }

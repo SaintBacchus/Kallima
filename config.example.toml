@@ -10,6 +10,9 @@ lazy_vector_concurrency = 1 # 1, 2 or 4
 # For unfiltered high-dimensional cosine queries, allow up to 24 optional
 # probes shared across segments. Single segments keep their own adaptive limit.
 adaptive_ivf_probes = false
+# Share the exact reranking window across eligible remote 2-bit IVF segments.
+# Check recall on representative unfiltered cosine queries before enabling.
+shared_ivf_rerank = false
 # Raw vector rows may be stored in the local cache as plaintext when enabled.
 # Use a private cache. Disabled for encrypted stores and custom storage clients.
 rerank_disk_cache = "off" # "off", "always" or "repeated"

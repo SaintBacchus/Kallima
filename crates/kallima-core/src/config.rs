@@ -45,6 +45,10 @@ pub struct EngineConfig {
     /// prefixes. Off by default because wider searches may need more Range reads.
     #[serde(default)]
     pub adaptive_ivf_probes: bool,
+    /// Pool the exact row budget across eligible remote two-bit IVF segments.
+    /// Opt in only after measuring recall with the target embedding model.
+    #[serde(default)]
+    pub shared_ivf_rerank: bool,
     /// Maximum simultaneous lazy IVF segment searches (1, 2 or 4). All segments
     /// share one query's Range slots, byte limits and CPU coordinator.
     #[serde(default = "default_lazy_vector_concurrency")]
@@ -142,6 +146,7 @@ impl Default for EngineConfig {
             default_fulltext_engine: default_fulltext_engine(),
             default_vector_engine: default_vector_engine(),
             adaptive_ivf_probes: false,
+            shared_ivf_rerank: false,
             lazy_vector_concurrency: default_lazy_vector_concurrency(),
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
@@ -1086,16 +1091,20 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(restored.lazy_vector_concurrency, 4);
         assert!(!restored.adaptive_ivf_probes);
+        assert!(!restored.shared_ivf_rerank);
     }
 
     #[test]
     fn adaptive_ivf_probes_require_opt_in() {
         let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
         assert!(!legacy.adaptive_ivf_probes);
-        let cfg = EngineConfig::from_toml_str("adaptive_ivf_probes = true").unwrap();
+        let cfg =
+            EngineConfig::from_toml_str("adaptive_ivf_probes = true\nshared_ivf_rerank = true")
+                .unwrap();
         let restored: EngineConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(restored.adaptive_ivf_probes);
+        assert!(restored.shared_ivf_rerank);
         assert!(!restored.io.adaptive_ranges);
     }
 

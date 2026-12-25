@@ -243,3 +243,170 @@ async fn lazy_vector_segments_share_range_slots_and_preserve_serial_results(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_ivf_rerank_bounds_physical_rows_across_lazy_segments() -> kallima_core::Result<()> {
+    const NS: &str = "shared-rerank";
+    const DIM: usize = 1024;
+    let dir = tempdir()?;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let store = Arc::new(RecordingObjectStore::new());
+    let mut cfg = EngineConfig {
+        storage: StorageConfig::Memory,
+        default_vector_engine: "ivf-rabitq-2bit-v1".into(),
+        ..Default::default()
+    };
+    assert!(!cfg.shared_ivf_rerank);
+    cfg.compaction.tier_size_ratio = 2;
+    cfg.compaction.wal_count_threshold = 0;
+    cfg.compaction.wal_bytes_threshold = 0;
+    // Evicting the raw rows between requests lets us inspect the actual slots
+    // independently of profile counters, after the header has been cached.
+    cfg.runtime.block_cache_bytes = 0;
+    cfg.io.range_coalesce_gap_bytes = 0;
+    let storage = Arc::new(StorageClient::new_with_io(
+        store.clone(),
+        None,
+        cfg.io.clone(),
+    ));
+    let open = |name: &str, shared: bool, width: usize| {
+        let mut config = cfg.clone();
+        config.cache.dir = dir.path().join(name);
+        config.lazy_vector_concurrency = width;
+        config.shared_ivf_rerank = shared;
+        KallimaEngine::open_with(config, default_registry(), clock.clone(), storage.clone())
+    };
+    let writer = open("writer", false, 1)?;
+    let q = make_unit_vec(0, DIM);
+    for tier in [256, 128, 64, 32] {
+        // Include a clear winner in every segment and additional near hits
+        // in the oldest one. Taking the first completed segment would fail.
+        let docs = (0..tier)
+            .map(|i| UpsertDoc {
+                id: format!("{tier:03}-{i:03}"),
+                text: Some("match".into()),
+                attributes: BTreeMap::from([("row".into(), AttrValue::I64(i as i64))]),
+                vector: Some(if i == 0 {
+                    q.clone()
+                } else if tier == 256 && i <= 8 {
+                    make_clustered_unit_vec(i, &q, 0.005)
+                } else {
+                    make_unit_vec(tier + i, DIM)
+                }),
+                ..Default::default()
+            })
+            .collect();
+        writer.upsert(NS, docs).await?;
+        writer.compact(NS).await?;
+    }
+    let manifest = load_latest_manifest(&storage, NS).await?.unwrap();
+    assert_eq!(manifest.segments.len(), 4);
+    let mut matrices = BTreeMap::new();
+    for seg in &manifest.segments {
+        let key = storage.segment_key(NS, &seg.seg_id);
+        let bytes = store.raw_get(&key).await;
+        let (offset, len, crc) = parse_kseg_v2_trailer(&bytes).unwrap();
+        let footer =
+            parse_kseg_v2_footer(&bytes[offset as usize..offset as usize + len as usize], crc)?;
+        let offset = footer.entry(DOCS_VEC_FILE).unwrap().offset;
+        let first = docs_vec_row_byte_range(offset, seg.doc_count, DIM, 0);
+        let last = docs_vec_row_byte_range(offset, seg.doc_count, DIM, seg.doc_count - 1);
+        matrices.insert(key.to_string(), first.start..last.end);
+    }
+    let query = QueryRequest {
+        vector: Some(q),
+        top_k: 10,
+        profile: true,
+        rerank_exact: true,
+        ..Default::default()
+    };
+    let signature = |r: &kallima_core::engine::QueryResponse| {
+        let p = r.profile.as_ref().unwrap();
+        (
+            serde_json::to_string(&r.results).unwrap(),
+            p.partitions_probed,
+            p.candidates_stage1,
+        )
+    };
+    let control = open("control", false, 1)?;
+    let expected = control.query(NS, query.clone()).await?;
+    assert_eq!(expected.results.len(), 10);
+    assert_eq!(expected.profile.as_ref().unwrap().reranked_exact, 120);
+    for tier in [256, 128, 64, 32] {
+        assert!(expected
+            .results
+            .iter()
+            .any(|hit| hit.id == format!("{tier:03}-000")));
+    }
+    let mut shared_slots = None;
+    for width in [1, 2, 4] {
+        let reader = open(&format!("shared-{width}"), true, width)?;
+        let cold = reader.query(NS, query.clone()).await?;
+        assert_eq!(signature(&cold), signature(&expected));
+        let count = cold.profile.as_ref().unwrap().reranked_exact;
+        assert!((40..=50).contains(&count));
+        store.clear_reads();
+        let hot = reader.query(NS, query.clone()).await?;
+        assert_eq!(signature(&hot), signature(&expected));
+        assert_eq!(hot.profile.as_ref().unwrap().reranked_exact, count);
+        let mut slots = Vec::new();
+        for read in store.snapshot_reads() {
+            if let Some(matrix) = matrices.get(&read.path) {
+                if range_overlap(&read.range, matrix) > 0 {
+                    assert!(matrix.start <= read.range.start && read.range.end <= matrix.end);
+                    slots.push((read.path, read.range.start, read.range.end));
+                }
+            }
+        }
+        slots.sort_unstable();
+        assert_eq!(
+            slots.iter().map(|(_, start, end)| end - start).sum::<u64>(),
+            count * DIM as u64 * 4
+        );
+        assert_eq!(shared_slots.get_or_insert_with(|| slots.clone()), &slots);
+    }
+
+    let enabled = open("fallback", true, 4)?;
+    let check_fallback = |request: QueryRequest| async {
+        let baseline = control.query(NS, request.clone()).await?;
+        let actual = enabled.query(NS, request).await?;
+        assert_eq!(signature(&actual), signature(&baseline));
+        assert_eq!(
+            actual.profile.unwrap().reranked_exact,
+            baseline.profile.unwrap().reranked_exact
+        );
+        Ok::<_, KallimaError>(actual.results)
+    };
+    check_fallback(QueryRequest {
+        filter: Some(Filter::Gte {
+            field: "row".into(),
+            value: AttrValue::I64(0),
+        }),
+        ..query.clone()
+    })
+    .await?;
+    check_fallback(QueryRequest {
+        text: Some("match".into()),
+        ..query.clone()
+    })
+    .await?;
+    check_fallback(QueryRequest {
+        time_decay: Some(kallima_core::query::TimeDecayConfig {
+            weight: 0.5,
+            ..Default::default()
+        }),
+        ..query.clone()
+    })
+    .await?;
+    check_fallback(QueryRequest {
+        rerank_exact: false,
+        ..query.clone()
+    })
+    .await?;
+    // A WAL tombstone invalidates a previous winner before the next compaction.
+    writer.delete(NS, vec!["032-000".into()]).await?;
+    let hits = check_fallback(query).await?;
+    assert_eq!(hits.len(), 10);
+    assert!(hits.iter().all(|hit| hit.id != "032-000"));
+    Ok(())
+}

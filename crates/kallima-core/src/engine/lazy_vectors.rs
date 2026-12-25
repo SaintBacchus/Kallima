@@ -11,7 +11,7 @@ use super::{
     lazy_vector_predicate, ActiveSegment, ColumnCatalog, DeltaOverlay, DistanceMetric,
     KallimaEngine, NamespaceSchema, QueryRequest, VectorHit,
 };
-use crate::cache::lazy_rabitq::LazyRabitqHandle;
+use crate::cache::lazy_rabitq::{LazyRabitqHandle, RerankRow};
 use crate::error::Result;
 use crate::index::vector::ivf_rabitq::{RabitqCandidate, RankedLeafPartition};
 use crate::observability::lazy::LazyQueryTimer;
@@ -55,6 +55,71 @@ impl ProbePlan {
             }
             best.insert(pos, (idx, score));
         }
+    }
+}
+
+/// Merge only the bounded local prefixes. Keeping the best M after each
+/// segment is equivalent to a single global selection under this total
+/// order, including when readers complete out of order.
+struct RerankWindow {
+    rows: Vec<(usize, RerankRow)>,
+    top_k: usize,
+    limit: usize,
+    _memory: QueryMemoryGuard,
+}
+
+impl RerankWindow {
+    fn new(top_k: usize) -> Result<Self> {
+        let limit = top_k.saturating_mul(5).max(32);
+        // The merge holds at most two windows, plus one compact prefix
+        // returned by the reader. Do not preallocate from untrusted K.
+        let bytes = limit.saturating_mul(3 * size_of::<(usize, RerankRow)>());
+        Ok(Self {
+            rows: Vec::new(),
+            top_k,
+            limit,
+            _memory: reserve_current_query_memory(bytes as u64)?,
+        })
+    }
+
+    fn offer(&mut self, idx: usize, batch: Vec<RerankRow>) {
+        self.rows.reserve_exact(batch.len());
+        self.rows.extend(batch.into_iter().map(|row| (idx, row)));
+        if self.rows.len() > self.limit {
+            self.rows.select_nth_unstable_by(self.limit, Self::compare);
+            self.rows.truncate(self.limit);
+        }
+    }
+
+    fn compare((ia, a): &(usize, RerankRow), (ib, b): &(usize, RerankRow)) -> std::cmp::Ordering {
+        b.estimate
+            .total_cmp(&a.estimate)
+            .then_with(|| ib.cmp(ia))
+            .then_with(|| a.slot.cmp(&b.slot))
+    }
+
+    /// Always keep the best 4K estimates (at least 32). In the next K
+    /// positions also keep intervals overlapping the Kth highest lower
+    /// endpoint. Bounds are statistical, not an exact recall guarantee.
+    /// Only prune after the merge, so completion order cannot affect it.
+    fn prune_tail(&mut self) {
+        let floor = self.top_k.saturating_mul(4).max(32);
+        if self.rows.len() <= floor {
+            return;
+        }
+        let (_, (_, kth), _) = self
+            .rows
+            .select_nth_unstable_by(self.top_k.max(1) - 1, |(_, a), (_, b)| {
+                b.lower.total_cmp(&a.lower)
+            });
+        let cutoff = kth.lower;
+        self.rows.select_nth_unstable_by(floor, Self::compare);
+        let mut pos = 0;
+        self.rows.retain(|(_, row)| {
+            let keep = pos < floor || row.upper >= cutoff;
+            pos += 1;
+            keep
+        });
     }
 }
 
@@ -156,11 +221,15 @@ impl LazyVectorQuery<'_> {
             q
         };
         let (width, _reserved) = self.plan(jobs.clone());
+        let share = self.can_share_rerank(space);
+        let mut window = share
+            .then(|| RerankWindow::new(self.req.top_k))
+            .transpose()?;
         let mut hits = Vec::new();
-        if width == 1 {
+        if width == 1 && !share {
             for (idx, lazy) in jobs {
                 let (_, batch) = self
-                    .segment(idx, lazy, q, prepared, probes.limit(idx))
+                    .segment(idx, lazy, q, prepared, probes.limit(idx), None)
                     .await?;
                 hits.extend(batch);
             }
@@ -176,13 +245,36 @@ impl LazyVectorQuery<'_> {
                 let Some((idx, lazy)) = jobs.next() else {
                     break;
                 };
-                active.push(self.segment(idx, lazy, q, prepared, probes.limit(idx)));
+                active.push(async move {
+                    let mut rows = Vec::new();
+                    let batch = self
+                        .segment(
+                            idx,
+                            lazy,
+                            q,
+                            prepared,
+                            probes.limit(idx),
+                            share.then_some(&mut rows),
+                        )
+                        .await?;
+                    Ok::<_, crate::error::KallimaError>((batch, rows))
+                });
             }
             let Some(batch) = active.next().await else {
                 break;
             };
-            complete.push(batch?);
+            let ((idx, batch), rows) = batch?;
             check_current_interrupt_now()?;
+            if !batch.is_empty() {
+                complete.push((idx, batch));
+            }
+            if let Some(w) = &mut window {
+                w.offer(idx, rows);
+            }
+        }
+        if let Some(mut window) = window {
+            self.finish_rerank(&mut window, prepared, width, &mut complete)
+                .await?;
         }
         // Keep serial newest-first order for first-wins merges and ties.
         complete.sort_unstable_by_key(|(idx, _)| std::cmp::Reverse(*idx));
@@ -190,6 +282,74 @@ impl LazyVectorQuery<'_> {
             hits.extend(batch);
         }
         Ok(hits)
+    }
+
+    /// All readers must be on the same remote primary path. Neither
+    /// cache residency nor a different codec may silently change the
+    /// budget of another branch in a mixed query.
+    fn can_share_rerank(&self, space: Option<&str>) -> bool {
+        self.engine.inner.cfg.shared_ivf_rerank
+            && space.is_none()
+            && !self.fusion
+            && self.req.rerank_exact
+            && self.req.filter.is_none()
+            && self.req.time_decay.is_none()
+            && self.delta.is_empty()
+            && self.segments.len() > 1
+            && self.segments.iter().all(|seg| {
+                seg.del_bitmap.is_empty()
+                    && seg.reader.vec_reader.is_none()
+                    && !seg.reader.docs.has_lossless_vectors()
+                    && seg
+                        .reader
+                        .lazy_rabitq
+                        .as_ref()
+                        .is_some_and(|lazy| lazy.bounded_rerank(self.metric))
+            })
+    }
+
+    async fn finish_rerank(
+        &self,
+        window: &mut RerankWindow,
+        prepared: &[f32],
+        width: usize,
+        complete: &mut Vec<(usize, Vec<VectorHit>)>,
+    ) -> Result<()> {
+        check_current_interrupt_now()?;
+        window.prune_tail();
+        window
+            .rows
+            .sort_unstable_by_key(|(idx, row)| (std::cmp::Reverse(*idx), row.slot));
+        let mut groups = window.rows.chunk_by(|a, b| a.0 == b.0);
+        let mut active = FuturesUnordered::new();
+        loop {
+            while active.len() < width {
+                let Some(group) = groups.next() else { break };
+                let idx = group[0].0;
+                let seg = &self.segments[idx].reader;
+                let lazy = seg.lazy_rabitq.as_ref().ok_or_else(|| {
+                    crate::error::KallimaError::CorruptArtifact(
+                        "missing deferred IVF reader".into(),
+                    )
+                })?;
+                active.push(async move {
+                    let scored = lazy
+                        .score_deferred(&seg.docs, group, prepared, self.timer)
+                        .await;
+                    (idx, scored)
+                });
+            }
+            let Some((idx, scored)) = active.next().await else {
+                break;
+            };
+            let (hits, dirty) = scored?;
+            if dirty {
+                self.engine.inner.cache.record_disk_usage(self.ns);
+            }
+            complete.push((idx, hits));
+            check_current_interrupt_now()?;
+        }
+        Ok(())
     }
 
     /// The serial working set is charged by query_inner. Reserve headroom
@@ -260,6 +420,7 @@ impl LazyVectorQuery<'_> {
         q: &[f32],
         prepared: &[f32],
         max_extra: usize,
+        deferred: Option<&mut Vec<RerankRow>>,
     ) -> Result<(usize, Vec<VectorHit>)> {
         check_current_interrupt_now()?;
         let seg = &self.segments[idx];
@@ -294,6 +455,7 @@ impl LazyVectorQuery<'_> {
                 Some(self.catalog),
                 self.schema,
                 None,
+                deferred,
                 self.timer,
             )
             .await?;
@@ -306,7 +468,69 @@ impl LazyVectorQuery<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::ProbePlan;
+    use super::{ProbePlan, RerankRow, RerankWindow};
+
+    #[test]
+    fn shared_rerank_ties_use_segment_age_then_slot_across_completion_orders() {
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let mut window = RerankWindow::new(1).unwrap();
+            for idx in order {
+                let prefix = (0..24)
+                    .map(|slot| RerankRow {
+                        // A better score beats recency, including on an older segment.
+                        estimate: if idx == 0 && slot == 0 { 1.0 } else { 0.5 },
+                        lower: 0.0,
+                        upper: 1.0,
+                        slot,
+                        doc_idx: 99 - slot,
+                    })
+                    .collect();
+                window.offer(idx, prefix);
+                assert!(window.rows.len() <= 32);
+            }
+            let mut selected: Vec<_> = window.rows.iter().map(|(i, r)| (*i, r.slot)).collect();
+            selected.sort_unstable();
+            let expected: Vec<_> = std::iter::once((0, 0))
+                .chain((0..7).map(|slot| (1, slot)))
+                .chain((0..24).map(|slot| (2, slot)))
+                .collect();
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn only_overlapping_tail_rows_inside_the_estimate_cap_survive() {
+        let mut window = RerankWindow::new(10).unwrap();
+        for i in [1, 0] {
+            window.offer(
+                i,
+                (0..30)
+                    .map(|slot| {
+                        let rank = slot * 2 + i as u32;
+                        let estimate = 100.0 - rank as f32;
+                        RerankRow {
+                            estimate,
+                            lower: estimate - 1.0,
+                            // Rank 43 touches the cutoff at 90. Rank 50 falls beyond
+                            // the hard cap, even though its upper endpoint is higher.
+                            upper: match rank {
+                                43 => 90.0,
+                                50 => 95.0,
+                                _ => estimate + 1.0,
+                            },
+                            slot,
+                            doc_idx: rank,
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        assert_eq!(window.rows.len(), 50);
+        window.prune_tail();
+        let mut kept: Vec<_> = window.rows.iter().map(|(_, r)| r.doc_idx).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, (0..40).chain([43]).collect::<Vec<_>>());
+    }
 
     #[test]
     fn shared_probe_budget_selects_best_prefixes_across_segments() {

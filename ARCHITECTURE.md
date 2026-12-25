@@ -651,6 +651,7 @@ Kallima/
 ```toml
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"  # 选择 ivf-rabitq-2bit-v1 建段前，先升级所有读端
+shared_ivf_rerank = false  # 多个 2 位远程段共享原向量精排窗口
 adaptive_ivf_probes = false  # 高维余弦 4 位和 2 位 FastScan 按质心分数扩探，多段共享最多 24 个额外分区
 
 [storage]
@@ -1008,6 +1009,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - 近似候选按估算分和物理槽号选取固定预算的前缀，再排序。常规自适应精排保留误差上界可能入选的候选，按第 K 大下界裁剪。沿用已有分区、行缓存和精排预算。见[零 HTTP 查询对照](BENCHMARKS.md#slice-62)。
 
   - **Slice 63B（高维向量自适应探测）**
+    - 顶层 `shared_ivf_rerank = true` 或 Python `kallima.open(..., shared_ivf_rerank=True)` 启用[跨段共享精排](docs/COW_MANIFEST_DESIGN.md#shared-ivf-rerank)。仅对符合条件的 2 位高维余弦查询生效。各段先对可见行估分，合并候选后再按段读取原始向量。该选项默认关闭。Rust 完整构造 `EngineConfig` 时需补充此字段。
     - 顶层 `adaptive_ivf_probes = true` 或 Python `kallima.open(..., adaptive_ivf_probes=True)` 允许默认 4-bit IVF 后端对[符合条件的单段查询](docs/COW_MANIFEST_DESIGN.md#adaptive-ivf)扩大探测范围。mmap 和 Range 共用分区选择逻辑。该选项与 `io.adaptive_ranges` 独立，旧配置默认关闭。完整构造 Rust `EngineConfig` 时需补充该字段。
     - [DBpedia 冷查对照](BENCHMARKS.md#slice-63b)显示精排召回提高，但远程流量也明显增加。切换开关无需重建索引。
 
