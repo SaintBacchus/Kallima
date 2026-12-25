@@ -1185,8 +1185,17 @@ class KallimaClient:
         return self._native.table_stats(namespace)
 
     def compact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
-        """Compacts incremental WALs via tiered LSM + deletion bitmaps (`force_full=True` collapses to 1 segment)."""
+        """Compact WALs and segments. Full merges may emit multiple size-limited segments."""
         return self._native.compact(namespace, force_full=force_full)
+
+    def compact_bounded(self, namespace: str, *, max_rows: int, max_bytes: int) -> CompactionReport:
+        """Force a full merge with explicit per-segment input limits.
+
+        Both limits must be positive. Bytes include canonical document JSON,
+        vector payloads and slot maps. Index and compressed file sizes vary.
+        Larger outputs can increase transient build memory.
+        """
+        return self._native.compact_bounded(namespace, max_rows=max_rows, max_bytes=max_bytes)
 
     def sweep_orphans(self, namespace: str, *, min_age_secs: int = 3600) -> OrphanSweepReport:
         """Reclaims unreachable crash-orphaned `.kseg` / `.del` / `.wal` objects in `namespace` older than `min_age_secs`."""
@@ -1850,6 +1859,11 @@ class KallimaClient:
 
     async def acompact(self, namespace: str, *, force_full: bool = False) -> CompactionReport:
         return await asyncio.to_thread(self.compact, namespace, force_full=force_full)
+
+    async def acompact_bounded(self, namespace: str, *, max_rows: int, max_bytes: int) -> CompactionReport:
+        return await asyncio.to_thread(
+            self.compact_bounded, namespace, max_rows=max_rows, max_bytes=max_bytes
+        )
 
     async def asweep_orphans(self, namespace: str, *, min_age_secs: int = 3600) -> OrphanSweepReport:
         return await asyncio.to_thread(self.sweep_orphans, namespace, min_age_secs=min_age_secs)

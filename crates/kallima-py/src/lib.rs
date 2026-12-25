@@ -2736,6 +2736,23 @@ impl NativeEngine {
         Ok(PyCompactionReport { inner: rep })
     }
 
+    #[pyo3(signature = (namespace, *, max_rows, max_bytes))]
+    fn compact_bounded(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> PyResult<PyCompactionReport> {
+        let ns = namespace.to_string();
+        let eng = self.engine.clone();
+        let rt = self.rt.clone();
+        let rep = py
+            .allow_threads(move || rt.block_on(eng.compact_bounded(&ns, max_rows, max_bytes)))
+            .map_err(to_py_err)?;
+        Ok(PyCompactionReport { inner: rep })
+    }
+
     #[pyo3(signature = (namespace, min_age_secs = 3600))]
     fn sweep_orphans(
         &self,
