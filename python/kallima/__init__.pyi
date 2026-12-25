@@ -778,6 +778,8 @@ def open(
     tick_interval_ms: int = 500,
     s3_head_page_keys: int = 128,
     s3_compact_head: bool = False,
+    s3_coalesce_ranges: bool = False,
+    cluster_ivf_partitions: bool = False,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,

@@ -653,6 +653,7 @@ Kallima/
 default_fulltext_engine = "tantivy-split-v1"
 default_vector_engine = "flat-sq8-v1"  # 选择 ivf-rabitq-2bit-v1 建段前，先升级所有读端
 shared_ivf_rerank = false  # 多个 2 位远程段共享原向量精排窗口
+cluster_ivf_partitions = false  # 先升级所有读取方，再启用 2 位余弦 IVF 物理重排
 reuse_ivf_window = false  # 每个引擎可选保留一个初筛窗口，同题仍刷新视图并精排
 adaptive_ivf_probes = false  # 高维余弦 4 位和 2 位 FastScan 按质心分数扩探，多段共享最多 24 个额外分区
 
@@ -682,6 +683,7 @@ max_foreground_concurrency = 16   # 前台并发读 / 元数据调用上限
 max_prewarm_concurrency = 4       # 预热 / 预取并发上限
 max_background_concurrency = 2    # 后台并发 IO 上限（2C2G 安全档位，后台重 IO 永不饿死前台 P99）
 max_parallel_ranges = 4           # 单次查询共享的并行 Range 上限，覆盖多段冷启动和批量预取
+s3_coalesce_ranges = false  # S3 大段尾部探测和同批完整 IVF 分区的有限过读
 range_coalesce_gap_bytes = 8192   # `.kseg v2` 相邻 Range 条目间隔 <= 8 KiB 时合并为单次请求
 max_retries = 3                   # 瞬时 429/5xx/网络错误指数退避重试次数（0 关闭；绝不重试 OCC 冲突）
 retry_base_ms = 25                # 退避基数（带抖动）
@@ -1012,6 +1014,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
 
   - **Slice 63B（高维向量自适应探测）**
     - 顶层 `shared_ivf_rerank = true` 或 Python `kallima.open(..., shared_ivf_rerank=True)` 启用[跨段共享精排](docs/COW_MANIFEST_DESIGN.md#shared-ivf-rerank)。仅对符合条件的 2 位高维余弦查询生效。各段先对可见行估分，合并候选后再按段读取原始向量。该选项默认关闭。Rust 完整构造 `EngineConfig` 时需补充此字段。
+    - [冷查 Range 合并](docs/COW_MANIFEST_DESIGN.md#cluster-ivf)有两个独立选项。读取侧 `io.s3_coalesce_ranges` 在同一对象内预算额外的间隙字节，继续使用现有调度、重试、内存和取消机制。构建侧 `cluster_ivf_partitions` 将相近质心对应的载荷按物理地址聚集，目录仍按逻辑 ID 寻址。只有带 `0x20` 标记的 KRBQ v1 才允许非单调分区偏移。读取前须按物理地址校验完整覆盖。旧版读者会拒绝该标记。
     - 顶层 `reuse_ivf_window = true` 或 Python `reuse_ivf_window=True` 可为共享精排保留[一个候选窗口](docs/COW_MANIFEST_DESIGN.md#reuse-ivf-window)。每次查询仍按原一致性级别刷新。校验完整有序段视图及当前可见性，命中后继续原向量打分与正文回填。预算计入 HotReaders。Rust 完整构造 `EngineConfig` 或 `QueryProfile` 时需补齐新增字段。
     - 顶层 `adaptive_ivf_probes = true` 或 Python `kallima.open(..., adaptive_ivf_probes=True)` 允许默认 4-bit IVF 后端对[符合条件的单段查询](docs/COW_MANIFEST_DESIGN.md#adaptive-ivf)扩大探测范围。mmap 和 Range 共用分区选择逻辑。该选项与 `io.adaptive_ranges` 独立，旧配置默认关闭。完整构造 Rust `EngineConfig` 时需补充该字段。
     - [DBpedia 冷查对照](BENCHMARKS.md#slice-63b)显示精排召回提高，但远程流量也明显增加。切换开关无需重建索引。

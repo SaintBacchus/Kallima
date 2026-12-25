@@ -1934,6 +1934,8 @@ def open(
     tick_interval_ms: int = 500,
     s3_head_page_keys: int = 128,
     s3_compact_head: bool = False,
+    s3_coalesce_ranges: bool = False,
+    cluster_ivf_partitions: bool = False,
     max_parallel_ranges: int = 4,
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
@@ -1968,6 +1970,10 @@ def open(
     rerank independently. Requires exact reranking. Approximate candidate
     selection may affect recall. Disabled by default.
 
+    `s3_coalesce_ranges=True` allows bounded extra bytes for fewer cold
+    S3 reads of IVF partitions and segment footers. `cluster_ivf_partitions=True`
+    changes the layout of newly built eligible 2-bit cosine indexes. Upgrade
+    every reader first. Older readers reject these segments.
     `reuse_ivf_window=True` retains one query vector and the corresponding
     shared IVF candidates in memory until replacement or engine drop. Requires
     `shared_ivf_rerank=True`. Repeats recheck visibility and rerun exact scoring.
@@ -2121,6 +2127,7 @@ def open(
         "io": {
             "s3_head_page_keys": s3_head_page_keys,
             "s3_compact_head": bool(s3_compact_head),
+            "s3_coalesce_ranges": bool(s3_coalesce_ranges),
             "max_parallel_ranges": int(max_parallel_ranges),
             "adaptive_ranges": bool(adaptive_ranges),
             "docs_range_overfetch_bytes": int(docs_range_overfetch_bytes),
@@ -2147,6 +2154,7 @@ def open(
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
         "shared_ivf_rerank": bool(shared_ivf_rerank),
         "reuse_ivf_window": bool(reuse_ivf_window),
+        "cluster_ivf_partitions": bool(cluster_ivf_partitions),
         "lazy_vector_concurrency": lazy_vector_concurrency,
         "default_tokenizer": default_tokenizer,
     }

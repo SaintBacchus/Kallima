@@ -1197,7 +1197,7 @@ impl KallimaEngine {
             storage = storage.with_key_provider(Arc::new(kp));
         }
         let storage = Arc::new(storage);
-        let registry = default_registry();
+        let registry = crate::index::registry_for_build(cfg.cluster_ivf_partitions);
         let clock = Arc::new(SystemClock);
         Self::open_internal(cfg, registry, clock, storage, None, true)
     }

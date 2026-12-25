@@ -535,3 +535,87 @@ async fn sparse_prefix_is_checked_and_never_served_as_a_full_leaf() -> Result<()
     assert_eq!(f.store.metrics().range_gets, gets + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn joined_leaf_reads_validate_before_publish_and_restore_logical_order() -> Result<()> {
+    use crate::index::vector::ivf_rabitq::KrbqPartitionDirEntry;
+    use crate::runtime::CancellationToken;
+    let mut f = Fixture::new(32)?;
+    f.store = Arc::new(StorageClient::from_config_with_io(
+        &crate::StorageConfig::Memory,
+        crate::config::IoConfig {
+            s3_coalesce_ranges: true,
+            max_parallel_ranges: 1,
+            ..Default::default()
+        },
+    )?);
+    let h = f.add_space(None, 1.)?;
+    let wave = [1, 0].map(|id| RankedLeafPartition {
+        leaf_id: id,
+        dir: KrbqPartitionDirEntry {
+            offset: (id * 140_000) as u64,
+            byte_len: 130_000,
+            count: 1,
+        },
+        c_base: 0.,
+        q_res_norm: 0.,
+    });
+    let mut wrote = false;
+    let mut blob = vec![0; 270_000];
+    blob[140_000..].fill(1);
+    f.put(&h.seg_key, &blob[..269_999]).await?;
+    assert!(h.fetch_partitions_batch(&wave, &mut wrote).await.is_err());
+    assert!(!wrote);
+    let before = f.store.metrics();
+    let token = CancellationToken::new();
+    token.cancel();
+    let ctx = ExecutionContext::builder(Arc::new(SystemClock))
+        .cancel_token(token)
+        .build();
+    assert!(
+        with_exec_context(ctx, h.fetch_partitions_batch(&wave, &mut wrote))
+            .await
+            .is_err()
+    );
+    assert_eq!(before.range_gets, f.store.metrics().range_gets);
+    assert!(!wrote);
+
+    f.put(&h.seg_key, &blob).await?;
+    f.store.add_transient_failures(1);
+    let retries = f.store.io_scheduler().retries();
+    let leaves = h.fetch_partitions_batch(&wave, &mut wrote).await?;
+    assert_eq!(f.store.io_scheduler().retries(), retries + 1);
+    assert!(wrote);
+    assert_eq!(&*leaves[0], &blob[140_000..]);
+    assert_eq!(&*leaves[1], &blob[..130_000]);
+    assert_eq!(
+        f.store.metrics().bytes_downloaded,
+        before.bytes_downloaded + 270_000
+    );
+    assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
+    assert_eq!(h.fetch_partitions_batch(&wave, &mut wrote).await?, leaves);
+    assert_eq!(f.store.metrics().range_gets, before.range_gets + 1);
+    // Serial 130 kB GETs fit while one joined 270 kB GET cannot.
+    let limited = f.add_space(Some("limited"), 1.)?;
+    let mut object = vec![0; limited.vec_entry.offset as usize];
+    object.extend_from_slice(&blob);
+    f.put(&limited.seg_key, &object).await?;
+    // Apply the read limit after the fixture's whole-object upload.
+    let memory = MemoryManager::new(250_000);
+    f.store.attach_runtime(
+        memory.clone(),
+        crate::observability::ObservabilityHub::new(&Default::default(), Arc::new(SystemClock)),
+    );
+    let low = f.store.metrics();
+    assert_eq!(
+        limited.fetch_partitions_batch(&wave, &mut wrote).await?,
+        leaves
+    );
+    assert_eq!(f.store.metrics().range_gets, low.range_gets + 2);
+    assert_eq!(
+        f.store.metrics().bytes_downloaded,
+        low.bytes_downloaded + 260_000
+    );
+    assert_eq!(memory.used_bytes(), 0);
+    Ok(())
+}

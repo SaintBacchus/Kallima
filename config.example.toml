@@ -15,6 +15,9 @@ adaptive_ivf_probes = false
 shared_ivf_rerank = false
 # Retain one query vector and its candidate rows in RAM for repeated shared reranking.
 reuse_ivf_window = false
+# Build eligible flat 2-bit cosine indexes in centroid-neighbor order.
+# All readers must understand KRBQ flag 0x20 before enabling on any writer.
+cluster_ivf_partitions = false
 # Raw vector rows may be stored in the local cache as plaintext when enabled.
 # Use a private cache. Disabled for encrypted stores and custom storage clients.
 rerank_disk_cache = "off" # "off", "always" or "repeated"
@@ -90,6 +93,9 @@ s3_head_page_keys = 128
 s3_compact_head = false
 max_parallel_ranges = 4           # Max concurrent Range GETs per query across segments and prefetch batches
 adaptive_ranges = false          # Enable latency-based scheduling within max_parallel_ranges (e.g. 16 for remote S3)
+# Native S3 only. Allow a larger vector footer probe and bounded extra gaps
+# between full IVF leaves when using the default 8 KiB coalescing threshold.
+s3_coalesce_ranges = false
 range_coalesce_gap_bytes = 8192   # Coalesce adjacent .kseg v2 Range entries within 8 KiB
 docs_range_overfetch_bytes = 393216 # Extra compressed bytes per ranked query for native S3 text gaps (0 disables)
 max_retries = 3                   # Retries for transient 429/5xx/network errors (0 disables; never retries OCC conflicts)

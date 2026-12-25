@@ -818,7 +818,14 @@ impl IoScheduler {
         }
     }
 
-    pub(super) fn reserve_range_assembly(&self, bytes: u64) -> Result<Option<MemoryReservation>> {
+    /// A conservative preflight for optional overfetch. Admission still
+    /// reserves each transfer separately under the shared scheduler.
+    pub(crate) fn available_range_memory(&self) -> u64 {
+        self.runtime_hooks()
+            .map_or(u64::MAX, |(mem, _)| mem.available_bytes())
+    }
+
+    pub(crate) fn reserve_range_assembly(&self, bytes: u64) -> Result<Option<MemoryReservation>> {
         self.runtime_hooks()
             .map(|(mem, _)| mem.try_reserve(MemoryPoolKind::InflightIo, bytes))
             .transpose()

@@ -783,6 +783,17 @@ impl StorageClient {
         self.io.config()
     }
 
+    pub(crate) fn coalesce_s3_ranges(&self) -> bool {
+        if !self.io_config().s3_coalesce_ranges || self.key_provider.is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        if self.store.to_string() == "InMemory" {
+            return true;
+        }
+        self.s3_heads.is_some()
+    }
+
     pub fn io_scheduler(&self) -> &IoScheduler {
         &self.io
     }

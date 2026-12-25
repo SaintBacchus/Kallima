@@ -14,6 +14,7 @@
 //!    via coalesced bounded HTTP `Range` GETs. Scores are always query-specific.
 
 pub(crate) mod disk_rows;
+mod ranges;
 mod sparse;
 
 use std::collections::{BinaryHeap, HashSet};
@@ -1621,10 +1622,43 @@ impl LazyRabitqHandle {
         if !missing.is_empty() {
             fs::create_dir_all(&parts_dir)?;
             let ranges: Vec<Range<u64>> = missing.iter().map(|(_, _, r)| r.clone()).collect();
-            let spans = self
-                .storage
-                .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
-                .await?;
+            let plan = if lengths.is_none() && self.storage.coalesce_s3_ranges() {
+                ranges::plan(&self.storage, &ranges)
+            } else {
+                None
+            };
+            check_current_interrupt_now()?;
+            let spans = if let Some(ref plan) = plan {
+                self.storage
+                    .get_ranges_exact(&self.seg_key, &plan.spans, current_io_priority())
+                    .await?
+            } else {
+                self.storage
+                    .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
+                    .await?
+            };
+            check_current_interrupt_now()?;
+            // Reject a short batch before publishing any partial cache entry.
+            if spans.iter().any(|s| {
+                s.data
+                    .as_ref()
+                    .is_none_or(|b| b.len() as u64 != s.span.end - s.span.start)
+            }) {
+                return Err(KallimaError::CorruptArtifact(
+                    "missing or truncated KRBQ partition range".into(),
+                ));
+            }
+            if let Some(p) = &profile {
+                // Validated directory entries are disjoint even when the
+                // logical order no longer follows physical offsets.
+                let requested: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+                let received: u64 = spans.iter().map(|s| s.span.end - s.span.start).sum();
+                let extra = plan.as_ref().map_or(0, |plan| plan.extra);
+                p.record_ivf_gaps(
+                    received.saturating_sub(requested).saturating_sub(extra),
+                    extra,
+                );
+            }
             // Consume sorted spans once. Release each transport buffer as
             // soon as all of its leaves are installed instead of retaining
             // a second copy of the whole wave until the end of the batch.

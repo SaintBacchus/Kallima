@@ -659,12 +659,16 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
         max_parallel_ranges=2,
         s3_head_page_keys=256,
         s3_compact_head=True,
+        s3_coalesce_ranges=True,
+        cluster_ivf_partitions=True,
         shared_ivf_rerank=True,
         reuse_ivf_window=True,
     ):
         pass
     assert [c["lazy_vector_concurrency"] for c in configs] == [1, 1, 4]
     assert configs[-1]["io"]["max_parallel_ranges"] == 2
+    assert [c["cluster_ivf_partitions"] for c in configs] == [False, False, True]
+    assert [c["io"]["s3_coalesce_ranges"] for c in configs] == [False, False, True]
     assert [c["reuse_ivf_window"] for c in configs] == [False, False, True]
     assert [c["io"]["s3_compact_head"] for c in configs] == [False, False, True]
     assert [c["io"]["s3_head_page_keys"] for c in configs] == [128, 128, 256]

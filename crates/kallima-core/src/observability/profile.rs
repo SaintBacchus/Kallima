@@ -58,6 +58,12 @@ pub struct QueryProfile {
     /// Reused shared candidate windows. Probed partitions count fresh scans only.
     #[serde(default)]
     pub ivf_window_hits: u64,
+    /// Bytes between requested IVF leaves read by the ordinary gap rule.
+    #[serde(default)]
+    pub ivf_base_gap_bytes: u64,
+    /// Additional bytes bridged by the optional S3 leaf planner.
+    #[serde(default)]
+    pub ivf_extra_gap_bytes: u64,
     pub partitions_probed: u64,
     pub partitions_pruned: u64,
     pub partitions_cache_hit: u64,
@@ -97,6 +103,8 @@ impl Default for QueryProfile {
             head_gzip_ns: 0,
             head_gzip_bytes: 0,
             ivf_window_hits: 0,
+            ivf_base_gap_bytes: 0,
+            ivf_extra_gap_bytes: 0,
             partitions_probed: 0,
             partitions_pruned: 0,
             partitions_cache_hit: 0,
@@ -136,6 +144,8 @@ pub struct QueryProfileCollector {
     head_gzip_ns: AtomicU64,
     head_gzip_bytes: AtomicU64,
     ivf_window_hits: AtomicU64,
+    ivf_base_gap_bytes: AtomicU64,
+    ivf_extra_gap_bytes: AtomicU64,
     partitions_probed: AtomicU64,
     partitions_pruned: AtomicU64,
     partitions_cache_hit: AtomicU64,
@@ -170,6 +180,8 @@ impl QueryProfileCollector {
             head_gzip_ns: AtomicU64::new(0),
             head_gzip_bytes: AtomicU64::new(0),
             ivf_window_hits: AtomicU64::new(0),
+            ivf_base_gap_bytes: AtomicU64::new(0),
+            ivf_extra_gap_bytes: AtomicU64::new(0),
             partitions_probed: AtomicU64::new(0),
             partitions_pruned: AtomicU64::new(0),
             partitions_cache_hit: AtomicU64::new(0),
@@ -257,6 +269,11 @@ impl QueryProfileCollector {
         self.head_gzip_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_ivf_gaps(&self, base: u64, extra: u64) {
+        self.ivf_base_gap_bytes.fetch_add(base, Ordering::Relaxed);
+        self.ivf_extra_gap_bytes.fetch_add(extra, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_ivf_window_hit(&self) {
         self.ivf_window_hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -340,6 +357,8 @@ impl QueryProfileCollector {
             head_gzip_ns: self.head_gzip_ns.load(Ordering::Relaxed),
             head_gzip_bytes: self.head_gzip_bytes.load(Ordering::Relaxed),
             ivf_window_hits: self.ivf_window_hits.load(Ordering::Relaxed),
+            ivf_base_gap_bytes: self.ivf_base_gap_bytes.load(Ordering::Relaxed),
+            ivf_extra_gap_bytes: self.ivf_extra_gap_bytes.load(Ordering::Relaxed),
             partitions_probed: self.partitions_probed.load(Ordering::Relaxed),
             partitions_pruned: self.partitions_pruned.load(Ordering::Relaxed),
             partitions_cache_hit: self.partitions_cache_hit.load(Ordering::Relaxed),

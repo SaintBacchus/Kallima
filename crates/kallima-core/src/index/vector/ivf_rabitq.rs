@@ -7,6 +7,7 @@
 //! - 3-pass 2C2G out-of-core streaming builder (`VectorBackend::build_streaming`) with bounded
 //!   per-partition disk spill buffers.
 
+mod clustered;
 pub(crate) mod fusion;
 
 use std::collections::{BinaryHeap, HashMap};
@@ -49,6 +50,9 @@ pub const KRBQ_FLAG_HAS_SLOT_MAP: u32 = 1 << 2;
 pub const KRBQ_FLAG_HAS_FILTER_SUMMARIES: u32 = 1 << 3;
 /// Indicates 2-level hierarchical `KRBQ v2` (`L1 super-centroids <= 128 -> L2 sub-centroid blocks -> leaves`).
 pub const KRBQ_FLAG_HIERARCHICAL_L1: u32 = 1 << 4;
+/// Flat 2-bit cosine leaves can be stored in centroid-neighbor order.
+/// Directory indices, centroid IDs, filter summaries and slot maps stay logical.
+pub const KRBQ_FLAG_CLUSTERED_PARTITIONS: u32 = 1 << 5;
 /// Exact on-disk byte size of one [`KrbqPartitionSummary`] (`64B` Bloom + `8B` min_ts + `8B` max_ts).
 pub const KRBQ_SUMMARY_BYTES: usize = 80;
 /// Exact on-disk byte size of one [`L1GroupEntry`] inside a `KRBQ v2` L1 coarse prefix.
@@ -120,6 +124,7 @@ pub struct IvfRabitqVectorBackend {
     nprobe_ratio: f32,
     default_probes: bool,
     hierarchical_threshold: usize,
+    clustered_partitions: bool,
     #[cfg(test)]
     force_wide_ids: bool,
 }
@@ -140,6 +145,7 @@ impl IvfRabitqVectorBackend {
             nprobe_ratio: nprobe_ratio.clamp(0.02, 1.0),
             default_probes: false,
             hierarchical_threshold: DEFAULT_HIERARCHICAL_THRESHOLD,
+            clustered_partitions: false,
             #[cfg(test)]
             force_wide_ids: false,
         }
@@ -159,6 +165,13 @@ impl IvfRabitqVectorBackend {
 
     pub fn new_1bit() -> Self {
         Self::new(RabitqBits::Bits1, 0.18)
+    }
+
+    /// Group nearby centroids' payloads during eligible flat 2-bit builds.
+    /// Upgrade readers before enabling this optional on-disk flag.
+    pub fn with_clustered_partitions(mut self, enabled: bool) -> Self {
+        self.clustered_partitions = enabled;
+        self
     }
 
     /// Overrides the vector count threshold above which 2-level hierarchical `KRBQ v2` activates
@@ -318,12 +331,17 @@ impl KrbqHeader {
         let flags = le_u32(bytes, 72);
 
         let required = KRBQ_FLAG_F16_CENTROIDS | KRBQ_FLAG_HAS_DOC_IDS | KRBQ_FLAG_HAS_SLOT_MAP;
-        let known = required | KRBQ_FLAG_HAS_FILTER_SUMMARIES | KRBQ_FLAG_HIERARCHICAL_L1;
+        let known = required
+            | KRBQ_FLAG_HAS_FILTER_SUMMARIES
+            | KRBQ_FLAG_HIERARCHICAL_L1
+            | KRBQ_FLAG_CLUSTERED_PARTITIONS;
         let hierarchical = flags & KRBQ_FLAG_HIERARCHICAL_L1 != 0;
         if flags & required != required
             || flags & !known != 0
             || (version == KRBQ_VERSION && hierarchical)
             || (version == KRBQ_VERSION_2 && !hierarchical)
+            || (flags & KRBQ_FLAG_CLUSTERED_PARTITIONS != 0
+                && !clustered::supported(version, bits, metric, nlist, padded_dim))
             || (nlist == 0) != (num_vecs == 0)
         {
             return Err(KallimaError::CorruptArtifact(
@@ -435,6 +453,17 @@ impl KrbqHeader {
         first: usize,
         count: usize,
     ) -> Result<()> {
+        // Only the explicitly flagged flat layout allows out-of-order offsets.
+        // Check the complete physical tiling, including empty leaves at a
+        // boundary, without changing logical probe order in the reader.
+        let mut physical;
+        let entries = if self.flags & KRBQ_FLAG_CLUSTERED_PARTITIONS != 0 {
+            physical = entries.to_vec();
+            physical.sort_unstable_by_key(|d| (d.offset, d.byte_len));
+            &physical[..]
+        } else {
+            entries
+        };
         let mut cursor = entries.first().map_or(self.partitions_off, |d| d.offset);
         let mut rows = 0u64;
         if cursor < self.partitions_off || (first == 0 && cursor != self.partitions_off) {
@@ -2520,7 +2549,6 @@ impl VectorBackend for IvfRabitqVectorBackend {
         drop(id_off_writer);
         drop(id_bytes_writer);
         drop(centroids);
-        drop(rot_centroids_dequant);
 
         if slot_idx != n || id_bytes_cursor != total_id_bytes {
             return Err(KallimaError::CorruptArtifact(format!(
@@ -2537,6 +2565,23 @@ impl VectorBackend for IvfRabitqVectorBackend {
         if has_summaries {
             flags |= KRBQ_FLAG_HAS_FILTER_SUMMARIES;
         }
+        let physical_order = if self.clustered_partitions
+            && clustered::supported(
+                width.version(use_hierarchical),
+                self.bits,
+                metric,
+                nlist,
+                padded_dim,
+            ) {
+            clustered::order(
+                &rot_centroids_dequant,
+                padded_dim,
+                budget.writer_memory_bytes,
+            )?
+        } else {
+            None
+        };
+        drop(rot_centroids_dequant);
 
         let out_file = File::create(output_path)?;
         let mut w = BufWriter::with_capacity(128 * 1024, out_file);
@@ -2700,6 +2745,15 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 cursor = cursor.saturating_add(blen as u64);
             }
             let doc_ids_off = cursor;
+            if let Some(order) = &physical_order {
+                flags |= KRBQ_FLAG_CLUSTERED_PARTITIONS;
+                let mut offset = partitions_off;
+                for &pid in order {
+                    dir_entries[pid].offset = offset;
+                    offset += u64::from(dir_entries[pid].byte_len);
+                }
+                debug_assert_eq!(offset, doc_ids_off);
+            }
 
             let header = KrbqHeader {
                 version: width.version(false),
@@ -2745,7 +2799,10 @@ impl VectorBackend for IvfRabitqVectorBackend {
         let mut part_records_buf: Vec<u8> = Vec::new();
         let mut block_scratch = vec![0u8; self.bits.block_bytes(padded_dim).unwrap_or(0)];
 
-        for p in 0..nlist {
+        for position in 0..nlist {
+            let p = physical_order
+                .as_ref()
+                .map_or(position, |ids| ids[position]);
             crate::runtime::check_current_interrupt_now()?;
             let cnt = part_counts[p] as usize;
             if cnt == 0 {

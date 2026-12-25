@@ -10,6 +10,8 @@
 
 [Slice-83 元数据下载](docs/REMOTE_RESULTS.md#slice-83)固定两组页长 256，对比实际传输字节与解压后的 XML，另列只启用 gzip、只使用 WAL 分组的端点响应及跨客户端回退验证。
 
+[Slice-85 冷查请求](docs/REMOTE_RESULTS.md#slice-85)分别对比同一物理索引上的读取策略和相同 WAL 重建后的分区布局。按逻辑编号核对每个分区、摘要、反向映射和精排行。分项统计段尾、向量目录、叶、原向量和正文，`ivf_base_gap_bytes` 与 `ivf_extra_gap_bytes` 分别计入原有及新增的叶间隙字节。
+
 [Slice-84 热查尾延迟](docs/REMOTE_RESULTS.md#slice-84)以 Slice-82 的 256 键单页强读为基线，分别报告同题、换题与过滤查询。原测法和同步起跑的 1、8 客户端实验分开统计。新增 `ivf_window_hits` 记录候选复用，`head_gzip_bytes` 和 `head_gzip_ns` 记录已解压探测页的线上字节及解压耗时。
 
 [Slice-82 强一致元数据读取](docs/REMOTE_RESULTS.md#slice-82)仅改变原生 S3 探测页的键数上限，分别核对冷热 LIST 请求、响应体字节、读延迟、峰值 RSS 及逐题有序结果。

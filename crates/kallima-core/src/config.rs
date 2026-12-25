@@ -53,6 +53,10 @@ pub struct EngineConfig {
     /// query vector stays in memory until replacement or engine drop.
     #[serde(default)]
     pub reuse_ivf_window: bool,
+    /// At build time place similar flat 2-bit cosine IVF partitions next
+    /// to one another. Upgrade all readers before enabling this format flag.
+    #[serde(default)]
+    pub cluster_ivf_partitions: bool,
     /// Maximum simultaneous lazy IVF segment searches (1, 2 or 4). All segments
     /// share one query's Range slots, byte limits and CPU coordinator.
     #[serde(default = "default_lazy_vector_concurrency")]
@@ -152,6 +156,7 @@ impl Default for EngineConfig {
             adaptive_ivf_probes: false,
             shared_ivf_rerank: false,
             reuse_ivf_window: false,
+            cluster_ivf_partitions: false,
             lazy_vector_concurrency: default_lazy_vector_concurrency(),
             default_tokenizer: crate::types::default_tokenizer_id(),
             default_quota: None,
@@ -640,6 +645,10 @@ pub struct IoConfig {
     /// names on eligible hot reads. No change to Range GETs or log publication.
     #[serde(default)]
     pub s3_compact_head: bool,
+    /// On native S3, allow a larger footer probe and bounded extra gaps
+    /// between full IVF leaves in a single batch. Off by default.
+    #[serde(default)]
+    pub s3_coalesce_ranges: bool,
     /// Max concurrent Range reads per execution context, shared across segments and prefetch batches (default: 4).
     #[serde(default = "default_max_parallel_ranges")]
     pub max_parallel_ranges: usize,
@@ -724,6 +733,7 @@ impl Default for IoConfig {
             max_background_concurrency: default_bg_io_concurrency(),
             s3_head_page_keys: default_s3_head_page_keys(),
             s3_compact_head: false,
+            s3_coalesce_ranges: false,
             max_parallel_ranges: default_max_parallel_ranges(),
             adaptive_ranges: false,
             range_coalesce_gap_bytes: default_range_coalesce_gap_bytes(),
@@ -1129,6 +1139,24 @@ mod tests {
         assert!(restored.shared_ivf_rerank);
         assert!(restored.reuse_ivf_window);
         assert!(!restored.io.adaptive_ranges);
+    }
+
+    #[test]
+    fn ivf_locality_is_opt_in_for_reads_and_writes_independently() {
+        for (build, read) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut input = String::new();
+            if build {
+                input.push_str("cluster_ivf_partitions = true\n");
+            }
+            if read {
+                input.push_str("[io]\ns3_coalesce_ranges = true");
+            }
+            let cfg = EngineConfig::from_toml_str(&input).unwrap();
+            let restored: EngineConfig =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(restored.cluster_ivf_partitions, build);
+            assert_eq!(restored.io.s3_coalesce_ranges, read);
+        }
     }
 
     #[test]

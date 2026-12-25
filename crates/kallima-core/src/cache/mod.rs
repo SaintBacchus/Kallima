@@ -2427,7 +2427,13 @@ impl NamespaceCacheManager {
         // A short tail bounds the ordinary probe too. After footer eviction
         // a full 4 KiB could otherwise reach into the final text page.
         let ordinary = hint.unwrap_or(4096).min(4096);
-        let hinted = hint
+        // Large vector segments can have a frame directory just beyond
+        // 4 KiB. A docs-tail hint always takes precedence over speculation.
+        let probe = hint.or_else(|| {
+            (wants_lazy_primary && seg_ref.doc_count >= 32_768 && self.storage.coalesce_s3_ranges())
+                .then_some(8 * 1024)
+        });
+        let hinted = probe
             .filter(|_| needs.lazy_docs_ok && !lazy_docs::metadata_cached(&seg_dir))
             .and_then(|n| self.reserve_metadata_probe(n).map(|guard| (n, guard)));
         let tail_start = total_size - hinted.as_ref().map_or(ordinary, |(len, _)| *len);

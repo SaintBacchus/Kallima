@@ -12,6 +12,10 @@ use vector::ivf_sq8::IvfSq8VectorBackend;
 /// Builds a default `EngineRegistry` pre-populated with all compiled-in backends.
 /// Custom or hand-rolled backends can be registered on top via `register_fulltext` / `register_vector`.
 pub fn default_registry() -> EngineRegistry {
+    registry_for_build(false)
+}
+
+pub(crate) fn registry_for_build(cluster_ivf_partitions: bool) -> EngineRegistry {
     let mut reg = EngineRegistry::new();
 
     #[cfg(feature = "ft-tantivy")]
@@ -37,7 +41,9 @@ pub fn default_registry() -> EngineRegistry {
     reg.register_vector(Arc::new(FlatVectorBackend::new(FlatQuant::Sq8)));
     reg.register_vector(Arc::new(IvfSq8VectorBackend::default()));
     reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_4bit()));
-    reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_2bit()));
+    reg.register_vector(Arc::new(
+        IvfRabitqVectorBackend::new_2bit().with_clustered_partitions(cluster_ivf_partitions),
+    ));
     reg.register_vector(Arc::new(IvfRabitqVectorBackend::new_1bit()));
 
     #[cfg(feature = "ann-usearch")]
