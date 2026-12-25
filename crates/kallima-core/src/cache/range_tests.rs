@@ -187,6 +187,7 @@ async fn split_footer_fetches_only_missing_prefix_and_checks_both_halves() -> Re
 fn flat_probe_only_predicts_the_standard_layout() {
     use crate::index::vector::ivf_rabitq::KrbqHeader;
     let hint = KrbqHeader::flat_prefix_hint;
+    assert_eq!(hint(100_000, 32, 316), Some(51_904));
     assert_eq!(hint(99_000, 1536, 315), Some(1_321_820));
     assert_eq!(hint(99_000, 1024, 315), Some(676_700));
     assert_eq!(hint(99_000, 0, 315), None);

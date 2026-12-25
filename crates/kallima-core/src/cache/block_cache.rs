@@ -1,11 +1,11 @@
 //! Scan-Resistant Segmented Partition/Block Memory Cache (`SegmentedBlockCache`).
 //!
 //! Modeled after RocksDB's midpoint-insertion LRU and DuckDB's scan-resistant buffer pool:
-//! - Splits capacity into **Probation (25%)** and **Protected (75%)**.
+//! - Reserves at least 25% for Probation. Protected may occupy up to 75%.
 //! - Newly fetched cold blocks enter `Probation`. Only on a **second access** does a block
 //!   promote to `Protected` (demoting `Protected`'s LRU tail back to `Probation`).
-//! - Result: a sequential cold scan reading 10,000 one-shot blocks churns strictly inside the
-//!   25% `Probation` window and **never evicts** the 75% `Protected` hot working set!
+//! - Probation borrows unused protected space so a cold partition wave can
+//!   survive until the next query. Insertion never displaces a protected block.
 //! - Supports `bypass_cache = true` (set automatically on compaction, `fsck`, and full scans):
 //!   hits are still served without promotion, and misses skip cache insertion completely.
 //! - Backed by [`MemoryManager`] RAII [`MemoryReservation`] (`BlockAndPartitionCache` pool) and
@@ -106,7 +106,6 @@ pub struct BlockCacheStats {
 pub struct SegmentedBlockCache {
     pub(super) row_policy: Option<super::lazy_rabitq::disk_rows::Policy>,
     capacity_bytes: u64,
-    probation_cap: u64,
     protected_cap: u64,
     memory: Arc<MemoryManager>,
     state: Mutex<CacheState>,
@@ -127,12 +126,10 @@ impl SegmentedBlockCache {
         memory: Arc<MemoryManager>,
         row_policy: Option<super::lazy_rabitq::disk_rows::Policy>,
     ) -> Arc<Self> {
-        let probation_cap = (capacity_bytes / 4).max(1);
-        let protected_cap = capacity_bytes.saturating_sub(probation_cap);
+        let protected_cap = capacity_bytes.saturating_sub((capacity_bytes / 4).max(1));
         Arc::new(Self {
             capacity_bytes,
             row_policy,
-            probation_cap,
             protected_cap,
             memory,
             state: Mutex::new(CacheState::default()),
@@ -301,10 +298,7 @@ impl SegmentedBlockCache {
     }
 
     fn trim_probation_locked(&self, st: &mut CacheState, incoming_bytes: u64) {
-        // Probation stays within both `probation_cap` (25%) AND remaining headroom `capacity - protected`.
-        let max_probation = self
-            .probation_cap
-            .min(self.capacity_bytes.saturating_sub(st.protected_bytes));
+        let max_probation = self.capacity_bytes.saturating_sub(st.protected_bytes);
         while st.probation_bytes.saturating_add(incoming_bytes) > max_probation {
             if st.pop_oldest(SegmentTier::Probation).is_none() {
                 break;
@@ -370,9 +364,33 @@ mod tests {
     }
 
     #[test]
+    fn cold_wave_borrows_idle_bytes_and_releases_them_on_promotion() {
+        let mem = MemoryManager::new(4096);
+        let cache = SegmentedBlockCache::new(1024, mem.clone());
+        let key = |i: usize| BlockCacheKey::new("s", i.to_string());
+        let block: Arc<[u8]> = Arc::from(vec![0; 256]);
+        for i in 0..4 {
+            assert!(cache.insert(key(i), block.clone(), false));
+        }
+        assert_eq!(cache.stats().probation_bytes, 1024);
+        for i in 0..3 {
+            assert!(cache.get(&key(i), false).is_some());
+        }
+        assert_eq!(cache.stats().protected_bytes, 768);
+        assert!(!cache.insert(key(4), Arc::from(vec![0; 512]), false));
+        assert!(cache.insert(key(5), block, false));
+        assert_eq!(mem.used_bytes(), 1024);
+        for i in 0..3 {
+            assert!(cache.get(&key(i), true).is_some());
+        }
+        assert!(cache.get(&key(3), true).is_none());
+    }
+
+    #[test]
     fn small_rows_make_room_for_partitions_in_lru_order() {
         let mem = MemoryManager::new(8 << 20);
-        let cache = SegmentedBlockCache::new(8 << 20, mem.clone());
+        // Leave exactly 2 MiB for cold rows after protecting the two hot blocks.
+        let cache = SegmentedBlockCache::new((2 << 20) + 512, mem.clone());
         let row = |i: usize| BlockCacheKey::new("seg", format!("row/{i}"));
         let data: Arc<[u8]> = Arc::from(vec![0u8; 256]);
         let hot = BlockCacheKey::new("hot", "a");

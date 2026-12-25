@@ -47,3 +47,16 @@ python3 -B scripts/read_profile/verify_points.py 93 "$RUN/formal" --compat | cmp
 python3 -B scripts/read_profile/verify_points.py 94 "$RUN/formal" | cmp - "$RUN/formal.csv"
 python3 -B scripts/read_profile/verify_points.py 94 "$RUN/formal" --compat | cmp - "$RUN/compat/compat.csv"
 ```
+
+## Slice-95 本地已有 KDVC 时打开 ANN
+
+准备阶段从只读段逐列提取 100 个原始 KDVC，与输入矩阵逐字节比对。每个进程以相同的本地列文件开始，不预放 KCOL、目录和索引。此状态已有 1,320,002,000 B，超过配置的 512 MiB。它复现已有缓存的升级行为，不能验证磁盘配额。初始化传输不计入查询。三轮串行交替，保留相同的 20 ms、强读及各项搜索参数。
+
+- pv 从首条点读切换到向量，再切回点读，随后保留磁盘重开。ph 独立从点读切换到混合。每个操作立即复查，实际冷热以 Profile 为准。
+- 按段累积所有物理范围，检查是否覆盖完整索引。对照有序结果、正文摘要、分数、候选数和精排数。另以输入矩阵复算返回行的余弦。SDK 不暴露精排前全部候选 ID，另由引擎测试直接比较过滤候选。
+- 完整运行参数见档案 formal/PROTOCOL.md。对照必须始于同一组物理段，不得给其中一臂预放分区。离线重算使用下列命令。
+
+```sh
+python3 -B scripts/read_profile/verify_ann.py "$RUN/formal" | cmp - "$RUN/formal.csv"
+python3 -B scripts/read_profile/verify_ann.py "$RUN/pilot" --pilot | cmp - "$RUN/pilot.csv"
+```

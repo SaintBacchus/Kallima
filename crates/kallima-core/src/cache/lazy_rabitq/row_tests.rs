@@ -253,7 +253,7 @@ async fn exact_rows_repeat_rescore_and_evict_without_page_overfetch() -> Result<
         );
 
         // One row fits the probation tier. A second cold row must evict the first.
-        let small = SegmentedBlockCache::new(4 * bytes, MemoryManager::new(8 << 20));
+        let small = SegmentedBlockCache::new(bytes, MemoryManager::new(8 << 20));
         h.block_cache = Some(small.clone());
         let before = f.store.metrics().range_gets;
         for i in [0, 1, 0] {

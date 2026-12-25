@@ -1277,6 +1277,22 @@ pub struct KcolReader {
     overflow_col_idx: Option<usize>,
     id_to_idx: HashMap<String, u32>,
     sorted_ids: bool,
+    id_filter: Vec<u64>,
+}
+
+/// A blocked Bloom filter for missing IDs in newer segments. One word per
+/// four IDs, four bits per lookup. A positive still requires an exact match.
+#[inline]
+fn id_probe(id: &str, words: usize) -> (usize, u64) {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(id.as_bytes());
+    let h = hasher.finish();
+    let bit = |shift: u32| 1u64 << ((h >> shift) & 63);
+    (
+        ((h >> 32) as usize) % words,
+        bit(0) | bit(6) | bit(12) | bit(18),
+    )
 }
 
 /// Owned by one compaction pass, never by the shared reader. A sorted merge
@@ -1523,6 +1539,7 @@ impl KcolReader {
             overflow_col_idx,
             id_to_idx,
             sorted_ids,
+            id_filter: Vec::new(),
         })
     }
 
@@ -1536,10 +1553,30 @@ impl KcolReader {
         self.num_docs == 0
     }
 
+    /// Point lookups need no filter construction on cold open or restart.
+    /// A search reader checks many missing IDs against every newer segment.
+    pub(crate) fn prepare_id_filter(&mut self) {
+        if !self.sorted_ids || !self.id_filter.is_empty() {
+            return;
+        }
+        let mut filter = vec![0; self.num_docs.div_ceil(4)];
+        for (id, _) in self.iter_ids() {
+            let (word, mask) = id_probe(id, filter.len());
+            filter[word] |= mask;
+        }
+        self.id_filter = filter;
+    }
+
     #[inline]
     pub fn get_idx(&self, doc_id: &str) -> Option<u32> {
         if !self.sorted_ids {
             return self.id_to_idx.get(doc_id).copied();
+        }
+        if !self.id_filter.is_empty() {
+            let (word, mask) = id_probe(doc_id, self.id_filter.len());
+            if self.id_filter[word] & mask != mask {
+                return None;
+            }
         }
         let (mut lo, mut hi) = (0, self.footer.num_docs);
         while lo < hi {
@@ -4271,8 +4308,14 @@ mod tests {
         compact.extend_from_slice(&raw[last.end as usize..]);
         compact.extend_from_slice(&crc32fast::hash(&compact).to_le_bytes());
         fs::write(&meta, &compact)?;
-        let reader = KcolReader::open_metadata(&meta, &lengths)?;
+        let mut reader = KcolReader::open_metadata(&meta, &lengths)?;
         assert!(reader.sorted_ids && reader.id_to_idx.is_empty());
+        assert!(reader.id_filter.is_empty());
+        assert_eq!(reader.get_idx("doc_0699"), Some(699));
+        assert_eq!(reader.get_idx("doc_0001a"), None);
+        assert!(reader.id_filter.is_empty());
+        reader.prepare_id_filter();
+        assert_eq!(reader.id_filter.len(), docs.len().div_ceil(4));
         reader.check_replay_layout()?;
         assert_eq!(reader.iter_ids().count(), docs.len());
         for (id, idx) in reader.iter_ids() {
@@ -4282,6 +4325,9 @@ mod tests {
         for missing in ["", "doc_0001a", "doc_0700"] {
             assert_eq!(reader.get_idx(missing), None);
         }
+        reader.id_filter.fill(u64::MAX); // force false positives
+        assert_eq!(reader.get_idx("doc_0001a"), None);
+        assert_eq!(reader.get_idx("doc_0699"), Some(699));
         assert!(reader.has_overflow_column() && reader.has_bitemporal() && reader.has_actr());
         for row in [0, 1, 255, 256, 512, 699] {
             let actual =
@@ -4341,6 +4387,7 @@ mod tests {
             ];
             let reader = KcolReader::open_metadata(&meta, &lengths)?;
             assert!(!reader.sorted_ids);
+            assert!(reader.id_filter.is_empty());
             assert_eq!(reader.get_idx("doc_0001"), Some(2));
             assert_eq!(
                 reader.get_idx("doc_0000"),

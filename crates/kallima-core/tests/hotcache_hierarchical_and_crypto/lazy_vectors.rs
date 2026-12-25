@@ -702,3 +702,174 @@ async fn ivf_window_reuse_tracks_the_query_view_and_visibility() -> kallima_core
         .all(|hit| hit.id != "032-000" && hit.id != "032-001"));
     Ok(())
 }
+
+#[tokio::test]
+async fn local_kdvc_preserves_mmap_windows_without_promoting_ann() -> kallima_core::Result<()> {
+    use kallima_core::ScanRequest;
+    const NS: &str = "kdvc-first";
+    let root = tempdir()?;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let store = Arc::new(RecordingObjectStore::new());
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    let open = |cache: &str| {
+        let mut cfg = EngineConfig {
+            default_vector_engine: "ivf-rabitq-2bit-v1".into(),
+            ..Default::default()
+        };
+        cfg.cache.dir = root.path().join(cache);
+        cfg.compaction.wal_count_threshold = 0;
+        cfg.compaction.wal_bytes_threshold = 0;
+        KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
+    };
+    let writer = open("writer")?;
+    let docs = (0..4096)
+        .map(|i| UpsertDoc {
+            id: format!("doc-{i:04}"),
+            vector: Some(make_unit_vec(i, 32)),
+            named_vectors: if i % 3 == 0 {
+                BTreeMap::from([("title".into(), make_unit_vec(i + 1, 16))])
+            } else {
+                BTreeMap::new()
+            },
+            text: Some("search".into()),
+            attributes: BTreeMap::from([("band".into(), AttrValue::I64((i / 180) as i64))]),
+            ..Default::default()
+        })
+        .collect();
+    writer.upsert(NS, docs).await?;
+    writer.compact(NS).await?;
+    let manifest = load_latest_manifest(&storage, NS).await?.unwrap();
+    assert_eq!(manifest.segments.len(), 1);
+    let key = storage.segment_key(NS, &manifest.segments[0].seg_id);
+    let raw = store.raw_get(&key).await;
+    let (pos, len, crc) = parse_kseg_v2_trailer(&raw).unwrap();
+    let footer = parse_kseg_v2_footer(&raw[pos as usize..pos as usize + len as usize], crc)?;
+    let control = open("mmap")?;
+    control.warm_namespace(NS, WarmMode::Full).await?;
+    let query = QueryRequest {
+        vector: Some(make_unit_vec(17, 32)),
+        profile: true,
+        record_access: false,
+        ..Default::default()
+    };
+    let primary = footer.entry(VEC_ARTIFACT_FILE).unwrap();
+    let named = footer.entry("vec.title.idx").unwrap();
+    let signature = |r: kallima_core::engine::QueryResponse| {
+        let p = r.profile.unwrap();
+        (
+            r.results
+                .into_iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect::<Vec<_>>(),
+            p.candidates_stage1,
+            p.reranked_exact,
+        )
+    };
+    for first in ["point", "vector", "scan"] {
+        let read = open(first)?;
+        let point = &["doc-0017".to_string()];
+        store.clear_reads();
+        if first != "scan" {
+            if first == "point" {
+                read.get(NS, point, true, ConsistencyLevel::Strong).await?;
+            }
+            read.query(NS, query.clone()).await?;
+            if first == "vector" {
+                read.get(NS, point, true, ConsistencyLevel::Strong).await?;
+            }
+        }
+        read.scan(
+            NS,
+            ScanRequest {
+                limit: 1,
+                include_vectors: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let filter = Some(Filter::Eq {
+            field: "band".into(),
+            value: AttrValue::I64(0),
+        });
+        // Without rescoring the projected order exposes the entire
+        // allow-set. Compare its candidate IDs and estimated score bits,
+        // including those below the ordinary top ten cutoff.
+        let allow = QueryRequest {
+            filter: filter.clone(),
+            top_k: 180,
+            rerank_exact: false,
+            ..query.clone()
+        };
+        let expected = signature(control.query(NS, allow.clone()).await?);
+        let actual = signature(read.query(NS, allow).await?);
+        assert_eq!(actual.0.len(), 180);
+        assert_eq!(actual.1, 180);
+        assert_eq!(actual, expected);
+        for req in [
+            query.clone(),
+            QueryRequest {
+                filter: filter.clone(),
+                ..query.clone()
+            },
+            QueryRequest {
+                filter,
+                rerank_exact: false,
+                ..query.clone()
+            },
+            QueryRequest {
+                vector: None,
+                multi_vectors: vec![NamedVectorQuery::new("title", make_unit_vec(19, 16))],
+                ..query.clone()
+            },
+            QueryRequest {
+                text: Some("search".into()),
+                ..query.clone()
+            },
+        ] {
+            let expected = signature(control.query(NS, req.clone()).await?);
+            let actual = signature(read.query(NS, req).await?);
+            assert_eq!(actual, expected);
+        }
+        if first == "scan" {
+            // Exhausting the leaves is legal. The slot and ID tails still
+            // aren't needed for a local lossless column.
+            let all = QueryRequest {
+                top_k: 4096,
+                ..query.clone()
+            };
+            let limited = QueryRequest {
+                guardrails: Some(kallima_core::config::QueryGuardrailsOverride {
+                    max_memory_per_query: Some(1),
+                    ..Default::default()
+                }),
+                ..all.clone()
+            };
+            assert!(matches!(
+                read.query(NS, limited).await,
+                Err(KallimaError::CircuitBreakerTripped { .. })
+            ));
+            let response = read.query(NS, all.clone()).await?;
+            let header = KrbqHeader::parse(&raw[primary.offset as usize..])?;
+            assert_eq!(response.results.len(), 4096);
+            assert_eq!(
+                response.profile.as_ref().unwrap().partitions_probed,
+                header.nlist as u64
+            );
+            assert_eq!(
+                signature(response),
+                signature(control.query(NS, all).await?)
+            );
+        }
+        for entry in [primary, named] {
+            let reads = store.snapshot_reads();
+            let parts = reads.iter().filter(|r| {
+                r.path == key.as_ref() && r.range.start < entry.end() && entry.offset < r.range.end
+            });
+            assert!(parts.clone().next().is_some());
+            for part in parts {
+                assert!(part.range.start > entry.offset || part.range.end < entry.end());
+            }
+        }
+    }
+    Ok(())
+}

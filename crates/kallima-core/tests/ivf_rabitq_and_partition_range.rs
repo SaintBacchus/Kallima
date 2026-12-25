@@ -1242,6 +1242,24 @@ async fn hybrid_rrf_keeps_branch_tail_across_lossless_scan() -> kallima_core::Re
             .await?;
         assert_eq!(scan.documents.len(), records.len());
         drop(scan);
+        // Reading every lossless row must not promote a lazy ANN index.
+        // Compare the same probe plan, scores and exact window after the scan.
+        for (request, cold) in &cases {
+            let after = reader.query(NS, request.clone()).await?;
+            assert_eq!(signature(&after), signature(cold), "{id}");
+            let p = after.profile.unwrap();
+            let cp = cold.profile.as_ref().unwrap();
+            assert_eq!(p.partitions_probed, cp.partitions_probed, "{id}");
+            assert_eq!(
+                (p.candidates_stage1, p.reranked_exact),
+                (cp.candidates_stage1, cp.reranked_exact),
+                "{id}"
+            );
+        }
+        // Retain the independent full mmap comparison.
+        reader
+            .warm_namespace(NS, kallima_core::WarmMode::Full)
+            .await?;
         for (request, cold) in cases {
             let full = reader.query(NS, request).await?;
             assert_eq!(signature(&full), signature(&cold), "{id}");

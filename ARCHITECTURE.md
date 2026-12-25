@@ -707,7 +707,7 @@ memory_budget_bytes = 536870912      # 5 池全局堆内存上限（2C2G 默认 
 query_cpu_threads = 2                # 前台查询专用 OS 线程池
 bg_cpu_threads = 1                   # 后台 Compaction/构建专用隔离 OS 线程池
 max_query_cpu_queue = 256            # 前台查询 CPU 队列硬上限（过载快速拒绝）
-block_cache_bytes = 67108864         # 分段防污染 SLRU（25% Probation / 75% Protected）块缓存预算（64 MiB）
+block_cache_bytes = 67108864         # 分段防污染 SLRU（Probation 至少 25% / Protected 至多 75%）块缓存预算（64 MiB）
 delta_soft_ratio = 0.75              # DeltaOverlay 渐进式软背压阈值（75% 唤醒异步合并 + 温和节流，100% 同步硬背压）
 metadata_disk_reserve_ratio = 0.15   # 本地磁盘缓存中为高优 Metadata（footer/header/kcol）预留的保护比例
 
@@ -802,7 +802,7 @@ max_result_rows = 100000             # 单查询结果物化行数上限
   - **Slice 11（内核运行时底座 + 非功能韧性 + 延迟热力图，已交付）**：
     - `runtime::env` 纯 std Linux `cgroup v1/v2` 与 `/proc/meminfo` 容器资源自适应（`EngineConfig::auto_detect()`）；
     - `runtime::memory` 统一 5 池 `MemoryManager`（`DeltaOverlay` / `HotReaders` / `BlockAndPartitionCache` / `CompactionSpill` / `InflightIo`）+ RAII `MemoryReservation` + 协作驱逐阶梯（`BlockAndPartitionCache -> HotReaders -> ResourceExhausted`）+ 确定性 OOM 故障注入；
-    - `cache::block_cache` 25% Probation / 75% Protected 分段防扫描污染 `SegmentedBlockCache`（支持 `scan`/`compact`/`fsck` `bypass_cache = true`）+ 块级本地 Disk LRU 与 15% 高优 Metadata 保留区（可独立驱逐 `partitions/p_*.bin` 而不误伤 `vec_header.bin`/`docs.kcol`）；
+    - `cache::block_cache` Probation 至少 25% / Protected 至多 75% 分段防扫描污染 `SegmentedBlockCache`（支持 `scan`/`compact`/`fsck` `bypass_cache = true`）+ 块级本地 Disk LRU 与 15% 高优 Metadata 保留区（可独立驱逐 `partitions/p_*.bin` 而不误伤 `vec_header.bin`/`docs.kcol`）；
     - `storage::io_scheduler` v2：4 级优先级（`Critical`/`Foreground`/`Prewarm`/`Background`）、在途字节背压、后台带宽令牌桶（`max_bg_bytes_per_sec`）、取消安全 Range 级 Single-Flight 去重与可选小包对冲读（`<= 5%` 配额）；
     - `runtime::executor` 物理隔离 Query CPU Pool + Background CPU Pool（队列上限与队列内取消快速退出）+ `ExecutionContext` 截止时间/取消令牌（每 `2048` 项摊还零开销中断检查）+ `DeltaOverlay` 75% 软背压 / 100% 硬背压 + Compaction 抖动防风暴；
     - `observability` 零依赖 64 桶 `LogHistogram` 9 条滚动延迟热力图（Grafana Prometheus `_bucket` + 内置 JSON/ASCII/HTML）、ES 式 Query Phase / Fetch Phase `QueryProfile`、有界 `SlowQueryRing`、全链路 `tracing` Span 与 Python SDK 完整暴露。
@@ -1067,6 +1067,13 @@ max_result_rows = 100000             # 单查询结果物化行数上限
     - [Raw KDVC 读取器](crates/kallima-core/src/cache/doc_store/point_vectors.rs) 在原读视图内按物理行去重，首次读取 20 B 头和每个缺失槽的 4 B 编号。逐列校验版本、行数、向量数、维度、大小和目标槽。允许稀疏列的空槽和物理顺序置换。再次按槽号取原始 f32 行，两个阶段均只合并相邻区间，最后按请求位置还原重复 ID。
     - 主列与每个具名列分别合并同一读者上的并发填充。单波最多 256 行，目标 1 MiB，超大行单独申请。每列最多保留 256 个已校验槽号。行以物理对象和绝对范围为键，使用共享内存块缓存，包括低维点查。每行按至少 256 B 计入缓存容量，限制小行条目数。无额外磁盘小文件。已在本地的完整列继续 mmap。
     - RaBitQ 小段或带有正文尾探提示的小段，点查不再按 64 KiB 门槛整取。其他无提示的压缩小段保留整段校验。压缩的 KDVC 仍在命中后整列校验并加载。Raw 旧格式只有整列 CRC，局部读取可检测短读、形状错误、命中槽冲突和非有限值，无法识别所有有限值位翻转或未读取区域中的损坏。需要重放旧文档的操作仍可要求完整列。格式和 SDK 保持兼容。
+
+  - **Slice 95（本地无损列与 ANN 按需打开）**
+    - 读视图升级、跨版本复用与历史快照按当前请求选择 ANN 的打开方式。已有本地 KDVC 或重放需要补齐 KDVC 时，仍可独立按分区读取 Raw KRBQ。已有完整索引、显式完整预热、依赖完整投影及不支持 Range 的后端保留原路径。
+    - [本地精排与候选窗口](crates/kallima-core/src/cache/lazy_rabitq/local.rs)使用对应后端的探测预算。本地无损列可以提供稀疏和置换的槽位表。普通单分支沿用完整读者的候选上限、首轮命中比例及后续逐叶停止条件，层次索引需要完整的二级目录才能复现全局叶排序。融合和显式低维扩探各自保留原预算。小过滤集需要估计分排序时按每槽 8 B 的位置表确定要读取的叶。该位置表访问未单独缓存。
+    - 符合布局约束的主列用清单叶数、段目录中的维度和行数估算 KRBQ 前缀，读取后仍以实际头部验证，短读按缺口补齐。微小索引按 80 B 固定头起读，另读偏移表复核单调性和尾界。稀疏请求无需整取索引。全探测可读遍分区，召回与延迟需按负载分别计量。
+    - 全文或向量检索打开读者时为有序 KCOL 元数据构建分块 Bloom 过滤器，每四行共用一个 64 位字。跨段覆盖检查遇到阴性可直接排除该段，阳性仍核对完整 ID。点读和重开点读不会触发建表。乱序与重复 ID 继续使用原主键表。
+    - SLRU 允许新块占用 Protected 暂未使用的容量，重复命中后再晋升。Protected 仍至多占总预算的 75%，冷块不能驱逐热块。未命中填充、旁路和统一内存压力驱逐仍受原有总额约束。
 
 ### 11.2 后续演进（Phase 4 生态与 P1 按需进阶）
 

@@ -419,24 +419,36 @@ impl KrbqHeader {
     /// The remote prefix may stop anywhere before or within the offset table.
     /// For a full artifact the final entry must agree exactly with its actual length.
     pub(crate) fn validate_offsets(&self, bytes: &[u8], file_len: u64) -> Result<u64> {
+        let table = if self.doc_ids_off < bytes.len() as u64 {
+            &bytes[self.doc_ids_off as usize..]
+        } else {
+            &[]
+        };
+        self.validate_offset_table(table, file_len)
+    }
+
+    pub(crate) fn offset_table_len(&self) -> u64 {
+        (self.num_vecs as u64 + 1) * self.id_width().bytes() as u64
+    }
+
+    /// Validate complete entries in a prefix of the table. Callers
+    /// performing a dedicated table read also check its exact length.
+    pub(crate) fn validate_offset_table(&self, table: &[u8], file_len: u64) -> Result<u64> {
         let total = self.id_bytes_len(file_len)?;
         let width = self.id_width();
-        if self.doc_ids_off < bytes.len() as u64 {
-            let table = &bytes[self.doc_ids_off as usize..];
-            let mut prev = 0;
-            for i in 0..(table.len() / width.bytes()).min(self.num_vecs.saturating_add(1)) {
-                let end = width.read(table, i);
-                if end < prev
-                    || end > total
-                    || (i == 0 && end != 0)
-                    || (i == self.num_vecs && end != total)
-                {
-                    return Err(KallimaError::CorruptArtifact(format!(
-                        "invalid KRBQ ID offset {i}"
-                    )));
-                }
-                prev = end;
+        let mut prev = 0;
+        for i in 0..(table.len() / width.bytes()).min(self.num_vecs.saturating_add(1)) {
+            let end = width.read(table, i);
+            if end < prev
+                || end > total
+                || (i == 0 && end != 0)
+                || (i == self.num_vecs && end != total)
+            {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "invalid KRBQ ID offset {i}"
+                )));
             }
+            prev = end;
         }
         Ok(total)
     }

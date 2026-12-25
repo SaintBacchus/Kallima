@@ -369,6 +369,12 @@ impl MmapDocStore {
         Ok(reads)
     }
 
+    pub(super) fn prepare_id_filter(&mut self) {
+        if let DocStoreBackend::Kcol(reader) = &mut self.backend {
+            reader.prepare_id_filter();
+        }
+    }
+
     #[inline]
     pub fn kcol(&self) -> Option<&KcolReader> {
         match &self.backend {
@@ -389,6 +395,14 @@ impl MmapDocStore {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(super) fn mapped_slots(&self, space: Option<&str>) -> Option<&[u8]> {
+        let column = match space {
+            Some(name) => self.named_vec_sidecars.get(name)?,
+            None => self.vec_sidecar.as_ref()?,
+        };
+        column.mmap.get(..column.slots_end)
     }
 
     #[inline]

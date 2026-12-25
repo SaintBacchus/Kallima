@@ -189,6 +189,14 @@ impl SegmentNeeds {
     }
 
     pub fn union(&self, other: &Self) -> Self {
+        // WAL replay needs every lossless column but no ANN index.
+        // A caller that explicitly requires a local index still wins.
+        let permits_lazy = |n: &Self| {
+            n.lazy_vec_ok
+                || (!n.vector
+                    && n.named_vectors.is_empty()
+                    && (!n.lossless_vec || n.all_named_lossless))
+        };
         let mut named_vectors = self.named_vectors.clone();
         named_vectors.extend(other.named_vectors.iter().cloned());
         Self {
@@ -199,8 +207,8 @@ impl SegmentNeeds {
             lazy_ft_ok: (self.lazy_ft_ok || !self.fulltext)
                 && (other.lazy_ft_ok || !other.fulltext)
                 && (self.lazy_ft_ok || other.lazy_ft_ok),
-            lazy_vec_ok: (self.lazy_vec_ok || !self.lossless_vec)
-                && (other.lazy_vec_ok || !other.lossless_vec)
+            lazy_vec_ok: permits_lazy(self)
+                && permits_lazy(other)
                 && (self.lazy_vec_ok || other.lazy_vec_ok),
             named_vectors,
             all_named_lossless: self.all_named_lossless || other.all_named_lossless,
@@ -318,6 +326,19 @@ impl OpenedSegment {
             }
         }
         true
+    }
+
+    fn upgrade_needs(&self, needs: &SegmentNeeds) -> SegmentNeeds {
+        // Both local and lazy KCOL openers automatically mmap all available
+        // KDVC files. Their presence is not a request to materialize the
+        // other columns, or to promote a new ANN reader to a whole file.
+        let mut loaded = self.loaded_needs();
+        loaded.lossless_vec = false;
+        loaded.all_named_lossless = false;
+        if needs.lazy_vec_ok {
+            loaded.lazy_vec_ok = true;
+        }
+        loaded.union(needs)
     }
 
     pub fn loaded_needs(&self) -> SegmentNeeds {
@@ -1680,7 +1701,7 @@ impl NamespaceCacheManager {
             let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
             let combined_needs = match existing {
                 Some(a) if a.reader.satisfies(needs) => continue,
-                Some(a) => a.reader.loaded_needs().union(needs),
+                Some(a) => a.reader.upgrade_needs(needs),
                 None => needs.clone(),
             };
             let (opened, w) = self
@@ -2103,7 +2124,7 @@ impl NamespaceCacheManager {
                     Some(a) if a.reader.satisfies(&needs) => {
                         SegmentSource::Reused(a.reader.clone())
                     }
-                    Some(a) => SegmentSource::Fetch(a.reader.loaded_needs().union(&needs)),
+                    Some(a) => SegmentSource::Fetch(a.reader.upgrade_needs(&needs)),
                     None => SegmentSource::Fetch(needs.clone()),
                 };
                 let reuse_del = prev
@@ -2423,7 +2444,12 @@ impl NamespaceCacheManager {
         // discard a repair by unpacking over an existing partial directory.
         let point_ranges =
             needs == SegmentNeeds::point() && (is_rabitq || seg_ref.docs_tail_bytes.is_some());
-        if (total_size <= PARTIAL_RANGE_MIN_SEG_BYTES && !seg_dir.exists() && !point_ranges)
+        let ann_ranges =
+            needs.lazy_vec_ok && is_rabitq && (needs.vector || !needs.named_vectors.is_empty());
+        if (total_size <= PARTIAL_RANGE_MIN_SEG_BYTES
+            && !seg_dir.exists()
+            && !point_ranges
+            && !ann_ranges)
             || total_size < KSEG_V2_TRAILER_LEN as u64
         {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
@@ -2446,7 +2472,10 @@ impl NamespaceCacheManager {
         // A short footer on mixed segments can put the last vector inside
         // a speculative 4 KiB probe. Read the exact trailer on ID lookups
         // without a text-only tail hint, even when the ID is absent.
-        let ordinary = if needs == SegmentNeeds::point() && hint.is_none() {
+        let ordinary = if (needs == SegmentNeeds::point()
+            || (ann_ranges && total_size <= PARTIAL_RANGE_MIN_SEG_BYTES))
+            && hint.is_none()
+        {
             KSEG_V2_TRAILER_LEN as u64
         } else {
             hint.unwrap_or(4096).min(4096)
@@ -2885,6 +2914,9 @@ impl NamespaceCacheManager {
             docs.defer_vectors(ns, footer);
         }
 
+        if needs.fulltext || needs.vector || !needs.named_vectors.is_empty() {
+            docs.prepare_id_filter();
+        }
         if needs.fulltext {
             crate::types::validate_tokenizer_id(&seg_ref.tokenizer_id)?;
         }
@@ -2980,7 +3012,7 @@ impl NamespaceCacheManager {
                                 footer.meta.vector_count,
                                 footer.meta.vector_dim.unwrap_or(0),
                             )?;
-                            Some(Arc::new(handle))
+                            Some(Arc::new(handle.local_budget(self, &docs)?))
                         } else {
                             None
                         }
@@ -3057,7 +3089,8 @@ impl NamespaceCacheManager {
                                     sp_vec_count,
                                     sp_vec_dim,
                                 )?;
-                            named_lazy_rabitq.insert(space.clone(), Arc::new(handle));
+                            named_lazy_rabitq
+                                .insert(space.clone(), Arc::new(handle.local_budget(self, &docs)?));
                         }
                     }
                 }
@@ -3290,7 +3323,7 @@ impl NamespaceCacheManager {
             let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
             let combined_needs = match existing {
                 Some(a) if a.reader.satisfies(needs) => continue,
-                Some(a) => a.reader.loaded_needs().union(needs),
+                Some(a) => a.reader.upgrade_needs(needs),
                 None => needs.clone(),
             };
             let (opened, w) = self
@@ -3780,7 +3813,15 @@ fn can_footer_use_lazy_rabitq_for_space(
     if vec_entry.encoding != EntryEncoding::Raw {
         return false;
     }
-    if needs_lossless {
+    let sparse = match space {
+        Some(name) => footer
+            .meta
+            .named_vector_spaces
+            .get(name)
+            .is_some_and(|m| m.vector_count < footer.meta.doc_count),
+        None => footer.meta.vector_count < footer.meta.doc_count,
+    };
+    if needs_lossless || sparse {
         let dv_name = match space {
             Some(sp) => named_docs_vec_file(sp),
             None => DOCS_VEC_FILE.to_string(),
@@ -3789,6 +3830,8 @@ fn can_footer_use_lazy_rabitq_for_space(
             if dv_entry.encoding != EntryEncoding::Raw {
                 return false;
             }
+        } else if sparse {
+            return false;
         }
     }
     true

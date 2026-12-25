@@ -14,6 +14,7 @@
 //!    via coalesced bounded HTTP `Range` GETs. Scores are always query-specific.
 
 pub(crate) mod disk_rows;
+mod local;
 mod ranges;
 mod sparse;
 
@@ -203,7 +204,7 @@ fn check_vec_entry(entry: &KsegEntrySpec) -> Result<()> {
 }
 
 /// Only recent primary segments have a trained leaf count. Cross-check it
-/// with the independently decoded footer before extending a cold probe.
+/// with the independently decoded footer before sizing a cold probe.
 pub(super) fn primary_probe(
     segment: &crate::storage::manifest::SegmentRef,
     meta: &crate::storage::kseg::SegmentMeta,
@@ -221,7 +222,9 @@ pub(super) fn primary_probe(
     }
     let n =
         KrbqHeader::flat_prefix_hint(meta.vector_count, meta.vector_dim?, segment.vector_nlist?)?;
-    (n > INITIAL_HEADER_PROBE_BYTES && n <= entry.raw_len / 16).then_some(n)
+    // A smaller validated prefix avoids pulling partition bytes just to
+    // discard them. A padded historical directory still gets a second read.
+    ((32 << 10)..=entry.raw_len / 16).contains(&n).then_some(n)
 }
 
 /// Ensures `seg_dir/vec_header.bin` exists locally (fetching ONLY `[0..partitions_off]` of `vec.idx`
@@ -267,13 +270,18 @@ pub(super) async fn ensure_header_with_probe(
 
     // A fixed 512 KiB probe can transfer every partition of a small
     // index and discard them before the first wave. Preserve the 1/16
-    // ceiling and 32 KiB floor even with a reserved larger probe.
+    // ceiling and 32 KiB floor even with a reserved prefix estimate.
     let ceiling = probe_hint
-        .unwrap_or_default()
-        .max(INITIAL_HEADER_PROBE_BYTES);
-    let probe_len = vec_entry
-        .raw_len
-        .min((vec_entry.raw_len / 16).clamp(32 << 10, ceiling));
+        .unwrap_or(INITIAL_HEADER_PROBE_BYTES)
+        .max(32 << 10);
+    let probe_len = if vec_entry.raw_len <= 32 << 10 {
+        // The ordinary minimum would download this entire index.
+        vec_entry
+            .raw_len
+            .min(crate::index::vector::ivf_rabitq::KRBQ_HEADER_SIZE as u64)
+    } else {
+        (vec_entry.raw_len / 16).clamp(32 << 10, ceiling)
+    };
     let probe = storage
         .get_range(seg_key, vec_entry.offset..vec_entry.offset + probe_len)
         .await?
@@ -281,9 +289,20 @@ pub(super) async fn ensure_header_with_probe(
             KallimaError::CorruptArtifact(format!("missing segment {seg_key} for KRBQ header"))
         })?;
     let hdr = KrbqHeader::parse(&probe)?;
-    // Validate the entire layout against the footer before issuing more ranges. A cold
-    // probe can already contain a small artifact's ID table, but never fetch it just to check.
+    // Validate the layout against the footer before issuing more ranges.
     hdr.validate_offsets(&probe, vec_entry.raw_len)?;
+    if vec_entry.raw_len <= 32 << 10 {
+        // The legacy probe verified every ID offset on these tiny artifacts.
+        // Retain that check without fetching unrelated partitions or ID strings.
+        let start = vec_entry.offset + hdr.doc_ids_off;
+        let len = hdr.offset_table_len();
+        let offsets = storage
+            .get_range(seg_key, start..start + len)
+            .await?
+            .filter(|bytes| bytes.len() as u64 == len)
+            .ok_or_else(|| KallimaError::CorruptArtifact("short KRBQ offset table".into()))?;
+        hdr.validate_offset_table(&offsets, vec_entry.raw_len)?;
+    }
     let need = hdr.coarse_prefix_bytes();
 
     let full_prefix = if probe.len() >= need {
@@ -517,6 +536,9 @@ impl LazyRabitqHandle {
         wrote_cache: &mut bool,
         verify_dense: bool,
     ) -> Result<Option<&VecSlotsMapping>> {
+        if let Some(map) = self.slots_map.get() {
+            return Ok(Some(map));
+        }
         if self.is_dense_vectors() && !verify_dense {
             return Ok(None);
         }
@@ -893,10 +915,10 @@ impl LazyRabitqHandle {
         let nprobe = fusion_nprobe.unwrap_or(self.nprobe);
         let slots_map = self.ensure_slots_map(&mut wrote_cache, routed).await?;
         // A warmed primary sidecar says nothing about availability or scores in another space.
-        let local_lossless = match self.space.as_deref() {
-            Some(space) => docs.has_named_lossless_vectors(space),
-            None => docs.has_lossless_vectors(),
-        };
+        let local_lossless = self.local_lossless(docs);
+        let local_window =
+            (local_lossless && !fusion && !routed && !matches!(pred, LazyPredicate::Ids(_)))
+                .then(|| vector_stage1_k(candidate_k, rerank_exact));
         let score_local = |id: &str| match self.space.as_deref() {
             Some(space) => docs.score_doc_exact_named(space, id, q_prepared, metric),
             None => docs.score_doc_exact(id, q_prepared, metric),
@@ -947,6 +969,7 @@ impl LazyRabitqHandle {
         //         fetch ONLY the allowed rows directly from `docs_vec.bin` via Range!
         // =====================================================================
         let filtered = pred.filtered();
+        let mut direct = None;
         if filtered
             && (!fusion || rerank_exact)
             && (local_lossless || self.docs_vec_entry.is_some())
@@ -967,9 +990,6 @@ impl LazyRabitqHandle {
                 }
             };
             if let Some(indices) = pred.direct_indices(kcol, cutoff) {
-                if let Some(ref p) = profile {
-                    p.add_partitions_pruned(self.coarse.header.nlist as u64);
-                }
                 let mut rows: Vec<(String, usize)> = Vec::with_capacity(indices.len());
                 for (i, doc_idx) in indices.into_iter().enumerate() {
                     check_current_interrupt(i)?;
@@ -989,20 +1009,32 @@ impl LazyRabitqHandle {
                     }
                 }
                 if rows.is_empty() {
+                    if let Some(ref p) = profile {
+                        p.add_partitions_pruned(self.coarse.header.nlist as u64);
+                    }
                     return Ok((Vec::new(), wrote_cache));
                 }
 
-                if fusion {
+                if local_window.is_some_and(|limit| !rerank_exact || rows.len() > limit) {
+                    let start = Instant::now();
+                    direct = Some((self.direct_leaves(&rows).await?, rows.len()));
                     if let Some(ref p) = profile {
-                        p.add_candidates_stage1(rows.len() as u64);
+                        p.add_vec_part_io_us(start.elapsed().as_micros() as u64);
                     }
+                } else {
+                    if let Some(ref p) = profile {
+                        p.add_partitions_pruned(self.coarse.header.nlist as u64);
+                        if fusion || local_window.is_some() {
+                            p.add_candidates_stage1(rows.len() as u64);
+                        }
+                    }
+                    let mut scored = exact_rows(rows, &mut wrote_cache).await?;
+                    if let Some(count) = direct_rows.take() {
+                        *count = scored.len();
+                    }
+                    scored.truncate(candidate_k);
+                    return Ok((scored, wrote_cache));
                 }
-                let mut scored = exact_rows(rows, &mut wrote_cache).await?;
-                if let Some(count) = direct_rows.take() {
-                    *count = scored.len();
-                }
-                scored.truncate(candidate_k);
-                return Ok((scored, wrote_cache));
             }
         }
 
@@ -1028,22 +1060,33 @@ impl LazyRabitqHandle {
             ProbeBudget::base(nprobe)
         };
         let nprobe = budget.nprobe;
-        let stage1_limit = fusion_limit.or(budget.exact_rows);
+        let local_scan = local_window.is_some() && budget.exact_rows.is_none();
+        let stage1_limit = fusion_limit.or(budget.exact_rows).or(local_window);
+        // The ordinary mmap path ranks all leaves without summary pruning.
         let filter_fn = filter
+            .filter(|_| !local_scan)
             .map(|f| move |sum: &KrbqPartitionSummary| sum.may_match_filter(f, catalog, schema));
         let pred_ref: Option<&(dyn Fn(&KrbqPartitionSummary) -> bool + Sync)> = filter_fn
             .as_ref()
             .map(|f| f as &(dyn Fn(&KrbqPartitionSummary) -> bool + Sync));
-        let (ranked, bloom_pruned) = self
+        let (mut ranked, bloom_pruned) = self
             .resolve_ranked_leaves_async(
                 &pq,
                 is_filtered,
                 pred_ref,
-                routed,
+                routed || local_scan,
                 budget,
                 &mut wrote_cache,
             )
             .await?;
+        if let Some((leaves, _)) = &direct {
+            ranked.retain(|p| leaves.contains(&p.leaf_id));
+            if ranked.len() != leaves.len() {
+                return Err(KallimaError::CorruptArtifact(
+                    "missing KRBQ direct leaves".into(),
+                ));
+            }
+        }
         if let Some(ref p) = profile {
             p.add_vec_coarse_us(t_coarse.elapsed().as_micros() as u64);
         }
@@ -1073,7 +1116,17 @@ impl LazyRabitqHandle {
         } else {
             nprobe
         };
-        let mut waves = if budget.exact_rows.is_some() {
+        let mut ordinary = local_window
+            .filter(|_| local_scan && direct.is_none())
+            .map(|limit| local::LocalWaves {
+                base: self.nprobe,
+                target: nprobe,
+                total: ranked.len(),
+                minimum: limit.saturating_mul(8).max(64),
+            });
+        let mut waves = if direct.is_some() {
+            ProbeWaves::expanded(ranked.len(), ranked.len(), self.nprobe)
+        } else if budget.exact_rows.is_some() {
             ProbeWaves::expanded(nprobe, ranked.len(), self.nprobe)
         } else {
             ProbeWaves::new(
@@ -1089,7 +1142,9 @@ impl LazyRabitqHandle {
         let mut scanned_docs = 0usize;
 
         let prefetched = match &pred {
-            LazyPredicate::Visible(rows) if !fusion && !routed && slots_map.is_none() => {
+            LazyPredicate::Visible(rows)
+                if !fusion && !routed && !local_scan && slots_map.is_none() =>
+            {
                 let start = Instant::now();
                 let batches = self
                     .sparse_batch(&ranked, rows, min_filtered_hits, &mut wrote_cache)
@@ -1101,7 +1156,10 @@ impl LazyRabitqHandle {
             }
             _ => None,
         };
-        while let Some(window) = waves.next(matched, scanned_docs) {
+        while let Some(window) = match &mut ordinary {
+            Some(local) => local.next(probed, matched, scanned_docs),
+            None => waves.next(matched, scanned_docs),
+        } {
             check_current_interrupt_now()?;
             probed = window.end;
             let wave = &ranked[window.clone()];
@@ -1155,6 +1213,11 @@ impl LazyRabitqHandle {
         }
 
         drop(prefetched);
+        if direct.is_some_and(|(_, count)| count != matched) {
+            return Err(KallimaError::CorruptArtifact(
+                "inconsistent KRBQ direct rows".into(),
+            ));
+        }
         if let Some(ref p) = profile {
             p.add_partitions_probed(probed as u64);
             p.add_partitions_pruned((bloom_pruned + ranked.len().saturating_sub(probed)) as u64);
