@@ -25,3 +25,16 @@ python3 -B scripts/read_profile/run.py --before "$BASE_SDK" --after "$NEW_SDK" \
   --cache "$CACHE_PARENT" --out "$RUN/formal"
 cp "$FIXTURE/entry-map.json" "$RUN/entry-map.json"
 ```
+
+## Slice-93 点读复核
+
+沿用同一套千万条只读对象和 settings.json。预先从公共分片 0、99 和已核对摘要的 f32 输入矩阵生成独立答案，记录每条正文的 UTF-8 SHA-256 与向量原始字节。测量时按旧新、新旧、旧新顺序串行运行三轮。两个版本各自新建进程和缓存，每次请求都在同一进程立即复查一次。get 没有排名查询的每题限额参数。
+
+- 两种投影各从首条切换到末条，另从缺失切换到含 11 个 ID 的跨段批次，含重复、空缺、不连续行、页边界和短尾页。带向量的首末组还用保留的磁盘缓存重开进程读首条。换题不视为独立冷启。
+- 逐次核对 ID、顺序、正文摘要、向量字节和强读 LIST。按 HTTP 实际区间与 KSEG 目录的交集验证正文覆盖的页和向量涉及的段。报告进程累计高水位与调用返回后的磁盘采样，后者不包含下载暂存峰值。
+- 原始档案内 formal/PROTOCOL.md 和 point.py 给出生成答案和重跑方法。以下命令仅需标准库，可从原始档案重算逐次表。试验必须保留未通过的候选记录，按各自的程序摘要分别复核。
+
+```sh
+python3 -B scripts/read_profile/verify_points.py 93 "$RUN/formal" | cmp - "$RUN/formal.csv"
+python3 -B scripts/read_profile/verify_points.py 93 "$RUN/formal" --compat | cmp - "$RUN/compat/compat.csv"
+```

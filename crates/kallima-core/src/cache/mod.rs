@@ -93,6 +93,12 @@ impl SegmentNeeds {
         all_named_lossless: false,
         graph: false,
     };
+    pub(crate) fn point() -> Self {
+        Self {
+            lazy_docs_ok: true,
+            ..Self::DOCS_ONLY
+        }
+    }
     pub const BM25: Self = Self {
         lazy_docs_ok: false,
         fulltext: true,
@@ -2426,7 +2432,14 @@ impl NamespaceCacheManager {
         });
         // A short tail bounds the ordinary probe too. After footer eviction
         // a full 4 KiB could otherwise reach into the final text page.
-        let ordinary = hint.unwrap_or(4096).min(4096);
+        // A short footer on mixed segments can put the last vector inside
+        // a speculative 4 KiB probe. Read the exact trailer on ID lookups
+        // without a text-only tail hint, even when the ID is absent.
+        let ordinary = if needs == SegmentNeeds::point() && hint.is_none() {
+            KSEG_V2_TRAILER_LEN as u64
+        } else {
+            hint.unwrap_or(4096).min(4096)
+        };
         // Large vector segments can have a frame directory just beyond
         // 4 KiB. A docs-tail hint always takes precedence over speculation.
         let probe = hint.or_else(|| {
@@ -2846,7 +2859,7 @@ impl NamespaceCacheManager {
         needs: &SegmentNeeds,
     ) -> Result<OpenedSegment> {
         let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
-        let docs = match (ns_opt, cached_footer.as_ref()) {
+        let mut docs = match (ns_opt, cached_footer.as_ref()) {
             (Some(ns), Some(footer))
                 if needs.lazy_docs_ok
                     && footer.docs_ranges.is_some()
@@ -2857,6 +2870,9 @@ impl NamespaceCacheManager {
             }
             _ => MmapDocStore::open(seg_dir)?,
         };
+        if let (Some(ns), Some(footer)) = (ns_opt, cached_footer.as_ref()) {
+            docs.defer_vectors(ns, footer);
+        }
 
         if needs.fulltext {
             crate::types::validate_tokenizer_id(&seg_ref.tokenizer_id)?;

@@ -4,10 +4,13 @@ use std::path::Path;
 
 use memmap2::Mmap;
 use serde::Deserialize;
+use tokio::sync::OnceCell;
 
-use super::lazy_docs::LazyDocs;
+use super::lazy_docs::{LazyDocs, TextRead};
+use super::{parse_named_docs_vec_space_from_file, NamespaceCacheManager, OpenedSegment};
 use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
+use crate::storage::kseg::{KsegEntrySpec, KsegV2Footer};
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
 use crate::types::{is_valid_at, Document, ValidityScope};
 
@@ -32,10 +35,11 @@ struct MmapVecSidecar {
 
 impl MmapVecSidecar {
     fn open(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let file = File::open(path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let len = file.metadata()?.len() as usize;
         if len < 20 {
             return Err(KallimaError::CorruptArtifact(
@@ -134,6 +138,9 @@ enum DocStoreBackend {
 ///   vectors and Stage-2 SIMD reranking.
 pub struct MmapDocStore {
     remote: Option<LazyDocs>,
+    // Retain just the still-unopened vector entries from this immutable
+    // generation. Point reads need neither the full footer nor an ANN reader.
+    deferred: Option<Box<DeferredVectors>>,
     backend: DocStoreBackend,
     vec_sidecar: Option<MmapVecSidecar>,
     named_vec_sidecars: std::collections::BTreeMap<String, MmapVecSidecar>,
@@ -174,6 +181,7 @@ impl MmapDocStore {
             let reader = KcolReader::open(&kcol_path)?;
             return Ok(Self {
                 remote: None,
+                deferred: None,
                 backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
                 named_vec_sidecars,
@@ -189,6 +197,7 @@ impl MmapDocStore {
         if !path.exists() {
             return Ok(Self {
                 remote: None,
+                deferred: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
@@ -199,6 +208,7 @@ impl MmapDocStore {
         if file_len == 0 {
             return Ok(Self {
                 remote: None,
+                deferred: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
                 named_vec_sidecars,
@@ -242,6 +252,7 @@ impl MmapDocStore {
 
         Ok(Self {
             remote: None,
+            deferred: None,
             backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
             named_vec_sidecars,
@@ -253,6 +264,7 @@ impl MmapDocStore {
         Ok(Self {
             backend: DocStoreBackend::Kcol(Box::new(reader)),
             remote: Some(source),
+            deferred: None,
             vec_sidecar: MmapVecSidecar::open(&seg_dir.join(DOCS_VEC_FILE))?,
             named_vec_sidecars: open_materialized_named_vec_sidecars(seg_dir)?,
         })
@@ -287,11 +299,55 @@ impl MmapDocStore {
         Ok(out[0].take())
     }
 
+    pub(super) fn defer_vectors(&mut self, ns: &str, footer: &KsegV2Footer) {
+        let entries: Vec<_> = footer
+            .entries
+            .iter()
+            .filter(|e| {
+                if e.name == DOCS_VEC_FILE {
+                    !self.has_lossless_vectors()
+                } else {
+                    parse_named_docs_vec_space_from_file(&e.name)
+                        .is_some_and(|space| !self.has_named_lossless_vectors(space))
+                }
+            })
+            .map(|entry| (entry.clone(), OnceCell::new()))
+            .collect();
+        if !entries.is_empty() {
+            self.deferred = Some(Box::new(DeferredVectors {
+                ns: ns.to_string(),
+                entries,
+            }));
+        }
+    }
+
+    pub(crate) fn needs_point_vectors(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    pub(crate) async fn load_point_text<'a>(
+        batches: impl IntoIterator<Item = (&'a Self, Vec<(usize, u32)>)>,
+        out: &mut [Option<String>],
+    ) -> Result<()> {
+        // Only contiguous hit pages may be combined. A miss never probes the body.
+        let mut reads = Self::plan_batches(batches, out, &mut 0)?;
+        super::lazy_docs::fetch_text_reads_async(&mut reads, out).await
+    }
+
     pub(crate) fn load_text_batches<'a>(
         batches: impl IntoIterator<Item = (&'a Self, Vec<(usize, u32)>)>,
         out: &mut [Option<String>],
         gap_budget: &mut u64,
     ) -> Result<()> {
+        let mut reads = Self::plan_batches(batches, out, gap_budget)?;
+        super::lazy_docs::fetch_text_reads(&mut reads, out)
+    }
+
+    fn plan_batches<'a>(
+        batches: impl IntoIterator<Item = (&'a Self, Vec<(usize, u32)>)>,
+        out: &mut [Option<String>],
+        gap_budget: &mut u64,
+    ) -> Result<Vec<TextRead<'a>>> {
         let mut reads = Vec::new();
         for (docs, rows) in batches {
             let (Some(source), Some(reader)) = (&docs.remote, docs.kcol()) else {
@@ -301,7 +357,7 @@ impl MmapDocStore {
             };
             source.plan_text_reads(reader, rows, out, gap_budget, &mut reads)?;
         }
-        super::lazy_docs::fetch_text_reads(&mut reads, out)
+        Ok(reads)
     }
 
     #[inline]
@@ -681,5 +737,76 @@ impl MmapDocStore {
                 Ok(Some(doc))
             }
         }
+    }
+}
+
+struct DeferredVectors {
+    ns: String,
+    entries: Vec<(KsegEntrySpec, OnceCell<MmapVecSidecar>)>,
+}
+
+impl NamespaceCacheManager {
+    /// Match physical rows in the original read view even after a concurrent
+    /// publish or namespace replacement. Never re-resolve the live head here.
+    pub(crate) async fn fill_point_vectors(
+        &self,
+        reader: &OpenedSegment,
+        rows: &[(usize, u32)],
+        out: &mut [Document],
+    ) -> Result<()> {
+        let Some(source) = &reader.docs.deferred else {
+            return Ok(());
+        };
+        let key = self.storage.segment_key(&source.ns, &reader.seg_id);
+        for (entry, cell) in &source.entries {
+            crate::runtime::check_current_interrupt_now()?;
+            // Concurrent hits in the same view share the fill. A cancelled or
+            // failed initializer leaves this cell available for the next read.
+            let sidecar = cell
+                .get_or_try_init(|| async {
+                    let path = reader.seg_dir.join(&entry.name);
+                    let mut opened = MmapVecSidecar::open(&path)?;
+                    // A manifest refresh may prune the directory between publish
+                    // and open. Retry only that missing file, in the original generation.
+                    for _ in 0..2 {
+                        if opened.is_some() {
+                            break;
+                        }
+                        self.fetch_kseg_v2_entries_coalesced(
+                            &key,
+                            std::slice::from_ref(entry),
+                            &reader.seg_dir,
+                        )
+                        .await?;
+                        self.record_disk_usage(&source.ns);
+                        opened = MmapVecSidecar::open(&path)?;
+                    }
+                    let sidecar = opened.ok_or_else(|| {
+                        KallimaError::CorruptArtifact(format!(
+                            "missing point vector entry {}",
+                            entry.name
+                        ))
+                    })?;
+                    if sidecar.num_docs != reader.docs.len() {
+                        return Err(KallimaError::CorruptArtifact(
+                            "point vector row count mismatch".into(),
+                        ));
+                    }
+                    Ok(sidecar)
+                })
+                .await?;
+            let space = parse_named_docs_vec_space_from_file(&entry.name);
+            for &(position, row) in rows {
+                if let Some(v) = sidecar.read_vector(row as usize) {
+                    let doc = &mut out[position];
+                    if let Some(name) = space {
+                        doc.named_vectors.entry(name.to_owned()).or_insert(v);
+                    } else {
+                        doc.vector.get_or_insert(v);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

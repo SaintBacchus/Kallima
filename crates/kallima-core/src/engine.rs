@@ -5372,11 +5372,7 @@ impl KallimaEngine {
         }
         self.enforce_pre_hydrate_read_quota(ns)?;
 
-        let needs = if include_vectors {
-            SegmentNeeds::DOCS_AND_LOSSLESS_VEC
-        } else {
-            SegmentNeeds::DOCS_ONLY
-        };
+        let needs = SegmentNeeds::point();
 
         let (cache_status, storage_bytes, eval_now_ms, schema, catalog, segments, delta, hot_opt) =
             if let Some(ref target) = as_of {
@@ -5430,22 +5426,64 @@ impl KallimaEngine {
                 (cs, sb, now_ms, sc, cat, segs, d, Some(handle))
             };
 
+        // Resolve shadowing, tombstones and TTL before planning any payload IO.
+        // Only compacted hits need batch slots. Overlay values are already live.
         let mut out = Vec::with_capacity(ids.len());
+        let mut text_batches = BTreeMap::new();
+        let mut text_positions = Vec::new();
+        let mut vector_batches = BTreeMap::new();
         for id in ids {
-            if let Some(mut doc) = load_effective_live_doc(
+            let Some(source) =
+                live_doc_source(id, &segments, &delta, eval_now_ms, ValidityScope::All)
+            else {
+                continue;
+            };
+            let lazy = matches!(source, LiveDocSource::Segment(reader, _) if reader.docs.is_lazy());
+            let Some(mut doc) = source.load_projected(
                 id,
-                &segments,
-                &delta,
+                !lazy,
                 include_vectors,
+                true,
+                None,
                 eval_now_ms,
                 Some(&catalog),
-            )? {
-                overlay_access_on_doc(&mut doc, &delta, hot_opt.as_deref());
-                if let Some(ref s) = schema {
-                    s.apply_read_defaults(&mut doc.attributes, None);
+            )?
+            else {
+                continue;
+            };
+            if let LiveDocSource::Segment(reader, row) = source {
+                if lazy {
+                    let (_, rows) = text_batches
+                        .entry(reader.seg_id.as_str())
+                        .or_insert_with(|| (&reader.docs, Vec::new()));
+                    rows.push((text_positions.len(), row));
+                    text_positions.push(out.len());
                 }
-                out.push(doc);
+                if include_vectors && reader.docs.needs_point_vectors() {
+                    let (_, rows) = vector_batches
+                        .entry(reader.seg_id.as_str())
+                        .or_insert_with(|| (reader, Vec::new()));
+                    rows.push((out.len(), row));
+                }
             }
+            overlay_access_on_doc(&mut doc, &delta, hot_opt.as_deref());
+            if let Some(ref s) = schema {
+                s.apply_read_defaults(&mut doc.attributes, None);
+            }
+            out.push(doc);
+        }
+        if !text_positions.is_empty() {
+            let mut texts = vec![None; text_positions.len()];
+            MmapDocStore::load_point_text(text_batches.into_values(), &mut texts).await?;
+            for (position, text) in text_positions.into_iter().zip(texts) {
+                out[position].text = text;
+            }
+        }
+        for (reader, rows) in vector_batches.into_values() {
+            self.inner
+                .cache
+                .fill_point_vectors(reader, &rows, &mut out)
+                .await?;
         }
         self.inner
             .usage

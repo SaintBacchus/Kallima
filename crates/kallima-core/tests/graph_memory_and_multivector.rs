@@ -1414,6 +1414,84 @@ async fn assert_strict_zero_byte_range_isolation_for_engine(vector_engine: &str)
     assert!(!seg_dir.join(FT_ARTIFACT_FILE).exists());
     assert!(!seg_dir.join(EDGES_KCOL_FILE).exists());
 
+    // Cold negative lookups must not read the end of the last vector
+    // column as part of a speculative footer probe.
+    let cold_point = open_engine("cache_cold_point");
+    rec_store.clear_reads();
+    assert!(cold_point
+        .get(&ns, &["absent".into()], true, ConsistencyLevel::Strong)
+        .await
+        .unwrap()
+        .is_empty());
+    let reads = rec_store.snapshot_reads();
+    assert!(reads.iter().any(|r| r.path == seg_key));
+    for read in reads.iter().filter(|r| r.path == seg_key) {
+        for span in [&span_prim_dvec, &span_body_dvec, &span_title_dvec] {
+            assert_eq!(overlap_bytes(&read.range, span), 0);
+        }
+    }
+    let ids = ["doc_0042".to_string()];
+    let get = || cold_point.get(&ns, &ids, true, ConsistencyLevel::Strong);
+    rec_store.clear_reads();
+    let (a, b) = tokio::join!(get(), get());
+    assert_eq!(a.unwrap(), b.unwrap());
+    let reads = rec_store.snapshot_reads();
+    for span in [&span_prim_dvec, &span_body_dvec, &span_title_dvec] {
+        let bytes: u64 = reads
+            .iter()
+            .filter(|r| r.path == seg_key)
+            .map(|r| overlap_bytes(&r.range, span))
+            .sum();
+        assert_eq!(bytes, span.end - span.start);
+    }
+
+    // A title-only reader can subsequently resolve every vector projection
+    // for a point hit, without opening unrelated indexes. A miss needs none.
+    rec_store.clear_reads();
+    let miss = cold_title
+        .get(&ns, &["missing".into()], true, ConsistencyLevel::Strong)
+        .await
+        .unwrap();
+    assert!(miss.is_empty());
+    assert!(!rec_store.snapshot_reads().iter().any(|r| r.path == seg_key));
+    let ids = ["doc_0042".into(), "doc_0000".into(), "doc_0042".into()];
+    let results = cold_title
+        .get(&ns, &ids, true, ConsistencyLevel::Strong)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    for (doc, i) in results.iter().zip([42, 0, 42]) {
+        assert_eq!(doc.id, format!("doc_{i:04}"));
+        assert_eq!(doc.vector, Some(make_unit_vec(i + 1, 32)));
+        assert_eq!(doc.named_vectors["title"], make_unit_vec(1_000 + i, 16));
+        assert_eq!(doc.named_vectors["body"], make_unit_vec(10_000 + i, 256));
+    }
+    for read in rec_store
+        .snapshot_reads()
+        .iter()
+        .filter(|r| r.path == seg_key)
+    {
+        for forbidden in [
+            &span_ft,
+            &span_edges,
+            &span_prim_vec,
+            &span_body_vec,
+            &span_title_vec,
+        ] {
+            assert_eq!(overlap_bytes(&read.range, forbidden), 0);
+        }
+    }
+    rec_store.clear_reads();
+    let projected = cold_title
+        .get(&ns, &ids, false, ConsistencyLevel::Strong)
+        .await
+        .unwrap();
+    assert_eq!(projected.len(), results.len());
+    assert!(projected
+        .iter()
+        .all(|doc| doc.vector.is_none() && doc.named_vectors.is_empty()));
+    assert!(!rec_store.snapshot_reads().iter().any(|r| r.path == seg_key));
+
     // =========================================================================
     // 2. Cold standalone expand_graph:
     //    MUST download STRICTLY 0 BYTES of ANY vector space or ft.idx!

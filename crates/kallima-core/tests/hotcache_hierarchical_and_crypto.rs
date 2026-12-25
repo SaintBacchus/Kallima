@@ -1177,23 +1177,50 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
         check_pages(&store.snapshot_reads(), &recovered.results);
         assert_eq!(fs::read(&block).unwrap(), saved);
 
-        // A point lookup upgrades the partial cache, including the short last page.
+        // Point reads retain the partial cache. The short last page is
+        // fetched exactly once, even for duplicate IDs with a miss between.
+        store.clear_reads();
         let full = local.join(DOCS_KCOL_FILE);
         assert!(!full.exists());
         let last = make_doc(n_docs - 1);
         let docs = reopened
             .get(
                 "ns_v2",
-                std::slice::from_ref(&last.id),
+                &[last.id.clone(), "absent".into(), last.id.clone()],
                 false,
                 ConsistencyLevel::Strong,
             )
             .await
             .unwrap();
-        assert_eq!(docs.len(), 1);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0], docs[1]);
         assert_eq!(docs[0].id, last.id);
         assert_eq!(docs[0].text, last.text);
         assert_eq!(docs[0].attributes, last.attributes);
+        assert!(!full.exists());
+        for (index, page) in pages.iter().enumerate() {
+            let received: u64 = store
+                .snapshot_reads()
+                .iter()
+                .filter(|r| r.path == seg2_key.as_ref())
+                .map(|r| range_overlap(&r.range, &page.range))
+                .sum();
+            let wanted =
+                index == pages.len() - 1 && index != row(&first.results[0]) / KCOL_BLOCK_SIZE;
+            assert_eq!(
+                received,
+                if wanted {
+                    page.range.end - page.range.start
+                } else {
+                    0
+                }
+            );
+        }
+        // Bulk users may still explicitly upgrade the lazy reader.
+        reopened
+            .count("ns_v2", None, ConsistencyLevel::Strong)
+            .await
+            .unwrap();
         assert_eq!(fs::metadata(full).unwrap().len(), docs_entry.raw_len);
     }
 
@@ -2021,4 +2048,95 @@ async fn test_kenc_v1_streaming_multipart_and_tamper_rejection() {
     assert!(storage.get_range(&key, 130_000..160_000).await.is_err());
     let untouched_b0 = storage.get_range(&key, 100..4096).await.unwrap().unwrap();
     assert_eq!(untouched_b0.as_ref(), &plain[100..4096]);
+}
+
+#[tokio::test]
+async fn point_batches_resolve_visibility_before_reading_payloads() {
+    let RankedTiers {
+        dir,
+        store,
+        clock,
+        mut cfg,
+        pages,
+        ..
+    } = build_ranked_tiers(&[4, 2, 1]).await;
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    cfg.cache.dir = dir.path().join("point-writer");
+    let writer = KallimaEngine::open_with(
+        cfg.clone(),
+        default_registry(),
+        clock.clone(),
+        storage.clone(),
+    )
+    .unwrap();
+    let epoch = load_latest_manifest(&storage, "tiers")
+        .await
+        .unwrap()
+        .unwrap()
+        .epoch;
+    writer
+        .upsert(
+            "tiers",
+            vec![UpsertDoc {
+                id: "4-0000".into(),
+                text: Some("replacement".into()),
+                ttl_secs: Some(2),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    writer
+        .delete("tiers", vec!["2-0000".to_owned()])
+        .await
+        .unwrap();
+    cfg.cache.dir = dir.path().join("point-reader");
+    let reader = KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage).unwrap();
+    let ids = ["1-0000", "missing", "2-0000", "4-0000", "1-0000"].map(str::to_owned);
+    let get = || reader.get("tiers", &ids, true, ConsistencyLevel::Strong);
+    let payload_reads = || {
+        store
+            .snapshot_reads()
+            .iter()
+            .filter(|r| {
+                pages
+                    .get(&r.path)
+                    .is_some_and(|p| range_overlap(&r.range, p) > 0)
+            })
+            .count()
+    };
+    store.clear_reads();
+    let result = get().await.unwrap();
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].text.as_deref(), Some("needle tier1"));
+    assert_eq!(result[1].text.as_deref(), Some("replacement"));
+    assert_eq!(result[0], result[2]);
+    assert_eq!(payload_reads(), 1);
+    clock.advance_ms(2000);
+    store.clear_reads();
+    assert_eq!(get().await.unwrap(), vec![result[0].clone(); 2]);
+    assert_eq!(payload_reads(), 0);
+    let historical = reader
+        .get_at(
+            "tiers",
+            &ids,
+            Some(kallima_core::schema::SnapshotRef::Epoch(epoch)),
+            false,
+            ConsistencyLevel::Strong,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        historical
+            .iter()
+            .map(|d| d.text.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "needle tier1",
+            "needle tier2",
+            "needle tier4",
+            "needle tier1"
+        ]
+    );
+    assert_eq!(payload_reads(), 2);
 }

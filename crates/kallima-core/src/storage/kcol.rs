@@ -1276,6 +1276,7 @@ pub struct KcolReader {
     col_by_id: HashMap<u32, usize>,
     overflow_col_idx: Option<usize>,
     id_to_idx: HashMap<String, u32>,
+    sorted_ids: bool,
 }
 
 /// Owned by one compaction pass, never by the shared reader. A sorted merge
@@ -1476,28 +1477,39 @@ impl KcolReader {
             }
         }
 
-        // Build `id_to_idx` directly from raw UTF-8 `ids` slice (zero JSON parsing!) when requested.
-        let mut id_to_idx = if build_id_index {
-            HashMap::with_capacity(num_docs)
-        } else {
-            HashMap::new()
-        };
+        // Partial readers already map the entire ID column. Validate its
+        // order during the UTF-8 pass and use it directly when strictly sorted.
+        // Unsorted files and duplicates retain the original last-row-wins map.
+        let mut sorted_ids = frames.is_some() && build_id_index;
+        let mut id_to_idx = HashMap::new();
         if build_id_index {
             let ids_slice = &mmap[footer.ids.offset as usize..ids_end];
             let str_base = (num_docs + 1) * 4;
-            for i in 0..num_docs {
+            let checked_id = |i: usize| -> Result<&str> {
                 let s = read_u32_le(ids_slice, i * 4) as usize;
                 let e = read_u32_le(ids_slice, (i + 1) * 4) as usize;
-                if str_base + e > ids_slice.len() || s > e {
-                    return Err(KallimaError::CorruptArtifact(
-                        "docs.kcol id slice out of bounds".into(),
-                    ));
+                let id = ids_slice[str_base..].get(s..e).ok_or_else(|| {
+                    KallimaError::CorruptArtifact("docs.kcol id slice out of bounds".into())
+                })?;
+                std::str::from_utf8(id)
+                    .map_err(|err| KallimaError::CorruptArtifact(format!("invalid id utf8: {err}")))
+            };
+            if sorted_ids {
+                let mut previous = None;
+                for i in 0..num_docs {
+                    let id = checked_id(i)?;
+                    if previous.is_some_and(|prev| prev >= id) {
+                        sorted_ids = false;
+                        break;
+                    }
+                    previous = Some(id);
                 }
-                let id_str =
-                    std::str::from_utf8(&ids_slice[str_base + s..str_base + e]).map_err(|err| {
-                        KallimaError::CorruptArtifact(format!("invalid id utf8: {err}"))
-                    })?;
-                id_to_idx.insert(id_str.to_string(), i as u32);
+            }
+            if !sorted_ids {
+                id_to_idx.reserve(num_docs);
+                for i in 0..num_docs {
+                    id_to_idx.insert(checked_id(i)?.to_owned(), i as u32);
+                }
             }
         }
 
@@ -1510,6 +1522,7 @@ impl KcolReader {
             col_by_id,
             overflow_col_idx,
             id_to_idx,
+            sorted_ids,
         })
     }
 
@@ -1525,7 +1538,19 @@ impl KcolReader {
 
     #[inline]
     pub fn get_idx(&self, doc_id: &str) -> Option<u32> {
-        self.id_to_idx.get(doc_id).copied()
+        if !self.sorted_ids {
+            return self.id_to_idx.get(doc_id).copied();
+        }
+        let (mut lo, mut hi) = (0, self.footer.num_docs);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.doc_id(mid).cmp(doc_id) {
+                std::cmp::Ordering::Equal => return Some(mid),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1849,7 +1874,14 @@ impl KcolReader {
     }
 
     pub fn iter_ids(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.id_to_idx.iter().map(|(k, &v)| (k.as_str(), v))
+        let end = if self.sorted_ids {
+            self.footer.num_docs
+        } else {
+            0
+        };
+        (0..end)
+            .map(|i| (self.doc_id(i), i))
+            .chain(self.id_to_idx.iter().map(|(k, &v)| (k.as_str(), v)))
     }
 
     /// Returns all per-column [`ColumnStats`] embedded in the `docs.kcol` footer (0 data IO!).
@@ -3071,7 +3103,7 @@ impl KcolReader {
     #[cfg(any(test, feature = "experimental-routing"))]
     pub(crate) fn check_replay_layout(&self) -> Result<()> {
         self.check_page_layout()?;
-        if self.id_to_idx.len() != self.num_docs {
+        if !self.sorted_ids && self.id_to_idx.len() != self.num_docs {
             return Err(KallimaError::CorruptArtifact(
                 "invalid KCOL replay layout".into(),
             ));
@@ -4240,6 +4272,16 @@ mod tests {
         compact.extend_from_slice(&crc32fast::hash(&compact).to_le_bytes());
         fs::write(&meta, &compact)?;
         let reader = KcolReader::open_metadata(&meta, &lengths)?;
+        assert!(reader.sorted_ids && reader.id_to_idx.is_empty());
+        reader.check_replay_layout()?;
+        assert_eq!(reader.iter_ids().count(), docs.len());
+        for (id, idx) in reader.iter_ids() {
+            assert_eq!(id, docs[idx as usize].id);
+            assert_eq!(reader.get_idx(id), Some(idx));
+        }
+        for missing in ["", "doc_0001a", "doc_0700"] {
+            assert_eq!(reader.get_idx(missing), None);
+        }
         assert!(reader.has_overflow_column() && reader.has_bitemporal() && reader.has_actr());
         for row in [0, 1, 255, 256, 512, 699] {
             let actual =
@@ -4271,6 +4313,42 @@ mod tests {
         compact[KCOL_HEADER_LEN] ^= 1;
         fs::write(&meta, compact)?;
         assert!(KcolReader::open_metadata(&meta, &lengths).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_index_preserves_unsorted_and_duplicate_id_semantics() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("docs.kcol");
+        let meta = dir.path().join("docs.kcol.meta");
+        for duplicate in [false, true] {
+            let mut docs = sample_docs(4);
+            docs.swap(1, 2);
+            if duplicate {
+                docs[3].id = docs[0].id.clone();
+            }
+            write_kcol(&docs, &path)?;
+            let raw = fs::read(&path)?;
+            let chunk = text_ranges(&path)?[0].clone();
+            let mut data = raw[..chunk.start as usize].to_vec();
+            data.extend_from_slice(&raw[chunk.end as usize..]);
+            data.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
+            fs::write(&meta, data)?;
+            let lengths = [
+                chunk.start,
+                chunk.end - chunk.start,
+                raw.len() as u64 - chunk.end,
+            ];
+            let reader = KcolReader::open_metadata(&meta, &lengths)?;
+            assert!(!reader.sorted_ids);
+            assert_eq!(reader.get_idx("doc_0001"), Some(2));
+            assert_eq!(
+                reader.get_idx("doc_0000"),
+                Some(if duplicate { 3 } else { 0 })
+            );
+            assert_eq!(reader.iter_ids().count(), 4 - usize::from(duplicate));
+            assert_eq!(reader.check_replay_layout().is_err(), duplicate);
+        }
         Ok(())
     }
 

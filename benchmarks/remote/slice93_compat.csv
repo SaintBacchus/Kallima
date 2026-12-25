@@ -1,0 +1,5 @@
+case,arm,requests,download,wall_us,segment_requests,segment_bytes,wal_requests,wal_bytes
+small,before,4,39994,100412,1,38571,0,0
+small,after,4,39994,93859,1,38571,0,0
+patch,before,404,1976547549,8363705,400,1976521445,1,231
+patch,after,404,1976547549,8444305,400,1976521445,1,231
