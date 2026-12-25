@@ -1436,13 +1436,24 @@ async fn assert_strict_zero_byte_range_isolation_for_engine(vector_engine: &str)
     let (a, b) = tokio::join!(get(), get());
     assert_eq!(a.unwrap(), b.unwrap());
     let reads = rec_store.snapshot_reads();
-    for span in [&span_prim_dvec, &span_body_dvec, &span_title_dvec] {
+    for (span, dim) in [
+        (&span_prim_dvec, 32),
+        (&span_body_dvec, 256),
+        (&span_title_dvec, 16),
+    ] {
         let bytes: u64 = reads
             .iter()
             .filter(|r| r.path == seg_key)
             .map(|r| overlap_bytes(&r.range, span))
             .sum();
-        assert_eq!(bytes, span.end - span.start);
+        // Raw columns share the header, one 4-byte slot and one row.
+        // A compressed legacy column still needs one complete CRC-checked fill.
+        let expected = if vector_engine.starts_with("ivf-rabitq") {
+            20 + 4 + 4 * dim
+        } else {
+            span.end - span.start
+        };
+        assert_eq!(bytes, expected);
     }
 
     // A title-only reader can subsequently resolve every vector projection
@@ -1729,5 +1740,175 @@ async fn graph_limits_apply_only_to_eligible_evidence() -> kallima_core::Result<
         assert_eq!(hits.results.len(), 1);
         assert_eq!(hits.results[0].id, "visible");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn point_reads_sparse_raw_rows_on_tiny_segments() -> kallima_core::Result<()> {
+    use kallima_core::storage::kseg::{EntryEncoding, DOCS_VEC_HEADER_SIZE};
+
+    let root = tempdir()?;
+    let store = Arc::new(RecordingObjectStore::new());
+    let storage = Arc::new(StorageClient::new(store.clone(), None));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let open = |cache: &str| {
+        let mut cfg = EngineConfig {
+            default_vector_engine: "ivf-rabitq-v1".into(),
+            ..Default::default()
+        };
+        cfg.cache.dir = root.path().join(cache);
+        KallimaEngine::open_with(cfg, default_registry(), clock.clone(), storage.clone())
+    };
+    let ns = "sparse_point";
+    let docs: Vec<_> = (0..16)
+        .map(|i| {
+            let mut doc = UpsertDoc {
+                id: format!("d{i:02}"),
+                text: Some("item".into()),
+                ..Default::default()
+            };
+            if !matches!(i, 1 | 5 | 8) {
+                let mut v = make_unit_vec(i, 32);
+                v[0] = -0.0;
+                doc.vector = Some(v);
+            }
+            if !matches!(i, 1 | 2 | 10) {
+                doc.named_vectors
+                    .insert("title".into(), make_unit_vec(i + 100, 16));
+            }
+            doc
+        })
+        .collect();
+    let writer = open("writer")?;
+    writer.upsert(ns, docs.clone()).await?;
+    let report = writer.compact_full(ns).await?;
+    assert!(report.performed && report.segment_size_bytes < 64 * 1024);
+    drop(writer);
+    let manifest = load_latest_manifest(&storage, ns).await?.unwrap();
+    assert_eq!(manifest.segments.len(), 1);
+    let seg = &manifest.segments[0].seg_id;
+    let key = storage.segment_key(ns, seg);
+    let footer = read_kseg_v2_footer(&storage, ns, seg).await;
+
+    let reader = open("reader")?;
+    let order = [7, 3, 1, 4, 7, 2, 8];
+    let ids = order.map(|i: usize| docs[i].id.clone());
+    let get = || reader.get(ns, &ids, true, ConsistencyLevel::Strong);
+    store.clear_reads();
+    let hits = get().await?;
+    assert_eq!(hits.len(), order.len());
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for (hit, i) in hits.iter().zip(order) {
+        let want = &docs[i];
+        assert_eq!(hit.id, want.id);
+        assert_eq!(
+            hit.vector.as_deref().map(bits),
+            want.vector.as_deref().map(bits)
+        );
+        assert_eq!(hit.named_vectors.len(), want.named_vectors.len());
+        assert_eq!(
+            hit.named_vectors.get("title").map(|v| bits(v)),
+            want.named_vectors.get("title").map(|v| bits(v))
+        );
+    }
+    let reads = store.snapshot_reads();
+    let ranges = |span: Range<u64>| {
+        let mut spans: Vec<_> = reads
+            .iter()
+            .filter(|r| r.path == key.as_ref() && overlap_bytes(&r.range, &span) > 0)
+            .map(|r| r.range.start.max(span.start)..r.range.end.min(span.end))
+            .collect();
+        spans.sort_by_key(|r| r.start);
+        spans
+    };
+    for name in [VEC_ARTIFACT_FILE, "vec.title.idx", FT_ARTIFACT_FILE] {
+        let e = footer.entry(name).unwrap();
+        assert!(ranges(e.offset..e.end()).is_empty(), "{name}");
+    }
+    // Physical slots, not document ordinals. Only adjacent hits share a request.
+    for (name, width, ends) in [
+        (DOCS_VEC_FILE, 128, [1, 4, 5, 6]),
+        ("docs_vec.title.bin", 64, [1, 3, 5, 7]),
+    ] {
+        let e = footer.entry(name).unwrap();
+        assert_eq!(e.encoding, EntryEncoding::Raw);
+        let base = e.offset + DOCS_VEC_HEADER_SIZE as u64 + 16 * 4;
+        let [a, b, c, d] = ends.map(|slot: u64| base + slot * width);
+        assert_eq!(ranges(base..e.end()), [a..b, c..d], "{name}");
+    }
+    store.clear_reads();
+    assert_eq!(get().await?, hits);
+    assert!(!store
+        .snapshot_reads()
+        .iter()
+        .any(|r| r.path == key.as_ref()));
+
+    // Reopen partial KSG2 without its directory. A locally complete
+    // docs.kcol does not mean that its vector columns are present.
+    let directory = root
+        .path()
+        .join("reader/ns")
+        .join(ns)
+        .join(format!("seg_{seg}"))
+        .join(kallima_core::storage::kseg::KSEG_V2_FOOTER_CACHE_FILE);
+    std::fs::remove_file(&directory)?;
+    let reopened = open("reader")?;
+    assert_eq!(
+        reopened
+            .get(ns, &ids, true, ConsistencyLevel::Strong)
+            .await?,
+        hits
+    );
+    assert!(directory.exists());
+    // Old packers could infer a primary dimension without storing it.
+    let mut local_footer = footer.clone();
+    local_footer.meta.vector_dim = None;
+    std::fs::write(&directory, serde_json::to_vec(&local_footer).unwrap())?;
+    let legacy = open("reader")?;
+    assert_eq!(
+        legacy.get(ns, &ids, true, ConsistencyLevel::Strong).await?,
+        hits
+    );
+
+    // A malformed uncached row must not poison subsequent reads of the same slot.
+    let original = storage.get_bytes(&key).await?.unwrap();
+    let slots = footer.entry(DOCS_VEC_FILE).unwrap().offset as usize + DOCS_VEC_HEADER_SIZE;
+    // A dense slot number may be in bounds yet illegally shared by two hits.
+    let test_ids = [docs[0].id.clone(), docs[2].id.clone()];
+    for (case, bad_slot) in [-2i32, 13, 0].into_iter().enumerate() {
+        let mut broken = original.to_vec();
+        broken[slots + 8..slots + 12].copy_from_slice(&bad_slot.to_le_bytes());
+        storage.put_overwrite(&key, broken.into()).await?;
+        let fresh = open(&format!("bad-slot-{case}"))?;
+        assert!(matches!(
+            fresh
+                .get(ns, &test_ids, true, ConsistencyLevel::Strong)
+                .await,
+            Err(KallimaError::CorruptArtifact(_))
+        ));
+    }
+    // A valid permutation is resolved via actual slots, not physical ordinals.
+    let mut permuted = original.to_vec();
+    permuted[slots..slots + 4].copy_from_slice(&1i32.to_le_bytes());
+    permuted[slots + 8..slots + 12].copy_from_slice(&0i32.to_le_bytes());
+    storage.put_overwrite(&key, permuted.into()).await?;
+    let swapped = open("permuted")?
+        .get(ns, &test_ids, true, ConsistencyLevel::Strong)
+        .await?;
+    assert_eq!(swapped[0].vector, docs[2].vector);
+    assert_eq!(swapped[1].vector, docs[0].vector);
+
+    let mut corrupt = original.to_vec();
+    let last = footer.entry(DOCS_VEC_FILE).unwrap().end() as usize - 128;
+    corrupt[last..last + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    storage.put_overwrite(&key, corrupt.into()).await?;
+    let last_id = [docs[15].id.clone()];
+    let fetch = || reader.get(ns, &last_id, true, ConsistencyLevel::Strong);
+    assert!(matches!(
+        fetch().await,
+        Err(KallimaError::CorruptArtifact(_))
+    ));
+    storage.put_overwrite(&key, original).await?;
+    assert_eq!(fetch().await?[0].vector, docs[15].vector);
     Ok(())
 }

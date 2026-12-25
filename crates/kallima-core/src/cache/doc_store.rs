@@ -1,3 +1,5 @@
+mod point_vectors;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
@@ -10,7 +12,7 @@ use super::lazy_docs::{LazyDocs, TextRead};
 use super::{parse_named_docs_vec_space_from_file, NamespaceCacheManager, OpenedSegment};
 use crate::error::{KallimaError, Result};
 use crate::storage::kcol::KcolReader;
-use crate::storage::kseg::{KsegEntrySpec, KsegV2Footer};
+use crate::storage::kseg::{EntryEncoding, KsegEntrySpec, KsegV2Footer};
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
 use crate::types::{is_valid_at, Document, ValidityScope};
 
@@ -311,7 +313,14 @@ impl MmapDocStore {
                         .is_some_and(|space| !self.has_named_lossless_vectors(space))
                 }
             })
-            .map(|entry| (entry.clone(), OnceCell::new()))
+            .map(|entry| {
+                let reader = if entry.encoding == EntryEncoding::Raw {
+                    ColumnReader::Raw(point_vectors::RawColumn::new(footer, entry))
+                } else {
+                    ColumnReader::Local(OnceCell::new())
+                };
+                (entry.clone(), reader)
+            })
             .collect();
         if !entries.is_empty() {
             self.deferred = Some(Box::new(DeferredVectors {
@@ -742,7 +751,12 @@ impl MmapDocStore {
 
 struct DeferredVectors {
     ns: String,
-    entries: Vec<(KsegEntrySpec, OnceCell<MmapVecSidecar>)>,
+    entries: Vec<(KsegEntrySpec, ColumnReader)>,
+}
+
+enum ColumnReader {
+    Raw(point_vectors::RawColumn),
+    Local(OnceCell<MmapVecSidecar>),
 }
 
 impl NamespaceCacheManager {
@@ -758,8 +772,16 @@ impl NamespaceCacheManager {
             return Ok(());
         };
         let key = self.storage.segment_key(&source.ns, &reader.seg_id);
-        for (entry, cell) in &source.entries {
+        for (entry, column) in &source.entries {
             crate::runtime::check_current_interrupt_now()?;
+            let cell = match column {
+                ColumnReader::Raw(raw) => {
+                    raw.fill(self, &key, entry, reader.docs.len(), rows, out)
+                        .await?;
+                    continue;
+                }
+                ColumnReader::Local(cell) => cell,
+            };
             // Concurrent hits in the same view share the fill. A cancelled or
             // failed initializer leaves this cell available for the next read.
             let sidecar = cell

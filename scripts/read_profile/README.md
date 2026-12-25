@@ -38,3 +38,12 @@ cp "$FIXTURE/entry-map.json" "$RUN/entry-map.json"
 python3 -B scripts/read_profile/verify_points.py 93 "$RUN/formal" | cmp - "$RUN/formal.csv"
 python3 -B scripts/read_profile/verify_points.py 93 "$RUN/formal" --compat | cmp - "$RUN/compat/compat.csv"
 ```
+
+## Slice-94 无损向量行
+
+沿用上述配对和两个诊断视图，阶段参数改为 94。另加三轮新版逐个调用的控制组，使用同样的两次缺失读取暖机，然后依原序单独强读 11 个 ID 并重复。重算时检查目标 f32 字节、区间并集、相邻合并、请求总数与 Range 数。KDVC 头、槽号和实际向量分别计费。
+
+```sh
+python3 -B scripts/read_profile/verify_points.py 94 "$RUN/formal" | cmp - "$RUN/formal.csv"
+python3 -B scripts/read_profile/verify_points.py 94 "$RUN/formal" --compat | cmp - "$RUN/compat/compat.csv"
+```

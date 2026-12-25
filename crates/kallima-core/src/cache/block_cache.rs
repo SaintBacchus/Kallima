@@ -45,7 +45,7 @@ struct CacheEntry {
     data: Arc<[u8]>,
     tier: SegmentTier,
     last_seq: u64,
-    _reservation: MemoryReservation,
+    reservation: MemoryReservation,
 }
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ struct CacheState {
 
 impl CacheState {
     fn link(&mut self, key: Arc<BlockCacheKey>, entry: CacheEntry) {
-        let len = entry.data.len() as u64;
+        let len = entry.reservation.bytes();
         match entry.tier {
             SegmentTier::Probation => self.probation_bytes += len,
             SegmentTier::Protected => self.protected_bytes += len,
@@ -73,7 +73,7 @@ impl CacheState {
     fn unlink(&mut self, key: &BlockCacheKey) -> Option<(Arc<BlockCacheKey>, CacheEntry)> {
         let (key, entry) = self.entries.remove_entry(key)?;
         self.order.remove(&(entry.tier, entry.last_seq));
-        let len = entry.data.len() as u64;
+        let len = entry.reservation.bytes();
         match entry.tier {
             SegmentTier::Probation => self.probation_bytes -= len,
             SegmentTier::Protected => self.protected_bytes -= len,
@@ -173,7 +173,7 @@ impl SegmentedBlockCache {
         let (key, mut entry) = st.unlink(key)?;
         st.seq += 1;
         entry.last_seq = st.seq;
-        if entry.tier == SegmentTier::Probation && data.len() as u64 <= self.protected_cap {
+        if entry.tier == SegmentTier::Probation && entry.reservation.bytes() <= self.protected_cap {
             entry.tier = SegmentTier::Protected;
             self.promotions.fetch_add(1, Ordering::Relaxed);
         }
@@ -213,7 +213,12 @@ impl SegmentedBlockCache {
         bypass_cache: bool,
         replace: bool,
     ) -> bool {
-        let len = data.as_ref().len() as u64;
+        let mut len = data.as_ref().len() as u64;
+        // Tiny point rows need the same key, Arc and LRU nodes as wide
+        // rerank rows. Bound their count without padding the stored bytes.
+        if !replace && len > 0 {
+            len = len.max(256);
+        }
         if bypass_cache || !self.can_hold(len) {
             if bypass_cache {
                 self.bypassed_inserts.fetch_add(1, Ordering::Relaxed);
@@ -275,7 +280,7 @@ impl SegmentedBlockCache {
                 data,
                 tier: SegmentTier::Probation,
                 last_seq: seq,
-                _reservation: reservation,
+                reservation,
             },
         );
         true
@@ -338,7 +343,7 @@ impl MemoryEvictor for SegmentedBlockCache {
                 let Some((_, removed)) = st.pop_oldest(tier) else {
                     break;
                 };
-                freed = freed.saturating_add(removed.data.len() as u64);
+                freed = freed.saturating_add(removed.reservation.bytes());
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -349,6 +354,20 @@ impl MemoryEvictor for SegmentedBlockCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_row_floor_follows_promotion_and_eviction() {
+        let memory = MemoryManager::new(4096);
+        let cache = SegmentedBlockCache::new(1024, memory.clone());
+        let key = BlockCacheKey::new("seg", "rerank/0-4");
+        assert!(cache.insert_row(key.clone(), &[1; 4], false));
+        assert_eq!(cache.stats().probation_bytes, 256);
+        assert_eq!(cache.get(&key, false).unwrap().len(), 4);
+        assert_eq!(cache.stats().protected_bytes, 256);
+        assert_eq!(memory.used_bytes(), 256);
+        assert_eq!(cache.evict_bytes(1), 256);
+        assert_eq!(memory.used_bytes(), 0);
+    }
 
     #[test]
     fn small_rows_make_room_for_partitions_in_lru_order() {

@@ -16,6 +16,7 @@ else:
     from verify import CLASSES, partition, read
 
 PROFILE = Path(__file__).resolve().parent
+MATRIX_SHA256 = "dfc465421d082a5fa23d393c79db916e39960d112e69b715fe9748b944ac0455"
 N = 10_000_000
 INPUTS = {"first": [0], "last": [N-1], "missing": [N],
           "batch": [500, 99, 300, N, 200, 0, 500, 99, 25_600, N-1, 100]}
@@ -54,6 +55,7 @@ def ranges(events, entries, op):
     target = {i for i in INPUTS[op] if i < N}
     required_pages, required_rows = set(), set()
     actual_pages, actual_rows, vec_segments = [], [], set()
+    metadata, actual_metadata = set(), []
     for path, obj in entries.items():
         frames = obj["docs_frame_edges"]
         for i in target:
@@ -62,7 +64,11 @@ def ranges(events, entries, op):
             row = i // 100
             page = row // 256
             required_pages.add((path, frames[page+1], frames[page+2]))
-            lo = obj["kdvc_edges"][2]+row*128
+            base, slots, data, _ = obj["kdvc_edges"]
+            require(slots == base+20 and data == slots+400_000, "unexpected slot layout")
+            metadata.add((path, base, slots))
+            metadata.add((path, slots+4*row, slots+4*row+4))
+            lo = data+row*128
             required_rows.add((path, lo, lo+128))
     for event in events:
         if not event["alias"] or not event["size"]:
@@ -75,10 +81,11 @@ def ranges(events, entries, op):
         dv, _, data, stop = obj["kdvc_edges"]
         if start < stop and end > dv:
             vec_segments.add(path)
-        for a, b, dest in [(edges[1], edges[-2], actual_pages), (data, stop, actual_rows)]:
+        for a, b, dest in [(edges[1], edges[-2], actual_pages),
+                           (dv, data, actual_metadata), (data, stop, actual_rows)]:
             if start < b and end > a:
                 dest.append((path, max(a, start), min(b, end)))
-    return required_pages, required_rows, actual_pages, actual_rows, vec_segments
+    return required_pages, required_rows, actual_pages, actual_rows, vec_segments, metadata, actual_metadata
 
 
 def exact(goal, got):
@@ -109,7 +116,7 @@ def verify(folder, stage):
         require(all(segment[k] == obj[k] for k in ("shard", "size", "sha256"))
                 and segment["rows"] == 100_000 and len(obj["docs_frame_edges"]) == 394
                 and obj["kdvc_edges"][3]-obj["kdvc_edges"][2] == 128*100_000, "wrong physical map")
-    require(w["matrix"] == layout["embeddings_sha256"] and set(w["docs"]) == {key(i) for i in ROWS}
+    require(w["matrix"] == MATRIX_SHA256 == layout["embeddings_sha256"] and set(w["docs"]) == {key(i) for i in ROWS}
             and digest(folder/"corpus.json") == CORPUS_SHA256 == w["corpus"] == layout["corpus_sha256"]
             and w["shards"] == {str(i%100): corpus["files"][i%100]["sha256"] for i in ROWS}, "source")
     for name, doc in w["docs"].items():
@@ -146,7 +153,7 @@ def verify(folder, stage):
                     require(stats["requests"] == calls, ("hot reads should only LIST", ctx, methods))
                 sizes = {k: stats["by_class"].get(k, 0) for k in CLASSES}
                 require(sum(sizes.values()) == stats["download"], ("accounting", ctx))
-                pages, raw, got_pages, got_raw, vec_segments = ranges(events, entries, op)
+                pages, raw, got_pages, got_raw, vec_segments, meta, got_meta = ranges(events, entries, op)
                 if arm == "after":
                     require(not sizes["ft.idx"] and not sizes["vec.idx"], ("unrequested index", ctx))
                     # Reopen can retain either set of disk pages. All other starts have disjoint hit pages.
@@ -156,6 +163,9 @@ def verify(folder, stage):
                         require(not got_pages or exact(pages, got_pages), ("reopen KCOL", ctx))
                     valid = {p for p, _, _ in raw} if vectors else set()
                     require(vec_segments <= valid, ("unexpected KDVC request", ctx, vec_segments-valid))
+                    if stage == 94:
+                        require(exact(meta if vectors and not repeat else [], got_meta),
+                                ("wrong KDVC header or slots", ctx))
                     if stage == 94 and vectors and state not in ("reopen", "hot"):
                         require(exact(raw, got_raw), ("wrong KDVC rows", ctx))
                         if op == "batch" and label != "serial":

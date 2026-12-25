@@ -2375,7 +2375,11 @@ impl NamespaceCacheManager {
         }
 
         // Case B: Legacy `.kseg v1` completely unpacked on disk (no `kseg_v2_footer.json`).
-        if seg_dir.join(SEG_META_FILE).exists() && !seg_dir.join(lazy_docs::META_FILE).exists() {
+        // KSG2 may retain a complete KCOL but only some of its sidecars
+        // after interruption or eviction. Only a real v1 directory is final.
+        if seg_dir.join(SEG_META_FILE).exists()
+            && seg_dir.join(crate::storage::kseg::DOCS_JSONL_FILE).exists()
+        {
             return Ok(true);
         }
 
@@ -2414,7 +2418,14 @@ impl NamespaceCacheManager {
             self.storage.head_size(&key).await?.unwrap_or(0)
         };
 
-        if total_size <= PARTIAL_RANGE_MIN_SEG_BYTES || total_size < KSEG_V2_TRAILER_LEN as u64 {
+        // Only RaBitQ packs a tiny KDVC as Raw. Preserve one-GET
+        // verification for legacy compressed tiny segments, and never
+        // discard a repair by unpacking over an existing partial directory.
+        let point_ranges =
+            needs == SegmentNeeds::point() && (is_rabitq || seg_ref.docs_tail_bytes.is_some());
+        if (total_size <= PARTIAL_RANGE_MIN_SEG_BYTES && !seg_dir.exists() && !point_ranges)
+            || total_size < KSEG_V2_TRAILER_LEN as u64
+        {
             let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
                 KallimaError::CorruptArtifact(format!(
                     "missing segment object {} for namespace {ns}",
