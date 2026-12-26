@@ -503,6 +503,30 @@ pub trait VectorReader: Send + Sync {
         self.search(query, vector_stage1_k(candidate_k, true), Some(predicate))
     }
 
+    /// Optional cross-segment planning for the flat two-bit cosine reader.
+    /// Return the protected prefix length and at most 48 scores in the
+    /// fourth wave, descending by total_cmp then ascending by leaf ID.
+    /// Opting in also requires implementing search_with_probe_cap.
+    fn global_probe_tail(
+        &self,
+        _query: &[f32],
+        _candidate_k: usize,
+    ) -> Result<Option<(usize, Vec<f32>)>> {
+        Ok(None)
+    }
+
+    /// Apply a planner-selected prefix of the ordinary 4x leaf list,
+    /// retaining the original candidate window and visibility predicate.
+    fn search_with_probe_cap(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+        predicate: &dyn DocIdPredicate,
+        _cap: usize,
+    ) -> Result<Vec<VectorHit>> {
+        self.search_with_probe_multiplier(query, candidate_k, predicate, 4)
+    }
+
     /// Produce one branch of a multi-branch query before exact rescoring.
     /// Readers with a Range counterpart can match its partition selection.
     /// The predicate remains authoritative, even when summaries are available.

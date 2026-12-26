@@ -2,6 +2,7 @@
 //! are spawned, so they share the caller's range semaphore and cancellation
 //! context, and at most one segment can do CPU work at a time.
 
+mod global;
 mod reuse;
 pub(super) use reuse::CachedWindow;
 
@@ -28,7 +29,11 @@ use crate::runtime::{
 pub(super) enum ProbePlan {
     Disabled,
     Single,
-    LowDim { multiplier: usize, bytes: u64 },
+    LowDim {
+        multiplier: usize,
+        bytes: u64,
+        caps: Vec<usize>,
+    },
     Shared(Vec<(usize, f32)>),
 }
 
@@ -197,7 +202,11 @@ impl LazyVectorQuery<'_> {
             return Ok(if bytes == 0 {
                 ProbePlan::Disabled
             } else {
-                ProbePlan::LowDim { multiplier, bytes }
+                ProbePlan::LowDim {
+                    multiplier,
+                    bytes,
+                    caps: Vec::new(),
+                }
             });
         }
         if self.segments.len() == 1 {
@@ -498,6 +507,7 @@ impl LazyVectorQuery<'_> {
                     .transpose()?,
                 probes.limit(idx),
                 probes.multiplier(),
+                probes.cap(idx),
                 &seg.reader.docs,
                 pred,
                 self.req.filter.as_ref(),

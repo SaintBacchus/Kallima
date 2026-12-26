@@ -1672,6 +1672,12 @@ impl KcolReader {
         self.num_docs == 0
     }
 
+    /// Only expose an ID interval when open verified strict ordering.
+    pub(crate) fn ordered_id_bounds(&self) -> Option<(&str, &str)> {
+        (self.sorted_ids && !self.is_empty())
+            .then(|| (self.doc_id(0), self.doc_id(self.footer.num_docs - 1)))
+    }
+
     /// Point lookups need no filter construction on cold open or restart.
     /// A search reader checks many missing IDs against every newer segment.
     pub(crate) fn prepare_id_filter(&mut self) -> Result<()> {

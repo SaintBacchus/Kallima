@@ -638,7 +638,8 @@ def test_live_oss_python_sdk_slices_1_to_5_if_env_present(tmp_path):
             writer.delete_namespace(branch_ns)
 
 
-def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
+@pytest.fixture
+def recorded_ivf_configs(monkeypatch):
     native = kallima._NativeEngine
     configs = []
 
@@ -649,6 +650,31 @@ def test_adaptive_ivf_probes_are_independent_of_range_scheduling(monkeypatch):
             return native.open_from_json(config, threads)
 
     monkeypatch.setattr(kallima, "_NativeEngine", RecordingEngine)
+    return configs
+
+
+def test_global_ivf_probes_require_explicit_boolean_opt_in(recorded_ivf_configs):
+    with kallima.open(":memory:", low_dim_ivf_probe_multiplier=4):
+        pass
+    with kallima.open(":memory:", low_dim_ivf_probe_multiplier=4, global_ivf_probes=True):
+        pass
+    with kallima.open(":memory:", global_ivf_probes=True):
+        pass
+    default, enabled, ordinary = recorded_ivf_configs
+    assert default["global_ivf_probes"] is False
+    assert enabled["global_ivf_probes"] is True
+    assert enabled["low_dim_ivf_probe_multiplier"] == 4
+    assert enabled["adaptive_ivf_probes"] is False
+    assert ordinary["global_ivf_probes"] is True
+    assert ordinary["low_dim_ivf_probe_multiplier"] == 1
+    for invalid in (0, 1, 1.0, "false", "true", None):
+        with pytest.raises(ValueError, match="global_ivf_probes"):
+            kallima.open(":memory:", global_ivf_probes=invalid)
+    assert len(recorded_ivf_configs) == 3
+
+
+def test_adaptive_ivf_probes_are_independent_of_range_scheduling(recorded_ivf_configs):
+    configs = recorded_ivf_configs
     with kallima.open(":memory:", adaptive_ranges=True):
         pass
     with kallima.open(":memory:", adaptive_ivf_probes=True):

@@ -66,12 +66,13 @@ async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
         Arc::new(RecordingObjectStore::new()),
         None,
     ));
-    let open = |name: &str, multiplier| {
+    let open = |name: &str, multiplier, global, width| {
         let mut cfg = EngineConfig {
             storage: StorageConfig::Memory,
             default_vector_engine: "ivf-rabitq-2bit-v1".into(),
             low_dim_ivf_probe_multiplier: multiplier,
-            lazy_vector_concurrency: 2,
+            global_ivf_probes: global,
+            lazy_vector_concurrency: width,
             ..Default::default()
         };
         cfg.cache.dir = dir.path().join(name);
@@ -90,11 +91,11 @@ async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
     };
     for invalid in [0, 9] {
         assert!(matches!(
-            open("invalid", invalid),
+            open("invalid", invalid, false, 2),
             Err(KallimaError::InvalidArgument(_))
         ));
     }
-    let writer = open("writer", 1)?;
+    let writer = open("writer", 1, false, 2)?;
     let end = rows * segments;
     for start in (0..end).step_by(1024) {
         let batch = (start..end.min(start + 1024))
@@ -110,8 +111,8 @@ async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
     writer.compact_bounded(NS, rows, 128 << 20).await?;
     let manifest = load_latest_manifest(&storage, NS).await?.unwrap();
     assert_eq!(manifest.segments.len(), segments);
-    let control = open("base", 1)?;
-    let reader = open("wider", 2)?;
+    let control = open("base", 1, false, 2)?;
+    let reader = open("wider", 2, false, 2)?;
     let query = QueryRequest {
         vector: Some(make_unit_vec(17, DIM)),
         profile: true,
@@ -181,8 +182,24 @@ async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
     let full = reader.query(NS, query.clone()).await?;
     assert_eq!(signature(&cold), signature(&full));
     assert_eq!(full.profile.unwrap().candidates_stage1, 128);
+    check_global_low_dim_probes(NS, hierarchical, &query, |name, global, width| {
+        open(name, 4, global, width)
+    })
+    .await?;
     let removed = cold.results[0].id.clone();
     writer.delete(NS, vec![removed.clone()]).await?;
+    if !hierarchical {
+        // A pending WAL tombstone disqualifies even an unfiltered query.
+        let global = open("global-overlay", 4, true, 2)?;
+        let expected = control.query(NS, query.clone()).await?;
+        let actual = global.query(NS, query.clone()).await?;
+        assert!(actual.results.iter().all(|hit| hit.id != removed));
+        assert_eq!(signature(&actual), signature(&expected));
+        assert_eq!(
+            actual.profile.unwrap().partitions_probed,
+            expected.profile.unwrap().partitions_probed
+        );
+    }
     control.warm_namespace(NS, WarmMode::Full).await?;
     let visible = reader.query(NS, query.clone()).await?;
     assert!(visible.results.iter().all(|hit| hit.id != removed));
@@ -190,6 +207,86 @@ async fn check_low_dim_probes(hierarchical: bool) -> kallima_core::Result<()> {
         signature(&visible),
         signature(&control.query(NS, query).await?)
     );
+    Ok(())
+}
+
+async fn check_global_low_dim_probes(
+    ns: &str,
+    hierarchical: bool,
+    query: &QueryRequest,
+    open: impl Fn(&str, bool, usize) -> kallima_core::Result<KallimaEngine>,
+) -> kallima_core::Result<()> {
+    let signature = |r: &kallima_core::engine::QueryResponse| {
+        let p = r.profile.as_ref().unwrap();
+        let hits = r
+            .results
+            .iter()
+            .map(|h| (h.id.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>();
+        (hits, p.candidates_stage1, p.reranked_exact)
+    };
+    let ordinary = open("four-waves", false, 2)?;
+    let baseline = ordinary.query(ns, query.clone()).await?;
+    let p = baseline.profile.as_ref().unwrap();
+    let probes = if hierarchical {
+        // The single v2 segment must retain its own L1 and rerank budgets.
+        p.partitions_probed
+    } else {
+        // Each of the two 26k-row flat segments has 161 leaves. Four waves
+        // of 21 are capped at 80, leaving only 17 per segment in the pool.
+        assert_eq!(p.partitions_probed, 160);
+        assert_eq!((p.candidates_stage1, p.reranked_exact), (128, 128));
+        2 * 63 + 17
+    };
+    // Keep enough rows to exercise filtered ANN instead of the direct-ID path.
+    let filtered = QueryRequest {
+        filter: Some(Filter::Gte {
+            field: "row".into(),
+            value: AttrValue::I64(1000),
+        }),
+        ..query.clone()
+    };
+    let expected = ordinary.query(ns, filtered.clone()).await?;
+    let mut serial = None;
+    for width in [1, 2] {
+        let reader = open(&format!("global-{width}"), true, width)?;
+        let cold = reader.query(ns, query.clone()).await?;
+        let cp = cold.profile.as_ref().unwrap();
+        assert_eq!(cp.partitions_probed, probes);
+        assert_eq!(
+            (cp.partitions_fetched, cp.partitions_cache_hit),
+            (probes, 0)
+        );
+        assert_eq!(cp.candidates_stage1, p.candidates_stage1);
+        assert_eq!(cp.reranked_exact, p.reranked_exact);
+        let actual = signature(&cold);
+        assert_eq!(actual.0.len(), 10);
+        if hierarchical {
+            assert_eq!(actual, signature(&baseline));
+        }
+        assert_eq!(serial.get_or_insert_with(|| actual.clone()), &actual);
+
+        let hot = reader.query(ns, query.clone()).await?;
+        assert_eq!(signature(&hot), actual);
+        let hp = hot.profile.unwrap();
+        assert_eq!(hp.partitions_probed, probes);
+        assert_eq!(
+            (hp.partitions_fetched, hp.partitions_cache_hit),
+            (0, probes)
+        );
+
+        let fallback = reader.query(ns, filtered.clone()).await?;
+        assert_eq!(signature(&fallback), signature(&expected));
+        assert_eq!(
+            fallback.profile.unwrap().partitions_probed,
+            expected.profile.as_ref().unwrap().partitions_probed
+        );
+        reader.warm_namespace(ns, WarmMode::Full).await?;
+        let full = reader.query(ns, query.clone()).await?;
+        assert_eq!(signature(&full), actual);
+        let mp = full.profile.unwrap();
+        assert_eq!((mp.partitions_fetched, mp.partitions_cache_hit), (0, 0));
+    }
     Ok(())
 }
 

@@ -53,6 +53,14 @@ pub struct EngineConfig {
     /// to default settings. Budget failures abort instead of reducing probes.
     #[serde(default = "default_low_dim_ivf_probe_multiplier")]
     pub low_dim_ivf_probe_multiplier: usize,
+    /// Approximate global probing, off by default. Requires a low-dimensional
+    /// probe multiplier of 4, an unfiltered primary cosine query with exact
+    /// reranking and 2–8 fully visible, homogeneous flat 2-bit KRBQ segments.
+    /// Keep the first three waves per segment and the highest-scoring half
+    /// of the fourth wave across segments by centroid score, rounded up.
+    /// Exact rerank limits stay unchanged. Recall may decrease.
+    #[serde(default)]
+    pub global_ivf_probes: bool,
     /// Pool the exact row budget across eligible remote two-bit IVF segments.
     /// Opt in only after measuring recall with the target embedding model.
     #[serde(default)]
@@ -167,6 +175,7 @@ impl Default for EngineConfig {
             default_vector_engine: default_vector_engine(),
             adaptive_ivf_probes: false,
             low_dim_ivf_probe_multiplier: default_low_dim_ivf_probe_multiplier(),
+            global_ivf_probes: false,
             shared_ivf_rerank: false,
             reuse_ivf_window: false,
             cluster_ivf_partitions: false,
@@ -1152,6 +1161,7 @@ mod tests {
         let low = EngineConfig::from_toml_str("low_dim_ivf_probe_multiplier = 4").unwrap();
         assert_eq!(low.low_dim_ivf_probe_multiplier, 4);
         assert!(!low.adaptive_ivf_probes);
+        assert!(!low.global_ivf_probes);
         let cfg = EngineConfig::from_toml_str(
             "adaptive_ivf_probes = true\nshared_ivf_rerank = true\nreuse_ivf_window = true",
         )
@@ -1162,6 +1172,26 @@ mod tests {
         assert!(restored.shared_ivf_rerank);
         assert!(restored.reuse_ivf_window);
         assert!(!restored.io.adaptive_ranges);
+    }
+
+    #[test]
+    fn global_ivf_probes_require_explicit_boolean_opt_in() {
+        assert!(!EngineConfig::default().global_ivf_probes);
+        assert!(!EngineConfig::production_defaults().global_ivf_probes);
+        let legacy: EngineConfig =
+            serde_json::from_str(r#"{"low_dim_ivf_probe_multiplier":4}"#).unwrap();
+        assert!(!legacy.global_ivf_probes);
+        let cfg = EngineConfig::from_toml_str(
+            "low_dim_ivf_probe_multiplier = 4\nglobal_ivf_probes = true",
+        )
+        .unwrap();
+        let restored: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.global_ivf_probes);
+        assert_eq!(restored.low_dim_ivf_probe_multiplier, 4);
+        assert!(!restored.adaptive_ivf_probes);
+        assert!(EngineConfig::from_toml_str("global_ivf_probes = 1").is_err());
+        assert!(serde_json::from_str::<EngineConfig>(r#"{"global_ivf_probes":"false"}"#).is_err());
     }
 
     #[test]

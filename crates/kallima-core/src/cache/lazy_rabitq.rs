@@ -903,6 +903,15 @@ impl LazyRabitqHandle {
             .probe_multiplier_memory(self.nprobe, multiplier, candidate_k, gap)
     }
 
+    pub(crate) fn global_probe_tail(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+    ) -> Result<Option<(usize, Vec<f32>)>> {
+        self.coarse
+            .global_probe_tail(query, self.nprobe, candidate_k)
+    }
+
     pub(crate) fn extra_probe_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
         self.coarse.extra_probe_scores(query, self.nprobe)
     }
@@ -937,6 +946,7 @@ impl LazyRabitqHandle {
             None,
             0,
             1,
+            None,
             docs,
             LazyPredicate::Ids(pred),
             filter,
@@ -982,6 +992,7 @@ impl LazyRabitqHandle {
                 None,
                 0,
                 1,
+                None,
                 docs,
                 LazyPredicate::Ids(pred),
                 // The exact bitmap already includes the filter and read
@@ -1010,6 +1021,7 @@ impl LazyRabitqHandle {
         fusion_nprobe: Option<usize>,
         max_extra: usize,
         multiplier: usize,
+        probe_cap: Option<usize>,
         docs: &MmapDocStore,
         pred: LazyPredicate<'_>,
         filter: Option<&Filter>,
@@ -1184,6 +1196,7 @@ impl LazyRabitqHandle {
             && matches!(pred, LazyPredicate::All | LazyPredicate::Overlay { .. })
         {
             ProbeBudget::low_dim(&self.coarse.header, nprobe, multiplier, candidate_k)
+                .cap_fourth_wave(nprobe, probe_cap)
         } else {
             ProbeBudget::base(nprobe)
         };

@@ -1954,6 +1954,7 @@ def open(
     adaptive_ranges: bool = False,
     adaptive_ivf_probes: bool = False,
     low_dim_ivf_probe_multiplier: int = 1,
+    global_ivf_probes: bool = False,
     shared_ivf_rerank: bool = False,
     reuse_ivf_window: bool = False,
     lazy_vector_concurrency: int = 1,
@@ -1990,6 +1991,15 @@ def open(
     change the approximate candidate order and decrease recall. Measure both
     recall and Range costs before enabling. Queries that exceed the reserved
     memory budget fail without silently lowering the multiplier.
+
+    `global_ivf_probes=True` enables approximate cross-segment probing only
+    with `low_dim_ivf_probe_multiplier=4`. It applies to eligible unfiltered
+    primary cosine queries with exact reranking across 2–8 fully visible,
+    homogeneous low-dimensional flat 2-bit KRBQ segments. Each segment keeps
+    its first three probe waves. The fourth wave ranks centroids across
+    all segments and keeps the highest-scoring half, rounded up.
+    Per-segment exact rerank limits stay unchanged. This can reduce
+    Range requests and lower recall. Disabled by default.
 
     `shared_ivf_rerank=True` lets unfiltered, high-dimensional cosine queries
     share a window of up to max(5 * top_k, 32) candidates for exact scoring
@@ -2050,6 +2060,8 @@ def open(
         raise ValueError("s3_head_page_keys must be an integer between 1 and 1000")
     if type(low_dim_ivf_probe_multiplier) is not int or not 1 <= low_dim_ivf_probe_multiplier <= 8:
         raise ValueError("low_dim_ivf_probe_multiplier must be an integer between 1 and 8")
+    if type(global_ivf_probes) is not bool:
+        raise ValueError("global_ivf_probes must be a boolean")
     if type(lazy_vector_concurrency) is not int or lazy_vector_concurrency not in (1, 2, 4):
         raise ValueError("lazy_vector_concurrency must be 1, 2 or 4")
 
@@ -2182,6 +2194,7 @@ def open(
         "default_vector_engine": vector_engine,
         "adaptive_ivf_probes": bool(adaptive_ivf_probes),
         "low_dim_ivf_probe_multiplier": low_dim_ivf_probe_multiplier,
+        "global_ivf_probes": global_ivf_probes,
         "shared_ivf_rerank": bool(shared_ivf_rerank),
         "reuse_ivf_window": bool(reuse_ivf_window),
         "cluster_ivf_partitions": bool(cluster_ivf_partitions),

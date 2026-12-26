@@ -31,6 +31,17 @@ impl ProbeBudget {
         }
     }
 
+    /// The cap is only for the final wave. Never spend more than the
+    /// original per-reader budget or take leaves out of the first three.
+    pub(crate) fn cap_fourth_wave(mut self, base: usize, cap: Option<usize>) -> Self {
+        if let Some(cap) = cap {
+            if self.exact_rows.is_some() && self.group_multiplier == 4 {
+                self.nprobe = self.nprobe.min(cap.max(base.saturating_mul(3)));
+            }
+        }
+        self
+    }
+
     pub(crate) fn low_dim(
         header: &KrbqHeader,
         nprobe: usize,
@@ -121,6 +132,32 @@ impl ProbeWaves {
 }
 
 impl KrbqCoarseIndex {
+    /// Planning and execution must rank the same nonempty leaves. Keep
+    /// only fourth-wave scores between segments, never rotated queries.
+    pub(crate) fn global_probe_tail(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        candidate_k: usize,
+    ) -> Result<Option<(usize, Vec<f32>)>> {
+        let budget = ProbeBudget::low_dim(&self.header, nprobe, 4, candidate_k);
+        if self.header.version != KRBQ_VERSION
+            || self.is_hierarchical()
+            || budget.exact_rows.is_none()
+        {
+            return Ok(None);
+        }
+        let pq = self.prepare_query(query)?;
+        let ranked = self.rank_partitions(&pq);
+        let protected = 3 * nprobe;
+        let end = budget.nprobe.min(ranked.len());
+        if end <= protected || ranked.iter().any(|r| !r.1.is_finite()) {
+            return Ok(None);
+        }
+        let scores = ranked[protected..end].iter().map(|r| r.1).collect();
+        Ok(Some((protected, scores)))
+    }
+
     /// Use the same cold upper estimates on both readers, before fetching
     /// any L2 group. IO scheduling separately charges ordinary leaf waves.
     pub(crate) fn probe_multiplier_memory(

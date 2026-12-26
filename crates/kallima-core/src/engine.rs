@@ -4680,7 +4680,7 @@ impl KallimaEngine {
             fusion,
             timer: &timer,
         };
-        let probes = search.primary_probes()?;
+        let mut probes = search.primary_probes()?;
         // Keep both reservations until the mmap stage completes. Refuse a
         // query that exceeds its budget instead of changing its result set.
         let _expanded_memory = if let lazy_vectors::ProbePlan::LowDim { bytes, .. } = &probes {
@@ -4698,6 +4698,7 @@ impl KallimaEngine {
         } else {
             None
         };
+        search.plan_global_probes(&mut probes)?;
         let lazy_vec_hits = match &req.vector {
             Some(q) => search.search(None, q, &probes).await?,
             None => Vec::new(),
@@ -4889,12 +4890,16 @@ impl KallimaEngine {
                             let unrestricted = matches!(base_allow, DocFilterSet::All);
                             let stage1 = if probes.multiplier() > 1 && unrestricted && should_rerank
                             {
-                                vr.search_with_probe_multiplier(
-                                    q_vec,
-                                    candidate_k,
-                                    &pred,
-                                    probes.multiplier(),
-                                )?
+                                if let Some(cap) = probes.cap(idx) {
+                                    vr.search_with_probe_cap(q_vec, candidate_k, &pred, cap)?
+                                } else {
+                                    vr.search_with_probe_multiplier(
+                                        q_vec,
+                                        candidate_k,
+                                        &pred,
+                                        probes.multiplier(),
+                                    )?
+                                }
                             } else if extra > 0 && unrestricted {
                                 let limit = vector_stage1_k(candidate_k, should_rerank);
                                 if matches!(probes, lazy_vectors::ProbePlan::Single) {

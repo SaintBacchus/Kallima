@@ -3377,6 +3377,27 @@ impl VectorReader for IvfRabitqVectorReader {
             .probe_multiplier_memory(self.nprobe, multiplier, candidate_k, gap)
     }
 
+    fn global_probe_tail(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+    ) -> Result<Option<(usize, Vec<f32>)>> {
+        self.coarse
+            .global_probe_tail(query, self.nprobe, candidate_k)
+    }
+
+    fn search_with_probe_cap(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+        predicate: &dyn DocIdPredicate,
+        cap: usize,
+    ) -> Result<Vec<VectorHit>> {
+        let budget = fusion::ProbeBudget::low_dim(&self.coarse.header, self.nprobe, 4, candidate_k)
+            .cap_fourth_wave(self.nprobe, Some(cap));
+        self.search_expanded(query, candidate_k, predicate, budget)
+    }
+
     fn search_with_probe_multiplier(
         &self,
         query: &[f32],
@@ -3386,6 +3407,18 @@ impl VectorReader for IvfRabitqVectorReader {
     ) -> Result<Vec<VectorHit>> {
         let budget =
             fusion::ProbeBudget::low_dim(&self.coarse.header, self.nprobe, multiplier, candidate_k);
+        self.search_expanded(query, candidate_k, predicate, budget)
+    }
+}
+
+impl IvfRabitqVectorReader {
+    fn search_expanded(
+        &self,
+        query: &[f32],
+        candidate_k: usize,
+        predicate: &dyn DocIdPredicate,
+        budget: fusion::ProbeBudget,
+    ) -> Result<Vec<VectorHit>> {
         let Some(limit) = budget.exact_rows else {
             return self.search(
                 query,
@@ -3395,9 +3428,7 @@ impl VectorReader for IvfRabitqVectorReader {
         };
         self.search_partitions(query, limit, Some(predicate), 0, Some(budget))
     }
-}
 
-impl IvfRabitqVectorReader {
     fn search_partitions(
         &self,
         query: &[f32],
