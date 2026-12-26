@@ -5,6 +5,8 @@ use crate::error::{KallimaError, Result};
 use crate::storage::StorageClient;
 use crate::types::{Document, EdgeRecord, PatchDoc};
 
+pub(crate) mod replay;
+
 const WAL_MAGIC: &[u8; 4] = b"KWAL";
 const WAL_VERSION: u16 = 1;
 const FLAG_ZSTD: u16 = 1;
@@ -169,7 +171,7 @@ pub(crate) fn decode_for_generation(
     Ok((wal.batch, crc))
 }
 
-fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
+fn checked_payload(bytes: &[u8]) -> Result<(&[u8], bool, u32)> {
     // Never classify a sealed slot as a retryable append collision. That
     // would let a writer skip the fence and allocate a post-seal sequence.
     if bytes.starts_with(b"KSL1") {
@@ -205,7 +207,12 @@ fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
         )));
     }
 
-    let raw = if (flags & FLAG_ZSTD) != 0 {
+    Ok((payload, flags & FLAG_ZSTD != 0, actual_crc))
+}
+
+fn decode_stored_wal(bytes: &[u8]) -> Result<(StoredWal<WalBatch>, u32)> {
+    let (payload, compressed, actual_crc) = checked_payload(bytes)?;
+    let raw = if compressed {
         zstd::stream::decode_all(payload)?
     } else {
         payload.to_vec()

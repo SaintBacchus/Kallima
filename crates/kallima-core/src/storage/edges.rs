@@ -731,19 +731,18 @@ impl EdgesKcolReader {
         out
     }
 
+    pub(crate) fn tombstones(&self) -> impl Iterator<Item = &str> {
+        let count = if (self.flags & KEDG_FLAG_HAS_TOMBSTONES) != 0 {
+            self.num_tombstones
+        } else {
+            0
+        };
+        let blob_off = self.tomb_off + (count + 1) * 4;
+        (0..count).map(move |i| self.read_str_from_table(self.tomb_off, blob_off, i))
+    }
+
     pub fn all_tombstones(&self) -> Vec<String> {
-        if self.num_tombstones == 0 || (self.flags & KEDG_FLAG_HAS_TOMBSTONES) == 0 {
-            return Vec::new();
-        }
-        let blob_off = self.tomb_off + (self.num_tombstones + 1) * 4;
-        let mut out = Vec::with_capacity(self.num_tombstones);
-        for i in 0..self.num_tombstones {
-            out.push(
-                self.read_str_from_table(self.tomb_off, blob_off, i)
-                    .to_string(),
-            );
-        }
-        out
+        self.tombstones().map(str::to_owned).collect()
     }
 }
 

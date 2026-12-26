@@ -37,7 +37,7 @@ use crate::storage::manifest::{
     commit_from_validated_base, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
     SegmentRef, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_IDEMPOTENCY_KEYS,
 };
-use crate::storage::wal::{read_for_generation, Setsum, WalOp};
+use crate::storage::wal::{Setsum, WalOp};
 pub mod scheduler;
 
 use crate::storage::{generation_ns, with_io_priority, IoPriority, StorageClient};
@@ -66,7 +66,10 @@ fn maybe_trim_heap() {
 
 mod chunks;
 mod merge;
+mod outputs;
+mod replay;
 mod scratch;
+mod vector_inputs;
 use chunks::Limits;
 use scratch::ScopedBuildDir;
 
@@ -134,6 +137,7 @@ struct WorkingSegment {
 enum VectorSource {
     None,
     SegmentSlot { seg_idx: usize, doc_idx: u32 },
+    RemoteSlot { seg_idx: usize, slot: u32 },
     SpillOffset { offset: u64, dim: usize },
 }
 
@@ -141,15 +145,18 @@ enum VectorSource {
 struct WalVectorSpill {
     path: PathBuf,
     writer: BufWriter<File>,
+    _buffer: crate::runtime::MemoryReservation,
     written: u64,
 }
 
 impl WalVectorSpill {
-    fn create(path: PathBuf) -> Result<Self> {
+    fn create(path: PathBuf, memory: &Arc<MemoryManager>) -> Result<Self> {
+        let buffer = memory.try_reserve(MemoryPoolKind::CompactionSpill, 256 * 1024)?;
         let file = File::create(&path)?;
         Ok(Self {
             path,
             writer: BufWriter::with_capacity(256 * 1024, file),
+            _buffer: buffer,
             written: 0,
         })
     }
@@ -203,7 +210,7 @@ impl SegmentDocsVecFileReader {
         }
         let mut hdr = [0u8; DOCS_VEC_HEADER_SIZE];
         file.read_exact(&mut hdr)?;
-        if &hdr[0..4] != DOCS_VEC_MAGIC {
+        if &hdr[0..4] != DOCS_VEC_MAGIC || hdr[4..8] != 1u32.to_le_bytes() {
             return Err(KallimaError::CorruptArtifact(
                 "invalid docs_vec.bin magic".into(),
             ));
@@ -215,7 +222,7 @@ impl SegmentDocsVecFileReader {
         let slots_end = (DOCS_VEC_HEADER_SIZE as u64).saturating_add(slots_bytes as u64);
         let expected_end =
             slots_end.saturating_add((num_vecs as u64).saturating_mul((dim as u64) * 4));
-        if file_len < expected_end {
+        if file_len != expected_end || num_vecs > num_docs || dim == 0 {
             return Err(KallimaError::CorruptArtifact(
                 "truncated docs_vec.bin body".into(),
             ));
@@ -225,6 +232,17 @@ impl SegmentDocsVecFileReader {
         let slots = memory.try_reserve(MemoryPoolKind::CompactionSpill, slots_bytes as u64)?;
         let mut vec_slots = vec![[0u8; 4]; num_docs];
         file.read_exact(vec_slots.as_flattened_mut())?;
+        let mut present = 0;
+        if vec_slots.iter().any(|&b| {
+            let slot = i32::from_le_bytes(b);
+            present += usize::from(slot >= 0);
+            slot < -1 || (slot >= 0 && slot as usize >= num_vecs)
+        }) || present != num_vecs
+        {
+            return Err(KallimaError::CorruptArtifact(
+                "invalid local KDVC slot".into(),
+            ));
+        }
         Ok(Some(Self {
             file,
             dim,
@@ -537,17 +555,48 @@ impl Compactor {
             let seg_dir = self.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
             let lease = self.cache.lease_disk(&seg_dir);
             self.cache
-                .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
+                .materialize_segment_components(&physical, seg_ref, SegmentNeeds::point())
                 .await?;
             // Only body lookups here. Slot readers below own the selected vector inputs.
-            let docs = MmapDocStore::open_for_compaction(&seg_dir, &self.memory)?;
+            let footer_file = seg_dir.join(crate::storage::kseg::KSEG_V2_FOOTER_CACHE_FILE);
+            let footer_bytes = if footer_file.try_exists()? {
+                Some(self.memory.try_reserve(
+                    MemoryPoolKind::CompactionSpill,
+                    footer_file.metadata()?.len().saturating_mul(3),
+                )?)
+            } else {
+                None
+            };
+            let footer = read_cached_kseg_v2_footer(&seg_dir)?;
+            let docs = MmapDocStore::merge_input(
+                &self.cache,
+                &physical,
+                &seg_ref.seg_id,
+                &seg_dir,
+                footer.as_ref(),
+                &self.memory,
+            )?;
+            // A damaged cache directory is never evidence of an empty input.
+            // Real graph-only segments may contain no documents at all.
+            if (seg_ref.doc_count > 0 && docs.is_empty())
+                || footer.as_ref().is_some_and(|f| {
+                    f.meta.doc_count != seg_ref.doc_count
+                        || docs.len() != seg_ref.doc_count
+                        || (f.meta.edge_count > 0 && !f.has_entry(EDGES_KCOL_FILE))
+                })
+            {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "incomplete compaction input for segment {}",
+                    seg_ref.seg_id
+                )));
+            }
+            let has_edges = footer.is_some_and(|f| f.has_entry(EDGES_KCOL_FILE))
+                || edges_kcol_path(&seg_dir).exists();
+            drop(footer_bytes);
             let (orig_del, _) = self
                 .cache
                 .load_or_fetch_del_bitmap(&physical, &seg_ref.seg_id, seg_ref.del_gen)
                 .await?;
-            let has_edges = read_cached_kseg_v2_footer(&seg_dir)?
-                .is_some_and(|f| f.has_entry(EDGES_KCOL_FILE))
-                || edges_kcol_path(&seg_dir).exists();
             let working_del = orig_del.clone();
             working_segs.push(WorkingSegment {
                 seg_ref: seg_ref.clone(),
@@ -570,15 +619,10 @@ impl Compactor {
         let mut inferred_dim = base_manifest.vector_dim;
         let mut inferred_named_dims: BTreeMap<String, usize> =
             base_manifest.named_vector_dims.clone();
-        let mut wal_upserts: BTreeMap<String, Document> = BTreeMap::new();
-        let mut wal_vec_sources: HashMap<String, VectorSource> = HashMap::new();
-        let mut wal_named_vec_sources: HashMap<String, BTreeMap<String, VectorSource>> =
-            HashMap::new();
-        let mut wal_inherited_slot: HashMap<String, (usize, u32)> = HashMap::new();
-        let mut wal_deletes: HashSet<String> = HashSet::new();
-        let mut wal_access_deltas: HashMap<String, (u64, i64)> = HashMap::new();
-        let mut wal_edge_upserts: BTreeMap<String, EdgeRecord> = BTreeMap::new();
-        let mut wal_edge_deletes: HashSet<String> = HashSet::new();
+        let mut replay = replay::Replay::new(&self.memory)?;
+        let mut idem_held = self
+            .memory
+            .try_reserve(MemoryPoolKind::CompactionSpill, 0)?;
         let mut next_idempotency_keys: Vec<(String, String)> =
             base_manifest.recent_idempotency_keys.clone();
         let mut seen_idem_keys: HashSet<String> = next_idempotency_keys
@@ -586,6 +630,58 @@ impl Compactor {
             .map(|(k, _)| k.clone())
             .collect();
 
+        // Both kinds of WAL insertion use the same spill path. Once the
+        // vector data is on disk, only its locators belong to the winner.
+        let mut insert = |replay: &mut replay::Replay, mut document: Document| -> Result<()> {
+            let primary = if let Some(v) = document.vector.take() {
+                inferred_dim.get_or_insert(v.len());
+                if wal_spill.is_none() {
+                    wal_spill = Some(WalVectorSpill::create(
+                        scratch_dir.path.join("wal_vecs.bin"),
+                        &self.memory,
+                    )?);
+                }
+                wal_spill
+                    .as_mut()
+                    .map(|spill| spill.append(&v, &scratch_dir))
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut named = BTreeMap::new();
+            for (space, vec) in std::mem::take(&mut document.named_vectors) {
+                inferred_named_dims
+                    .entry(space.clone())
+                    .or_insert(vec.len());
+                if !wal_named_spills.contains_key(&space) {
+                    let spill = WalVectorSpill::create(
+                        scratch_dir.path.join(format!("wal_vecs.{space}.bin")),
+                        &self.memory,
+                    )?;
+                    wal_named_spills.insert(space.clone(), spill);
+                }
+                if let Some(spill) = wal_named_spills.get_mut(&space) {
+                    named.insert(space, spill.append(&vec, &scratch_dir)?);
+                }
+            }
+            let id = document.id.clone();
+            replay.change(&id, |r| {
+                if let Some(source) = primary {
+                    r.primary.insert(id.clone(), source);
+                } else {
+                    r.primary.remove(&id);
+                }
+                if named.is_empty() {
+                    r.named.remove(&id);
+                } else {
+                    r.named.insert(id.clone(), named);
+                }
+                r.inherited.remove(&id);
+                r.deletes.remove(&id);
+                r.accesses.remove(&id);
+                r.docs.insert(id.clone(), document);
+            })
+        };
         for (idx, &seq) in uncompacted_seqs.iter().enumerate() {
             let expected_seq = base_manifest.compacted_wal_seq + (idx as u64) + 1;
             if seq != expected_seq {
@@ -593,303 +689,129 @@ impl Compactor {
                     "non-contiguous WAL sequence for namespace '{ns}': expected {expected_seq}, found {seq}"
                 )));
             }
-            let (batch, _, crc) =
-                read_for_generation(&self.storage, ns, seq, listing.generation.as_deref())
-                    .await?
-                    .ok_or_else(|| {
-                        KallimaError::CorruptArtifact(format!(
-                            "missing WAL object seq {seq} during compaction of namespace '{ns}'"
-                        ))
-                    })?;
-            if batch.seq != seq {
-                return Err(KallimaError::CorruptArtifact(format!(
-                    "WAL header seq {} does not match key seq {seq} in '{ns}'",
-                    batch.seq
-                )));
-            }
+            let (batch, crc, mut decoded) = crate::storage::wal::replay::read(
+                &self.storage,
+                ns,
+                seq,
+                listing.generation.as_deref(),
+                &self.memory,
+            )
+            .await?
+            .ok_or_else(|| {
+                KallimaError::CorruptArtifact(format!(
+                    "missing WAL object seq {seq} during compaction of namespace '{ns}'"
+                ))
+            })?;
+            decoded.resize(replay::batch_bytes(&batch))?;
             delta_setsum.insert(Setsum::from_wal(batch.seq, batch.ops.len(), crc));
 
-            for op in batch.ops {
+            for (i, op) in batch.ops.into_iter().enumerate() {
+                crate::runtime::check_current_interrupt(i)?;
+                let payload = replay::payload(&op);
                 match op {
-                    WalOp::Upsert { mut document } => {
-                        if let Some(v) = document.vector.take() {
-                            if inferred_dim.is_none() {
-                                inferred_dim = Some(v.len());
-                            }
-                            if wal_spill.is_none() {
-                                wal_spill = Some(WalVectorSpill::create(
-                                    scratch_dir.path.join("wal_vecs.bin"),
-                                )?);
-                            }
-                            if let Some(ref mut spill) = wal_spill {
-                                let src = spill.append(&v, &scratch_dir)?;
-                                wal_vec_sources.insert(document.id.clone(), src);
-                            }
-                        } else {
-                            wal_vec_sources.remove(&document.id);
-                        }
-                        let taken_named = std::mem::take(&mut document.named_vectors);
-                        if !taken_named.is_empty() {
-                            let mut sp_srcs = BTreeMap::new();
-                            for (space, vec) in taken_named {
-                                inferred_named_dims
-                                    .entry(space.clone())
-                                    .or_insert(vec.len());
-                                if !wal_named_spills.contains_key(&space) {
-                                    let spill = WalVectorSpill::create(
-                                        scratch_dir.path.join(format!("wal_vecs.{space}.bin")),
-                                    )?;
-                                    wal_named_spills.insert(space.clone(), spill);
-                                }
-                                if let Some(spill) = wal_named_spills.get_mut(&space) {
-                                    let src = spill.append(&vec, &scratch_dir)?;
-                                    sp_srcs.insert(space, src);
-                                }
-                            }
-                            wal_named_vec_sources.insert(document.id.clone(), sp_srcs);
-                        } else {
-                            wal_named_vec_sources.remove(&document.id);
-                        }
-                        wal_inherited_slot.remove(&document.id);
-                        wal_deletes.remove(&document.id);
-                        wal_access_deltas.remove(&document.id);
-                        wal_upserts.insert(document.id.clone(), document);
-                    }
+                    WalOp::Upsert { document } => insert(&mut replay, document)?,
                     WalOp::Patch { patch } => {
-                        if wal_deletes.contains(&patch.id) {
-                            continue;
-                        }
-                        if let Some(doc) = wal_upserts.get_mut(&patch.id) {
-                            if doc.is_alive(batch.written_at_ms) {
-                                patch.apply_to(doc, batch.written_at_ms);
-                                if let Some((dc, lts)) = wal_access_deltas.remove(&patch.id) {
-                                    doc.access_count = doc.access_count.saturating_add(dc);
-                                    doc.last_accessed_at_ms =
-                                        Some(doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)));
-                                }
-                            }
-                        } else {
-                            // Lookup newest unmasked version in existing segments using `orig_del`
-                            // WITHOUT loading its `f32` vector into heap; preserve primary + named vectors via `SegmentSlot`.
-                            for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
-                                if let Some(meta) = wseg.docs.get_meta(&patch.id) {
-                                    if wseg.orig_del.contains(meta.doc_idx) {
-                                        continue;
+                        if replay.docs.contains_key(&patch.id) {
+                            replay.change(&patch.id, |r| {
+                                if let Some(doc) = r.docs.get_mut(&patch.id) {
+                                    if doc.is_alive(batch.written_at_ms) {
+                                        patch.apply_to(doc, batch.written_at_ms);
                                     }
-                                    if let Some(mut doc) =
-                                        wseg.docs.load_doc_with_vector_and_catalog(
-                                            &patch.id,
-                                            false,
-                                            Some(&base_manifest.column_catalog),
-                                        )?
-                                    {
-                                        if doc.is_alive(batch.written_at_ms) {
-                                            patch.apply_to(&mut doc, batch.written_at_ms);
-                                            if let Some((dc, lts)) =
-                                                wal_access_deltas.remove(&patch.id)
-                                            {
-                                                doc.access_count =
-                                                    doc.access_count.saturating_add(dc);
-                                                doc.last_accessed_at_ms = Some(
-                                                    doc.last_accessed_at_ms
-                                                        .map_or(lts, |p| p.max(lts)),
-                                                );
-                                            }
-                                            wal_vec_sources.insert(
-                                                doc.id.clone(),
-                                                VectorSource::SegmentSlot {
-                                                    seg_idx,
-                                                    doc_idx: meta.doc_idx,
-                                                },
-                                            );
-                                            wal_inherited_slot
-                                                .insert(doc.id.clone(), (seg_idx, meta.doc_idx));
-                                            wal_upserts.insert(doc.id.clone(), doc);
-                                        }
-                                    }
-                                    break;
                                 }
-                            }
+                            })?;
+                        } else if !replay.deletes.contains(&patch.id) {
+                            replay
+                                .promote(
+                                    &working_segs,
+                                    &patch.id,
+                                    &base_manifest.column_catalog,
+                                    batch.written_at_ms,
+                                    |doc| {
+                                        patch.apply_to(doc, batch.written_at_ms);
+                                    },
+                                )
+                                .await?;
                         }
                     }
                     WalOp::Delete { id } => {
-                        wal_upserts.remove(&id);
-                        wal_vec_sources.remove(&id);
-                        wal_named_vec_sources.remove(&id);
-                        wal_inherited_slot.remove(&id);
-                        wal_access_deltas.remove(&id);
-                        wal_deletes.insert(id);
+                        replay.change(&id, |r| {
+                            r.docs.remove(&id);
+                            r.primary.remove(&id);
+                            r.named.remove(&id);
+                            r.inherited.remove(&id);
+                            r.accesses.remove(&id);
+                            r.deletes.insert(id.clone());
+                        })?;
                     }
                     WalOp::Supersede {
                         old_id,
-                        mut new_document,
+                        new_document,
                         effective_at_ms,
                         idempotency_key,
                     } => {
-                        if let Some(ref key) = idempotency_key {
-                            if seen_idem_keys.contains(key) {
-                                continue;
-                            }
+                        if idempotency_key
+                            .as_ref()
+                            .is_some_and(|key| seen_idem_keys.contains(key))
+                        {
+                            decoded.shrink(payload);
+                            continue;
                         }
                         let new_id = new_document.id.clone();
-
-                        // 1) Invalidate `old_id` while preserving its primary + named vectors off-heap!
-                        if !wal_deletes.contains(&old_id) {
-                            if let Some(old_doc) = wal_upserts.get_mut(&old_id) {
-                                if old_doc.is_alive(batch.written_at_ms) {
-                                    old_doc.valid_until_ms = Some(effective_at_ms);
-                                    old_doc.superseded_by = Some(new_id.clone());
-                                    old_doc.updated_at_ms = batch.written_at_ms;
-                                    if let Some((dc, lts)) = wal_access_deltas.remove(&old_id) {
-                                        old_doc.access_count =
-                                            old_doc.access_count.saturating_add(dc);
-                                        old_doc.last_accessed_at_ms = Some(
-                                            old_doc.last_accessed_at_ms.map_or(lts, |p| p.max(lts)),
-                                        );
+                        let invalidate = |old_doc: &mut Document| {
+                            old_doc.valid_until_ms = Some(effective_at_ms);
+                            old_doc.superseded_by = Some(new_id.clone());
+                            old_doc.updated_at_ms = batch.written_at_ms;
+                        };
+                        if replay.docs.contains_key(&old_id) {
+                            replay.change(&old_id, |r| {
+                                if let Some(doc) = r.docs.get_mut(&old_id) {
+                                    if doc.is_alive(batch.written_at_ms) {
+                                        invalidate(doc);
                                     }
                                 }
-                            } else {
-                                for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
-                                    if let Some(meta) = wseg.docs.get_meta(&old_id) {
-                                        if wseg.orig_del.contains(meta.doc_idx) {
-                                            continue;
-                                        }
-                                        if let Some(mut old_doc) =
-                                            wseg.docs.load_doc_with_vector_and_catalog(
-                                                &old_id,
-                                                false,
-                                                Some(&base_manifest.column_catalog),
-                                            )?
-                                        {
-                                            if old_doc.is_alive(batch.written_at_ms) {
-                                                old_doc.valid_until_ms = Some(effective_at_ms);
-                                                old_doc.superseded_by = Some(new_id.clone());
-                                                old_doc.updated_at_ms = batch.written_at_ms;
-                                                if let Some((dc, lts)) =
-                                                    wal_access_deltas.remove(&old_id)
-                                                {
-                                                    old_doc.access_count =
-                                                        old_doc.access_count.saturating_add(dc);
-                                                    old_doc.last_accessed_at_ms = Some(
-                                                        old_doc
-                                                            .last_accessed_at_ms
-                                                            .map_or(lts, |p| p.max(lts)),
-                                                    );
-                                                }
-                                                wal_vec_sources.insert(
-                                                    old_doc.id.clone(),
-                                                    VectorSource::SegmentSlot {
-                                                        seg_idx,
-                                                        doc_idx: meta.doc_idx,
-                                                    },
-                                                );
-                                                wal_inherited_slot.insert(
-                                                    old_doc.id.clone(),
-                                                    (seg_idx, meta.doc_idx),
-                                                );
-                                                wal_upserts.insert(old_doc.id.clone(), old_doc);
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
+                            })?;
+                        } else if !replay.deletes.contains(&old_id) {
+                            replay
+                                .promote(
+                                    &working_segs,
+                                    &old_id,
+                                    &base_manifest.column_catalog,
+                                    batch.written_at_ms,
+                                    invalidate,
+                                )
+                                .await?;
                         }
-
-                        // 2) Insert `new_document` (spilling primary + named vectors off-heap).
-                        if let Some(v) = new_document.vector.take() {
-                            if inferred_dim.is_none() {
-                                inferred_dim = Some(v.len());
-                            }
-                            if wal_spill.is_none() {
-                                wal_spill = Some(WalVectorSpill::create(
-                                    scratch_dir.path.join("wal_vecs.bin"),
-                                )?);
-                            }
-                            if let Some(ref mut spill) = wal_spill {
-                                let src = spill.append(&v, &scratch_dir)?;
-                                wal_vec_sources.insert(new_id.clone(), src);
-                            }
-                        } else {
-                            wal_vec_sources.remove(&new_id);
-                        }
-                        let taken_named = std::mem::take(&mut new_document.named_vectors);
-                        if !taken_named.is_empty() {
-                            let mut sp_srcs = BTreeMap::new();
-                            for (space, vec) in taken_named {
-                                inferred_named_dims
-                                    .entry(space.clone())
-                                    .or_insert(vec.len());
-                                if !wal_named_spills.contains_key(&space) {
-                                    let spill = WalVectorSpill::create(
-                                        scratch_dir.path.join(format!("wal_vecs.{space}.bin")),
-                                    )?;
-                                    wal_named_spills.insert(space.clone(), spill);
-                                }
-                                if let Some(spill) = wal_named_spills.get_mut(&space) {
-                                    let src = spill.append(&vec, &scratch_dir)?;
-                                    sp_srcs.insert(space, src);
-                                }
-                            }
-                            wal_named_vec_sources.insert(new_id.clone(), sp_srcs);
-                        } else {
-                            wal_named_vec_sources.remove(&new_id);
-                        }
-                        wal_inherited_slot.remove(&new_id);
-                        wal_deletes.remove(&new_id);
-                        wal_access_deltas.remove(&new_id);
-                        wal_upserts.insert(new_id.clone(), new_document);
-
+                        insert(&mut replay, new_document)?;
                         if let Some(key) = idempotency_key {
+                            idem_held
+                                .grow(2 * replay::key_bytes(&key) + replay::key_bytes(&new_id))?;
                             seen_idem_keys.insert(key.clone());
-                            if let Some(pos) =
-                                next_idempotency_keys.iter().position(|(k, _)| k == &key)
-                            {
-                                next_idempotency_keys[pos].1 = new_id;
-                            } else {
-                                next_idempotency_keys.push((key, new_id));
-                                if next_idempotency_keys.len() > MAX_MANIFEST_IDEMPOTENCY_KEYS {
-                                    let excess =
-                                        next_idempotency_keys.len() - MAX_MANIFEST_IDEMPOTENCY_KEYS;
-                                    next_idempotency_keys.drain(0..excess);
-                                }
+                            next_idempotency_keys.push((key, new_id));
+                            if next_idempotency_keys.len() > MAX_MANIFEST_IDEMPOTENCY_KEYS {
+                                let excess =
+                                    next_idempotency_keys.len() - MAX_MANIFEST_IDEMPOTENCY_KEYS;
+                                next_idempotency_keys.drain(0..excess);
                             }
                         }
                     }
                     WalOp::RecordAccess { entries } => {
-                        for (id, delta_cnt, last_ts) in entries {
-                            if delta_cnt == 0 || wal_deletes.contains(&id) {
-                                continue;
-                            }
-                            if let Some(doc) = wal_upserts.get_mut(&id) {
-                                doc.access_count = doc.access_count.saturating_add(delta_cnt);
-                                doc.last_accessed_at_ms = Some(
-                                    doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)),
-                                );
-                            } else {
-                                wal_access_deltas
-                                    .entry(id)
-                                    .and_modify(|slot| {
-                                        slot.0 = slot.0.saturating_add(delta_cnt);
-                                        slot.1 = slot.1.max(last_ts);
-                                    })
-                                    .or_insert((delta_cnt, last_ts));
-                            }
+                        for (id, count, timestamp) in entries {
+                            replay.access(id, count, timestamp)?;
                         }
                     }
                     WalOp::UpsertEdges { edges } => {
                         for edge in edges {
-                            wal_edge_deletes.remove(&edge.id);
-                            wal_edge_upserts.insert(edge.id.clone(), edge);
+                            replay.edge(edge.id.clone(), Some(edge))?;
                         }
                     }
                     WalOp::DeleteEdges { edge_ids } => {
-                        for eid in edge_ids {
-                            wal_edge_upserts.remove(&eid);
-                            wal_edge_deletes.insert(eid);
+                        for id in edge_ids {
+                            replay.edge(id, None)?;
                         }
                     }
                 }
+                // The outer Vec's slots survive until the end of the batch.
+                decoded.shrink(payload);
             }
             target_wal_seq = seq;
         }
@@ -922,71 +844,41 @@ impl Compactor {
                 let guard = hot_handle.begin_access_flush();
                 if !guard.is_empty() {
                     for (id, delta_cnt, last_ts) in guard.entries() {
-                        if *delta_cnt == 0 || wal_deletes.contains(id) {
-                            continue;
-                        }
-                        if let Some(doc) = wal_upserts.get_mut(id) {
-                            doc.access_count = doc.access_count.saturating_add(*delta_cnt);
-                            doc.last_accessed_at_ms = Some(
-                                doc.last_accessed_at_ms
-                                    .map_or(*last_ts, |p| p.max(*last_ts)),
-                            );
-                        } else {
-                            wal_access_deltas
-                                .entry(id.clone())
-                                .and_modify(|slot| {
-                                    slot.0 = slot.0.saturating_add(*delta_cnt);
-                                    slot.1 = slot.1.max(*last_ts);
-                                })
-                                .or_insert((*delta_cnt, *last_ts));
-                        }
+                        replay.access(id.clone(), *delta_cnt, *last_ts)?;
                     }
                     hot_access_guard = Some(guard);
                 }
             }
         }
 
-        // Fold remaining `wal_access_deltas` targeting existing segments by promoting metadata-only
-        // docs + `VectorSource::SegmentSlot` into `wal_upserts` (zero vector heap copy!).
-        for (id, (delta_cnt, last_ts)) in wal_access_deltas.drain() {
-            if delta_cnt == 0 || wal_deletes.contains(&id) {
-                continue;
-            }
-            if let Some(doc) = wal_upserts.get_mut(&id) {
-                doc.access_count = doc.access_count.saturating_add(delta_cnt);
-                doc.last_accessed_at_ms =
-                    Some(doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)));
-                continue;
-            }
-            for (seg_idx, wseg) in working_segs.iter().enumerate().rev() {
-                if let Some(meta) = wseg.docs.get_meta(&id) {
-                    if wseg.orig_del.contains(meta.doc_idx) {
-                        continue;
-                    }
-                    if let Some(mut doc) = wseg.docs.load_doc_with_vector_and_catalog(
-                        &id,
-                        false,
-                        Some(&base_manifest.column_catalog),
-                    )? {
-                        if doc.is_alive(now_ms) {
-                            doc.access_count = doc.access_count.saturating_add(delta_cnt);
-                            doc.last_accessed_at_ms =
-                                Some(doc.last_accessed_at_ms.map_or(last_ts, |p| p.max(last_ts)));
-                            wal_vec_sources.insert(
-                                doc.id.clone(),
-                                VectorSource::SegmentSlot {
-                                    seg_idx,
-                                    doc_idx: meta.doc_idx,
-                                },
-                            );
-                            wal_inherited_slot.insert(doc.id.clone(), (seg_idx, meta.doc_idx));
-                            wal_upserts.insert(doc.id.clone(), doc);
-                        }
-                    }
-                    break;
-                }
-            }
+        // Access records without an upsert refer to an existing segment.
+        for (id, (count, ts)) in std::mem::take(&mut replay.accesses) {
+            replay.held.shrink(replay::key_bytes(&id));
+            replay
+                .promote(
+                    &working_segs,
+                    &id,
+                    &base_manifest.column_catalog,
+                    now_ms,
+                    |doc| {
+                        doc.access_count = doc.access_count.saturating_add(count);
+                        doc.last_accessed_at_ms =
+                            Some(doc.last_accessed_at_ms.map_or(ts, |p| p.max(ts)));
+                    },
+                )
+                .await?;
         }
+        let replay::Replay {
+            docs: mut wal_upserts,
+            primary: mut wal_vec_sources,
+            named: mut wal_named_vec_sources,
+            inherited: mut wal_inherited_slot,
+            deletes: wal_deletes,
+            edges: wal_edge_upserts,
+            tombstones: wal_edge_deletes,
+            held: mut replay_held,
+            ..
+        } = replay;
 
         // 3. Apply TTL expiration at `now_ms` and propagate WAL shadowing + TTL masks into `working_del`!
         let mut ttl_purged_docs = 0usize;
@@ -1081,9 +973,10 @@ impl Compactor {
             });
         }
 
-        let cfg_grace_ms = (self.cfg.gc_grace_period_secs as i64).saturating_mul(1000);
+        let cfg_grace_ms =
+            i64::try_from(self.cfg.gc_grace_period_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
         let effective_grace_ms = cfg_grace_ms.max(base_manifest.retention_ms.unwrap_or(0).max(0));
-        let delete_after_ms = now_ms.saturating_add(effective_grace_ms);
+
         let mut due_gc_keys: Vec<String> = Vec::new();
         let mut due_gc_seen: HashSet<String> = HashSet::new();
         let mut next_pending_gc: Vec<PendingGcObject> = Vec::new();
@@ -1113,6 +1006,9 @@ impl Compactor {
             }
         }
 
+        // Previously retired objects keep their original expiry. Assign
+        // deadlines for new retirements only after streaming the final pack.
+        let previously_retired = next_pending_gc.len();
         let mut schedule_gc = |rel_key: String| {
             if effective_grace_ms == 0 && !pinned_protected.contains(&rel_key) {
                 if due_gc_seen.insert(rel_key.clone()) {
@@ -1121,7 +1017,7 @@ impl Compactor {
             } else if pending_seen.insert(rel_key.clone()) {
                 next_pending_gc.push(PendingGcObject {
                     rel_key,
-                    delete_after_ms,
+                    delete_after_ms: i64::MAX,
                 });
             }
         };
@@ -1135,6 +1031,12 @@ impl Compactor {
                 ));
             }
             let live_keys = manifest_segment_rel_keys(ns, &base_manifest.segments);
+            begin_retirement(
+                &mut next_pending_gc[previously_retired..],
+                self.clock.as_ref(),
+                now_ms,
+                effective_grace_ms,
+            );
             next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
             let new_epoch = base_manifest.epoch + 1;
             let next_manifest = Manifest {
@@ -1257,8 +1159,8 @@ impl Compactor {
         let merged_segments = k.saturating_sub(split_idx);
 
         // 6. Stream live unmasked document METADATA ONLY from merged suffix `split_idx..k` + `wal_upserts`.
-        //    Primary AND named vectors stay off-heap (`SegmentDocsVecFileReader` / `wal_vecs*.bin`) so
-        //    ZERO `Vec<f32>` accumulates in RAM and `MmapVecSidecar` pages are never faulted into `RssFile`!
+        //    Only inspect lossless column directories here. Resolve physical
+        //    slots after visibility and TTL checks, prior to sizing each batch.
         let mut vec_segs_needed: HashSet<usize> = (split_idx..k).collect();
         for src in wal_vec_sources.values() {
             if let VectorSource::SegmentSlot { seg_idx, .. } = *src {
@@ -1268,65 +1170,34 @@ impl Compactor {
         for &(seg_idx, _) in wal_inherited_slot.values() {
             vec_segs_needed.insert(seg_idx);
         }
-        let mut seg_vec_readers: HashMap<usize, SegmentDocsVecFileReader> =
-            HashMap::with_capacity(vec_segs_needed.len());
-        let mut seg_named_vec_readers: HashMap<(usize, String), SegmentDocsVecFileReader> =
-            HashMap::new();
+        let mut vector_inputs =
+            vector_inputs::Inputs::new(self.storage.clone(), self.memory.clone())?;
         let mut all_named_spaces: BTreeSet<String> = wal_named_spills.keys().cloned().collect();
         let mut needed_sorted: Vec<usize> = vec_segs_needed.into_iter().collect();
         needed_sorted.sort_unstable();
         for seg_idx in needed_sorted {
-            let mut seg_needs = SegmentNeeds::DOCS_AND_LOSSLESS_VEC;
-            if seg_idx >= split_idx && working_segs[seg_idx].has_edges {
-                seg_needs.graph = true;
+            let segment = &working_segs[seg_idx];
+            if seg_idx >= split_idx && segment.has_edges {
+                let mut needs = SegmentNeeds::point();
+                needs.graph = true;
+                self.cache
+                    .materialize_segment_components(&physical, &segment.seg_ref, needs)
+                    .await?;
             }
-            self.cache
-                .materialize_segment_components(
-                    &physical,
-                    &working_segs[seg_idx].seg_ref,
-                    seg_needs,
-                )
-                .await?;
-            let seg_dir = self
-                .cache
-                .seg_cache_dir(&physical, &working_segs[seg_idx].seg_ref.seg_id);
-            if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
-                &seg_dir.join(DOCS_VEC_FILE),
-                &self.memory,
-                working_segs[seg_idx].lease.as_ref(),
-            )? {
-                if inferred_dim.is_none() && reader.dim() > 0 {
-                    inferred_dim = Some(reader.dim());
-                }
-                seg_vec_readers.insert(seg_idx, reader);
-            }
-            if let Ok(entries) = fs::read_dir(&seg_dir) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if let Some(sp) = name
-                            .strip_prefix("docs_vec.")
-                            .and_then(|r| r.strip_suffix(".bin"))
-                        {
-                            if !sp.is_empty() {
-                                if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
-                                    &entry.path(),
-                                    &self.memory,
-                                    working_segs[seg_idx].lease.as_ref(),
-                                )? {
-                                    if reader.dim() > 0 {
-                                        inferred_named_dims
-                                            .entry(sp.to_string())
-                                            .or_insert(reader.dim());
-                                    }
-                                    all_named_spaces.insert(sp.to_string());
-                                    seg_named_vec_readers.insert((seg_idx, sp.to_string()), reader);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let dir = self.cache.seg_cache_dir(&physical, &segment.seg_ref.seg_id);
+            vector_inputs.add(
+                &physical,
+                seg_idx,
+                segment,
+                &dir,
+                seg_idx < split_idx || rem_live[seg_idx] <= 1,
+            )?;
         }
+        vector_inputs.configure(
+            &mut inferred_dim,
+            &mut inferred_named_dims,
+            &mut all_named_spaces,
+        )?;
 
         // A first ordered pass fixes the shared catalog for ALL output
         // segments. Keep counts, not documents, across the boundary.
@@ -1384,22 +1255,35 @@ impl Compactor {
                 .cache
                 .seg_cache_dir(&physical, &working_segs[m].seg_ref.seg_id);
             let ep = edges_kcol_path(&seg_dir);
-            if !ep.exists() {
-                continue;
+            if !ep.try_exists()? {
+                return Err(KallimaError::CorruptArtifact(format!(
+                    "missing graph input for segment {}",
+                    working_segs[m].seg_ref.seg_id
+                )));
             }
             let reader = EdgesKcolReader::open_accounted(
                 &ep,
                 &self.memory,
                 MemoryPoolKind::CompactionSpill,
             )?;
-            for edge in reader.all_edges() {
+            for idx in 0..reader.num_edges() {
+                let edge = reader.edge_record(idx as u32).ok_or_else(|| {
+                    KallimaError::CorruptArtifact("invalid graph edge in compaction".into())
+                })?;
                 if seen_edge_ids.insert(edge.id.clone()) {
+                    replay_held.grow(
+                        crate::cache::delta::estimate_edge_heap_bytes(&edge) as u64
+                            + 2 * replay::key_bytes(&edge.id),
+                    )?;
                     merged_edges_map.insert(edge.id.clone(), edge);
                 }
             }
-            for tid in reader.all_tombstones() {
-                if seen_edge_ids.insert(tid.to_string()) && has_older_edges_prefix {
-                    merged_edge_tombstones.insert(tid.to_string());
+            for tid in reader.tombstones() {
+                if seen_edge_ids.insert(tid.to_string()) {
+                    replay_held.grow(2 * replay::key_bytes(tid))?;
+                    if has_older_edges_prefix {
+                        merged_edge_tombstones.insert(tid.to_string());
+                    }
                 }
             }
         }
@@ -1441,13 +1325,12 @@ impl Compactor {
         // 7. Stream-build new suffix `.kseg` (skipped completely on pure-delete / pure-mask compactions
         //    with no live suffix docs and no graph edges/tombstones!).
         let metric = base_manifest.distance_metric;
-        // Bundles survive through upload and local warming. Keep their charge
-        // separate from the staging trees which are reusable between outputs.
-        let bundles = Arc::new(ScopedBuildDir::create(&self.cache)?);
-        let (build_results, working_segs) = if live_rows == 0 && !has_new_edges {
-            drop(seg_vec_readers);
-            drop(seg_named_vec_readers);
-            (Vec::new(), working_segs)
+        // One immutable bundle at a time, under this physical generation.
+        // Publication still uses exactly one CAS after every create succeeds.
+        let mut uploaded_keys = Vec::new();
+        let (built, working_segs) = if live_rows == 0 && !has_new_edges {
+            drop(vector_inputs);
+            (outputs::Uploaded::default(), working_segs)
         } else {
             let kcol_memory = self.memory.clone();
             let ft_backend = self.registry.get_fulltext(&self.ft_engine_id)?;
@@ -1467,7 +1350,6 @@ impl Compactor {
             let scalar_segment_pruning = self.scalar_segment_pruning;
             let scratch = scratch_dir.clone();
             let build_cache = self.cache.clone();
-            let packed_dir = bundles.clone();
             let build_permit = permit.clone();
             let named_dims_for_pack = inferred_named_dims.clone();
             let writer_floor = if live_rows == 0 {
@@ -1493,12 +1375,12 @@ impl Compactor {
             let mut pending_build = PendingBuild(
                 crate::runtime::current_exec_context().map(|ctx| ctx.cancel_token.clone()),
             );
-            let built = self.executor.spawn_bg_cpu(move || -> Result<_> {
+            let producer = move |sink: outputs::Sink| async move {
                 let _permit = build_permit;
                 let mut spill_res = spill_res;
                 let _wal_files = scratch;
+                let _replay_held = replay_held;
                 let runs = ScopedBuildDir::create(&build_cache)?;
-                let mut outputs = Vec::new();
                 let source = chunks::Source {
                     segments: &working_segs,
                     wal: &wal_upserts,
@@ -1518,7 +1400,8 @@ impl Compactor {
                 let mut pending = None;
                 let mut emitted = 0;
                 loop {
-                    let mut chunk = chunks::Chunk::new(&all_named_spaces, &mut spill_res, spill_est);
+                    let mut chunk =
+                        chunks::Chunk::new(&all_named_spaces, &mut spill_res, spill_est);
                     if let Some(row) = pending.take() {
                         chunk.push(row, limits)?;
                     }
@@ -1527,12 +1410,7 @@ impl Compactor {
                         let Some(doc) = source.live(&id, slot, Some(&mut pages))? else {
                             continue;
                         };
-                        let row = vectors.row(
-                            doc,
-                            slot,
-                            &seg_vec_readers,
-                            &seg_named_vec_readers,
-                        )?;
+                        let row = vectors.row(doc, slot, &mut vector_inputs)?;
                         pending = chunk.push(row, limits)?;
                         if pending.is_some() {
                             break;
@@ -1551,9 +1429,12 @@ impl Compactor {
                     emitted += doc_count;
                     let seg_id_clone = Ulid::new().to_string();
                     let stage = Arc::new(ScopedBuildDir::create(&build_cache)?);
-                    let disk_budget=|fallback_bytes| {
-                        let stage=stage.clone();
-                        crate::index::spi::BuildDiskBudget {reserve:Arc::new(move |n|stage.extend(n)),fallback_bytes}
+                    let disk_budget = |fallback_bytes| {
+                        let stage = stage.clone();
+                        crate::index::spi::BuildDiskBudget {
+                            reserve: Arc::new(move |n| stage.extend(n)),
+                            fallback_bytes,
+                        }
                     };
                     let scratch_path = &stage.path;
                     let kcol_out = scratch_path.join("docs.kcol");
@@ -1561,10 +1442,11 @@ impl Compactor {
                     let docs_vec_out = scratch_path.join("docs_vec.bin");
                     let ft_out = scratch_path.join("ft_build.idx");
                     let vec_out = scratch_path.join("vec_build.idx");
+                    let packed_dir = Arc::new(ScopedBuildDir::create(&build_cache)?);
                     let kseg_out = packed_dir.path.join(format!("{seg_id_clone}.kseg"));
 
                     // 7a. Stream primary `docs_vec.bin` AND each named space `docs_vec.{space}.bin`
-                    //     (`256 KiB` buffer) directly from segment file readers & WAL spills, then drop immediately!
+                    //     from bounded Range windows, warm files and WAL spills.
                     let mut vec_slots: Vec<i32> = Vec::with_capacity(doc_count);
                     let mut vec_slot_to_doc_idx: Vec<u32> = Vec::new();
                     for (doc_idx, src) in suffix_vec_sources.iter().enumerate() {
@@ -1579,53 +1461,14 @@ impl Compactor {
                     let dim = inferred_dim.unwrap_or(0);
                     let has_vec_bin = if vector_count > 0 && dim > 0 {
                         stage.kdvc(doc_count, vector_count, dim)?;
-                        let row_bytes = dim.saturating_mul(4);
-                        let mut wal_spill_file = match &wal_spill_path {
-                            Some(p) => Some(File::open(p)?),
-                            None => None,
-                        };
-                        let stream = suffix_vec_sources.iter().filter_map(|src| match *src {
-                            VectorSource::None => None,
-                            VectorSource::SegmentSlot { seg_idx, doc_idx } => {
-                                let mut buf = vec![0u8; row_bytes];
-                                let res = match seg_vec_readers.get_mut(&seg_idx) {
-                                    Some(reader) => reader
-                                        .read_raw_vector_bytes(doc_idx, &mut buf)
-                                        .map(|()| Cow::Owned(buf)),
-                                    None => Err(KallimaError::CorruptArtifact(format!(
-                                        "missing docs_vec reader for segment index {seg_idx}"
-                                    ))),
-                                };
-                                Some(res)
-                            }
-                            VectorSource::SpillOffset {
-                                offset,
-                                dim: src_dim,
-                            } => {
-                                if src_dim != dim {
-                                    return Some(Err(KallimaError::DimensionMismatch {
-                                        expected: dim,
-                                        actual: src_dim,
-                                    }));
-                                }
-                                let mut buf = vec![0u8; row_bytes];
-                                let res = match wal_spill_file.as_mut() {
-                                    Some(f) => f
-                                        .seek(SeekFrom::Start(offset))
-                                        .and_then(|_| f.read_exact(&mut buf))
-                                        .map(|()| Cow::Owned(buf))
-                                        .map_err(KallimaError::Io),
-                                    None => Err(KallimaError::CorruptArtifact(
-                                        "missing wal_vecs.bin spill file".into(),
-                                    )),
-                                };
-                                Some(res)
-                            }
-                        });
-                        let wrote =
-                            write_docs_vec_bin_streaming(doc_count, dim, &vec_slots, stream, &docs_vec_out)?;
-                        drop(wal_spill_file);
-                        wrote
+                        vector_inputs.write(
+                            None,
+                            &vec_slots,
+                            &suffix_vec_sources,
+                            dim,
+                            wal_spill_path.as_ref(),
+                            &docs_vec_out,
+                        )?
                     } else {
                         false
                     };
@@ -1656,59 +1499,16 @@ impl Compactor {
                         let sp_dim = named_dims_for_pack.get(&space).copied().unwrap_or(0);
                         if sp_vec_count > 0 && sp_dim > 0 {
                             stage.kdvc(doc_count, sp_vec_count, sp_dim)?;
-                            let row_bytes = sp_dim.saturating_mul(4);
                             let sp_docs_vec_out = scratch_path.join(named_docs_vec_file(&space));
                             let sp_vec_idx_out = scratch_path.join(named_vec_artifact_file(&space));
-                            let mut sp_spill_file = match wal_named_spill_paths.get(&space) {
-                                Some(p) => Some(File::open(p)?),
-                                None => None,
-                            };
-                            let stream = sources.iter().filter_map(|src| match *src {
-                                VectorSource::None => None,
-                                VectorSource::SegmentSlot { seg_idx, doc_idx } => {
-                                    let mut buf = vec![0u8; row_bytes];
-                                    let res = match seg_named_vec_readers.get_mut(&(seg_idx, space.clone())) {
-                                        Some(reader) => reader
-                                            .read_raw_vector_bytes(doc_idx, &mut buf)
-                                            .map(|()| Cow::Owned(buf)),
-                                        None => Err(KallimaError::CorruptArtifact(format!(
-                                            "missing docs_vec.{space}.bin reader for segment index {seg_idx}"
-                                        ))),
-                                    };
-                                    Some(res)
-                                }
-                                VectorSource::SpillOffset {
-                                    offset,
-                                    dim: src_dim,
-                                } => {
-                                    if src_dim != sp_dim {
-                                        return Some(Err(KallimaError::DimensionMismatch {
-                                            expected: sp_dim,
-                                            actual: src_dim,
-                                        }));
-                                    }
-                                    let mut buf = vec![0u8; row_bytes];
-                                    let res = match sp_spill_file.as_mut() {
-                                        Some(f) => f
-                                            .seek(SeekFrom::Start(offset))
-                                            .and_then(|_| f.read_exact(&mut buf))
-                                            .map(|()| Cow::Owned(buf))
-                                            .map_err(KallimaError::Io),
-                                        None => Err(KallimaError::CorruptArtifact(format!(
-                                            "missing wal_vecs.{space}.bin spill file"
-                                        ))),
-                                    };
-                                    Some(res)
-                                }
-                            });
-                            let wrote = write_docs_vec_bin_streaming(
-                                doc_count,
-                                sp_dim,
+                            let wrote = vector_inputs.write(
+                                Some(&space),
                                 &sp_slots,
-                                stream,
+                                &sources,
+                                sp_dim,
+                                wal_named_spill_paths.get(&space),
                                 &sp_docs_vec_out,
                             )?;
-                            drop(sp_spill_file);
                             if wrote {
                                 staged_named.push(StagedNamedSpace {
                                     space,
@@ -1726,17 +1526,27 @@ impl Compactor {
                     //     NEITHER `ft.idx` NOR `vec*.idx` overlaps with `Vec<Document>` in RAM!
                     let ft_allowance = stage.ft_budget(&rows);
                     let ids = rows.iter().map(|d| d.id.len() as u64).sum::<u64>();
-                    write_kcol_metered(&rows, &kcol_out, Some(&catalog_for_pack), |n| stage.extend(n))?;
+                    write_kcol_metered(&rows, &kcol_out, Some(&catalog_for_pack), |n| {
+                        stage.extend(n)
+                    })?;
                     stage.checkpoint()?;
                     drop(rows);
                     // Only reverse slot maps and the next input survive into the writers.
-                    let retained = staged_named.iter().map(|sp| sp.slot_to_doc_idx.capacity())
-                        .sum::<usize>() + vec_slot_to_doc_idx.capacity();
-                    spill_res.resize(spill_est + lookahead + (retained * size_of::<u32>()) as u64)?;
+                    let retained = staged_named
+                        .iter()
+                        .map(|sp| sp.slot_to_doc_idx.capacity())
+                        .sum::<usize>()
+                        + vec_slot_to_doc_idx.capacity();
+                    spill_res
+                        .resize(spill_est + lookahead + (retained * size_of::<u32>()) as u64)?;
                     maybe_trim_heap();
 
                     let kcol_seq = KcolReader::open_accounted(
-                        &kcol_out, false, None, &kcol_memory, MemoryPoolKind::CompactionSpill,
+                        &kcol_out,
+                        false,
+                        None,
+                        &kcol_memory,
+                        MemoryPoolKind::CompactionSpill,
                     )?;
                     let summary = if scalar_segment_pruning {
                         kcol_seq.scalar_summary(&seg_id_clone)
@@ -1767,8 +1577,9 @@ impl Compactor {
                     let vec_path_opt = if has_vec_bin {
                         let docs_vec_ref = docs_vec_out.as_path();
                         let slot_to_doc_ref = vec_slot_to_doc_idx.as_slice();
-                        let id_lookup =
-                            |slot_idx: usize| -> &str { kcol_seq.doc_id(slot_to_doc_ref[slot_idx]) };
+                        let id_lookup = |slot_idx: usize| -> &str {
+                            kcol_seq.doc_id(slot_to_doc_ref[slot_idx])
+                        };
                         let stream_factory =
                             || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
                                 Ok(Box::new(StreamingDocsVecReader::open_with_id_lookup(
@@ -1778,7 +1589,11 @@ impl Compactor {
                                 )?))
                             };
                         let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
-                        let disk=disk_budget(ScopedBuildDir::vector_budget(docs_vec_ref,vector_count,ids)?);
+                        let disk = disk_budget(ScopedBuildDir::vector_budget(
+                            docs_vec_ref,
+                            vector_count,
+                            ids,
+                        )?);
                         vec_backend.build_streaming_with_disk_budget(
                             vector_count,
                             dim,
@@ -1804,14 +1619,18 @@ impl Compactor {
                     };
                     drop(vec_slot_to_doc_idx);
 
-                    let mut named_spaces_meta: BTreeMap<String, NamedVectorSpaceMeta> = BTreeMap::new();
-                    let mut named_vec_artifacts: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> =
+                    let mut named_spaces_meta: BTreeMap<String, NamedVectorSpaceMeta> =
                         BTreeMap::new();
+                    let mut named_vec_artifacts: BTreeMap<
+                        String,
+                        (Option<PathBuf>, Option<PathBuf>),
+                    > = BTreeMap::new();
                     for sp in &staged_named {
                         let dv_ref = sp.docs_vec_path.as_path();
                         let slot_to_doc_ref = sp.slot_to_doc_idx.as_slice();
-                        let id_lookup =
-                            |slot_idx: usize| -> &str { kcol_seq.doc_id(slot_to_doc_ref[slot_idx]) };
+                        let id_lookup = |slot_idx: usize| -> &str {
+                            kcol_seq.doc_id(slot_to_doc_ref[slot_idx])
+                        };
                         let sp_vc = sp.vector_count;
                         let stream_factory =
                             || -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + '_>> {
@@ -1820,7 +1639,11 @@ impl Compactor {
                                 )?))
                             };
                         let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
-                        let disk=disk_budget(ScopedBuildDir::vector_budget(dv_ref,sp.vector_count,ids)?);
+                        let disk = disk_budget(ScopedBuildDir::vector_budget(
+                            dv_ref,
+                            sp.vector_count,
+                            ids,
+                        )?);
                         vec_backend.build_streaming_with_disk_budget(
                             sp.vector_count,
                             sp.dim,
@@ -1849,6 +1672,7 @@ impl Compactor {
                         );
                         maybe_trim_heap();
                     }
+                    drop(staged_named);
                     drop(kcol_seq);
                     maybe_trim_heap();
 
@@ -1860,7 +1684,9 @@ impl Compactor {
                     };
                     let edges_path_opt = if has_new_edges && final_output {
                         write_edges_kcol_metered(
-                            &merged_edges_vec, &merged_edge_tombstones_vec, &edges_out,
+                            &merged_edges_vec,
+                            &merged_edge_tombstones_vec,
+                            &edges_out,
                             |n| stage.extend(n),
                         )?;
                         Some(edges_out.as_path())
@@ -1900,9 +1726,33 @@ impl Compactor {
 
                     let allowance = ScopedBuildDir::finish_bundle(&kseg_out, packed.size_bytes)?;
                     drop(stage);
+                    // The next push admits its writer again. Keep only the
+                    // lookahead reservation while the upload owns its buffers.
+                    spill_res.resize(lookahead)?;
                     maybe_trim_heap();
 
-                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist, summary, allowance));
+                    let segment = SegmentRef {
+                        seg_id: seg_id_clone,
+                        fulltext_engine: ft_id.clone(),
+                        vector_engine: vec_id.clone(),
+                        tokenizer_id: tok_id.clone(),
+                        size_bytes: packed.size_bytes,
+                        docs_tail_bytes: packed.docs_tail_bytes,
+                        vector_nlist,
+                        scalar_summary: summary,
+                        doc_count,
+                        level: new_seg_level,
+                        del_gen: 0,
+                        deleted_count: 0,
+                    };
+                    sink.submit(outputs::Bundle {
+                        segment,
+                        file: kseg_out,
+                        dir: packed_dir,
+                        allowance,
+                        last: final_output,
+                    })
+                    .await?;
                     if final_output {
                         break;
                     }
@@ -1914,10 +1764,26 @@ impl Compactor {
                 }
                 drop(entries);
                 drop(pending);
-                Ok((outputs, working_segs))
-            }).await;
+                Ok(working_segs)
+            };
+            let result = Box::pin(outputs::build(
+                &self.executor,
+                &self.storage,
+                &physical,
+                &mut uploaded_keys,
+                producer,
+            ))
+            .await;
             pending_build.0 = None;
-            built?
+            match result {
+                Ok(done) => done,
+                Err(e) => {
+                    // This includes a corrupt late input or a failed later upload.
+                    // No manifest PUT has been attempted.
+                    outputs::discard(&self.storage, &uploaded_keys).await;
+                    return Err(e);
+                }
+            }
         };
 
         drop(scratch_dir);
@@ -1936,15 +1802,17 @@ impl Compactor {
             })
             .collect();
 
-        // 8. Upload updated prefix `.del` bitmaps and stream-upload new suffix `.kseg` BEFORE Manifest CAS!
-        //    Track every uploaded relative key so failed uploads or CAS conflicts clean up 100%.
-        let mut uploaded_keys = Vec::new();
+        // 8. Add updated prefix bitmaps to the same set of acknowledged creates.
+        let outputs::Uploaded {
+            segments: suffix,
+            warm,
+        } = built;
         let mut staged_del_caches: Vec<(String, u64, Bytes)> = Vec::new();
-        let mut next_segments: Vec<SegmentRef> = Vec::with_capacity(split_idx + 1);
-        let mut written_bytes: u64 = 0;
+        let mut next_segments: Vec<SegmentRef> = Vec::with_capacity(split_idx + suffix.len());
+        let mut written_bytes: u64 = suffix.iter().map(|segment| segment.size_bytes).sum();
         let mut updated_del_bitmaps: usize = 0;
 
-        let upload_res: Result<Vec<(SegmentRef, PathBuf, u64)>> = async {
+        let upload_res: Result<()> = async {
             for j in 0..split_idx {
                 let w = &seg_plans[j];
                 if rem_live[j] == 0 {
@@ -2022,45 +1890,15 @@ impl Compactor {
                 }
             }
 
-            let mut staged = Vec::with_capacity(build_results.len());
-            for (new_seg_id, kseg_path, packed, count, vector_nlist, scalar_summary, allowance) in
-                build_results
-            {
-                let seg_key = self.storage.segment_key(&physical, &new_seg_id);
-                self.storage.put_create_file(&seg_key, &kseg_path).await?;
-                uploaded_keys.push(seg_key);
-                written_bytes += packed.size_bytes;
-
-                let sref = SegmentRef {
-                    seg_id: new_seg_id.clone(),
-                    fulltext_engine: self.ft_engine_id.clone(),
-                    vector_engine: self.vec_engine_id.clone(),
-                    tokenizer_id: self.tokenizer_id.clone(),
-                    size_bytes: packed.size_bytes,
-                    docs_tail_bytes: packed.docs_tail_bytes,
-                    vector_nlist,
-                    scalar_summary,
-                    doc_count: count,
-                    level: new_seg_level,
-                    del_gen: 0,
-                    deleted_count: 0,
-                };
-                next_segments.push(sref.clone());
-                staged.push((sref, kseg_path, allowance));
-            }
-            Ok(staged)
+            Ok(())
         }
         .await;
 
-        let new_kseg_pairs = match upload_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                for key in &uploaded_keys {
-                    let _ = self.storage.delete_key(key).await;
-                }
-                return Err(e);
-            }
-        };
+        if let Err(e) = upload_res {
+            outputs::discard(&self.storage, &uploaded_keys).await;
+            return Err(e);
+        }
+        next_segments.extend(suffix);
 
         for &seq in &uncompacted_seqs {
             schedule_gc(StorageClient::wal_rel_key(ns, seq));
@@ -2076,6 +1914,12 @@ impl Compactor {
         next_setsum.insert(delta_setsum);
 
         let live_keys = manifest_segment_rel_keys(ns, &next_segments);
+        begin_retirement(
+            &mut next_pending_gc[previously_retired..],
+            self.clock.as_ref(),
+            now_ms,
+            effective_grace_ms,
+        );
         next_pending_gc.retain(|g| !live_keys.contains(&g.rel_key));
 
         let next_manifest = Manifest {
@@ -2102,15 +1946,19 @@ impl Compactor {
         };
 
         // 9. Atomic CAS commit of `manifests/{new_epoch:012}.json`!
-        match commit_from_validated_base(&self.storage, ns, &next_manifest, base_manifest.epoch)
-            .await
+        let next_manifest = match outputs::publish(
+            &self.storage,
+            ns,
+            next_manifest,
+            base_manifest.epoch,
+            hot_access_guard,
+        )
+        .await
         {
-            Ok(_) => {}
+            Ok(published) => published,
             Err(KallimaError::PreconditionFailed(msg)) => {
                 self.compaction_conflicts.fetch_add(1, Ordering::Relaxed);
-                for key in &uploaded_keys {
-                    let _ = self.storage.delete_key(key).await;
-                }
+                outputs::discard(&self.storage, &uploaded_keys).await;
                 return Err(KallimaError::PreconditionFailed(msg));
             }
             Err(
@@ -2120,16 +1968,13 @@ impl Compactor {
                 },
             ) => {
                 // No manifest PUT was dispatched. These new artifacts are safe to discard.
-                for key in &uploaded_keys {
-                    let _ = self.storage.delete_key(key).await;
-                }
+                outputs::discard(&self.storage, &uploaded_keys).await;
                 return Err(e);
             }
             // Unknown commit outcome: retain artifacts until a reachability sweep can prove
             // they are orphaned. The manifest may have been committed despite a transport error.
             Err(e) => return Err(e),
-        }
-
+        };
         drop(seg_plans);
 
         // 10. Execute due GC deletions ONLY after new Manifest epoch is durably committed,
@@ -2144,60 +1989,37 @@ impl Compactor {
             )
             .await;
 
-        // 11. Warm-cache new `.del` bitmaps and stream-unpack `.kseg` locally (constant 64 KiB buf)
-        //     via `RuntimeExecutor::spawn_bg_cpu`, refresh Hot handle, and prune obsolete local dirs.
+        // 11. Only a confirmed publication may populate local reader state.
+        // Multi-output readers hydrate the committed manifest on demand.
         let local_refresh_res: Result<()> = async {
             for (seg_id, del_gen, del_bytes) in &staged_del_caches {
                 self.cache
                     .cache_del_bitmap_bytes(&physical, seg_id, *del_gen, del_bytes)?;
             }
-            for (sref, kseg_path, allowance) in &new_kseg_pairs {
-                let seg_dir = self.cache.seg_cache_dir(&physical, &sref.seg_id);
-                if seg_dir.try_exists()? {
-                    continue;
-                }
-                // A warm copy is optional. Never turn pressure after durable CAS
-                // into another mandatory copy of the newly published segment.
-                let fill = match self.cache.reserve_disk(&seg_dir, *allowance) {
-                    Ok(permit) => permit,
-                    Err(KallimaError::ResourceExhausted { .. }) => continue,
-                    Err(e) => return Err(e),
-                };
-                let storage = self.storage.clone();
-                let kp = kseg_path.clone();
-                let admitted = *allowance;
-                // The waiter can disappear after commit while the worker still needs the file.
-                let refresh_guards = (bundles.clone(), permit.clone());
-                self.executor
-                    .spawn_bg_cpu(move || {
-                        let _guards = refresh_guards;
-                        fill.install(&storage, |stage| {
-                            KsegUnpackPlan::new(File::open(&kp)?, admitted)?
-                                .unpack_atomic(stage)
-                                .map(drop)
-                        })
-                    })
+            if let Some(bundle) = warm {
+                self.warm_single_output(&physical, bundle, permit.clone())
                     .await?;
             }
-            drop(bundles);
 
             if let Some(handle) = self
                 .cache
                 .peek_hot(ns)
                 .filter(|h| h.generation == listing.generation)
             {
-                let _wguard = handle.write_lock.lock().await;
-                self.cache.refresh_while_write_locked(&handle).await?;
+                self.cache
+                    .refresh_if_needed_with(&handle, true, SegmentNeeds::point())
+                    .await?;
             }
             Ok(())
         }
         .await;
-        // Manifest is already durably committed on OSS, so commit `hot_access_guard` unconditionally
-        // after local refresh (whether refresh succeeded or errored) to prevent any double-count.
-        if let Some(guard) = hot_access_guard {
-            guard.commit();
+        // The outcome is known and durable. A failed local warm-up must
+        // never signal that the just-published transaction should be retried.
+        if let Err(error) = local_refresh_res {
+            tracing::warn!(ns, new_epoch, %error, "committed compaction, deferring reader refresh");
+            self.cache
+                .release_stale_after_commit(ns, listing.generation.as_deref(), new_epoch);
         }
-        local_refresh_res?;
         self.cache
             .prune_local_old_segments(&physical, &next_manifest.segments);
         maybe_trim_heap();
@@ -2220,6 +2042,36 @@ impl Compactor {
             merged_segments,
             updated_del_bitmaps,
         })
+    }
+
+    async fn warm_single_output(
+        &self,
+        physical: &str,
+        bundle: outputs::Bundle,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let seg_dir = self.cache.seg_cache_dir(physical, &bundle.segment.seg_id);
+        if seg_dir.try_exists()? {
+            return Ok(());
+        }
+        let admitted = bundle.allowance;
+        let fill = match self.cache.reserve_disk(&seg_dir, admitted) {
+            Ok(permit) => permit,
+            Err(KallimaError::ResourceExhausted { .. }) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let storage = self.storage.clone();
+        self.executor
+            .spawn_bg_cpu(move || {
+                // A cancelled post-commit waiter cannot revoke the worker's files.
+                let _guards = (bundle.dir, permit);
+                fill.install(&storage, |stage| {
+                    KsegUnpackPlan::new(File::open(&bundle.file)?, admitted)?
+                        .unpack_atomic(stage)
+                        .map(drop)
+                })
+            })
+            .await
     }
 
     /// Bind every deletion to the committed incarnation, even if the physical
@@ -2543,4 +2395,42 @@ pub(crate) async fn collect_pinned_protected_keys(
         }
     }
     Ok((protected, active_pins))
+}
+
+// An old segment can still be selected by a reader until the manifest CAS.
+// Do not spend its grace period in the merge, upload, or retry loops. Use
+// the original logical timestamp for visibility and as a regression floor.
+fn begin_retirement(
+    new: &mut [PendingGcObject],
+    clock: &dyn Clock,
+    snapshot_ms: i64,
+    grace_ms: i64,
+) {
+    let deadline = clock.now_ms().max(snapshot_ms).saturating_add(grace_ms);
+    for entry in new {
+        entry.delete_after_ms = deadline;
+    }
+}
+
+#[test]
+fn long_build_does_not_spend_reader_grace_or_extend_earlier_retirements() {
+    let clock = crate::clock::ManualClock::new(12_000);
+    let mut pending = [
+        PendingGcObject {
+            rel_key: "old".into(),
+            delete_after_ms: 13_000,
+        },
+        PendingGcObject {
+            rel_key: "new".into(),
+            delete_after_ms: i64::MAX,
+        },
+    ];
+    clock.advance_ms(90_000);
+    begin_retirement(&mut pending[1..], &clock, 12_000, 30_000);
+    assert_eq!(pending[0].delete_after_ms, 13_000);
+    assert_eq!(pending[1].delete_after_ms, 132_000);
+    begin_retirement(&mut pending[1..], &clock, 180_000, 30_000);
+    assert_eq!(pending[1].delete_after_ms, 210_000);
+    begin_retirement(&mut pending[1..], &clock, i64::MAX - 1, 30_000);
+    assert_eq!(pending[1].delete_after_ms, i64::MAX);
 }

@@ -140,7 +140,7 @@ mod tests {
         let (scratch, cache) = ScopedBuildDir::test(dir.path(), 16)?;
         let owner = Arc::new(scratch);
         let file = owner.path.join("wal_vecs.bin");
-        let mut spill = WalVectorSpill::create(file.clone())?;
+        let mut spill = WalVectorSpill::create(file.clone(), &MemoryManager::new(256 << 10))?;
         spill.append(&[1.0; 5], &owner)?;
         let staged = spill.finish()?;
         let worker = owner.clone();
@@ -320,7 +320,10 @@ mod tests {
     fn rejected_wal_append_and_kdvc_do_not_write_or_leak() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (scratch, cache) = ScopedBuildDir::test(dir.path(), 32)?;
-        let mut spill = WalVectorSpill::create(scratch.path.join("wal_vecs.bin"))?;
+        let mut spill = WalVectorSpill::create(
+            scratch.path.join("wal_vecs.bin"),
+            &MemoryManager::new(256 << 10),
+        )?;
         spill.append(&[1.0; 8], &scratch)?;
         assert!(matches!(
             spill.append(&[2.0; 3], &scratch),

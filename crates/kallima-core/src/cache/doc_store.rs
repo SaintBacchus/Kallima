@@ -13,7 +13,7 @@ use super::lazy_docs::{LazyDocs, TextRead};
 use super::{parse_named_docs_vec_space_from_file, NamespaceCacheManager, OpenedSegment};
 use crate::error::{KallimaError, Result};
 use crate::runtime::{MemoryManager, MemoryPoolKind, MemoryReservation};
-use crate::storage::kcol::{id_index_bytes, mapped_bytes, KcolReader};
+use crate::storage::kcol::{id_index_bytes, mapped_bytes, DecodedChunk, KcolReader};
 use crate::storage::kseg::{EntryEncoding, KsegEntrySpec, KsegV2Footer};
 use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE, DOCS_VEC_FILE, DOCS_VEC_MAGIC};
 use crate::types::{is_valid_at, Document, ValidityScope};
@@ -247,6 +247,89 @@ impl MmapDocStore {
         Self::open_local(seg_dir, Some(memory), MemoryPoolKind::CompactionSpill, None)
     }
 
+    /// Compaction owns its input directory lease separately. Never map
+    /// lossless columns here, even if a foreground reader has warmed them.
+    pub(crate) fn merge_input(
+        cache: &NamespaceCacheManager,
+        ns: &str,
+        seg_id: &str,
+        dir: &Path,
+        footer: Option<&KsegV2Footer>,
+        memory: &Arc<MemoryManager>,
+    ) -> Result<Self> {
+        let Some((footer, ranges)) = footer
+            .and_then(|f| f.docs_ranges.as_ref().map(|ranges| (f, ranges)))
+            .filter(|_| !dir.join(DOCS_KCOL_FILE).exists())
+        else {
+            return Self::open_for_compaction(dir, memory);
+        };
+        let pool = MemoryPoolKind::CompactionSpill;
+        let tables = ranges.frame_count() * size_of::<crate::storage::kseg::DocsFrame>();
+        let reservation = memory.try_reserve(
+            pool,
+            (size_of::<Self>()
+                + size_of::<KcolReader>()
+                + tables
+                + dir.as_os_str().len()
+                + ns.len()
+                + seg_id.len()) as u64,
+        )?;
+        let source = LazyDocs::new(cache, ns, seg_id, dir, footer)?;
+        let reader = source.open_metadata(dir, memory, pool)?;
+        Ok(Self {
+            backend: DocStoreBackend::Kcol(Box::new(reader)),
+            remote: Some(source),
+            disk_lease: None,
+            deferred: None,
+            vec_sidecar: None,
+            named_vec_sidecars: Default::default(),
+            reservation: Some(reservation),
+        })
+    }
+
+    /// An inherited WAL row must retain the entire old text even for a
+    /// metadata-only patch, supersession or access counter update.
+    pub(crate) async fn load_merge_base(
+        &self,
+        id: &str,
+        idx: u32,
+        catalog: &crate::schema::ColumnCatalog,
+    ) -> Result<Option<Document>> {
+        if !self.is_lazy() {
+            return self.load_doc_with_vector_and_catalog(id, false, Some(catalog));
+        }
+        let missing = || KallimaError::CorruptArtifact("missing inherited KCOL row".into());
+        let reader = self.kcol().ok_or_else(missing)?;
+        let mut doc = reader
+            .load_doc_projected_with_catalog(idx, false, true, None, Some(catalog))?
+            .filter(|row| row.id == id)
+            .ok_or_else(missing)?;
+        doc.text = self
+            .remote
+            .as_ref()
+            .ok_or_else(missing)?
+            .merge_text(reader, idx)
+            .await?;
+        Ok(Some(doc))
+    }
+
+    pub(crate) fn merge_page(
+        &self,
+        page: usize,
+        window: &mut Option<crate::storage::RangeFetch>,
+    ) -> Result<DecodedChunk> {
+        let Some((source, memory)) = self
+            .remote
+            .as_ref()
+            .zip(self.kcol().and_then(KcolReader::memory))
+        else {
+            return Err(KallimaError::CorruptArtifact(
+                "missing remote KCOL merge source".into(),
+            ));
+        };
+        source.merge_page(page, window, memory)
+    }
+
     pub(super) fn open_tracked(
         seg_dir: &Path,
         memory: &Arc<MemoryManager>,
@@ -397,7 +480,7 @@ impl MmapDocStore {
                 .frame_bytes()
                 .saturating_add(std::mem::size_of::<Self>() as u64),
         )?;
-        let reader = source.open_metadata(seg_dir, memory)?;
+        let reader = source.open_metadata(seg_dir, memory, MemoryPoolKind::HotReaders)?;
         Ok(Self {
             backend: DocStoreBackend::Kcol(Box::new(reader)),
             remote: Some(source),

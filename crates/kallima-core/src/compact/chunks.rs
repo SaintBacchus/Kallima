@@ -3,7 +3,11 @@
 use super::*;
 use crate::schema::ColumnCatalog;
 use crate::storage::kcol::DocumentCursor;
+use crate::storage::RangeFetch;
 use std::collections::VecDeque;
+
+#[cfg(test)]
+mod merge_input_tests;
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -40,50 +44,140 @@ pub(super) struct Source<'a> {
 
 type Slot = Option<(usize, u32)>;
 
-/// Keep hot input pages across interleaved merge winners. Bound both the
-/// number of readers and the decoded bytes, independent of segment count.
+struct MergeCursor<'a> {
+    cursor: DocumentCursor<'a>,
+    window: Option<RangeFetch>,
+}
+
+impl MergeCursor<'_> {
+    fn window_bytes(&self) -> usize {
+        self.window
+            .as_ref()
+            .and_then(|f| f.data.as_ref())
+            .map_or(0, Bytes::len)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.cursor.retained_bytes() + self.window_bytes()
+    }
+
+    // A remote page can be served from either representation. Discard
+    // one copy before evicting any reader. A window alone is sufficient
+    // to decode and recheck the same frame without another Range.
+    fn release_duplicate(&mut self) -> usize {
+        let wire = self.window_bytes();
+        let decoded = self.cursor.retained_bytes();
+        if wire == 0 || decoded == 0 {
+            return 0;
+        }
+        if decoded > wire {
+            self.cursor.release_page();
+            decoded
+        } else {
+            self.window = None;
+            wire
+        }
+    }
+}
+
+/// Keep one physical input page and at most one private Range window per
+/// cursor across interleaved winners. The byte limit includes both layers.
 /// A single oversized page may stay live only until we switch readers.
 #[derive(Default)]
 pub(super) struct MergePages<'a> {
-    readers: VecDeque<DocumentCursor<'a>>,
+    readers: VecDeque<MergeCursor<'a>>,
     bytes: usize,
+    slots: Option<crate::runtime::MemoryReservation>,
 }
 
 impl<'a> MergePages<'a> {
-    const MAX_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_READERS: usize = 16;
+    const MAX_BYTES: usize = 96 * 1024 * 1024;
+    const MAX_READERS: usize = 128;
 
     /// A final output cannot revisit the input. Never carry a single
     /// exceptionally large input page across an index build either.
     pub(super) fn before_build(&mut self, final_output: bool) {
         if final_output || self.bytes > Self::MAX_BYTES {
-            self.readers.clear();
-            self.bytes = 0;
+            *self = Self::default();
         }
+    }
+
+    fn admit_slot(&mut self, reader: &KcolReader) -> Result<()> {
+        if self.readers.len() == Self::MAX_READERS {
+            if let Some(evicted) = self.readers.pop_back() {
+                self.bytes -= evicted.retained_bytes();
+            }
+        }
+        if self.readers.len() < self.readers.capacity() {
+            return Ok(());
+        }
+        let next = (self.readers.len() * 2).clamp(1, Self::MAX_READERS);
+        if let Some(memory) = reader.memory() {
+            let bytes = (next * size_of::<MergeCursor<'_>>()) as u64;
+            if let Some(slots) = &mut self.slots {
+                slots.resize(bytes)?;
+            } else {
+                self.slots = Some(memory.try_reserve(MemoryPoolKind::CompactionSpill, bytes)?);
+            }
+        }
+        self.readers.reserve_exact(next - self.readers.len());
+        Ok(())
     }
 
     fn load(
         &mut self,
+        docs: &MmapDocStore,
         reader: &'a KcolReader,
         idx: u32,
         catalog: &ColumnCatalog,
     ) -> Result<Document> {
-        let hit = self.readers.iter().position(|p| p.belongs_to(reader));
+        self.load_bounded(docs, reader, idx, catalog, Self::MAX_BYTES)
+    }
+
+    fn load_bounded(
+        &mut self,
+        docs: &MmapDocStore,
+        reader: &'a KcolReader,
+        idx: u32,
+        catalog: &ColumnCatalog,
+        capacity: usize,
+    ) -> Result<Document> {
+        let hit = self
+            .readers
+            .iter()
+            .position(|p| p.cursor.belongs_to(reader));
         let mut cursor = match hit.and_then(|pos| self.readers.remove(pos)) {
             Some(cursor) => {
                 self.bytes -= cursor.retained_bytes();
                 cursor
             }
             None => {
-                if self.bytes > Self::MAX_BYTES {
+                if self.bytes > capacity {
                     *self = Self::default();
                 }
-                reader.document_cursor()?
+                self.admit_slot(reader)?;
+                MergeCursor {
+                    cursor: reader.merge_cursor()?,
+                    window: None,
+                }
             }
         };
-        let doc = cursor.load(idx, catalog)?;
+        let doc = cursor.cursor.load_from(idx, catalog, |page| {
+            docs.merge_page(page, &mut cursor.window)
+        })?;
         self.bytes += cursor.retained_bytes();
-        while self.bytes > Self::MAX_BYTES || self.readers.len() >= Self::MAX_READERS {
+        if self.bytes > capacity {
+            // Compact the incoming reader first. Otherwise decoding one
+            // window evicts the next decoded page in a round-robin merge.
+            self.bytes -= cursor.release_duplicate();
+            for other in self.readers.iter_mut().rev() {
+                if self.bytes <= capacity {
+                    break;
+                }
+                self.bytes -= other.release_duplicate();
+            }
+        }
+        while self.bytes > capacity || self.readers.len() >= Self::MAX_READERS {
             let Some(evicted) = self.readers.pop_back() else {
                 break;
             };
@@ -106,7 +200,7 @@ impl<'a> Source<'a> {
         let row = if let Some((m, idx)) = slot {
             let docs = &self.segments[m].docs;
             let doc = match (docs.kcol(), pages) {
-                (Some(reader), Some(pages)) => Some(pages.load(reader, idx, self.catalog)?),
+                (Some(reader), Some(pages)) => Some(pages.load(docs, reader, idx, self.catalog)?),
                 (Some(reader), None) => reader.load_doc_projected_with_catalog(
                     idx,
                     false,
@@ -253,15 +347,6 @@ fn vector_bytes(src: VectorSource, dim: Option<usize>) -> Result<u64> {
     Ok((dim as u64).saturating_mul(4).saturating_add(4))
 }
 
-fn checked(src: VectorSource, reader: impl Fn(usize, u32) -> bool) -> VectorSource {
-    match src {
-        VectorSource::SegmentSlot { seg_idx, doc_idx } if !reader(seg_idx, doc_idx) => {
-            VectorSource::None
-        }
-        _ => src,
-    }
-}
-
 fn from_slot(slot: Slot) -> VectorSource {
     slot.map_or(VectorSource::None, |(seg_idx, doc_idx)| {
         VectorSource::SegmentSlot { seg_idx, doc_idx }
@@ -273,8 +358,7 @@ impl Vectors<'_> {
         &self,
         doc: Cow<'a, Document>,
         slot: Slot,
-        primary_readers: &HashMap<usize, SegmentDocsVecFileReader>,
-        named_readers: &HashMap<(usize, String), SegmentDocsVecFileReader>,
+        inputs: &mut vector_inputs::Inputs,
     ) -> Result<Row<'a>> {
         let mut counter = Counter(0);
         serde_json::to_writer(&mut counter, &doc)
@@ -285,9 +369,7 @@ impl Vectors<'_> {
         } else {
             self.primary.get(key).copied().unwrap_or(VectorSource::None)
         };
-        let primary = checked(src, |m, i| {
-            primary_readers.get(&m).is_some_and(|r| r.has_vector(i))
-        });
+        let primary = inputs.resolve(None, src)?;
         let mut bytes = counter
             .0
             .saturating_add(vector_bytes(primary, self.dimension)?);
@@ -302,11 +384,7 @@ impl Vectors<'_> {
                     .copied()
                     .unwrap_or_else(|| from_slot(self.inherited.get(key).copied()))
             };
-            let src = checked(src, |m, i| {
-                named_readers
-                    .get(&(m, space.clone()))
-                    .is_some_and(|r| r.has_vector(i))
-            });
+            let src = inputs.resolve(Some(space), src)?;
             bytes = bytes.saturating_add(vector_bytes(src, self.dimensions.get(space).copied())?);
             named.push(src);
         }

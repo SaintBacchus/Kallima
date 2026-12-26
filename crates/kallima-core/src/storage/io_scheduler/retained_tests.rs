@@ -674,7 +674,8 @@ fn detached_file_readers_pin_admission_until_the_blocking_worker_finishes() -> R
         )?;
         let key = client.key("staged");
         let response = client.store.get(&key).await.unwrap();
-        let staged = Input::new(&client, &key, std::fs::File::open(input)?, 1024)?;
+        let owner = Arc::new(());
+        let staged = Input::open(&client, &key, &input, 1024, Some(owner.clone())).await?;
         let layout = staged.single_layout()?;
         let io = client.io_scheduler();
         let memory = attach(io, 2048);
@@ -696,11 +697,17 @@ fn detached_file_readers_pin_admission_until_the_blocking_worker_finishes() -> R
         assert!(futures::poll!(get.as_mut()).is_pending());
         assert!(futures::poll!(upload.as_mut()).is_pending());
         drop((get, upload));
+        assert_eq!(
+            Arc::strong_count(&owner),
+            2,
+            "detached reader lost disk lease"
+        );
         assert_eq!(memory.used_bytes(), 2048);
         assert!(io.reserve_range_assembly(1).is_err());
         drop(release);
         blocker.await.unwrap();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(Arc::strong_count(&owner), 1);
         assert_eq!(memory.used_bytes(), 0);
         Ok(())
     })

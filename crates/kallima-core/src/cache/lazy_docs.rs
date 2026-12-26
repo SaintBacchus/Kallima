@@ -17,14 +17,15 @@ use super::{
 use crate::error::{KallimaError, Result};
 use crate::runtime::{
     check_current_interrupt_now, current_bypass_cache, current_guardrails,
-    reserve_current_query_memory, MemoryManager,
+    reserve_current_query_memory, MemoryManager, MemoryPoolKind,
 };
 use crate::storage::kcol::{DecodedChunk, KcolReader, KCOL_BLOCK_SIZE};
 use crate::storage::kseg::{DocsFrame, KsegV2Footer, DOCS_KCOL_FILE};
-use crate::storage::{current_io_priority, RangeFetch, StorageClient};
+use crate::storage::{current_io_priority, IoPriority, RangeFetch, StorageClient};
 
 pub(super) const META_FILE: &str = "docs.kcol.meta";
 pub(super) const BLOCKS_DIR: &str = "docs_blocks";
+const MERGE_WINDOW: u64 = 512 * 1024;
 
 /// Only pay for gaps when removing a complete round of parallel GETs.
 /// For a fixed number of requests the cheapest cover joins the smallest gaps:
@@ -104,6 +105,24 @@ fn directory(footer: &KsegV2Footer) -> Result<Vec<DocsFrame>> {
 // by this frame's CRC before decoding or publishing them.
 fn frame_bytes<'a>(spans: &'a [RangeFetch], frame: &DocsFrame) -> Result<&'a [u8]> {
     range_bytes(spans, &frame.range)
+}
+
+/// Plan whole text frames only. An indivisible large first frame can exceed
+/// the read-ahead window but must still pass normal transport admission.
+fn merge_span(frames: &[DocsFrame], page: usize, limit: u64) -> Result<Range<u64>> {
+    let invalid = || KallimaError::CorruptArtifact("invalid merge page index".into());
+    let first = frames.get(page).ok_or_else(invalid)?;
+    let mut span = first.range.clone();
+    for frame in &frames[page + 1..] {
+        if frame.range.start != span.end {
+            return Err(invalid());
+        }
+        if frame.range.end - span.start > limit {
+            break;
+        }
+        span.end = frame.range.end;
+    }
+    Ok(span)
 }
 
 fn range_bytes<'a>(spans: &'a [RangeFetch], range: &Range<u64>) -> Result<&'a [u8]> {
@@ -299,21 +318,79 @@ impl LazyDocs {
         &self,
         dir: &Path,
         memory: &Arc<crate::runtime::MemoryManager>,
+        pool: MemoryPoolKind,
     ) -> Result<KcolReader> {
+        let _lengths = memory.try_reserve(pool, (self.frames.len() * size_of::<u64>()) as u64)?;
         let lengths: Vec<_> = self.frames.iter().map(|f| f.raw_len).collect();
-        let reader = KcolReader::open_accounted(
-            &dir.join(META_FILE),
-            true,
-            Some(&lengths),
-            memory,
-            crate::runtime::MemoryPoolKind::HotReaders,
-        )?;
+        let reader =
+            KcolReader::open_accounted(&dir.join(META_FILE), true, Some(&lengths), memory, pool)?;
         if reader.len() != self.doc_count {
             return Err(KallimaError::CorruptArtifact(
                 "docs.kcol row count differs from segment metadata".into(),
             ));
         }
         Ok(reader)
+    }
+
+    // WAL inheritance is sparse. Fetch exactly one CRC-checked frame
+    // on the existing runtime, without populating the foreground LRU.
+    pub(super) async fn merge_text(&self, reader: &KcolReader, idx: u32) -> Result<Option<String>> {
+        check_current_interrupt_now()?;
+        let page = idx as usize / KCOL_BLOCK_SIZE;
+        let missing = || KallimaError::CorruptArtifact("missing WAL base text frame".into());
+        let frame = self.frames[1..self.frames.len() - 1]
+            .get(page)
+            .ok_or_else(missing)?;
+        let wire = self
+            .storage
+            .get_range_with_priority(&self.key, frame.range.clone(), IoPriority::Background)
+            .await?
+            .ok_or_else(missing)?;
+        check_current_interrupt_now()?;
+        let chunk = decode_frame(frame, &wire, reader.memory())?;
+        let mut out = [None];
+        reader.text_rows(page, &chunk, &[(0, idx)], &mut out)?;
+        Ok(out[0].take())
+    }
+
+    /// Called on a dedicated background CPU thread. A window belongs to one
+    /// merge cursor and never enters the query block cache or the disk LRU.
+    /// Storage retains the transfer's memory lease for the lifetime of Bytes.
+    pub(super) fn merge_page(
+        &self,
+        page: usize,
+        window: &mut Option<RangeFetch>,
+        memory: &Arc<MemoryManager>,
+    ) -> Result<DecodedChunk> {
+        check_current_interrupt_now()?;
+        let pages = &self.frames[1..self.frames.len() - 1];
+        let frame = pages
+            .get(page)
+            .ok_or_else(|| KallimaError::CorruptArtifact("missing KCOL merge frame".into()))?;
+        if !window.as_ref().is_some_and(|cached| {
+            cached.span.start <= frame.range.start && frame.range.end <= cached.span.end
+        }) {
+            *window = None;
+            let limit = match self.storage.io_config().max_inflight_bytes {
+                0 => MERGE_WINDOW,
+                n => n.min(MERGE_WINDOW),
+            };
+            let span = merge_span(pages, page, limit)?;
+            let data = self.runtime.block_on(self.storage.get_range_with_priority(
+                &self.key,
+                span.clone(),
+                IoPriority::Background,
+            ))?;
+            check_current_interrupt_now()?;
+            if data.as_ref().map(|b| b.len() as u64) != Some(span.end - span.start) {
+                return Err(KallimaError::CorruptArtifact(
+                    "missing or short KCOL merge window".into(),
+                ));
+            }
+            *window = Some(RangeFetch { span, data });
+        }
+        let wire = frame_bytes(window.as_slice(), frame)?;
+        decode_frame(frame, wire, Some(memory))
     }
 
     fn page_path(&self, page: usize) -> PathBuf {
@@ -634,6 +711,26 @@ mod tests {
     use crate::storage::coalesce_ranges;
 
     const FAST: Option<(u64, u64)> = Some((20_000, 100_000_000));
+
+    #[test]
+    fn compaction_window_never_splits_a_frame_or_lies_about_coverage() -> Result<()> {
+        let frames = [40..60, 60..91, 91..100, 100..132].map(|range| DocsFrame {
+            range,
+            raw_len: 7,
+            crc32: 0,
+        });
+        assert_eq!(merge_span(&frames, 0, 51)?, 40..91);
+        assert_eq!(merge_span(&frames, 0, 50)?, 40..60);
+        assert_eq!(merge_span(&frames, 1, 12)?, 60..91);
+        assert_eq!(merge_span(&frames, 2, 44)?, 91..132);
+        assert!(merge_span(&frames, 4, 128).is_err());
+        let short = RangeFetch {
+            span: 40..91,
+            data: Some(bytes::Bytes::from(vec![0; 50])),
+        };
+        assert!(frame_bytes(&[short], &frames[1]).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn missing_metadata_reserves_expanded_bytes_before_range() -> Result<()> {

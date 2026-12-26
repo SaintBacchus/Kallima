@@ -1352,7 +1352,28 @@ impl DocumentCursor<'_> {
         self.chunk.bytes.capacity()
     }
 
+    pub(crate) fn release_page(&mut self) {
+        self.page = None;
+        self.chunk = DecodedChunk::default();
+    }
+
     pub(crate) fn load(&mut self, idx: u32, catalog: &ColumnCatalog) -> Result<Document> {
+        self.load_from(idx, catalog, |_| {
+            Err(KallimaError::CorruptArtifact(
+                "missing remote KCOL page loader".into(),
+            ))
+        })
+    }
+
+    /// Load a physical row from a complete file or from its verified KSG2
+    /// frame. Only a metadata mapping can invoke the remote loader. In
+    /// particular, corruption of a local page must remain observable.
+    pub(crate) fn load_from(
+        &mut self,
+        idx: u32,
+        catalog: &ColumnCatalog,
+        fetch: impl FnOnce(usize) -> Result<DecodedChunk>,
+    ) -> Result<Document> {
         let mut doc = self
             .reader
             .load_doc_projected_with_catalog(idx, false, true, None, Some(catalog))?
@@ -1361,11 +1382,23 @@ impl DocumentCursor<'_> {
         if self.page != Some(page) {
             // Release a potentially large page before inflating its successor.
             // An error must not leave the cursor pointing at stale bytes.
-            self.page = None;
-            self.chunk = DecodedChunk::default();
-            self.chunk = self
-                .reader
-                .decode_chunk_bytes(self.reader.footer.text_chunks[page])?;
+            self.release_page();
+            let span = self.reader.footer.text_chunks[page];
+            self.chunk = if self.reader.metadata_only {
+                let raw = fetch(page)?;
+                if raw.len() != span.len as usize {
+                    return Err(KallimaError::CorruptArtifact(
+                        "unexpected KCOL merge page length".into(),
+                    ));
+                }
+                if span.compressed {
+                    DecodedChunk::decode(&raw, true, self.reader.memory())?
+                } else {
+                    raw
+                }
+            } else {
+                self.reader.decode_chunk_bytes(span)?
+            };
             self.page = Some(page);
             #[cfg(test)]
             {
@@ -3179,6 +3212,12 @@ impl KcolReader {
 
     pub(crate) fn document_cursor(&self) -> Result<DocumentCursor<'_>> {
         self.require_text()?;
+        self.merge_cursor()
+    }
+
+    /// A merge supplies lazy text pages at the physical winning row. Keep
+    /// the ordinary local cursor strict for staged input and full replay.
+    pub(crate) fn merge_cursor(&self) -> Result<DocumentCursor<'_>> {
         self.check_page_layout()?;
         Ok(DocumentCursor {
             reader: self,

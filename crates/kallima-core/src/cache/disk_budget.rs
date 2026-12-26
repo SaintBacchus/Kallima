@@ -6,11 +6,23 @@ use std::io::{Error, ErrorKind};
 use std::path::Component;
 use std::sync::OnceLock;
 
+// A forked child may hold a duplicate of the open file description
+// until exec, even for a close-on-exec descriptor. Release the lock at
+// the end of the final lease instead of waiting for every duplicate to
+// close. On process death the OS still recovers the lock as before.
+struct RootLock(fs::File);
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct DiskBudget {
     root: PathBuf,
     limit: u64,
     pub(super) usage: Mutex<DiskUsage>,
-    _lock: fs::File,
+    _lock: RootLock,
 }
 
 impl DiskBudget {
@@ -39,6 +51,7 @@ impl DiskBudget {
             .truncate(false)
             .open(cfg.dir.join(".kallima-cache.lock"))?;
         file.try_lock().map_err(Error::from)?;
+        let lock = RootLock(file);
         let mut usage = DiskUsage::default();
         for entry in children(&cfg.dir.join(".tmp"))? {
             let entry = entry?;
@@ -68,7 +81,7 @@ impl DiskBudget {
             root: cfg.dir.clone(),
             limit: cfg.max_disk_bytes,
             usage: Mutex::new(usage),
-            _lock: file,
+            _lock: lock,
         });
         roots.insert(cfg.dir.clone(), Arc::downgrade(&budget));
         Ok(budget)
@@ -762,6 +775,24 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn final_disk_lease_releases_lock_even_with_an_inherited_descriptor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = open(root.path(), 64)?;
+        let lease = cache.lease_disk(&cache.seg_cache_dir("books", "first"));
+        // dup and fork both share the same open file description.
+        let child = cache.residency.budget._lock.0.try_clone()?;
+        let observer = fs::File::open(root.path().join(".kallima-cache.lock"))?;
+        drop(cache);
+        assert!(observer.try_lock().is_err());
+        drop(lease);
+        observer.try_lock().map_err(Error::from)?;
+        observer.unlock()?;
+        drop(child);
+        Ok(())
+    }
+
     #[test]
     fn recovery_cleans_only_known_staging_and_rebuilds_budget() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -790,6 +821,7 @@ mod tests {
         drop(a);
         lock.try_lock().map_err(Error::from)?;
         assert!(open(root.path(), 4).is_err());
+        lock.unlock()?;
         drop(lock);
         let b = open(root.path(), 4)?;
         assert_eq!(b.metrics().disk_recovered_temps, 0);

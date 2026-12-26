@@ -325,6 +325,54 @@ async fn test_multipart_upload_abort_on_failure_leaves_zero_corrupt_object() {
 }
 
 #[tokio::test]
+async fn cancelled_multipart_upload_aborts_without_deleting_a_key() {
+    use kallima_core::storage::fault_inject::{FailpointKind, FaultAction, FaultRule};
+    use std::task::Poll;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let abort_calls = Arc::new(AtomicUsize::new(0));
+    let client = StorageClient::new(
+        Arc::new(FailingMultipartStore {
+            inner: InMemory::new(),
+            fail_on_part: usize::MAX,
+            abort_calls: abort_calls.clone(),
+        }),
+        None,
+    );
+    let path = tmp.path().join("bundle");
+    std::fs::write(&path, [7u8; 8192]).unwrap();
+    let key = client.segment_key("cancel", "aborted");
+    let point = FailpointKind::SegmentMultipartComplete;
+    client
+        .fault_injector()
+        .add_rule(FaultRule::once(point, FaultAction::SlowTailMs(20)));
+    let mut operation = Box::pin(client.put_create_file_with_threshold(&key, &path, 0, 4096));
+    let paused = std::future::poll_fn(|cx| {
+        assert!(operation.as_mut().poll(cx).is_pending());
+        if client.fault_injector().fired_count(point) == 1 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), paused)
+        .await
+        .unwrap();
+    assert_eq!(abort_calls.load(Ordering::SeqCst), 0);
+    drop(operation);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while abort_calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(abort_calls.load(Ordering::SeqCst), 1);
+    assert!(!client.exists(&key).await.unwrap());
+    assert_eq!(client.metrics().multipart_uploads, 0);
+}
+
+#[tokio::test]
 async fn test_streaming_compaction_multipart_upload_patch_preservation_and_cold_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let obj_root = tmp.path().join("objects");

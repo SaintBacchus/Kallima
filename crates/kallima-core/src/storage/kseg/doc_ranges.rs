@@ -38,6 +38,10 @@ fn corrupt(message: &str) -> KallimaError {
 }
 
 impl DocsRanges {
+    pub(crate) fn frame_count(&self) -> usize {
+        self.0.len()
+    }
+
     pub(super) fn suffix_len(&self) -> Option<u64> {
         self.0.last().map(|frame| frame.0)
     }

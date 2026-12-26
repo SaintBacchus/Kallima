@@ -378,7 +378,21 @@ async fn confirm_publication(
     ns: &str,
     manifest: &Manifest,
 ) -> Result<Manifest> {
-    let head = store.inspect_namespace(ns).await?;
+    // The PUT has succeeded. Confirmation can itself perform a GET of the
+    // generation marker. Neither its admission failure nor a stale listing
+    // proves that this publisher lost the CAS. Do not expose either cleanup
+    // signal to callers that own the newly referenced segment objects.
+    let head = store.inspect_namespace(ns).await.map_err(|e| match e {
+        KallimaError::PreconditionFailed(_)
+        | KallimaError::ResourceExhausted {
+            pool: "inflight_io",
+            ..
+        } => KallimaError::Storage(format!(
+            "manifest {} created for {ns}, confirmation failed: {e}",
+            manifest.epoch
+        )),
+        other => other,
+    })?;
     if head.generation != manifest.generation {
         return Err(KallimaError::NamespaceDeleted(ns.to_owned()));
     }
@@ -481,6 +495,18 @@ pub(crate) async fn commit_from_validated_base(
     next_manifest: &Manifest,
     expected_prev_epoch: u64,
 ) -> Result<Manifest> {
+    commit_observing_durability(store, ns, next_manifest, expected_prev_epoch, || {}).await
+}
+
+// Resolve local ownership immediately when the immutable create is known
+// durable. Confirmation may fail independently or see a subsequent writer.
+pub(crate) async fn commit_observing_durability(
+    store: &StorageClient,
+    ns: &str,
+    next_manifest: &Manifest,
+    expected_prev_epoch: u64,
+    durable: impl FnOnce(),
+) -> Result<Manifest> {
     check_schema_version(next_manifest.schema_version, ns, next_manifest.epoch)?;
     let target_epoch = expected_prev_epoch.checked_add(1).ok_or_else(|| {
         KallimaError::InvalidArgument(format!("manifest epoch overflow for {ns}"))
@@ -517,7 +543,10 @@ pub(crate) async fn commit_from_validated_base(
             .map_err(|e| KallimaError::Serialization(e.to_string()))?,
     );
     match store.put_create(&key, bytes.clone()).await {
-        Ok(_) => confirm_publication(store, ns, next_manifest).await,
+        Ok(_) => {
+            durable();
+            confirm_publication(store, ns, next_manifest).await
+        }
         // InflightIo admission happens before the first transport attempt.
         Err(
             e @ KallimaError::ResourceExhausted {
@@ -527,6 +556,7 @@ pub(crate) async fn commit_from_validated_base(
         ) => Err(e),
         Err(err) => match store.get_bytes(&key).await {
             Ok(Some(stored)) if stored == bytes => {
+                durable();
                 confirm_publication(store, ns, next_manifest).await
             }
             Ok(Some(stored)) => {
@@ -568,4 +598,40 @@ pub async fn write_tombstone(store: &StorageClient, ns: &str, now_ms: i64) -> Re
 
 pub async fn has_tombstone(store: &StorageClient, ns: &str) -> Result<bool> {
     Ok(store.inspect_namespace(ns).await?.has_tombstone)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn generation_get_oom_after_put_is_not_permission_to_delete_its_outputs() -> Result<()> {
+    use crate::clock::SystemClock;
+    use crate::observability::ObservabilityHub;
+    use crate::runtime::MemoryManager;
+
+    let ns = "admission";
+    let store = StorageClient::from_config(&crate::StorageConfig::Memory)?;
+    let mut next = Manifest::new_empty(ns, 1);
+    next.epoch = 1;
+    next.generation = Some(store.ensure_generation(ns).await?);
+    let memory = MemoryManager::new(1 << 20);
+    // An engine on the same store starts with an empty generation cache.
+    let writer = store.for_engine(
+        memory.clone(),
+        ObservabilityHub::new(&Default::default(), std::sync::Arc::new(SystemClock)),
+    );
+    memory.inject_oom_after(0);
+    assert!(matches!(
+        commit_from_validated_base(&writer, ns, &next, 0).await,
+        Err(KallimaError::ResourceExhausted {
+            pool: "inflight_io",
+            ..
+        })
+    ));
+    assert!(load_latest_manifest(&store, ns).await?.is_none());
+    memory.inject_oom_after(1);
+    assert!(matches!(
+        commit_from_validated_base(&writer, ns, &next, 0).await,
+        Err(KallimaError::Storage(msg)) if msg.contains("confirmation failed")
+    ));
+    assert_eq!(load_latest_manifest(&store, ns).await?.unwrap().epoch, 1);
+    Ok(())
 }

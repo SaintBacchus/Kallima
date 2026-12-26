@@ -79,8 +79,49 @@ impl Drop for UploadLease {
     }
 }
 
+/// The normal error path awaits abort. Dropping a future in the middle of an
+/// upload must also clean up the invisible multipart session on the backend.
+/// This targets only that upload ID, never an object that may have committed.
+pub(super) struct PendingUpload {
+    upload: Option<Box<dyn object_store::MultipartUpload>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl PendingUpload {
+    pub(super) fn new(upload: Box<dyn object_store::MultipartUpload>) -> Self {
+        Self {
+            upload: Some(upload),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    pub(super) fn get_mut(&mut self) -> Result<&mut (dyn object_store::MultipartUpload + 'static)> {
+        self.upload
+            .as_deref_mut()
+            .ok_or_else(|| KallimaError::Storage("multipart upload already closed".into()))
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.upload = None;
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if let (Some(mut upload), Some(runtime)) = (self.upload.take(), self.runtime.as_ref()) {
+            // Best effort on cancellation. Process death still requires a
+            // bucket lifecycle rule for abandoned, incomplete multipart parts.
+            runtime.spawn(async move {
+                let _ = upload.abort().await;
+            });
+        }
+    }
+}
+
 pub(super) struct Input {
     file: File,
+    // Fields drop in declaration order. Close the file before releasing its directory.
+    _owner: Option<Arc<dyn Send + Sync>>,
     remaining: u64,
     cipher: Option<(Box<KencStreamEncryptor>, Vec<u8>)>,
 }
@@ -93,12 +134,18 @@ pub(super) struct Layout {
 }
 
 impl Input {
-    pub(super) fn new(
+    pub(super) async fn open(
         client: &StorageClient,
         key: &ObjPath,
-        file: File,
+        path: &std::path::Path,
         length: u64,
+        owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self> {
+        let path = path.to_owned();
+        let (file, owner) =
+            tokio::task::spawn_blocking(move || File::open(path).map(|file| (file, owner)))
+                .await
+                .map_err(|e| KallimaError::Storage(format!("staged open: {e}")))??;
         let cipher = if let Some(provider) = &client.key_provider {
             let (ns, rel) = client.extract_ns_and_rel_key(key);
             let (encoder, header) =
@@ -109,6 +156,7 @@ impl Input {
         };
         Ok(Self {
             file,
+            _owner: owner,
             remaining: length,
             cipher,
         })

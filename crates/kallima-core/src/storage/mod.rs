@@ -1688,11 +1688,40 @@ impl StorageClient {
         threshold_bytes: u64,
         part_size_bytes: usize,
     ) -> Result<u64> {
+        self.put_staged_file(path, file_path, threshold_bytes, part_size_bytes, None)
+            .await
+    }
+
+    /// A compactor can be cancelled during a blocking file read. Hold its
+    /// scratch reservation until the last detached file handle closes.
+    pub(crate) async fn put_owned_file(
+        &self,
+        path: &ObjPath,
+        file_path: &std::path::Path,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<u64> {
+        self.put_staged_file(
+            path,
+            file_path,
+            MULTIPART_UPLOAD_THRESHOLD_BYTES,
+            MULTIPART_PART_SIZE_BYTES,
+            Some(owner),
+        )
+        .await
+    }
+
+    async fn put_staged_file(
+        &self,
+        path: &ObjPath,
+        file_path: &std::path::Path,
+        threshold_bytes: u64,
+        part_size_bytes: usize,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<u64> {
         use tracing::Instrument;
         let file_len = fs::metadata(file_path)?.len();
         if file_len <= threshold_bytes {
-            let file = tokio::fs::File::open(file_path).await?.into_std().await;
-            let input = multipart::Input::new(self, path, file, file_len)?;
+            let input = multipart::Input::open(self, path, file_path, file_len, owner).await?;
             let layout = input.single_layout()?;
             let mut transfer = self
                 .io
@@ -1725,7 +1754,7 @@ impl StorageClient {
                 return Err(KallimaError::AlreadyExists(path.to_string()));
             }
 
-            let mut upload = self
+            let upload = self
                 .io
                 .execute(priority, || async {
                     self.store
@@ -1735,10 +1764,12 @@ impl StorageClient {
                 })
                 .await?;
 
+            let mut guard = multipart::PendingUpload::new(upload);
+            let upload = guard.get_mut()?;
             let mut pending = Vec::new();
             let upload_res: Result<u64> = async {
-                let file = tokio::fs::File::open(file_path).await?.into_std().await;
-                let mut input = multipart::Input::new(self, path, file, file_len)?;
+                let mut input =
+                    multipart::Input::open(self, path, file_path, file_len, owner).await?;
                 let mut uploaded_bytes = 0u64;
                 while input.remaining() > 0 {
                     crate::runtime::context::check_current_interrupt_now()?;
@@ -1793,7 +1824,7 @@ impl StorageClient {
 
             match upload_res {
                 Ok(bytes) => {
-                    drop(upload);
+                    guard.disarm();
                     for lease in pending {
                         lease.commit();
                     }
@@ -1806,6 +1837,7 @@ impl StorageClient {
                 }
                 Err(err) => {
                     let _ = upload.abort().await;
+                    guard.disarm();
                     Err(err)
                 }
             }

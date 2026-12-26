@@ -642,6 +642,10 @@ pub struct AccessFlushGuard {
 }
 
 impl AccessFlushGuard {
+    pub(crate) fn handle(&self) -> Arc<HotNamespace> {
+        Arc::clone(&self.handle)
+    }
+
     #[inline]
     pub fn entries(&self) -> &[(String, u64, i64)] {
         &self.entries
@@ -3594,6 +3598,47 @@ impl NamespaceCacheManager {
                 break;
             }
         }
+    }
+
+    /// A refresh may need both generations of immutable files at once.
+    /// Release a stale, otherwise idle handle so the next strong read can
+    /// hydrate from the published manifest using a single set of leases.
+    pub(crate) fn release_stale_after_commit(
+        &self,
+        ns: &str,
+        generation: Option<&str>,
+        published: u64,
+    ) {
+        let mut hot = self.residency.hot();
+        let Some(handle) = hot.get(ns) else {
+            return;
+        };
+        if Arc::strong_count(handle) != 1
+            || handle.generation.as_deref() != generation
+            || self.residency.pinned().contains(ns)
+            || handle
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .manifest
+                .epoch
+                >= published
+        {
+            return;
+        }
+        {
+            let buffer = handle
+                .access_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !buffer.is_empty() || !buffer.in_flight.is_empty() {
+                return;
+            }
+        }
+        let retired = hot.remove(ns);
+        drop(hot);
+        drop(retired);
+        self.hot_evictions.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn evict_idle_hot(&self) -> usize {

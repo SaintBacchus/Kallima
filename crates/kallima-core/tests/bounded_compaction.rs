@@ -238,6 +238,11 @@ async fn failed_second_upload_leaves_original_manifest_and_full_tail_replayable(
     assert_eq!(unchanged.segments, base.segments);
     assert_eq!(unchanged.compacted_wal_seq, base.compacted_wal_seq);
     assert_eq!(unchanged.compacted_setsum, base.compacted_setsum);
+    assert_eq!(
+        remote_bundles(&StorageClient::from_config(&f.storage)?).await?,
+        1
+    );
+    assert_eq!(writer.metrics().cache.disk_reserved_bytes, 0);
     writer.shutdown().await;
 
     let retry = f.open("retry")?;
@@ -323,9 +328,12 @@ async fn corrupt_cached_tail_aborts_merge_without_publishing_partial_output() ->
     let expected = scan(&writer).await?;
     writer.shutdown().await;
 
-    // A no-op full compaction materializes the input KCOL in a private cache.
+    // A no-op merge only needs the metadata. Explicitly warm the full
+    // physical file here so this still injects corruption into a local page.
     let warm = f.open("merge")?;
     assert!(!warm.compact_full(NS).await?.performed);
+    warm.warm_namespace(NS, kallima_core::WarmMode::Full)
+        .await?;
     warm.shutdown().await;
     drop(warm);
     let path = f
@@ -355,6 +363,273 @@ async fn corrupt_cached_tail_aborts_merge_without_publishing_partial_output() ->
     assert_eq!(current.epoch, base.epoch);
     assert_eq!(current.segments, base.segments);
     assert_eq!(current.compacted_setsum, base.compacted_setsum);
+    assert_eq!(
+        remote_bundles(&StorageClient::from_config(&f.storage)?).await?,
+        1
+    );
+    assert_eq!(merger.metrics().cache.disk_reserved_bytes, 0);
     assert_eq!(scan(&f.open("independent")?).await?, expected);
+    Ok(())
+}
+
+// The failpoint is a deterministic suspension boundary. Stop polling the
+// compaction as soon as the request starts, irrespective of elapsed time.
+async fn pause_at(
+    writer: &KallimaEngine,
+    point: FailpointKind,
+    skip: u64,
+    mut operation: std::pin::Pin<&mut impl Future>,
+) {
+    let faults = writer.fault_injector();
+    faults.add_rule(FaultRule::once(point, FaultAction::SlowTailMs(20)).with_skip_hits(skip));
+    let paused = poll_fn(|cx| {
+        assert!(operation.as_mut().poll(cx).is_pending(), "missed {point:?}");
+        if faults.fired_count(point) == 1 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), paused)
+        .await
+        .expect("no compaction handoff");
+}
+
+#[tokio::test]
+async fn cancelling_gc_cannot_requeue_an_access_already_in_the_manifest() -> Result<()> {
+    cancel_access_flush(false).await
+}
+
+#[tokio::test]
+async fn cancelling_manifest_ack_does_not_count_an_access_twice() -> Result<()> {
+    cancel_access_flush(true).await
+}
+
+async fn cancel_access_flush(during_put: bool) -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.open("writer")?;
+    writer.upsert(NS, (0..4).map(row).collect()).await?;
+    writer.compact(NS).await?;
+    f.clock.advance_ms(3_600_001);
+    let hits = writer
+        .query(
+            NS,
+            QueryRequest {
+                text: Some("original".into()),
+                top_k: 1,
+                record_access: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .results;
+    assert_eq!(hits.len(), 1);
+    let ids = [hits[0].id.clone()];
+    let mut operation = Box::pin(writer.compact_bounded(NS, 2, BYTES));
+    if during_put {
+        let point = FailpointKind::ManifestCasResponse;
+        let faults = writer.fault_injector();
+        faults.add_rule(FaultRule::once(point, FaultAction::SlowTailMs(50)));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                result = &mut operation => panic!("missed manifest response: {result:?}"),
+                _ = async {
+                    while faults.fired_count(point) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("no manifest publication");
+    } else {
+        pause_at(&writer, FailpointKind::GcDelete, 0, operation.as_mut()).await;
+    }
+    drop(operation);
+
+    let committed = f.open("cold")?;
+    let strong = kallima_core::ConsistencyLevel::Strong;
+    assert_eq!(
+        committed.get(NS, &ids, false, strong).await?[0].access_count,
+        1
+    );
+    assert_eq!(
+        writer.get(NS, &ids, false, strong).await?[0].access_count,
+        1
+    );
+    writer.compact_bounded(NS, 2, BYTES).await?;
+    assert_eq!(
+        committed.get(NS, &ids, false, strong).await?[0].access_count,
+        1
+    );
+    Ok(())
+}
+
+fn staged_bundles(root: &std::path::Path) -> std::io::Result<usize> {
+    let mut bundles = 0;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            bundles += staged_bundles(&entry.path())?;
+        } else if entry.path().extension().is_some_and(|ext| ext == "kseg") {
+            bundles += 1;
+        }
+    }
+    Ok(bundles)
+}
+
+async fn remote_bundles(store: &StorageClient) -> Result<usize> {
+    Ok(store
+        .list_ns_object_metas(NS)
+        .await?
+        .iter()
+        .filter(|m| m.rel_key.ends_with(".kseg"))
+        .count())
+}
+
+#[tokio::test]
+async fn only_one_bundle_waits_for_ack_and_gc_cannot_publish_a_partial_merge() -> Result<()> {
+    for cancel in [true, false] {
+        let f = Fixture::new()?;
+        let writer = f.open("writer")?;
+        let sweeper = f.open("sweep")?;
+        let store = StorageClient::from_config(&f.storage)?;
+        writer.upsert(NS, (0..8).map(row).collect()).await?;
+        let expected = scan(&writer).await?;
+        let head = store.inspect_namespace(NS).await?;
+        let mut operation = Box::pin(writer.compact_bounded(NS, 2, BYTES));
+        pause_at(
+            &writer,
+            FailpointKind::SegmentMultipartUpload,
+            1,
+            operation.as_mut(),
+        )
+        .await;
+        let tmp = f.dir.path().join("writer/.tmp");
+        assert_eq!(remote_bundles(&store).await?, 1);
+        assert_eq!(staged_bundles(&tmp)?, 1);
+        assert!(writer.metrics().cache.disk_reserved_bytes > 0);
+        let before_gc = store.inspect_namespace(NS).await?;
+        assert_eq!(before_gc.latest_manifest_epoch, head.latest_manifest_epoch);
+        assert_eq!(before_gc.wal_seqs, head.wal_seqs);
+        if cancel {
+            drop(operation);
+            assert_eq!(
+                sweeper.sweep_orphans(NS, 0).await?.orphan_objects_deleted,
+                1
+            );
+        } else {
+            // The collector fences the pending publication before reclaiming
+            // the first uploaded bundle. All later creates belong to the loser.
+            assert_eq!(
+                sweeper.sweep_orphans(NS, 0).await?.orphan_objects_deleted,
+                1
+            );
+            assert!(matches!(
+                operation.await,
+                Err(KallimaError::PreconditionFailed(_))
+            ));
+        }
+        assert_eq!(writer.metrics().cache.disk_reserved_bytes, 0);
+        assert_eq!(staged_bundles(&tmp)?, 0);
+        assert_eq!(remote_bundles(&store).await?, 0);
+        assert_eq!(store.inspect_namespace(NS).await?.wal_seqs, head.wal_seqs);
+        let retry = f.open("retry")?;
+        assert_eq!(scan(&retry).await?, expected);
+        assert_eq!(retry.compact_bounded(NS, 2, BYTES).await?.segments_after, 4);
+        assert_eq!(scan(&f.open("cold")?).await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_manifest_ack_keeps_all_published_bundles_reachable() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.open("writer")?;
+    writer.upsert(NS, (0..8).map(row).collect()).await?;
+    let expected = scan(&writer).await?;
+    let mut operation = Box::pin(writer.compact_bounded(NS, 2, BYTES));
+    pause_at(
+        &writer,
+        FailpointKind::ManifestCasResponse,
+        0,
+        operation.as_mut(),
+    )
+    .await;
+    // No packed directory may survive a multi-output build into publication.
+    assert_eq!(staged_bundles(&f.dir.path().join("writer/.tmp"))?, 0);
+    assert_eq!(writer.metrics().cache.disk_reserved_bytes, 0);
+    drop(operation);
+    let published = f.head().await?;
+    assert_eq!(published.segments.len(), 4);
+    let cold = f.open("cold")?;
+    cold.sweep_orphans(NS, 0).await?;
+    assert_eq!(f.head().await?.segments, published.segments);
+    assert_eq!(scan(&cold).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_local_document_column_cannot_be_published_as_an_empty_segment() -> Result<()> {
+    use kallima_core::storage::kseg::{KsegV2Footer, DOCS_KCOL_FILE, KSEG_V2_FOOTER_CACHE_FILE};
+
+    let f = Fixture::new()?;
+    let writer = f.open("writer")?;
+    writer.upsert(NS, (0..4).map(row).collect()).await?;
+    writer.compact(NS).await?;
+    let expected = scan(&writer).await?;
+    let base = f.head().await?;
+    writer.shutdown().await;
+    drop(writer);
+
+    // A syntactically valid cached footer can still be incomplete.
+    let dir = f
+        .dir
+        .path()
+        .join("writer/ns")
+        .join(NS)
+        .join(format!("seg_{}", base.segments[0].seg_id));
+    let path = dir.join(KSEG_V2_FOOTER_CACHE_FILE);
+    let mut footer: KsegV2Footer = serde_json::from_slice(&std::fs::read(&path)?).unwrap();
+    footer.docs_ranges = None;
+    footer.entries.retain(|entry| entry.name != DOCS_KCOL_FILE);
+    std::fs::write(&path, serde_json::to_vec(&footer).unwrap())?;
+    std::fs::remove_file(dir.join(DOCS_KCOL_FILE))?;
+    let merger = f.open("writer")?;
+    assert!(matches!(
+        merger.compact_bounded(NS, 2, BYTES).await,
+        Err(KallimaError::CorruptArtifact(_))
+    ));
+    assert_eq!(f.head().await?.epoch, base.epoch);
+    assert_eq!(scan(&f.open("cold")?).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_post_commit_refresh_does_not_report_a_failed_transaction() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.open("writer")?;
+    writer.upsert(NS, (0..8).map(row).collect()).await?;
+    let expected = scan(&writer).await?;
+    // Keep the reader resident even when the idle timeout is zero.
+    // Fail the refresh GET of the newly published root. Tiny segments
+    // can use whole-object GETs and never issue any segment Range.
+    assert!(writer.pin_namespace(NS).await?);
+    let faults = writer.fault_injector();
+    faults.add_rule(
+        FaultRule::once(
+            FailpointKind::ReadGet,
+            FaultAction::StorageError("refresh failed".into()),
+        )
+        .with_key_contains("/manifests/000000000001.json"),
+    );
+    let report = writer.compact_bounded(NS, 2, BYTES).await?;
+    assert_eq!(faults.fired_count(FailpointKind::ReadGet), 1);
+    assert!(report.performed);
+    let root = f.head().await?;
+    assert_eq!(root.epoch, report.new_epoch);
+    assert_eq!(root.segments.len(), 4);
+    assert_eq!(scan(&writer).await?, expected);
+    assert_eq!(scan(&f.open("reopen")?).await?, expected);
     Ok(())
 }
