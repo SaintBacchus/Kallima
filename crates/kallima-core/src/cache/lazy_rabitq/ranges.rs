@@ -4,6 +4,61 @@ use super::*;
 use crate::runtime::{current_guardrails, reserve_current_query_memory, QueryMemoryGuard};
 use crate::storage::coalesce_ranges;
 
+/// Keep the logical prefix intact as a set and issue it in file order.
+/// The scan retains the best M by (estimate, slot) after each truncation.
+/// Removing a row already outranked by M rows cannot affect the final M,
+/// so physical order is safe here even on equal estimates. Each leaf keeps
+/// its own residual terms and slot IDs. The reranker still sees the same
+/// ordered rows, and a sparse vector column still uses its original map.
+pub(super) fn order_fixed_prefix(
+    storage: &StorageClient,
+    ranked: &mut [RankedLeafPartition],
+    selected: usize,
+    width: usize,
+) {
+    let cfg = storage.io_config();
+    if width == 0
+        || width > 48
+        || selected <= width
+        || selected > 4 * width
+        || cfg.range_coalesce_gap_bytes
+            != crate::config::IoConfig::default().range_coalesce_gap_bytes
+    {
+        return;
+    }
+    let Some(prefix) = ranked.get_mut(..selected) else {
+        return;
+    };
+    // No extra wave is retained. Reordering may change the heaviest
+    // batch, so keep the old grouping under tight read or memory caps.
+    // Count even cached leaves, all ordinary gaps and the optional bridge
+    // allowance of every wave. Per-request admission remains authoritative.
+    let bound = prefix
+        .iter()
+        .map(|leaf| u64::from(leaf.dir.byte_len))
+        .sum::<u64>()
+        + (selected - 1) as u64 * cfg.range_coalesce_gap_bytes
+        + selected.div_ceil(width) as u64 * (256 << 10);
+    if storage.io_scheduler().available_range_memory() < bound {
+        return;
+    }
+    if let Some(g) = current_guardrails() {
+        let limits = g.limits();
+        let usage = g.usage();
+        if (limits.max_memory_per_query != 0
+            && limits
+                .max_memory_per_query
+                .saturating_sub(usage.memory_bytes)
+                < bound)
+            || (limits.max_bytes_to_read != 0
+                && limits.max_bytes_to_read.saturating_sub(usage.bytes_read) < bound * 2)
+        {
+            return;
+        }
+    }
+    prefix.sort_unstable_by_key(|leaf| leaf.dir.offset);
+}
+
 pub(super) struct Plan {
     pub spans: Vec<Range<u64>>,
     pub extra: u64,

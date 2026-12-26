@@ -1257,6 +1257,20 @@ impl LazyRabitqHandle {
         } else {
             nprobe
         };
+        // Only the opt-in fourth-wave plan fixes the entire prefix across
+        // the view in advance. Adaptive, filtered and direct probes still
+        // need the original ranking at every wave boundary.
+        let physical_order = self.storage.coalesce_s3_ranges();
+        if physical_order
+            && probe_cap == Some(nprobe)
+            && multiplier == 4
+            && budget.exact_rows.is_some()
+            && !is_filtered
+            && direct.is_none()
+            && !self.coarse.is_hierarchical()
+        {
+            ranges::order_fixed_prefix(&self.storage, &mut ranked, nprobe, self.nprobe);
+        }
         let mut ordinary = local_window
             .filter(|_| local_scan && direct.is_none())
             .map(|limit| local::LocalWaves {

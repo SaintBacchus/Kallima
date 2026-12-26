@@ -637,3 +637,112 @@ async fn joined_leaf_reads_validate_before_publish_and_restore_logical_order() -
     assert_eq!(memory.used_bytes(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn fixed_prefix_reads_physical_neighbors_without_touching_the_suffix() -> Result<()> {
+    use crate::config::{IoConfig, QueryGuardrailsConfig};
+    use crate::index::vector::ivf_rabitq::KrbqPartitionDirEntry;
+    use crate::runtime::{CancellationToken, QueryGuardrailTracker};
+
+    const BYTES: usize = 20_000;
+    let make_leaves = || {
+        [2, 7, 0, 6, 5, 3, 8, 1, 4].map(|pos| RankedLeafPartition {
+            // Deliberately make logical IDs different from physical ordinals.
+            leaf_id: 8 - pos,
+            dir: KrbqPartitionDirEntry {
+                offset: (pos * BYTES) as u64,
+                byte_len: BYTES as u32,
+                count: 1,
+            },
+            c_base: pos as f32 / 9.,
+            q_res_norm: (pos + 1) as f32,
+        })
+    };
+    let ids = |leaves: &[RankedLeafPartition]| leaves.iter().map(|r| r.leaf_id).collect::<Vec<_>>();
+    let mut f = Fixture::new(32)?;
+    f.store = Arc::new(StorageClient::from_config_with_io(
+        &crate::StorageConfig::Memory,
+        IoConfig {
+            s3_coalesce_ranges: true,
+            ..Default::default()
+        },
+    )?);
+    let h = f.add_space(None, 1.)?;
+    let blob = (0..9)
+        .flat_map(|i| std::iter::repeat_n(i, BYTES))
+        .collect::<Vec<u8>>();
+    f.put(&h.seg_key, &blob).await?;
+    let logical = make_leaves();
+    let mut leaves = logical;
+    ranges::order_fixed_prefix(&f.store, &mut leaves, 7, 2);
+    assert_eq!(ids(&leaves), [8, 6, 5, 3, 2, 1, 0, 7, 4]);
+    for leaf in leaves {
+        let original = logical.iter().find(|r| r.leaf_id == leaf.leaf_id).unwrap();
+        assert_eq!(leaf.c_base, original.c_base);
+        assert_eq!(leaf.q_res_norm, original.q_res_norm);
+        assert_eq!(leaf.dir.offset, original.dir.offset);
+    }
+    let mut wrote = false;
+    let before = f.store.metrics().range_gets;
+    for wave in leaves[..7].chunks(2) {
+        let blocks = h.fetch_partitions_batch(wave, &mut wrote).await?;
+        for (block, leaf) in blocks.iter().zip(wave) {
+            assert_eq!(block.len(), BYTES);
+            assert!(block.iter().all(|&b| usize::from(b) == 8 - leaf.leaf_id));
+        }
+    }
+    // The contiguous pair at positions 6 and 7 shares one GET.
+    assert_eq!(f.store.metrics().range_gets - before, 6);
+    for wave in leaves[..7].chunks(2) {
+        h.fetch_partitions_batch(wave, &mut wrote).await?;
+    }
+    assert_eq!(f.store.metrics().range_gets - before, 6);
+    let token = CancellationToken::new();
+    token.cancel();
+    let ctx = ExecutionContext::builder(Arc::new(SystemClock))
+        .cancel_token(token)
+        .build();
+    assert!(
+        with_exec_context(ctx, h.fetch_partitions_batch(&leaves[7..], &mut wrote))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.store.metrics().range_gets - before, 6);
+    h.fetch_partitions_batch(&leaves[7..], &mut wrote).await?;
+    assert_eq!(f.store.metrics().range_gets - before, 8);
+
+    for (mem, read) in [(1, 0), (0, 1)] {
+        let tracker = QueryGuardrailTracker::new(
+            QueryGuardrailsConfig {
+                max_memory_per_query: mem,
+                max_bytes_to_read: read,
+                ..Default::default()
+            },
+            None,
+        );
+        let ctx = ExecutionContext::builder(Arc::new(SystemClock))
+            .guardrails(Some(tracker))
+            .build();
+        let mut limited = logical;
+        with_exec_context(ctx, async {
+            ranges::order_fixed_prefix(&f.store, &mut limited, 7, 2);
+        })
+        .await;
+        assert_eq!(ids(&limited), ids(&logical));
+    }
+    let custom = StorageClient::from_config_with_io(
+        &crate::StorageConfig::Memory,
+        IoConfig {
+            s3_coalesce_ranges: true,
+            range_coalesce_gap_bytes: 0,
+            ..Default::default()
+        },
+    )?;
+    let mut unchanged = logical;
+    ranges::order_fixed_prefix(&custom, &mut unchanged, 7, 2);
+    for n in [0, 2, 9, usize::MAX] {
+        ranges::order_fixed_prefix(&f.store, &mut unchanged, n, 2);
+    }
+    assert_eq!(ids(&unchanged), ids(&logical));
+    Ok(())
+}
