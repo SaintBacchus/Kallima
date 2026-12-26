@@ -2,6 +2,7 @@
 //! The last handle removes the private tree before returning its reservation.
 use super::*;
 use crate::cache::DiskReservation;
+use crate::storage::manifest::NavigationRef;
 use std::sync::Mutex;
 
 pub(super) struct ScopedBuildDir {
@@ -34,6 +35,42 @@ impl ScopedBuildDir {
         usage.0.grow_to(next)?;
         usage.1 = next;
         Ok(())
+    }
+
+    // The bundle occupies its own private directory. Reserve through the
+    // final trailer before emitting any optional bytes. Do not advance the
+    // metered writer's position: a buffered partial page may still be pending.
+    fn reserve_to(&self, total: u64) -> Result<()> {
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.0.grow_to(total)
+    }
+
+    pub fn admit_navigation(
+        &self,
+        original: u64,
+        payloads: Vec<Bytes>,
+        hints: &mut Vec<NavigationRef>,
+    ) -> Result<Vec<Bytes>> {
+        if payloads.is_empty() {
+            return Ok(payloads);
+        }
+        let total = payloads.iter().try_fold(original, |sum, payload| {
+            sum.checked_add(payload.len() as u64)
+        });
+        if let Some(total) = total {
+            match self.reserve_to(total) {
+                Ok(()) => return Ok(payloads),
+                Err(KallimaError::ResourceExhausted {
+                    pool: "disk_cache", ..
+                }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        // Keep the original immutable output when only the directory
+        // exceeds quota. Mandatory bytes still must pass normal admission.
+        hints.clear();
+        self.reserve_to(original)?;
+        Ok(Vec::new())
     }
 
     // Reuse already admitted space across sequential stages. Never silently
@@ -234,6 +271,105 @@ mod tests {
         ));
         assert_eq!(fs::read_dir(&stage.path)?.count(), 0);
         assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_navigation_reserves_the_exact_bundle_or_keeps_the_original() -> Result<()> {
+        let input = tempfile::tempdir()?;
+        let docs = input.path().join("docs.kcol");
+        crate::storage::kcol::write_kcol(&[], &docs)?;
+        let meta = SegmentMeta {
+            schema_version: KSEG_SCHEMA_VERSION,
+            seg_id: "host".into(),
+            fulltext_engine: "test".into(),
+            vector_engine: "none".into(),
+            tokenizer_id: "default".into(),
+            doc_count: 0,
+            vector_count: 0,
+            vector_dim: None,
+            named_vector_spaces: Default::default(),
+            edge_count: 0,
+            distance_metric: crate::types::DistanceMetric::Cosine,
+            wal_seq: 1,
+            built_at_ms: 0,
+        };
+        let reference = input.path().join("original.kseg");
+        let base = pack_staged_segment(
+            &meta,
+            &docs,
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+            &reference,
+            |_| Ok(()),
+        )?
+        .size_bytes;
+        // Cross the buffered writer boundary while the preceding data and
+        // the mandatory footer can both fit in a single buffer.
+        let payloads = [Bytes::from_static(b"KNAV"), Bytes::from(vec![3; 64 << 10])];
+        let full = base + payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        for available in [base - 1, base, full - 1, full] {
+            let root = tempfile::tempdir()?;
+            let (bundle, cache) = ScopedBuildDir::test(root.path(), full)?;
+            let used = full + full / 4 - available;
+            let other = cache.reserve_temp(used)?;
+            let path = bundle.path.join("host.kseg");
+            let mut hints = Vec::new();
+            let result = pack_staged_segment_with_extension(
+                &meta,
+                &docs,
+                None,
+                None,
+                None,
+                None,
+                &Default::default(),
+                &path,
+                |n| bundle.extend(n),
+                |_, mut offset, original| {
+                    assert_eq!(original, base);
+                    for (i, bytes) in payloads.iter().enumerate() {
+                        let len = bytes.len() as u64;
+                        hints.push(NavigationRef {
+                            epoch: 1,
+                            host: 1,
+                            space: (i == 1).then(|| "title".to_owned()),
+                            offset,
+                            len,
+                            crc32: crc32fast::hash(bytes),
+                        });
+                        offset += len;
+                    }
+                    bundle.admit_navigation(original, payloads.to_vec(), &mut hints)
+                },
+            );
+            if available < base {
+                assert!(matches!(
+                    result,
+                    Err(KallimaError::ResourceExhausted {
+                        pool: "disk_cache",
+                        ..
+                    })
+                ));
+                assert!(hints.is_empty());
+            } else {
+                let expected = if available == full { full } else { base };
+                assert_eq!(result?.size_bytes, expected);
+                assert_eq!(bundle.checkpoint()?, expected);
+                assert_eq!(cache.metrics().disk_reserved_bytes, used + expected);
+                if available == full {
+                    assert_eq!(hints.len(), 2);
+                } else {
+                    assert!(hints.is_empty());
+                    assert_eq!(fs::read(&path)?, fs::read(&reference)?);
+                }
+            }
+            drop(bundle);
+            drop(other);
+            assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+        }
         Ok(())
     }
 

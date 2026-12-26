@@ -113,6 +113,36 @@ impl SegmentRef {
     }
 }
 
+/// The optional payload is held inside the final immutable segment. It
+/// never contributes an object key or affects which segments are visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationRef {
+    pub epoch: u64,
+    pub host: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    pub offset: u64,
+    pub len: u64,
+    pub crc32: u32,
+}
+
+pub(crate) const MAX_NAVIGATION_BYTES: usize = 16 << 20;
+pub(crate) const MAX_NAVIGATION_SEGMENTS: usize = 4096;
+
+impl NavigationRef {
+    // An unknown optional hint cannot make a valid authoritative root unreadable.
+    fn decode<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Self>, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        if !value
+            .as_array()
+            .is_some_and(|v| v.len() <= 1 + crate::types::MAX_NAMED_VECTOR_SPACES)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(value).unwrap_or_default())
+    }
+}
+
 /// Deferred garbage-collection entry recorded in Manifest so superseded objects are only
 /// deleted after `delete_after_ms` (preventing concurrent cold-reader 404 windows).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +171,12 @@ pub struct Manifest {
     /// Ordered LSM segment stack (`oldest -> newest`).
     #[serde(default)]
     pub segments: Vec<SegmentRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "NavigationRef::decode"
+    )]
+    pub navigation: Vec<NavigationRef>,
     /// Legacy v1 single-segment field (automatically migrated into `segments` on load).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_segment: Option<SegmentRef>,
@@ -206,6 +242,7 @@ impl Manifest {
             epoch: 0,
             compacted_wal_seq: 0,
             segments: Vec::new(),
+            navigation: Vec::new(),
             active_segment: None,
             vector_dim: None,
             named_vector_dims: BTreeMap::new(),
@@ -259,6 +296,43 @@ impl Manifest {
         } else {
             self.active_segment = None;
         }
+    }
+
+    /// Bound the aggregate range before the first speculative request.
+    /// The fetched payload must independently match the complete view.
+    pub(crate) fn navigation_for(
+        &self,
+        space: Option<&str>,
+    ) -> Option<(&SegmentRef, &NavigationRef)> {
+        if !(2..=MAX_NAVIGATION_SEGMENTS).contains(&self.segments.len())
+            || self.navigation.len() > 1 + crate::types::MAX_NAMED_VECTOR_SPACES
+        {
+            return None;
+        }
+        let host = self.segments.last()?;
+        let start = self.navigation.first()?.offset;
+        let mut end = start;
+        let mut found = None;
+        for hint in &self.navigation {
+            if hint.epoch != self.epoch
+                || hint.host != self.segments.len() - 1
+                || hint.offset != end
+                || hint.len == 0
+            {
+                return None;
+            }
+            end = end.checked_add(hint.len)?;
+            if hint.space.as_deref() == space && found.replace(hint).is_some() {
+                return None;
+            }
+        }
+        if start == 0
+            || end - start > MAX_NAVIGATION_BYTES as u64
+            || end.checked_add(super::kseg::KSEG_V2_TRAILER_LEN as u64)? >= host.size_bytes
+        {
+            return None;
+        }
+        Some((host, found?))
     }
 
     pub fn total_live_docs(&self) -> usize {

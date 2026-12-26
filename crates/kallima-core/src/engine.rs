@@ -1963,6 +1963,7 @@ impl KallimaEngine {
                     let mut next = base.clone();
                     next.schema_version = MANIFEST_SCHEMA_VERSION;
                     next.epoch = base.epoch.saturating_add(1);
+                    next.navigation.clear();
                     next.quota = normalized_quota.clone();
                     next.updated_at_ms = now_ms;
                     let del_after =
@@ -2050,6 +2051,7 @@ impl KallimaEngine {
                     let mut next = base.clone();
                     next.schema_version = MANIFEST_SCHEMA_VERSION;
                     next.epoch = base.epoch.saturating_add(1);
+                    next.navigation.clear();
                     next.retention_ms = retention_ms;
                     next.updated_at_ms = now_ms;
                     let del_after =
@@ -2149,6 +2151,7 @@ impl KallimaEngine {
                     let mut next = base.clone();
                     next.schema_version = MANIFEST_SCHEMA_VERSION;
                     next.epoch = base.epoch.saturating_add(1);
+                    next.navigation.clear();
                     if next.column_catalog.is_empty() && !base.segments.is_empty() {
                         self.adopt_legacy_segment_columns(
                             ns,
@@ -2269,6 +2272,7 @@ impl KallimaEngine {
                     let mut next = base.clone();
                     next.schema_version = MANIFEST_SCHEMA_VERSION;
                     next.epoch = base.epoch.saturating_add(1);
+                    next.navigation.clear();
                     if next.column_catalog.is_empty() && !base.segments.is_empty() {
                         self.adopt_legacy_segment_columns(
                             ns,
@@ -2390,6 +2394,7 @@ impl KallimaEngine {
             let mut next = base.clone();
             next.schema_version = MANIFEST_SCHEMA_VERSION;
             next.epoch = base.epoch.saturating_add(1);
+            next.navigation.clear();
             if next.column_catalog.active_entry(old_name).is_none() {
                 if !base.segments.is_empty() {
                     self.adopt_legacy_segment_columns(
@@ -2491,6 +2496,7 @@ impl KallimaEngine {
             let mut next = base.clone();
             next.schema_version = MANIFEST_SCHEMA_VERSION;
             next.epoch = base.epoch.saturating_add(1);
+            next.navigation.clear();
             if next.column_catalog.active_entry(name).is_none() {
                 if !base.segments.is_empty() {
                     self.adopt_legacy_segment_columns(
@@ -2678,6 +2684,7 @@ impl KallimaEngine {
             let mut next = base.clone();
             next.schema_version = MANIFEST_SCHEMA_VERSION;
             next.epoch = base.epoch.saturating_add(1);
+            next.navigation.clear();
             next.updated_at_ms = now_ms;
             next.pinned_snapshots.retain(|_, p| p.is_active(now_ms));
             next.pinned_snapshots.insert(name.to_string(), pin.clone());
@@ -2732,6 +2739,7 @@ impl KallimaEngine {
             let mut next = base.clone();
             next.schema_version = MANIFEST_SCHEMA_VERSION;
             next.epoch = base.epoch.saturating_add(1);
+            next.navigation.clear();
             next.updated_at_ms = now_ms;
             next.pinned_snapshots.remove(name);
             let del_after = now_ms.saturating_add(self.effective_grace_ms(next.retention_ms));
@@ -2929,6 +2937,7 @@ impl KallimaEngine {
                 epoch: new_epoch,
                 compacted_wal_seq: max_wal_seq,
                 segments: target_manifest.segments.clone(),
+                navigation: Vec::new(),
                 active_segment: None,
                 vector_dim: target_manifest.vector_dim,
                 named_vector_dims: target_manifest.named_vector_dims.clone(),
@@ -7701,6 +7710,7 @@ impl KallimaEngine {
                 pinned_snapshots: BTreeMap::new(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
+                navigation: Vec::new(),
                 ..src_manifest
             };
             put_in_flight = true;

@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 use ulid::Ulid;
 
 use crate::cache::doc_store::MmapDocStore;
+use crate::cache::navigation::Writer as NavigationWriter;
 use crate::cache::{AccessFlushGuard, DiskLease, NamespaceCacheManager, SegmentNeeds};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{CompactionConfig, RuntimeConfig};
@@ -27,11 +28,13 @@ use crate::storage::edges::{write_edges_kcol_metered, EdgesKcolReader};
 #[cfg(test)]
 use crate::storage::kcol::write_kcol_with_catalog;
 use crate::storage::kcol::{write_kcol_metered, KcolReader};
+#[cfg(test)]
+use crate::storage::kseg::pack_staged_segment;
 use crate::storage::kseg::{
-    edges_kcol_path, named_docs_vec_file, named_vec_artifact_file, pack_staged_segment,
-    read_cached_kseg_v2_footer, write_docs_vec_bin_streaming, KsegUnpackPlan, SegmentMeta,
-    StreamingDocsVecReader, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC, EDGES_KCOL_FILE,
-    KSEG_SCHEMA_VERSION,
+    edges_kcol_path, named_docs_vec_file, named_vec_artifact_file,
+    pack_staged_segment_with_extension, read_cached_kseg_v2_footer, write_docs_vec_bin_streaming,
+    KsegUnpackPlan, SegmentMeta, StreamingDocsVecReader, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE,
+    DOCS_VEC_MAGIC, EDGES_KCOL_FILE, KSEG_SCHEMA_VERSION,
 };
 use crate::storage::manifest::{
     commit_from_validated_base, load_manifest_epoch_in, Manifest, PendingGcObject, PinnedSnapshot,
@@ -1046,6 +1049,7 @@ impl Compactor {
                 pending_gc: next_pending_gc,
                 pinned_snapshots: active_pins,
                 updated_at_ms: now_ms,
+                navigation: Vec::new(),
                 ..base_manifest.clone()
             };
             if let Err(e) =
@@ -1328,9 +1332,9 @@ impl Compactor {
         // One immutable bundle at a time, under this physical generation.
         // Publication still uses exactly one CAS after every create succeeds.
         let mut uploaded_keys = Vec::new();
-        let (built, working_segs) = if live_rows == 0 && !has_new_edges {
+        let (built, (working_segs, navigation)) = if live_rows == 0 && !has_new_edges {
             drop(vector_inputs);
-            (outputs::Uploaded::default(), working_segs)
+            (outputs::Uploaded::default(), (working_segs, Vec::new()))
         } else {
             let kcol_memory = self.memory.clone();
             let ft_backend = self.registry.get_fulltext(&self.ft_engine_id)?;
@@ -1375,7 +1379,26 @@ impl Compactor {
             let mut pending_build = PendingBuild(
                 crate::runtime::current_exec_context().map(|ctx| ctx.cancel_token.clone()),
             );
+            // Prefix bitmaps can still change after the suffix upload.
+            // Only bind an all-new stack with known ordinals and masks.
+            let mut navigation_writer = if split_idx == 0
+                && self.storage.key_provider().is_none()
+                && vec_id.starts_with("ivf-rabitq")
+                && (inferred_dim.is_some() || !named_dims_for_pack.is_empty())
+            {
+                let mut view = Manifest::new_empty(ns, now_ms);
+                view.epoch = new_epoch;
+                view.generation = listing.generation.clone();
+                view.compacted_wal_seq = target_wal_seq;
+                view.distance_metric = metric;
+                view.vector_dim = inferred_dim;
+                view.named_vector_dims = named_dims_for_pack.clone();
+                NavigationWriter::new(view, kcol_memory.clone())
+            } else {
+                None
+            };
             let producer = move |sink: outputs::Sink| async move {
+                let mut navigation = Vec::new();
                 let _permit = build_permit;
                 let mut spill_res = spill_res;
                 let _wal_files = scratch;
@@ -1712,7 +1735,21 @@ impl Compactor {
 
                     // 7e. Stream all staged files into `bundle.kseg` (`64 KiB` constant buffer).
                     stage.checkpoint()?;
-                    let packed = pack_staged_segment(
+                    let mut segment = SegmentRef {
+                        seg_id: seg_id_clone,
+                        fulltext_engine: ft_id.clone(),
+                        vector_engine: vec_id.clone(),
+                        tokenizer_id: tok_id.clone(),
+                        size_bytes: 0,
+                        docs_tail_bytes: None,
+                        vector_nlist,
+                        scalar_summary: None,
+                        doc_count,
+                        level: new_seg_level,
+                        del_gen: 0,
+                        deleted_count: 0,
+                    };
+                    let packed = pack_staged_segment_with_extension(
                         &meta,
                         &kcol_out,
                         edges_path_opt,
@@ -1722,7 +1759,27 @@ impl Compactor {
                         &named_vec_artifacts,
                         &kseg_out,
                         |n| packed_dir.extend(n),
+                        |footer, offset, original| {
+                            segment.size_bytes = original;
+                            let primary = vec_path_opt.map(|path| (None, path));
+                            let named =
+                                named_vec_artifacts.iter().filter_map(|(name, (idx, _))| {
+                                    Some((Some(name.as_str()), idx.as_deref()?))
+                                });
+                            let payloads = NavigationWriter::output(
+                                &mut navigation_writer,
+                                &segment,
+                                footer,
+                                primary.into_iter().chain(named),
+                                final_output.then_some(offset),
+                                &mut navigation,
+                            )?;
+                            packed_dir.admit_navigation(original, payloads, &mut navigation)
+                        },
                     )?;
+                    segment.size_bytes = packed.size_bytes;
+                    segment.docs_tail_bytes = packed.docs_tail_bytes;
+                    segment.scalar_summary = summary;
 
                     let allowance = ScopedBuildDir::finish_bundle(&kseg_out, packed.size_bytes)?;
                     drop(stage);
@@ -1731,20 +1788,6 @@ impl Compactor {
                     spill_res.resize(lookahead)?;
                     maybe_trim_heap();
 
-                    let segment = SegmentRef {
-                        seg_id: seg_id_clone,
-                        fulltext_engine: ft_id.clone(),
-                        vector_engine: vec_id.clone(),
-                        tokenizer_id: tok_id.clone(),
-                        size_bytes: packed.size_bytes,
-                        docs_tail_bytes: packed.docs_tail_bytes,
-                        vector_nlist,
-                        scalar_summary: summary,
-                        doc_count,
-                        level: new_seg_level,
-                        del_gen: 0,
-                        deleted_count: 0,
-                    };
                     sink.submit(outputs::Bundle {
                         segment,
                         file: kseg_out,
@@ -1764,7 +1807,7 @@ impl Compactor {
                 }
                 drop(entries);
                 drop(pending);
-                Ok(working_segs)
+                Ok((working_segs, navigation))
             };
             let result = Box::pin(outputs::build(
                 &self.executor,
@@ -1929,6 +1972,7 @@ impl Compactor {
             epoch: new_epoch,
             compacted_wal_seq: target_wal_seq,
             segments: next_segments,
+            navigation,
             active_segment: None,
             vector_dim: inferred_dim,
             named_vector_dims: inferred_named_dims,

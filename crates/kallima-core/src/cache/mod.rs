@@ -7,6 +7,9 @@ pub mod doc_store;
 mod lazy_docs;
 pub mod lazy_ft;
 pub mod lazy_rabitq;
+pub(crate) mod navigation;
+mod routes;
+use routes::{Headers, Routes};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1672,8 +1675,9 @@ impl NamespaceCacheManager {
         }
         let physical = generation_ns(ns, listing.generation.as_deref());
         let (segments, all_warm) = self
-            .open_manifest_segments_with(
+            .open_view_segments(
                 &physical,
+                Some(&manifest),
                 selected.as_deref().unwrap_or(&manifest.segments),
                 &[],
                 open_needs,
@@ -1780,15 +1784,29 @@ impl NamespaceCacheManager {
         needs: &SegmentNeeds,
     ) -> Result<bool> {
         let physical = generation_ns(&handle.namespace_id, handle.generation.as_deref());
-        let (seg_refs, cur_segs) = {
+        let (view, cur_segs) = {
             let st = handle.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.manifest.segments.clone(), st.segments.clone())
+            // Keep only the immutable directory binding while awaiting I/O.
+            let root = &st.manifest;
+            let mut view = Manifest::new_empty(&root.namespace_id, root.created_at_ms);
+            view.segments = root.segments.clone();
+            if needs.lazy_vec_ok && !root.navigation.is_empty() {
+                view.generation = root.generation.clone();
+                view.epoch = root.epoch;
+                view.compacted_wal_seq = root.compacted_wal_seq;
+                view.vector_dim = root.vector_dim;
+                view.named_vector_dims = root.named_vector_dims.clone();
+                view.distance_metric = root.distance_metric;
+                view.navigation = root.navigation.clone();
+            }
+            (view, st.segments.clone())
         };
+        let routes = Routes::upgrade(self, &physical, &view, needs, &cur_segs);
 
         let mut upgraded_map: HashMap<String, Arc<OpenedSegment>> = HashMap::new();
         let mut all_warm = true;
 
-        for seg_ref in &seg_refs {
+        for seg_ref in &view.segments {
             let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
             let combined_needs = match existing {
                 Some(a) if a.reader.satisfies(needs) => continue,
@@ -1801,6 +1819,7 @@ impl NamespaceCacheManager {
                     seg_ref,
                     combined_needs,
                     existing.map(|a| a.reader.as_ref()),
+                    routes.as_ref(),
                 )
                 .await?;
             if !w {
@@ -2062,8 +2081,9 @@ impl NamespaceCacheManager {
                     };
                     let physical = generation_ns(ns, listing.generation.as_deref());
                     let (new_segments, _) = self
-                        .open_manifest_segments_with(
+                        .open_view_segments(
                             &physical,
+                            Some(&new_manifest),
                             &new_manifest.segments,
                             &prev_segments,
                             open_needs,
@@ -2206,6 +2226,18 @@ impl NamespaceCacheManager {
         reuse_pool: &[ActiveSegment],
         needs: SegmentNeeds,
     ) -> Result<(Vec<ActiveSegment>, bool)> {
+        self.open_view_segments(ns, None, seg_refs, reuse_pool, needs)
+            .await
+    }
+
+    async fn open_view_segments(
+        &self,
+        ns: &str,
+        view: Option<&Manifest>,
+        seg_refs: &[SegmentRef],
+        reuse_pool: &[ActiveSegment],
+        needs: SegmentNeeds,
+    ) -> Result<(Vec<ActiveSegment>, bool)> {
         let ns_dir = self.ns_cache_dir(ns);
         let plans: Vec<SegmentPlan<'_>> = seg_refs
             .iter()
@@ -2235,10 +2267,22 @@ impl NamespaceCacheManager {
             .collect();
 
         let parallel = self.storage.io_config().max_parallel_ranges.max(1);
+        let routes = view.and_then(|view| {
+            Routes::plan(
+                self,
+                ns,
+                view,
+                &needs,
+                plans.iter().filter_map(|p| {
+                    matches!(p.source, SegmentSource::Fetch(..)).then_some(p.seg_ref)
+                }),
+            )
+        });
+        let routes = routes.as_ref();
         let mut futs = Vec::with_capacity(plans.len());
         for (idx, plan) in plans.iter().enumerate() {
             futs.push(async move {
-                let res = self.hydrate_segment_plan(ns, plan).await;
+                let res = self.hydrate_segment_plan(ns, plan, routes).await;
                 (idx, res)
             });
         }
@@ -2269,6 +2313,7 @@ impl NamespaceCacheManager {
         &self,
         ns: &str,
         plan: &SegmentPlan<'_>,
+        routes: Option<&Routes<'_>>,
     ) -> Result<HydratedSegment> {
         let (reader, seg_warm) = match &plan.source {
             SegmentSource::Reused(reader) => (reader.clone(), true),
@@ -2279,6 +2324,7 @@ impl NamespaceCacheManager {
                         plan.seg_ref,
                         fetch_needs.clone(),
                         previous.as_deref(),
+                        routes,
                     )
                     .await?;
                 (Arc::new(opened), warm)
@@ -2410,6 +2456,16 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
     ) -> Result<bool> {
+        self.materialize_for_view(ns, seg_ref, needs, None).await
+    }
+
+    async fn materialize_for_view(
+        &self,
+        ns: &str,
+        seg_ref: &SegmentRef,
+        needs: SegmentNeeds,
+        routes: Option<&Routes<'_>>,
+    ) -> Result<bool> {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let _lease = self.lease_disk(&seg_dir);
         let _guard = self.fill_guard(&seg_dir).await;
@@ -2503,8 +2559,12 @@ impl NamespaceCacheManager {
                     &key,
                     &seg_dir,
                     &footer,
-                    use_lazy_primary.then_some(seg_ref),
-                    &lazy_named,
+                    Headers {
+                        seg: seg_ref,
+                        primary: use_lazy_primary,
+                        named: &lazy_named,
+                        routes,
+                    },
                     entries,
                 )
                 .await?;
@@ -2702,8 +2762,12 @@ impl NamespaceCacheManager {
             &key,
             &seg_dir,
             &footer,
-            use_lazy_primary.then_some(seg_ref),
-            &lazy_named,
+            Headers {
+                seg: seg_ref,
+                primary: use_lazy_primary,
+                named: &lazy_named,
+                routes,
+            },
             entries,
         )
         .await?;
@@ -2725,10 +2789,11 @@ impl NamespaceCacheManager {
         key: &object_store::path::Path,
         seg_dir: &Path,
         footer: &KsegV2Footer,
-        primary: Option<&SegmentRef>,
-        named: &BTreeSet<String>,
+        selection: Headers<'_, '_>,
         entries: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<bool> {
+        let primary = selection.primary.then_some(selection.seg);
+        let named = selection.named;
         if primary.is_none() && named.is_empty() {
             return entries.await;
         }
@@ -2754,6 +2819,15 @@ impl NamespaceCacheManager {
             for space in spaces {
                 let name = space.map(named_vec_artifact_file);
                 if let Some(entry) = footer.entry(name.as_deref().unwrap_or(VEC_ARTIFACT_FILE)) {
+                    if let Some(routes) = selection.routes {
+                        if routes
+                            .install(self, selection.seg, footer, seg_dir, space)
+                            .await?
+                        {
+                            warm = false;
+                            continue;
+                        }
+                    }
                     // Hold the query charge across the GET and parse.
                     // A named index never inherits the primary leaf count.
                     let probe = primary
@@ -3018,7 +3092,7 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
     ) -> Result<(OpenedSegment, bool)> {
-        self.load_segment_reusing_sidecars(ns, seg_ref, needs, None)
+        self.load_segment_reusing_sidecars(ns, seg_ref, needs, None, None)
             .await
     }
 
@@ -3031,10 +3105,11 @@ impl NamespaceCacheManager {
         seg_ref: &SegmentRef,
         needs: SegmentNeeds,
         previous: Option<&OpenedSegment>,
+        routes: Option<&Routes<'_>>,
     ) -> Result<(OpenedSegment, bool)> {
         let _lease = self.lease_disk(&self.seg_cache_dir(ns, &seg_ref.seg_id));
         let is_warm = self
-            .materialize_segment_components(ns, seg_ref, needs.clone())
+            .materialize_for_view(ns, seg_ref, needs.clone(), routes)
             .await?;
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
         let opened = self.open_local_segment_dir_for_ns(
@@ -3481,8 +3556,9 @@ impl NamespaceCacheManager {
             .unwrap_or_default();
 
         let (segments, all_warm) = self
-            .open_manifest_segments_with(
+            .open_view_segments(
                 &key.0,
+                Some(&manifest),
                 selected.as_deref().unwrap_or(&manifest.segments),
                 &reuse_pool,
                 needs,
@@ -3528,6 +3604,7 @@ impl NamespaceCacheManager {
         let mut upgraded_map: HashMap<String, Arc<OpenedSegment>> = HashMap::new();
         let mut all_warm = true;
 
+        let routes = Routes::upgrade(self, &physical, &handle.manifest, needs, &cur_segs);
         for seg_ref in &handle.manifest.segments {
             let existing = cur_segs.iter().find(|a| a.reader.seg_id == seg_ref.seg_id);
             let combined_needs = match existing {
@@ -3541,6 +3618,7 @@ impl NamespaceCacheManager {
                     seg_ref,
                     combined_needs,
                     existing.map(|a| a.reader.as_ref()),
+                    routes.as_ref(),
                 )
                 .await?;
             if !w {

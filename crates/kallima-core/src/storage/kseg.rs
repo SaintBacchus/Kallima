@@ -604,6 +604,33 @@ pub(crate) fn pack_staged_segment(
     output_kseg: &Path,
     extend: impl Fn(u64) -> Result<()>,
 ) -> Result<PackedSegment> {
+    pack_staged_segment_with_extension(
+        meta,
+        kcol_path,
+        edges_kcol,
+        ft_artifact,
+        vec_artifact,
+        docs_vec_path,
+        named_vec_artifacts,
+        output_kseg,
+        extend,
+        |_, _, _| Ok(Vec::new()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_staged_segment_with_extension(
+    meta: &SegmentMeta,
+    kcol_path: &Path,
+    edges_kcol: Option<&Path>,
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    docs_vec_path: Option<&Path>,
+    named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
+    output_kseg: &Path,
+    extend: impl Fn(u64) -> Result<()>,
+    extension: impl FnOnce(&KsegV2Footer, u64, u64) -> Result<Vec<bytes::Bytes>>,
+) -> Result<PackedSegment> {
     super::staged::write_file(output_kseg, 0, extend, |out| {
         encode_segment(
             meta,
@@ -614,6 +641,7 @@ pub(crate) fn pack_staged_segment(
             docs_vec_path,
             named_vec_artifacts,
             out,
+            extension,
         )
     })
 }
@@ -628,6 +656,7 @@ fn encode_segment(
     docs_vec_path: Option<&Path>,
     named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
     out: &mut impl Write,
+    extension: impl FnOnce(&KsegV2Footer, u64, u64) -> Result<Vec<bytes::Bytes>>,
 ) -> Result<PackedSegment> {
     let mut v2_meta = meta.clone();
     v2_meta.schema_version = KSEG_SCHEMA_VERSION;
@@ -767,11 +796,27 @@ fn encode_segment(
     };
     let footer_bytes =
         serde_json::to_vec(&footer).map_err(|e| KallimaError::Serialization(e.to_string()))?;
-    let footer_offset = cursor;
     let footer_len = u32::try_from(footer_bytes.len())
         .map_err(|_| KallimaError::Serialization("kseg v2 footer length exceeds u32".into()))?;
     let footer_crc32 = crc32fast::hash(&footer_bytes);
 
+    // Leave the authoritative directory and all entry offsets unchanged.
+    // Readers consume only named entries. A damaged optional extension must
+    // never prevent legacy unpack, verification or recovery of source rows.
+    // Preserve the adjacent docs+footer layout for text-only segments.
+    let original_offset = cursor;
+    {
+        let original_size = cursor
+            .checked_add(u64::from(footer_len) + KSEG_V2_TRAILER_LEN as u64)
+            .ok_or_else(|| KallimaError::Serialization("KSEG length overflow".into()))?;
+        for payload in extension(&footer, cursor, original_size)? {
+            cursor = cursor
+                .checked_add(payload.len() as u64)
+                .ok_or_else(|| KallimaError::Serialization("KSEG extension overflow".into()))?;
+            out.write_all(&payload)?;
+        }
+    }
+    let footer_offset = cursor;
     out.write_all(&footer_bytes)?;
     cursor = cursor.saturating_add(footer_bytes.len() as u64);
 
@@ -787,7 +832,7 @@ fn encode_segment(
     let docs_tail_bytes = footer
         .docs_ranges
         .as_ref()
-        .filter(|_| docs_last)
+        .filter(|_| docs_last && footer_offset == original_offset)
         .and_then(DocsRanges::suffix_len)
         .and_then(|len| len.checked_add(cursor - footer_offset))
         .filter(|&len| len <= docs_tail_limit(cursor));

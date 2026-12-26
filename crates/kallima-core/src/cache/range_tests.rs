@@ -91,8 +91,12 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
                 &key,
                 &segment_dir,
                 &footer,
-                Some(&seg),
-                &BTreeSet::new(),
+                Headers {
+                    seg: &seg,
+                    primary: true,
+                    named: &BTreeSet::new(),
+                    routes: None,
+                },
                 metadata,
             ),
         )
@@ -106,8 +110,12 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
                     &key,
                     &segment_dir,
                     &footer,
-                    Some(&seg),
-                    &BTreeSet::new(),
+                    Headers {
+                        seg: &seg,
+                        primary: true,
+                        named: &BTreeSet::new(),
+                        routes: None
+                    },
                     async { Ok(true) }
                 )
                 .await?
@@ -395,8 +403,12 @@ async fn reserved_primary_probe_checks_request_count_and_obeys_actual_directory(
                 &key,
                 &segment_dir,
                 &footer,
-                (!named).then_some(&seg),
-                &names,
+                Headers {
+                    seg: &seg,
+                    primary: !named,
+                    named: &names,
+                    routes: None,
+                },
                 async { Ok(true) },
             )
         };
@@ -428,5 +440,52 @@ async fn reserved_primary_probe_checks_request_count_and_obeys_actual_directory(
             assert!(!path.exists());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn selective_and_partly_warm_plans_skip_the_full_vector_directory() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cache = NamespaceCacheManager::new(
+        CacheConfig {
+            dir: tmp.path().to_owned(),
+            ..Default::default()
+        },
+        Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?),
+        Arc::new(default_registry()),
+        Arc::new(SystemClock),
+    )?;
+    let mut root = Manifest::new_empty("ns", 0);
+    let (seg, _) = golden_primary()?;
+    for i in 0..5 {
+        let mut next = seg.clone();
+        next.seg_id = format!("s{i}");
+        root.segments.push(next);
+    }
+    root.navigation
+        .push(crate::storage::manifest::NavigationRef {
+            epoch: root.epoch,
+            host: 4,
+            space: None,
+            offset: 512,
+            len: 4096,
+            crc32: 0,
+        });
+    let needs = SegmentNeeds {
+        vector: true,
+        lazy_vec_ok: true,
+        ..Default::default()
+    };
+    let planned =
+        |n| Routes::plan(&cache, "ns", &root, &needs, root.segments.iter().take(n)).is_some();
+    assert!(planned(5));
+    assert!(!planned(2));
+    for seg in &root.segments[..3] {
+        let dir = cache.seg_cache_dir("ns", &seg.seg_id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(VEC_HEADER_CACHE_FILE), b"resident")?;
+    }
+    assert!(!planned(5));
+    assert!(Routes::plan(&cache, "other", &root, &needs, root.segments.iter()).is_none());
     Ok(())
 }

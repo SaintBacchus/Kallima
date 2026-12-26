@@ -770,6 +770,30 @@ fn count_open_fds() -> usize {
 
 #[tokio::test]
 async fn test_per_allocation_oom_injection_sweep_write_query_compact() {
+    // /proc/self/fd is process-wide. Neither concurrent runs of the
+    // fuzzer nor the multipart test may affect this leak check.
+    #[cfg(target_os = "linux")]
+    {
+        const ISOLATED: &str = "KALLIMA_FD_SWEEP_CHILD";
+        if std::env::var_os(ISOLATED).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "test_per_allocation_oom_injection_sweep_write_query_compact",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "isolated FD sweep failed: {stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+    }
+
     let fd_before = count_open_fds();
     let mut total_rejections_observed = 0u64;
 

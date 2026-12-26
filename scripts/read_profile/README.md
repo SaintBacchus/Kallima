@@ -88,3 +88,15 @@ python3 -B "$RUN/formal/summary96.py" "$RUN/formal.csv" | cmp - "$RUN/medians.cs
 - 解压归档后，在仓库根执行 `python3 -B scripts/read_profile/verify_compaction.py "$RUN/formal" | cmp - "$RUN/formal.csv"`。检查原始根、行序和词项摘要、全局统计、SDK 与中继计数、Range 边界、上传和发布顺序、内存和磁盘峰值、独立重开。使用 `--diagnose` 可检查先导数据，不能用于正式放行。
 - 在解压目录用 `python3 -B report.py --replay .` 复核归档哈希、跨版本输入、发布前后读写和独立崩溃场。阶段汇总用相同输入规模的三轮中位数和资源最高值。若旧版达到磁盘上限，列出截至拒绝时的开销，不折算完成吞吐或加速比。
 - 压实耗时不含准备输入、逐行检查和重开。独立 Rust 程序使用 Tantivy 读取每个分裂的实际倒排，连同正文、向量槽位和原始 f32 逐行验证。离线重算读取保留的摘要和 HTTP、进程日志。重新解析正文和倒排需要在保留原输入和输出对象时运行随附的驱动。
+
+### Slice-99 向量导航与请求差分
+
+从[远端实测](../../docs/REMOTE_RESULTS.md#slice-99)核对 `Kallima-Slice-99-MinIO.zip` 的 SHA-256。用 Python 3.11 或更高版本直接读取压缩包，无需额外依赖。
+
+```bash
+python3 -B scripts/read_profile/verify_navigation.py /workspace/Kallima-Slice-99-MinIO.zip
+```
+
+`verify_navigation.py` 从发布根、KRBQ 头和段入口重建被替换的五个目录区间与 KNAV 区间。每对阶段核对返回的 ID、分数、探测、候选和精排数量，再按对象、方法、Range 头和实收字节构造请求多重集，保留重复发送次数，允许并发到达顺序不同。仅五段冷查允许这六个区间产生差异。同题复查必须只有一个 LIST。`--pilot` 只检查先导样本。
+
+归档内另有 `report.py --replay`、采样驱动、离线 Rust 观测补丁和构建证明，详见包内 README。解压后在归档根执行 `sha256sum --quiet -c SHA256SUMS` 和 `python3 -B report.py --replay`，从轨迹及真值重算汇总。压缩包不含 MinIO 数据、完整索引、SDK 或密钥。重建索引会改变对象标识，需重复镜像和逐对象校验。
