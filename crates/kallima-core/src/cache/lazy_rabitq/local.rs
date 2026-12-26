@@ -6,8 +6,10 @@ impl LazyRabitqHandle {
     pub(in crate::cache) fn local_budget(
         mut self,
         manager: &super::super::NamespaceCacheManager,
+        ns: &str,
         docs: &MmapDocStore,
     ) -> Result<Self> {
+        self.disk = Some(LazyDiskTracker::new(&manager.residency, ns));
         if let Some(bytes) = docs.mapped_slots(self.space.as_deref()) {
             // Dense writers normally use identity slots. Verify the local
             // table before eliding it, including for permuted legacy columns.

@@ -8,6 +8,15 @@ use crate::types::{
     DistanceMetric, Document, Filter, FullTextOptions, TextHit, VectorHit, VectorRecord,
 };
 
+/// Optional staging allowance supplied by a compacting caller. Each reserve
+/// call admits additional bytes against the same directory reservation.
+/// Older path-only plugins use the caller's estimate as a compatibility hint.
+#[derive(Clone)]
+pub struct BuildDiskBudget {
+    pub reserve: Arc<dyn Fn(u64) -> Result<()> + Send + Sync>,
+    pub fallback_bytes: u64,
+}
+
 /// Resource budget passed to `FullTextBackend::build` and `VectorBackend::build`.
 /// Keeps index building strictly bounded on 2C2G hosts.
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +161,28 @@ pub trait FullTextBackend: Send + Sync {
             docs.push(item?);
         }
         self.build_with_tokenizer(&docs, output_path, budget, tokenizer_id)
+    }
+
+    /// Compaction can provide a shared disk budget without changing the
+    /// public fields or Copy semantics of BuildBudget. Implementations that
+    /// can meter their own writers override the estimate-based fallback.
+    fn build_streaming_with_disk_budget(
+        &self,
+        doc_count_hint: usize,
+        docs_iter: &mut dyn Iterator<Item = Result<Document>>,
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        (disk.reserve)(disk.fallback_bytes)?;
+        self.build_streaming_with_tokenizer(
+            doc_count_hint,
+            docs_iter,
+            output_path,
+            budget,
+            tokenizer_id,
+        )
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>>;
@@ -367,6 +398,35 @@ pub trait VectorBackend: Send + Sync {
     ) -> Result<IndexArtifact> {
         let _ = summary_for_slot;
         self.build_streaming(total_hint, dim, metric, output_path, budget, stream_factory)
+    }
+
+    /// Charge staging space before extending any index or spill file.
+    /// Legacy path-only backends get one upfront allowance. They must stay
+    /// within it, or override this hook to meter each write. Compaction also
+    /// verifies the completed tree before accepting a new artifact.
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_with_disk_budget<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        (disk.reserve)(disk.fallback_bytes)?;
+        self.build_streaming_with_summaries(
+            total_hint,
+            dim,
+            metric,
+            output_path,
+            budget,
+            stream_factory,
+            summary_for_slot,
+        )
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>>;

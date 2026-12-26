@@ -130,7 +130,7 @@ fn multi_segment_sparse_postings_are_query_local(
     // Simulate files still present while Tantivy releases pre-merge readers.
     let obsolete = "00000000000000000000000000000000.fast";
     fs::write(src.join(obsolete), b"obsolete fast field")?;
-    pack_dir_split_v2_file(&src, &path, DEFAULT_TOKENIZER_ID)?;
+    pack_dir_split_v2_file(&src, || fs::File::create(&path), DEFAULT_TOKENIZER_ID)?;
     let data = fs::read(path)?;
     let bundle = Ksp2HotcacheBundle::from_bundle_bytes(&data)?;
     assert!(!bundle.footer.entries.contains_key(obsolete));

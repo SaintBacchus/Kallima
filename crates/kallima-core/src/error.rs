@@ -157,6 +157,16 @@ pub enum KallimaError {
     },
 }
 
+// Numeric substrings in a segment ID, object path, or range are not
+// response codes. Retain bare codes and common 'HTTP503' renderings.
+pub(crate) fn http_status_tokens(message: &str) -> impl Iterator<Item = &str> {
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '_' | '-' | '.'))
+        .map(|s| s.trim_end_matches('.'))
+        .map(|s| s.strip_prefix("http").unwrap_or(s))
+        .filter(|s| s.len() == 3 && s.as_bytes().iter().all(u8::is_ascii_digit))
+}
+
 impl KallimaError {
     /// Returns the stable machine-readable error code (`KLM-xxxx`).
     #[inline]
@@ -202,11 +212,9 @@ impl KallimaError {
             KallimaError::CircuitBreakerTripped { breaker, .. } => *breaker == "memory_headroom",
             KallimaError::Storage(msg) => {
                 let low = msg.to_ascii_lowercase();
-                low.contains("429")
-                    || low.contains("500")
-                    || low.contains("502")
-                    || low.contains("503")
-                    || low.contains("504")
+                let transient = http_status_tokens(&low)
+                    .any(|code| matches!(code, "429" | "500" | "502" | "503" | "504"));
+                transient
                     || low.contains("timeout")
                     || low.contains("timed out")
                     || low.contains("throttl")

@@ -8189,7 +8189,13 @@ impl KallimaEngine {
                     self.inner.cache.retire_generation(handle);
                 }
             })?;
-        self.inner.cache.purge_local(ns);
+        // The remote retirement fence is now durable and the old handle
+        // is marked deleted. Do not pin its cache while purging the victim.
+        drop(_wguard);
+        drop(hot_handle);
+        self.inner
+            .cache
+            .purge_retired(ns, victim.generation.as_deref());
         self.inner.storage.invalidate_kenc_cache_for_ns(ns);
         self.inner.scheduler.remove(ns);
         self.inner.scheduler.forget_touched(ns);

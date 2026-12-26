@@ -2,7 +2,7 @@
 //! concatenates the frames back into the original KCOL file, byte for byte.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -161,7 +161,7 @@ pub(super) fn plan(path: &Path) -> Result<Option<DocsPlan>> {
 }
 
 pub(super) fn append_docs(
-    out: &mut BufWriter<File>,
+    out: &mut impl Write,
     cursor: &mut u64,
     path: &Path,
     entries: &mut Vec<KsegEntrySpec>,
@@ -224,7 +224,7 @@ mod tests {
     };
     use crate::types::{DistanceMetric, Document};
     use std::fs;
-    use std::io::Write;
+    use std::io::BufWriter;
 
     // Deterministic high-entropy ASCII so the text stays large after KCOL compression.
     fn documents(n: usize, text_len: usize) -> Vec<Document> {
@@ -326,6 +326,7 @@ mod tests {
         // A seekable KCOL alone must not disturb a mixed segment's order.
         let artifact = tmp.path().join("index");
         fs::write(&artifact, b"opaque index")?;
+        let charged = std::cell::Cell::new(0);
         let packed = crate::storage::kseg::pack_staged_segment(
             &meta,
             &path,
@@ -335,7 +336,12 @@ mod tests {
             None,
             &Default::default(),
             &kseg,
+            |bytes| {
+                charged.set(charged.get() + bytes);
+                Ok(())
+            },
         )?;
+        assert_eq!(charged.get(), packed.size_bytes);
         assert_eq!(packed.docs_tail_bytes, None);
         let bytes = fs::read(&kseg)?;
         let (offset, len, crc) = parse_kseg_v2_trailer(&bytes).unwrap();

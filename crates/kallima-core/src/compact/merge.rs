@@ -1,6 +1,6 @@
 //! Merge ID locators before hydrating a document or any of its vectors.
 //! The manifest is oldest first. WAL takes precedence over every segment.
-use super::WorkingSegment;
+use super::{ScopedBuildDir, WorkingSegment};
 use crate::error::{KallimaError, Result};
 use crate::types::Document;
 use std::borrow::Cow;
@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const RUN_ROWS: usize = 16_384;
 const FAN_IN: usize = 16;
@@ -97,11 +97,14 @@ impl Run {
     }
 
     fn write<'a>(
-        scratch: &Path,
+        scratch: &ScopedBuildDir,
         depth: usize,
         rows: impl Iterator<Item = Result<Row<'a>>>,
     ) -> Result<Self> {
-        let path = scratch.join(format!("merge-{}.run", ulid::Ulid::new()));
+        scratch.checkpoint()?;
+        let path = scratch
+            .path
+            .join(format!("merge-{}.run", ulid::Ulid::new()));
         let file = File::create_new(&path)?;
         let mut run = Self {
             path,
@@ -116,6 +119,7 @@ impl Run {
             serde_json::to_writer(&mut line, &row?)
                 .map_err(|e| KallimaError::Serialization(e.to_string()))?;
             line.push(b'\n');
+            scratch.extend(line.len() as u64 + 4)?;
             out.write_all(&Self::checksum(run.rows, &line))?;
             out.write_all(&line)?;
             run.rows += 1;
@@ -151,7 +155,7 @@ impl Run {
 
 // Carry full groups up one level as they arrive. Only O(log n) closed
 // files and at most FAN_IN open run readers are needed, even for old imports.
-fn reduce(runs: &mut Vec<Run>, scratch: &Path, finish: bool) -> Result<()> {
+fn reduce(runs: &mut Vec<Run>, scratch: &ScopedBuildDir, finish: bool) -> Result<()> {
     while runs.len() >= FAN_IN {
         let start = runs.len() - FAN_IN;
         let depth = runs[start].depth;
@@ -168,7 +172,7 @@ pub(super) fn ordered<'a>(
     segs: &'a [WorkingSegment],
     start: usize,
     wal: &'a BTreeMap<String, Document>,
-    scratch: &Path,
+    scratch: &ScopedBuildDir,
 ) -> Result<impl Iterator<Item = Result<Winner>> + 'a> {
     let mut inputs: Vec<Input<'a>> = Vec::new();
     let mut runs = Vec::new();
@@ -223,6 +227,7 @@ mod tests {
     use crate::storage::kcol::write_kcol;
     use crate::storage::kseg::{DOCS_JSONL_FILE, DOCS_KCOL_FILE};
     use crate::storage::manifest::SegmentRef;
+    use std::path::Path;
 
     fn segment(dir: &Path, name: &str, ids: &[&str], legacy: bool) -> Result<WorkingSegment> {
         let dir = dir.join(name);
@@ -260,6 +265,7 @@ mod tests {
             orig_del: Default::default(),
             working_del: Default::default(),
             has_edges: false,
+            lease: None,
         })
     }
 
@@ -289,7 +295,8 @@ mod tests {
             ("wal".into(), Document::default()),
             ("z".into(), Document::default()),
         ]);
-        let rows = ordered(&segs, 1, &wal, dir)?.collect::<Result<Vec<_>>>()?;
+        let (runs, _) = ScopedBuildDir::test(dir, 1 << 20)?;
+        let rows = ordered(&segs, 1, &wal, &runs)?.collect::<Result<Vec<_>>>()?;
         assert_eq!(
             rows,
             [
@@ -326,7 +333,8 @@ mod tests {
         };
         let mut pages = MergePages::default();
         let mut seen = Vec::new();
-        for row in ordered(&segs, 0, &wal, tmp.path())? {
+        let (runs, _) = ScopedBuildDir::test(tmp.path(), 1 << 20)?;
+        for row in ordered(&segs, 0, &wal, &runs)? {
             let (id, slot) = row?;
             let mut stats = source.live(&id, slot, None)?.unwrap().into_owned();
             assert!(stats.text.is_none());
@@ -342,9 +350,24 @@ mod tests {
     }
 
     #[test]
+    fn run_budget_rejected_before_writing_a_record() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (stage, cache) = ScopedBuildDir::test(tmp.path(), 1)?;
+        let row = (Cow::Borrowed("雪"), 0, 1);
+        assert!(matches!(
+            Run::write(&stage, 0, std::iter::once(Ok(row))),
+            Err(KallimaError::ResourceExhausted { .. })
+        ));
+        assert_eq!(stage.path.read_dir()?.count(), 0);
+        assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
     fn bounded_run_merge_preserves_ids_rejects_truncation_and_cleans_up() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
+        let (stage, _) = ScopedBuildDir::test(tmp.path(), 1 << 20)?;
+        let dir = &stage;
         let mut runs = Vec::new();
         for seg in 0..FAN_IN {
             let row = (Cow::Borrowed("雪\n\0"), seg, 42);
@@ -358,7 +381,7 @@ mod tests {
         let damaged = Run::write(dir, 0, rows.into_iter().map(Ok))?;
         File::create(&damaged.path)?;
         assert!(damaged.read()?.collect::<Result<Vec<_>>>().is_err());
-        assert_eq!(dir.read_dir()?.count(), 0);
+        assert_eq!(dir.path.read_dir()?.count(), 0);
         Ok(())
     }
 }

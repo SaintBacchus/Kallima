@@ -109,6 +109,15 @@ fn write_string_table(buf: &mut Vec<u8>, items: &[&str]) -> Result<(u64, u64)> {
 /// Atomically writes `edges` and optional LSM `tombstones` to `path` in `KEDG v1` columnar CSR format.
 /// Returns exact bytes written on disk.
 pub fn write_edges_kcol(edges: &[EdgeRecord], tombstones: &[String], path: &Path) -> Result<u64> {
+    write_edges_kcol_metered(edges, tombstones, path, |_| Ok(()))
+}
+
+pub(crate) fn write_edges_kcol_metered(
+    edges: &[EdgeRecord],
+    tombstones: &[String],
+    path: &Path,
+    extend: impl Fn(u64) -> Result<()>,
+) -> Result<u64> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -337,6 +346,8 @@ pub fn write_edges_kcol(edges: &[EdgeRecord], tombstones: &[String], path: &Path
     buf.extend_from_slice(&crc.to_le_bytes());
     buf.extend_from_slice(KEDG_MAGIC);
 
+    // The complete encoded length is known before the temporary file exists.
+    extend(buf.len() as u64)?;
     // Atomic write via temp file + rename
     let tmp = path.with_file_name(format!(".tmp_edges_{}", Ulid::new()));
     let write_res = (|| -> Result<u64> {
@@ -374,9 +385,17 @@ pub struct EdgesKcolReader {
     bitemp_off: usize,
     tomb_off: usize,
     reservation: Option<crate::runtime::MemoryReservation>,
+    _file_guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl EdgesKcolReader {
+    // An Arc to this reader may outlive its enclosing segment. Keep the
+    // owner's guard until after the mmap drops, without knowing its type.
+    pub(crate) fn hold_file(mut self, guard: impl Send + Sync + 'static) -> Self {
+        self._file_guard = Some(Box::new(guard));
+        self
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None)
     }
@@ -499,6 +518,7 @@ impl EdgesKcolReader {
             bitemp_off: offs[9],
             tomb_off: offs[10],
             reservation,
+            _file_guard: None,
         })
     }
 

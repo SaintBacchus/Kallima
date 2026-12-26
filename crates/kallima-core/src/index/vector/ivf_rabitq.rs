@@ -12,17 +12,19 @@ pub(crate) mod fusion;
 
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use half::f16;
 use memmap2::Mmap;
 use ulid::Ulid;
 
+use super::build_disk;
 use crate::error::{KallimaError, Result};
+use crate::index::build_disk::DiskMeter;
 use crate::index::spi::{
-    canonical_attr_value_tags, BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend,
-    VectorFilterSummaryRecord, VectorReader,
+    canonical_attr_value_tags, BuildBudget, BuildDiskBudget, DocIdPredicate, IndexArtifact,
+    VectorBackend, VectorFilterSummaryRecord, VectorReader,
 };
 use crate::index::vector::flat::{
     finalize_heap, le_f32, le_u32, le_u64, prepare_vec, push_top_k, HeapItem,
@@ -2105,13 +2107,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         )
     }
 
-    /// 3-pass 2C2G out-of-core streaming builder with optional `KRBQ` Flag `1 << 3` per-partition
-    /// 80-byte filter & time-range summaries:
-    /// - Pass 1: deterministic Algorithm R reservoir sampling -> SIMD K-Means++ centroids
-    /// - Pass 2: stream vectors -> nearest centroid -> FWHT residual -> RaBitQ quantize ->
-    ///   optional per-partition Bloom/time summary -> memory-bounded spill buffers
-    /// - Pass 3: pack `KRBQ` header + f16 centroids + directory + optional summaries +
-    ///   FastScan-transposed partitions + standalone tail doc_id/slot map.
+    #[allow(clippy::too_many_arguments)]
     fn build_streaming_with_summaries<'a>(
         &self,
         total_hint: usize,
@@ -2122,6 +2118,72 @@ impl VectorBackend for IvfRabitqVectorBackend {
         stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
               + 'a),
         summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+    ) -> Result<IndexArtifact> {
+        self.build_metered(
+            total_hint,
+            dim,
+            metric,
+            output_path,
+            budget,
+            stream_factory,
+            summary_for_slot,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_with_disk_budget<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        build_disk::run(disk, |meter| {
+            self.build_metered(
+                total_hint,
+                dim,
+                metric,
+                output_path,
+                budget,
+                stream_factory,
+                summary_for_slot,
+                Some(meter),
+            )
+        })
+    }
+
+    fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>> {
+        let reader = IvfRabitqVectorReader::open(artifact_path, self.nprobe_ratio)?;
+        Ok(Box::new(reader))
+    }
+}
+
+impl IvfRabitqVectorBackend {
+    /// 3-pass 2C2G out-of-core streaming builder with optional `KRBQ` Flag `1 << 3` per-partition
+    /// 80-byte filter & time-range summaries:
+    /// - Pass 1: deterministic Algorithm R reservoir sampling -> SIMD K-Means++ centroids
+    /// - Pass 2: stream vectors -> nearest centroid -> FWHT residual -> RaBitQ quantize ->
+    ///   optional per-partition Bloom/time summary -> memory-bounded spill buffers
+    /// - Pass 3: pack `KRBQ` header + f16 centroids + directory + optional summaries +
+    ///   FastScan-transposed partitions + standalone tail doc_id/slot map.
+    #[allow(clippy::too_many_arguments)]
+    fn build_metered<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+        meter: Option<&DiskMeter>,
     ) -> Result<IndexArtifact> {
         if dim == 0 || dim > (1 << 31) {
             return Err(KallimaError::InvalidArgument(
@@ -2192,8 +2254,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
         // Empty dataset fast path
         if n == 0 {
-            let file = File::create(output_path)?;
-            let mut w = BufWriter::with_capacity(64 * 1024, file);
+            let mut w = build_disk::writer(output_path, 64 * 1024, meter)?;
             write_krbq_header(
                 &mut w,
                 &KrbqHeader {
@@ -2338,10 +2399,8 @@ impl VectorBackend for IvfRabitqVectorBackend {
 
         let id_offsets_path = spill_dir.join("id_offsets.bin");
         let id_bytes_path = spill_dir.join("id_bytes.bin");
-        let mut id_off_writer =
-            BufWriter::with_capacity(64 * 1024, File::create(&id_offsets_path)?);
-        let mut id_bytes_writer =
-            BufWriter::with_capacity(64 * 1024, File::create(&id_bytes_path)?);
+        let mut id_off_writer = build_disk::writer(&id_offsets_path, 64 * 1024, meter)?;
+        let mut id_bytes_writer = build_disk::writer(&id_bytes_path, 64 * 1024, meter)?;
         // Counting bytes in Pass 1 keeps the spill and final artifact byte-identical for small IDs.
         let width = IdWidth::for_bytes(total_id_bytes);
         #[cfg(test)]
@@ -2376,7 +2435,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
             if *total_buffered_bytes >= spill_mem_budget {
                 for p in 0..nlist {
                     if spill_bufs[p].len() >= 4096 {
-                        append_spill_file(&spill_dir, p, &spill_bufs[p])?;
+                        append_spill_file(&spill_dir, p, &spill_bufs[p], meter)?;
                         *total_buffered_bytes -= spill_bufs[p].len();
                         spill_bufs[p].clear();
                         spill_bufs[p].shrink_to_fit();
@@ -2386,7 +2445,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
                 if *total_buffered_bytes >= spill_mem_budget {
                     for p in 0..nlist {
                         if !spill_bufs[p].is_empty() {
-                            append_spill_file(&spill_dir, p, &spill_bufs[p])?;
+                            append_spill_file(&spill_dir, p, &spill_bufs[p], meter)?;
                             *total_buffered_bytes -= spill_bufs[p].len();
                             spill_bufs[p].clear();
                             spill_bufs[p].shrink_to_fit();
@@ -2595,8 +2654,7 @@ impl VectorBackend for IvfRabitqVectorBackend {
         };
         drop(rot_centroids_dequant);
 
-        let out_file = File::create(output_path)?;
-        let mut w = BufWriter::with_capacity(128 * 1024, out_file);
+        let mut w = build_disk::writer(output_path, 128 * 1024, meter)?;
 
         let expected_size;
         if let Some(ref plan) = hier_plan {
@@ -2952,11 +3010,6 @@ impl VectorBackend for IvfRabitqVectorBackend {
             size_bytes,
             doc_count: n,
         })
-    }
-
-    fn open(&self, artifact_path: &Path) -> Result<Box<dyn VectorReader>> {
-        let reader = IvfRabitqVectorReader::open(artifact_path, self.nprobe_ratio)?;
-        Ok(Box::new(reader))
     }
 }
 
@@ -3657,7 +3710,15 @@ fn spill_file_path(dir: &Path, part_id: usize) -> PathBuf {
     dir.join(format!("part_{part_id:05}.spill"))
 }
 
-fn append_spill_file(dir: &Path, part_id: usize, data: &[u8]) -> Result<()> {
+fn append_spill_file(
+    dir: &Path,
+    part_id: usize,
+    data: &[u8],
+    meter: Option<&DiskMeter>,
+) -> Result<()> {
+    if let Some(meter) = meter {
+        meter.charge(data.len())?;
+    }
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -4379,6 +4440,35 @@ pub fn rebalance_krbq_partitions(
 #[cfg(test)]
 mod krbq_ids {
     use super::*;
+
+    #[test]
+    fn spill_denial_preserves_the_previously_admitted_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = BuildDiskBudget {
+            fallback_bytes: 0,
+            reserve: std::sync::Arc::new(|n| {
+                if n == 4 {
+                    Ok(())
+                } else {
+                    Err(KallimaError::ResourceExhausted {
+                        pool: "vector_disk",
+                        requested: n,
+                        available: 0,
+                    })
+                }
+            }),
+        };
+        let result = build_disk::run(disk, |meter| {
+            append_spill_file(dir.path(), 2, b"part", Some(meter))?;
+            append_spill_file(dir.path(), 2, b"extra", Some(meter))
+        });
+        assert!(matches!(
+            result,
+            Err(KallimaError::ResourceExhausted { requested: 5, .. })
+        ));
+        assert_eq!(fs::read(spill_file_path(dir.path(), 2))?, b"part");
+        Ok(())
+    }
 
     #[test]
     fn two_bit_codes_use_four_levels_and_half_the_block_bytes() -> Result<()> {

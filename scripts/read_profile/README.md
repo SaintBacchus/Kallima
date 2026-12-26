@@ -73,3 +73,10 @@ python3 -B scripts/read_profile/verify_ann.py "$RUN/pilot" --pilot | cmp - "$RUN
 python3 -B scripts/read_profile/verify_memory.py "$RUN/formal" | cmp - "$RUN/formal.csv"
 python3 -B "$RUN/formal/summary96.py" "$RUN/formal.csv" | cmp - "$RUN/medians.csv"
 ```
+
+## Slice-97 磁盘配额与重开
+
+使用与 Slice-96 相同的只读根和前两题。准备阶段校验 36 份真实 KDVC，每个缓存根预置 24 份冷空间存量和 12 份模拟中断的暂存。两版均从同样的文件与空内存缓存启动。每轮先点读与 BM25，各重复一次，进程直接退出后从原目录再测。三轮共 12 个进程、48 次调用。复现说明见归档 formal/PROTOCOL.md。
+
+- 同时核对缓存根、文件身份、逻辑与分配字节、引擎预留与回收以及每次请求的响应和内容。512 MiB 与 640 MiB 的验收以正式文件与含暂存的逻辑字节为准，同时报告实际块分配、扫描间隔与引擎峰值。
+- 在解压目录中运行 `python3 -B formal/read_profile/verify_disk.py formal | cmp - formal.csv`。诊断超限原因可加 `--diagnose`，放行时不使用该参数。实时目录遍历无法证明瞬时不超限，须结合写入前的预留与并发、失败、取消和崩溃重开测试。

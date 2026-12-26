@@ -73,14 +73,9 @@ impl LazyRabitqHandle {
             .filter(|b| b.len() == map_bytes);
         let map = if let Some(bytes) = cached {
             bytes
-        } else if let Some(bytes) = SegmentedBlockCache::read_file(
-            self.block_cache.as_deref(),
-            key.clone(),
-            false,
-            &path,
-            map_bytes,
-            map_bytes,
-        )? {
+        } else if let Some(bytes) =
+            self.disk_block(key.clone(), false, &path, map_bytes, map_bytes)?
+        {
             bytes
         } else {
             if possible[..first]
@@ -89,6 +84,7 @@ impl LazyRabitqHandle {
             {
                 return Ok(None);
             }
+            let write = BlockWrite::prepare(self.disk.as_ref(), path, map_bytes as u64, false);
             let end = self.vec_entry.offset + self.vec_entry.raw_len;
             let bytes = self
                 .storage
@@ -100,8 +96,7 @@ impl LazyRabitqHandle {
                     "truncated KRBQ slot map".into(),
                 ));
             }
-            write_atomic_file(&self.storage, &path, &bytes)?;
-            *wrote_cache = true;
+            *wrote_cache |= write.is_some_and(|w| w.save(&self.storage, &bytes));
             SegmentedBlockCache::copy_block(self.block_cache.as_deref(), key, false, &bytes)?
         };
         let Some(lengths) = plan(h, possible, rows, &map, first, min_hits, gap) else {

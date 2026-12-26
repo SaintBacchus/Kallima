@@ -186,6 +186,7 @@ pub struct MmapDocStore {
     named_vec_sidecars: std::collections::BTreeMap<String, Arc<MmapVecSidecar>>,
     // One owner per opened segment, even across shared live and snapshot views.
     reservation: Option<MemoryReservation>,
+    pub(super) disk_lease: Option<super::DiskLease>,
 }
 
 fn open_materialized_named_vec_sidecars(
@@ -285,6 +286,7 @@ impl MmapDocStore {
             };
             return Ok(Self {
                 remote: None,
+                disk_lease: None,
                 deferred: None,
                 backend: DocStoreBackend::Kcol(Box::new(reader)),
                 vec_sidecar,
@@ -302,6 +304,7 @@ impl MmapDocStore {
         if !path.exists() {
             return Ok(Self {
                 remote: None,
+                disk_lease: None,
                 deferred: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
@@ -314,6 +317,7 @@ impl MmapDocStore {
         if file_len == 0 {
             return Ok(Self {
                 remote: None,
+                disk_lease: None,
                 deferred: None,
                 backend: DocStoreBackend::Empty,
                 vec_sidecar,
@@ -372,6 +376,7 @@ impl MmapDocStore {
 
         Ok(Self {
             remote: None,
+            disk_lease: None,
             deferred: None,
             backend: DocStoreBackend::Jsonl { mmap, index },
             vec_sidecar,
@@ -396,6 +401,7 @@ impl MmapDocStore {
         Ok(Self {
             backend: DocStoreBackend::Kcol(Box::new(reader)),
             remote: Some(source),
+            disk_lease: None,
             deferred: None,
             vec_sidecar: MmapVecSidecar::open(
                 &seg_dir.join(DOCS_VEC_FILE),

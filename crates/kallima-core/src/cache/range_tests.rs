@@ -77,6 +77,7 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
             Arc::new(default_registry()),
             Arc::new(SystemClock),
         )?;
+        let segment_dir = cache.seg_cache_dir("ns", &seg.seg_id);
         let metadata = async {
             assert_eq!(
                 store.get_range(&key, offset..offset + 1).await?.as_deref(),
@@ -88,7 +89,7 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
             ExecutionContext::default_system(),
             cache.hydrate_with_vectors(
                 &key,
-                dir.path(),
+                &segment_dir,
                 &footer,
                 Some(&seg),
                 &BTreeSet::new(),
@@ -103,7 +104,7 @@ async fn overlap_only_independent_krbq_and_metadata_reads_with_headroom() -> Res
             cache
                 .hydrate_with_vectors(
                     &key,
-                    dir.path(),
+                    &segment_dir,
                     &footer,
                     Some(&seg),
                     &BTreeSet::new(),
@@ -180,6 +181,93 @@ async fn split_footer_fetches_only_missing_prefix_and_checks_both_halves() -> Re
         store.metrics().bytes_downloaded - before.bytes_downloaded,
         (len + KSEG_V2_TRAILER_LEN) as u64 + docs_size
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_local_footer_reuses_valid_columns_and_validates_remote_replacement() -> Result<()>
+{
+    let ns = "golden_krbq_v1";
+    let (seg, raw) = golden_primary()?;
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?);
+    let cache = NamespaceCacheManager::new(
+        CacheConfig {
+            dir: root.path().to_owned(),
+            ..Default::default()
+        },
+        store.clone(),
+        Arc::new(default_registry()),
+        Arc::new(SystemClock),
+    )?;
+    let key = store.segment_key(ns, &seg.seg_id);
+    let dir = cache.seg_cache_dir(ns, &seg.seg_id);
+    let footer = dir.join(KSEG_V2_FOOTER_CACHE_FILE);
+    let read = || cache.materialize_segment_components(ns, &seg, SegmentNeeds::DOCS_ONLY);
+    store.put_overwrite(&key, raw.clone().into()).await?;
+    assert!(!read().await?);
+    let total = cache.metrics().disk_cache_bytes;
+    let data = fs::read(dir.join(DOCS_KCOL_FILE))?;
+    fs::write(&footer, b"{")?;
+    let lease = cache.lease_disk(&footer);
+    assert!(read().await.is_err());
+    assert_eq!(fs::read(&footer)?, b"{");
+    drop(lease);
+    let mut corrupt = raw.clone();
+    let tail = corrupt.len() - 1;
+    corrupt[tail] ^= 1;
+    store.put_overwrite(&key, corrupt.into()).await?;
+    assert!(matches!(
+        read().await,
+        Err(KallimaError::CorruptArtifact(_))
+    ));
+    assert!(!footer.exists());
+    assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+    store.put_overwrite(&key, raw.into()).await?;
+    assert!(!read().await?);
+    assert!(read().await?);
+    assert_eq!(fs::read(dir.join(DOCS_KCOL_FILE))?, data);
+    assert_eq!(cache.metrics().disk_cache_bytes, total);
+    assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn detached_graph_reader_pins_the_mapping_after_manager_drop() -> Result<()> {
+    let (seg, _) = golden_primary()?;
+    let root = tempfile::tempdir()?;
+    let dir = root
+        .path()
+        .join("ns/graph")
+        .join(format!("seg_{}", seg.seg_id));
+    let path = edges_kcol_path(&dir);
+    let size = crate::storage::edges::write_edges_kcol(&[], &["gone".to_owned()], &path)?;
+    let open = || {
+        NamespaceCacheManager::new(
+            CacheConfig {
+                dir: root.path().to_owned(),
+                max_disk_bytes: size,
+                ..Default::default()
+            },
+            Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?),
+            Arc::new(default_registry()),
+            Arc::new(SystemClock),
+        )
+    };
+    let old = open()?;
+    let view =
+        old.open_local_segment_dir_with(&seg.seg_id, &dir, &seg, SegmentNeeds::DOCS_AND_GRAPH)?;
+    let graph = view.edges.clone().unwrap();
+    drop(view);
+    drop(old);
+    let new = open()?;
+    new.purge_local("graph");
+    assert!(path.exists() && graph.is_tombstoned("gone"));
+    assert_eq!(new.metrics().disk_cache_bytes, size);
+    drop(graph);
+    new.purge_local("graph");
+    assert!(!path.exists());
+    assert_eq!(new.metrics().disk_cache_bytes, 0);
     Ok(())
 }
 
@@ -301,10 +389,11 @@ async fn reserved_primary_probe_checks_request_count_and_obeys_actual_directory(
         let ctx = ExecutionContext::builder(Arc::new(SystemClock))
             .guardrails(Some(tracker.clone()))
             .build();
+        let segment_dir = cache.seg_cache_dir("ns", &seg.seg_id);
         let read = || {
             cache.hydrate_with_vectors(
                 &key,
-                root.path(),
+                &segment_dir,
                 &footer,
                 (!named).then_some(&seg),
                 &names,
@@ -318,8 +407,16 @@ async fn reserved_primary_probe_checks_request_count_and_obeys_actual_directory(
         let expected = if tight { prefix } else { prefix.max(exact) };
         assert_eq!(store.metrics().bytes_downloaded, expected);
         assert_eq!(tracker.usage().bytes_read, expected);
-        let path = root.path().join(vec_header_cache_file_for(space));
+        let path = segment_dir.join(vec_header_cache_file_for(space));
         assert_eq!(fs::metadata(&path)?.len(), prefix);
+        if named && corrupt.is_none() {
+            fs::write(&path, b"short")?;
+            assert!(!read().await?);
+            assert!(read().await?);
+            assert_eq!(fs::metadata(&path)?.len(), prefix);
+            assert_eq!(cache.metrics().disk_cache_bytes, prefix);
+            assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+        }
         if let Some(bad) = corrupt {
             fs::remove_file(&path)?;
             store.put_overwrite(&key, bad.into()).await?;

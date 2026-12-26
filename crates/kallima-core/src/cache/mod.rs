@@ -1,5 +1,8 @@
 pub mod block_cache;
 pub mod delta;
+mod disk_budget;
+use disk_budget::{collect_files_recursive, DiskBudget};
+pub(crate) use disk_budget::{DiskLease, DiskReservation};
 pub mod doc_store;
 mod lazy_docs;
 pub mod lazy_ft;
@@ -40,10 +43,10 @@ use crate::storage::edges::EdgesKcolReader;
 use crate::storage::kseg::{
     edges_kcol_path, extract_kseg_v2_entry_atomic, ft_artifact_path, named_docs_vec_file,
     named_vec_artifact_file, named_vec_artifact_path, parse_kseg_v2_footer, parse_kseg_v2_trailer,
-    read_cached_kseg_v2_footer, unpack_kseg_atomic, vec_artifact_path,
-    write_cached_kseg_v2_footer_atomic, EntryEncoding, KsegEntrySpec, KsegV2Footer, DOCS_KCOL_FILE,
-    DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE, KSEG_V2_TRAILER_LEN,
-    MAX_METADATA_PROBE_BYTES, SEG_META_FILE, VEC_ARTIFACT_FILE,
+    read_cached_kseg_v2_footer, vec_artifact_path, EntryEncoding, KsegEntrySpec, KsegUnpackPlan,
+    KsegV2Footer, DOCS_KCOL_FILE, DOCS_VEC_FILE, EDGES_KCOL_FILE, FT_ARTIFACT_FILE,
+    KSEG_V2_FOOTER_CACHE_FILE, KSEG_V2_TRAILER_LEN, MAX_METADATA_PROBE_BYTES, SEG_META_FILE,
+    VEC_ARTIFACT_FILE,
 };
 use crate::storage::manifest::{load_manifest_epoch_in, Manifest, SegmentRef};
 use crate::storage::wal::read_for_generation;
@@ -782,6 +785,14 @@ pub struct CacheMetrics {
     pub hot_namespaces: usize,
     pub warm_namespaces: usize,
     pub disk_cache_bytes: u64,
+    #[serde(default)]
+    pub disk_reserved_bytes: u64,
+    #[serde(default)]
+    pub disk_peak_bytes: u64,
+    #[serde(default)]
+    pub disk_rejections: u64,
+    #[serde(default)]
+    pub disk_recovered_temps: u64,
     pub delta_heap_bytes: u64,
     pub hits_hot: u64,
     pub hits_warm: u64,
@@ -884,6 +895,17 @@ struct DiskUsage {
     total_bytes: u64,
     evictions: u64,
     block_evictions: u64,
+    owners: Vec<Weak<CacheResidency>>,
+    leases: HashMap<PathBuf, Weak<()>>,
+    lease_calls: u64,
+    fills: HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>,
+    pending: HashSet<PathBuf>,
+    orphans: Vec<(PathBuf, u64)>,
+    growth_bytes: u64,
+    reserved_bytes: u64,
+    peak_bytes: u64,
+    rejections: u64,
+    recovered_temps: u64,
 }
 
 impl DiskUsage {
@@ -907,9 +929,15 @@ impl DiskUsage {
 
     // Serialize a full refresh with incremental publication and eviction. In particular
     // a snapshot taken before a concurrent lazy fetch must not erase its accounting.
-    fn scan_namespace(&mut self, ns: &str, dir: &Path, now: i64) {
+    fn scan_namespace(
+        &mut self,
+        ns: &str,
+        dir: &Path,
+        now: i64,
+        recover: bool,
+    ) -> std::io::Result<()> {
         let mut files = Vec::new();
-        collect_files_recursive(dir, &mut files);
+        collect_files_recursive(dir, &mut files, recover, &mut self.recovered_temps)?;
         if self.namespaces.contains_key(ns) {
             let present: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
             self.blocks
@@ -938,6 +966,7 @@ impl DiskUsage {
             );
         }
         self.set_size(ns, size, now);
+        Ok(())
     }
 }
 
@@ -947,7 +976,7 @@ struct CacheResidency {
     hot: Mutex<HashMap<String, Arc<HotNamespace>>>,
     pinned: Mutex<HashSet<String>>,
     snapshots: Mutex<HashMap<(String, u64), Arc<SnapshotHandle>>>,
-    disk: Mutex<DiskUsage>,
+    budget: Arc<DiskBudget>,
     max_disk_bytes: u64,
     metadata_disk_reserve_ratio: f64,
     clock: Arc<dyn Clock>,
@@ -955,7 +984,7 @@ struct CacheResidency {
 
 impl CacheResidency {
     fn disk(&self) -> std::sync::MutexGuard<'_, DiskUsage> {
-        self.disk.lock().unwrap_or_else(|e| e.into_inner())
+        self.budget.usage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn hot(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<HotNamespace>>> {
@@ -971,59 +1000,108 @@ impl CacheResidency {
     }
 
     fn enforce_budget(&self, disk: &mut DiskUsage, protected_ns: Option<&str>) {
-        if disk.total_bytes <= self.max_disk_bytes {
+        let target = self.max_disk_bytes.saturating_sub(disk.growth_bytes);
+        self.trim_to(disk, protected_ns, target, false);
+    }
+
+    fn trim_to(
+        &self,
+        disk: &mut DiskUsage,
+        protected_ns: Option<&str>,
+        target: u64,
+        admission: bool,
+    ) {
+        if disk.total_bytes <= target {
             return;
         }
-        // Lock order is disk -> hot -> snapshots -> pinned. Snapshot just the IDs
-        // so no resident handle mutex is held across filesystem operations.
-        let mut active: HashSet<String> = self.hot().keys().cloned().collect();
-        active.extend(self.snapshots().values().map(|h| h.namespace_id.clone()));
-        let pinned = self.pinned().clone();
-
-        let mut failed = HashSet::new();
+        // Lock order is disk -> hot -> snapshots -> pinned across all engines
+        // attached to this cache root. Hold none of the latter during unlink.
+        let mut active = HashSet::new();
+        let mut pinned = HashSet::new();
+        for owner in disk.owners.iter().filter_map(Weak::upgrade) {
+            active.extend(owner.hot().keys().cloned());
+            active.extend(owner.snapshots().values().map(|h| h.namespace_id.clone()));
+            pinned.extend(owner.pinned().iter().cloned());
+        }
         let reserve = (self.max_disk_bytes as f64 * self.metadata_disk_reserve_ratio) as u64;
-        let mut metadata: u64 = disk
+        let metadata: u64 = disk
             .blocks
             .values()
             .filter(|b| b.tier == DiskBlockTier::Metadata)
             .map(|b| b.size_bytes)
             .sum();
-        while disk.total_bytes > self.max_disk_bytes {
-            let victim = disk
-                .blocks
-                .iter()
-                .filter_map(|(path, block)| {
-                    if pinned.contains(&block.ns) || failed.contains(path) {
-                        return None;
-                    }
-                    let cold =
-                        protected_ns != Some(block.ns.as_str()) && !active.contains(&block.ns);
-                    let priority = match block.tier {
-                        DiskBlockTier::Data if cold => 0,
-                        DiskBlockTier::Data if block.evictable_while_hot => 1,
-                        DiskBlockTier::Metadata if cold && metadata > reserve => 2,
-                        // Protected data alone may leave less than the soft metadata reserve.
-                        DiskBlockTier::Metadata if cold => 3,
-                        _ => return None,
-                    };
-                    Some((priority, block.last_access_ms, path))
-                })
-                .min()
-                .map(|(_, _, path)| path.clone());
-            let Some(path) = victim else { break };
+        // A v1 segment is one archive. A v2 directory index is also a
+        // single archive, even when it contains many physical files.
+        // Removing only a child would leave a false cache hit on reopen.
+        let legacy: HashSet<_> = disk
+            .blocks
+            .keys()
+            .filter(|p| p.ends_with(crate::storage::kseg::DOCS_JSONL_FILE))
+            .filter_map(|p| p.parent())
+            .collect();
+        let mut trees: HashMap<PathBuf, disk_budget::EvictionTree> = HashMap::new();
+        let mut reclaimable = 0u64;
+        let mut victims = Vec::new();
+        for (path, block) in &disk.blocks {
+            if pinned.contains(&block.ns) {
+                continue;
+            }
+            let cold = protected_ns != Some(block.ns.as_str()) && !active.contains(&block.ns);
+            if let Some(tree) = disk_budget::archive_root(path, &legacy) {
+                if cold {
+                    trees.entry(tree.to_owned()).or_default().push(path, block);
+                }
+                continue;
+            }
+            if disk.protected(path, block.evictable_while_hot) {
+                continue;
+            }
+            let priority = match block.tier {
+                DiskBlockTier::Data if cold => 0,
+                DiskBlockTier::Data if block.evictable_while_hot => 1,
+                DiskBlockTier::Metadata if cold && metadata > reserve => 2,
+                DiskBlockTier::Metadata if cold => 3,
+                _ => continue,
+            };
+            reclaimable = reclaimable.saturating_add(block.size_bytes);
+            victims.push((priority, block.last_access_ms, path.clone()));
+        }
+        for (path, tree) in &trees {
+            if disk.tree_busy(path) {
+                continue;
+            }
+            let priority = if !tree.metadata {
+                0
+            } else if metadata > reserve {
+                2
+            } else {
+                3
+            };
+            reclaimable = reclaimable.saturating_add(tree.bytes);
+            victims.push((priority, tree.last_access_ms, path.clone()));
+        }
+        // An impossible admission should not flush unrelated cache entries.
+        if admission && disk.total_bytes.saturating_sub(reclaimable) > target {
+            return;
+        }
+        victims.sort_unstable();
+        for (_, _, path) in victims {
+            if disk.total_bytes <= target {
+                break;
+            }
+            if let Some(tree) = trees.remove(&path) {
+                self.evict_tree(disk, &path, tree);
+                continue;
+            }
             if let Err(err) = fs::remove_file(&path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     // A failed unlink still consumes budget. Try other victims.
-                    failed.insert(path);
                     continue;
                 }
             }
             let Some(block) = disk.blocks.remove(&path) else {
                 continue;
             };
-            if block.tier == DiskBlockTier::Metadata {
-                metadata = metadata.saturating_sub(block.size_bytes);
-            }
             disk.block_evictions += 1;
             disk.total_bytes = disk.total_bytes.saturating_sub(block.size_bytes);
             if let Some(entry) = disk.namespaces.get_mut(&block.ns) {
@@ -1064,14 +1142,16 @@ fn write_file_atomic(storage: &StorageClient, path: &Path, bytes: &[u8]) -> Resu
 
 struct LazyDiskTracker {
     owner: Weak<CacheResidency>,
-    ns: String,
+    // The ledger has only weak links to managers. Keep it alive for
+    // read leases after an engine closes without retaining its LRU.
+    budget: Arc<DiskBudget>,
 }
 
 impl LazyDiskTracker {
-    fn new(owner: &Arc<CacheResidency>, ns: &str) -> Self {
+    fn new(owner: &Arc<CacheResidency>, _ns: &str) -> Self {
         Self {
             owner: Arc::downgrade(owner),
-            ns: logical_namespace(ns).to_string(),
+            budget: owner.budget.clone(),
         }
     }
 
@@ -1083,37 +1163,6 @@ impl LazyDiskTracker {
         if let Some(entry) = disk.blocks.get_mut(path) {
             entry.last_access_ms = owner.clock.now_ms();
         }
-    }
-
-    fn published(&self, path: PathBuf) {
-        let Some(owner) = self.owner.upgrade() else {
-            return;
-        };
-        let mut disk = owner.disk();
-        // Another reader may already have accounted for, replaced, or evicted
-        // this path since the successful atomic rename. Only charge what exists.
-        let Ok(meta) = fs::metadata(&path) else {
-            return;
-        };
-        let now = owner.clock.now_ms();
-        let old = disk.blocks.insert(
-            path,
-            DiskBlockEntry {
-                ns: self.ns.clone(),
-                size_bytes: meta.len(),
-                last_access_ms: now,
-                tier: DiskBlockTier::Data,
-                evictable_while_hot: true,
-            },
-        );
-        let size = disk
-            .namespaces
-            .get(&self.ns)
-            .map_or(0, |ns| ns.size_bytes)
-            .saturating_sub(old.map_or(0, |entry| entry.size_bytes))
-            .saturating_add(meta.len());
-        disk.set_size(&self.ns, size, now);
-        owner.enforce_budget(&mut disk, Some(&self.ns));
     }
 }
 
@@ -1160,7 +1209,7 @@ impl NamespaceCacheManager {
     }
 
     pub fn new_with_runtime(
-        cfg: CacheConfig,
+        mut cfg: CacheConfig,
         storage: Arc<StorageClient>,
         registry: Arc<EngineRegistry>,
         clock: Arc<dyn Clock>,
@@ -1174,7 +1223,7 @@ impl NamespaceCacheManager {
                 hot: Mutex::new(HashMap::new()),
                 pinned: Mutex::new(HashSet::new()),
                 snapshots: Mutex::new(HashMap::new()),
-                disk: Mutex::new(DiskUsage::default()),
+                budget: DiskBudget::open(&mut cfg, clock.now_ms())?,
                 max_disk_bytes: cfg.max_disk_bytes,
                 metadata_disk_reserve_ratio: metadata_disk_reserve_ratio.clamp(0.0, 0.8),
                 clock: clock.clone(),
@@ -1195,7 +1244,20 @@ impl NamespaceCacheManager {
             hits_cold: AtomicU64::new(0),
             hot_evictions: AtomicU64::new(0),
         };
-        mgr.scan_existing_disk_cache();
+        {
+            let mut disk = mgr.residency.disk();
+            disk.owners.retain(|v| v.strong_count() != 0);
+            disk.owners.push(Arc::downgrade(&mgr.residency));
+            mgr.residency.enforce_budget(&mut disk, None);
+            if disk.total_bytes > mgr.cfg.max_disk_bytes {
+                return Err(KallimaError::ResourceExhausted {
+                    pool: "disk_cache",
+                    requested: disk.total_bytes,
+                    available: mgr.cfg.max_disk_bytes,
+                });
+            }
+            disk.peak_bytes = disk.peak_bytes.max(disk.total_bytes + disk.reserved_bytes);
+        }
         Ok(mgr)
     }
 
@@ -1254,24 +1316,6 @@ impl NamespaceCacheManager {
         self.block_cache.stats()
     }
 
-    /// Scans `{cache.dir}/ns/` on startup so pre-existing unpacked segments enter Warm Disk LRU.
-    fn scan_existing_disk_cache(&self) {
-        let ns_root = self.cfg.dir.join("ns");
-        let Ok(entries) = fs::read_dir(&ns_root) else {
-            return;
-        };
-        let now = self.clock.now_ms();
-        let mut disk = self.residency.disk();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(ns) = path.file_name().and_then(|s| s.to_str()) {
-                    disk.scan_namespace(ns, &path, now);
-                }
-            }
-        }
-    }
-
     pub fn ns_cache_dir(&self, ns: &str) -> PathBuf {
         self.cfg.dir.join("ns").join(ns)
     }
@@ -1327,6 +1371,10 @@ impl NamespaceCacheManager {
             hot_namespaces: hot_len,
             warm_namespaces: warm_count,
             disk_cache_bytes: disk.total_bytes,
+            disk_reserved_bytes: disk.reserved_bytes,
+            disk_peak_bytes: disk.peak_bytes,
+            disk_rejections: disk.rejections,
+            disk_recovered_temps: disk.recovered_temps,
             delta_heap_bytes: delta_heap_bytes as u64,
             hits_hot: self.hits_hot.load(Ordering::Relaxed),
             hits_warm: self.hits_warm.load(Ordering::Relaxed),
@@ -2260,10 +2308,15 @@ impl NamespaceCacheManager {
             return Ok((DeletionBitmap::new(), true));
         }
         let local_path = self.del_cache_path(ns, seg_id, del_gen);
+        let _guard = self.fill_guard(&local_path).await;
+        let _lease = self.lease_disk(&local_path);
         if local_path.exists() {
             let raw = fs::read(&local_path)?;
-            let bm = DeletionBitmap::decode(&raw)?;
-            return Ok((bm, true));
+            if let Ok(bm) = DeletionBitmap::decode(&raw) {
+                return Ok((bm, true));
+            }
+            drop(_lease);
+            self.invalidate_disk(&local_path)?;
         }
 
         let key = self.storage.del_bitmap_key(ns, seg_id, del_gen);
@@ -2287,19 +2340,30 @@ impl NamespaceCacheManager {
         bytes: &[u8],
     ) -> Result<()> {
         let local_path = self.del_cache_path(ns, seg_id, del_gen);
-        if let Some(parent) = local_path.parent() {
-            fs::create_dir_all(parent)?;
+        match self.reserve_disk(&local_path, bytes.len() as u64) {
+            Ok(reservation) => reservation.write_atomic(&self.storage, bytes),
+            Err(KallimaError::ResourceExhausted { .. }) => Ok(()),
+            Err(e) => Err(e),
         }
-        let tmp =
-            local_path.with_file_name(format!(".tmp_del_{seg_id}_{del_gen:06}_{}", Ulid::new()));
-        fs::write(&tmp, bytes)?;
-        if let Err(e) = self.storage.check_cache_rename(&local_path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let _ = fs::rename(&tmp, &local_path);
-        let _ = fs::remove_file(&tmp);
-        Ok(())
+    }
+
+    // Readers in live and historical views may open the same physical segment
+    // concurrently. Repeat the existence checks under the shared path lock.
+    async fn fill_guard(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = {
+            let mut disk = self.residency.disk();
+            if disk.fills.len() >= 256 {
+                disk.fills.retain(|_, w| w.strong_count() != 0);
+            }
+            if let Some(old) = disk.fills.get(path).and_then(Weak::upgrade) {
+                old
+            } else {
+                let guard = Arc::new(tokio::sync::Mutex::new(()));
+                disk.fills.insert(path.to_owned(), Arc::downgrade(&guard));
+                guard
+            }
+        };
+        guard.lock_owned().await
     }
 
     // Transfer-backed Bytes now carry their global reservation through
@@ -2343,6 +2407,8 @@ impl NamespaceCacheManager {
         needs: SegmentNeeds,
     ) -> Result<bool> {
         let seg_dir = self.seg_cache_dir(ns, &seg_ref.seg_id);
+        let _lease = self.lease_disk(&seg_dir);
+        let _guard = self.fill_guard(&seg_dir).await;
         let key = self.storage.segment_key(ns, &seg_ref.seg_id);
         let is_rabitq = seg_ref.vector_engine.starts_with("ivf-rabitq");
         let is_split_v2 = seg_ref.fulltext_engine == "tantivy-split-v2";
@@ -2395,7 +2461,14 @@ impl NamespaceCacheManager {
         };
 
         // Case A: Partial or full `.kseg v2` local cache already has its footer cached!
-        if let Some(footer) = read_cached_kseg_v2_footer(&seg_dir)? {
+        let cached = match read_cached_kseg_v2_footer(&seg_dir) {
+            Err(KallimaError::CorruptArtifact(_)) => {
+                self.invalidate_disk(&seg_dir.join(KSEG_V2_FOOTER_CACHE_FILE))?;
+                None
+            }
+            result => result?,
+        };
+        if let Some(footer) = cached {
             let use_lazy_ft = can_footer_use_lazy_ft(&footer, wants_lazy_ft);
             let use_lazy_primary = can_footer_use_lazy_rabitq_for_space(
                 &footer,
@@ -2458,15 +2531,8 @@ impl NamespaceCacheManager {
         // footer. Merge missing entries below instead of discarding a full
         // unpack when its destination already exists.
         if needs.is_all() && !wants_any_lazy && !seg_dir.exists() {
-            let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
-                KallimaError::CorruptArtifact(format!(
-                    "missing segment object {} for namespace {ns}",
-                    key
-                ))
-            })?;
-            self.storage.check_cache_rename(&seg_dir)?;
-            unpack_kseg_atomic(&bytes, &seg_dir)?;
-            self.record_disk_usage(ns);
+            self.fetch_whole_segment(&key, &seg_dir, seg_ref.size_bytes)
+                .await?;
             return Ok(false);
         }
 
@@ -2492,15 +2558,7 @@ impl NamespaceCacheManager {
             && !ann_ranges)
             || total_size < KSEG_V2_TRAILER_LEN as u64
         {
-            let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
-                KallimaError::CorruptArtifact(format!(
-                    "missing segment object {} for namespace {ns}",
-                    key
-                ))
-            })?;
-            self.storage.check_cache_rename(&seg_dir)?;
-            unpack_kseg_atomic(&bytes, &seg_dir)?;
-            self.record_disk_usage(ns);
+            self.fetch_whole_segment(&key, &seg_dir, total_size).await?;
             return Ok(false);
         }
 
@@ -2529,7 +2587,10 @@ impl NamespaceCacheManager {
         let hinted = probe
             .filter(|_| needs.lazy_docs_ok && !lazy_docs::metadata_cached(&seg_dir))
             .and_then(|n| self.reserve_metadata_probe(n).map(|guard| (n, guard)));
-        let tail_start = total_size - hinted.as_ref().map_or(ordinary, |(len, _)| *len);
+        // A partial directory may now send even sub-4 KiB objects down
+        // the Range repair path. Never start a tail before offset zero.
+        let tail_start =
+            total_size.saturating_sub(hinted.as_ref().map_or(ordinary, |(len, _)| *len));
         let tail = self
             .storage
             .get_range(&key, tail_start..total_size)
@@ -2548,15 +2609,7 @@ impl NamespaceCacheManager {
         }
         let Some((footer_offset, footer_len, footer_crc)) = parse_kseg_v2_trailer(&tail) else {
             // Legacy `.kseg v1` (`tar.zst`) — transparently fall back to full GET + unpack!
-            let bytes = self.storage.get_bytes(&key).await?.ok_or_else(|| {
-                KallimaError::CorruptArtifact(format!(
-                    "missing legacy v1 segment {} for namespace {ns}",
-                    key
-                ))
-            })?;
-            self.storage.check_cache_rename(&seg_dir)?;
-            unpack_kseg_atomic(&bytes, &seg_dir)?;
-            self.record_disk_usage(ns);
+            self.fetch_whole_segment(&key, &seg_dir, total_size).await?;
             return Ok(false);
         };
 
@@ -2617,7 +2670,8 @@ impl NamespaceCacheManager {
             if entry.offset >= tail_start && entry.end() <= footer_offset {
                 let s = (entry.offset - tail_start) as usize;
                 let e = (entry.end() - tail_start) as usize;
-                extract_kseg_v2_entry_atomic(&entry, &tail[s..e], &seg_dir)?;
+                let reservation = self.reserve_disk(&seg_dir.join(&entry.name), entry.raw_len)?;
+                self.install_entry(reservation, &entry, &tail[s..e])?;
             } else {
                 remote_needed.push(entry);
             }
@@ -2649,7 +2703,13 @@ impl NamespaceCacheManager {
             entries,
         )
         .await?;
-        write_cached_kseg_v2_footer_atomic(&seg_dir, &footer)?;
+        let footer_bytes = serde_json::to_vec(&footer)
+            .map_err(|err| KallimaError::Serialization(err.to_string()))?;
+        self.reserve_disk(
+            &seg_dir.join(KSEG_V2_FOOTER_CACHE_FILE),
+            footer_bytes.len() as u64,
+        )?
+        .write_atomic(&self.storage, &footer_bytes)?;
         Ok(false)
     }
 
@@ -2713,6 +2773,7 @@ impl NamespaceCacheManager {
                         seg_dir,
                         space,
                         probe.as_ref().map(|p| p.0),
+                        Some(self),
                     )
                     .await?;
                     warm &= cached;
@@ -2780,9 +2841,16 @@ impl NamespaceCacheManager {
                     .and_then(|_| reserve(initial))
             });
             if let Some((span, _reservation, _probe_len)) = joined {
-                let bytes = docs
-                    .fetch(&self.storage, key, seg_dir, Some(span), &self.memory)
-                    .await?;
+                #[cfg(feature = "ft-tantivy")]
+                let ft_disk = lazy_ft
+                    .map(|_| lazy_ft::reserve_probe(self, seg_dir))
+                    .transpose()?;
+                let whole = if lazy_ft.is_none() {
+                    Some(self.reserve_disk(&seg_dir.join(&ft.name), ft.raw_len)?)
+                } else {
+                    None
+                };
+                let bytes = docs.fetch(self, key, seg_dir, Some(span)).await?;
                 #[cfg(feature = "ft-tantivy")]
                 if lazy_ft.is_some() {
                     lazy_ft::hydrate_ksp2_hotcache(
@@ -2791,25 +2859,26 @@ impl NamespaceCacheManager {
                         ft,
                         seg_dir,
                         Some(lazy_ft::JoinedProbe {
+                            disk: ft_disk,
                             bytes,
                             len: _probe_len,
                             hint: self.ft_tail.as_ref(),
                         }),
-                        Some(&self.memory),
+                        Some(self),
                     )
                     .await?;
                     return Ok(false);
                 }
-                self.storage.check_cache_rename(&seg_dir.join(&ft.name))?;
-                extract_kseg_v2_entry_atomic(ft, &bytes, seg_dir)?;
+                if let Some(reservation) = whole {
+                    self.install_entry(reservation, ft, &bytes)?;
+                }
                 return Ok(false);
             }
         }
         let entries_read = self.fetch_kseg_v2_entries_coalesced(key, entries, seg_dir);
         let docs = async {
             if let Some(read) = metadata {
-                read.fetch(&self.storage, key, seg_dir, None, &self.memory)
-                    .await?;
+                read.fetch(self, key, seg_dir, None).await?;
                 return Ok(false);
             }
             Ok(true)
@@ -2823,7 +2892,7 @@ impl NamespaceCacheManager {
                     ft,
                     seg_dir,
                     None,
-                    Some(&self.memory),
+                    Some(self),
                 )
                 .await;
             }
@@ -2859,12 +2928,16 @@ impl NamespaceCacheManager {
         if entries.is_empty() {
             return Ok(());
         }
+        let reservations = entries
+            .iter()
+            .map(|entry| self.reserve_disk(&seg_dir.join(&entry.name), entry.raw_len))
+            .collect::<Result<Vec<_>>>()?;
         let ranges: Vec<std::ops::Range<u64>> = entries.iter().map(|e| e.offset..e.end()).collect();
         let spans = self
             .storage
             .get_ranges_coalesced(key, &ranges, current_io_priority())
             .await?;
-        for entry in entries {
+        for (entry, reservation) in entries.iter().zip(reservations) {
             let span = spans
                 .iter()
                 .find(|f| entry.offset >= f.span.start && entry.end() <= f.span.end)
@@ -2888,11 +2961,41 @@ impl NamespaceCacheManager {
                     entry.name
                 )));
             }
-            self.storage
-                .check_cache_rename(&seg_dir.join(&entry.name))?;
-            extract_kseg_v2_entry_atomic(entry, &buf[s..e], seg_dir)?;
+            self.install_entry(reservation, entry, &buf[s..e])?;
         }
         Ok(())
+    }
+
+    fn install_entry(
+        &self,
+        reservation: DiskReservation,
+        entry: &KsegEntrySpec,
+        bytes: &[u8],
+    ) -> Result<()> {
+        reservation.install(&self.storage, |path| {
+            let dir = path
+                .parent()
+                .ok_or_else(|| KallimaError::InvalidArgument("missing staging directory".into()))?;
+            extract_kseg_v2_entry_atomic(entry, bytes, dir)
+        })
+    }
+
+    async fn fetch_whole_segment(
+        &self,
+        key: &object_store::path::Path,
+        seg_dir: &Path,
+        len: u64,
+    ) -> Result<()> {
+        let mut reservation = self.reserve_disk(seg_dir, len)?;
+        let bytes = self.storage.get_bytes(key).await?.ok_or_else(|| {
+            KallimaError::CorruptArtifact(format!("missing segment object {key}"))
+        })?;
+        let plan = KsegUnpackPlan::new(
+            std::io::Cursor::new(bytes.as_ref()),
+            self.cfg.max_disk_bytes,
+        )?;
+        reservation.grow_to(plan.expanded_len())?;
+        reservation.install(&self.storage, |staged| plan.unpack_atomic(staged).map(drop))
     }
 
     pub async fn load_or_open_segment(
@@ -2925,6 +3028,7 @@ impl NamespaceCacheManager {
         needs: SegmentNeeds,
         previous: Option<&OpenedSegment>,
     ) -> Result<(OpenedSegment, bool)> {
+        let _lease = self.lease_disk(&self.seg_cache_dir(ns, &seg_ref.seg_id));
         let is_warm = self
             .materialize_segment_components(ns, seg_ref, needs.clone())
             .await?;
@@ -2971,6 +3075,7 @@ impl NamespaceCacheManager {
         needs: &SegmentNeeds,
         previous: Option<&MmapDocStore>,
     ) -> Result<OpenedSegment> {
+        let lease = self.lease_disk(seg_dir);
         let cached_footer = read_cached_kseg_v2_footer(seg_dir)?;
         let mut docs = match (ns_opt, cached_footer.as_ref()) {
             (Some(ns), Some(footer))
@@ -3097,7 +3202,7 @@ impl NamespaceCacheManager {
                                 footer.meta.vector_count,
                                 footer.meta.vector_dim.unwrap_or(0),
                             )?;
-                            Some(Arc::new(handle.local_budget(self, &docs)?))
+                            Some(Arc::new(handle.local_budget(self, ns, &docs)?))
                         } else {
                             None
                         }
@@ -3114,11 +3219,14 @@ impl NamespaceCacheManager {
         // Open optional `edges.kcol` (`KEDG v1`) CSR reader only when graph hydration was requested.
         let edges_path = edges_kcol_path(seg_dir);
         let edges = if needs.graph && edges_path.exists() {
-            Some(Arc::new(EdgesKcolReader::open_accounted(
-                &edges_path,
-                &self.memory,
-                MemoryPoolKind::HotReaders,
-            )?))
+            Some(Arc::new(
+                EdgesKcolReader::open_accounted(
+                    &edges_path,
+                    &self.memory,
+                    MemoryPoolKind::HotReaders,
+                )?
+                .hold_file(lease.clone()),
+            ))
         } else {
             None
         };
@@ -3183,8 +3291,10 @@ impl NamespaceCacheManager {
                                     sp_vec_count,
                                     sp_vec_dim,
                                 )?;
-                            named_lazy_rabitq
-                                .insert(space.clone(), Arc::new(handle.local_budget(self, &docs)?));
+                            named_lazy_rabitq.insert(
+                                space.clone(),
+                                Arc::new(handle.local_budget(self, ns, &docs)?),
+                            );
                         }
                     }
                 }
@@ -3240,6 +3350,7 @@ impl NamespaceCacheManager {
             )
         };
 
+        docs.disk_lease = Some(lease);
         Ok(OpenedSegment {
             seg_id: seg_id.to_string(),
             seg_dir: seg_dir.to_path_buf(),
@@ -3540,7 +3651,13 @@ impl NamespaceCacheManager {
     pub fn record_disk_usage(&self, ns: &str) {
         let ns = logical_namespace(ns);
         let mut disk = self.residency.disk();
-        disk.scan_namespace(ns, &self.ns_cache_dir(ns), self.clock.now_ms());
+        // Preserve the last complete ledger on transient directory errors.
+        if disk
+            .scan_namespace(ns, &self.ns_cache_dir(ns), self.clock.now_ms(), false)
+            .is_err()
+        {
+            return;
+        }
         self.residency.enforce_budget(&mut disk, Some(ns));
     }
 
@@ -3573,12 +3690,13 @@ impl NamespaceCacheManager {
         }
 
         if let Ok(entries) = fs::read_dir(&ns_dir) {
+            let disk = self.residency.disk();
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("seg_") && !keep_dirs.contains(name) {
-                        let _ = fs::remove_dir_all(entry.path());
-                    } else if name.starts_with("del_") && !keep_dels.contains(name) {
-                        let _ = fs::remove_file(entry.path());
+                    if (name.starts_with("seg_") && !keep_dirs.contains(name))
+                        || (name.starts_with("del_") && !keep_dels.contains(name))
+                    {
+                        disk.remove_idle_tree(&entry.path());
                     }
                 }
             }
@@ -3730,6 +3848,37 @@ impl NamespaceCacheManager {
         (ns_rows, seg_rows)
     }
 
+    /// Remove only the incarnation targeted by a successful namespace
+    /// retirement. The caller has already released its own reader lease.
+    /// Unlink empty ancestors non-recursively so a new generation or a
+    /// concurrently opened file cannot be removed as collateral.
+    pub(crate) fn purge_retired(&self, ns: &str, generation: Option<&str>) {
+        {
+            let mut hot = self.residency.hot();
+            if let Some(h) = hot
+                .get(ns)
+                .filter(|h| h.generation.as_deref() == generation)
+            {
+                h.deleted.store(true, Ordering::Release);
+                hot.remove(ns);
+                self.unpin_namespace(ns);
+            }
+        }
+        self.residency
+            .snapshots()
+            .retain(|_, h| h.namespace_id != ns || h.manifest.generation.as_deref() != generation);
+        let physical = generation_ns(ns, generation);
+        self.block_cache
+            .invalidate_prefix(&format!("{}/segments/", self.storage.ns_prefix(&physical)));
+        self.prune_local_old_segments(&physical, &[]);
+        let dir = self.ns_cache_dir(ns);
+        let _ = fs::remove_dir(self.ns_cache_dir(&physical));
+        if physical != ns {
+            let _ = fs::remove_dir(dir.join("g"));
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
     pub fn purge_local(&self, ns: &str) {
         self.residency.hot().remove(ns);
         self.residency.pinned().remove(ns);
@@ -3738,12 +3887,10 @@ impl NamespaceCacheManager {
             .retain(|_, h| h.namespace_id != ns);
         self.block_cache
             .invalidate_prefix(&format!("{}/", self.storage.ns_prefix(ns)));
-        let mut disk = self.residency.disk();
-        let _ = fs::remove_dir_all(self.ns_cache_dir(ns));
-        disk.blocks.retain(|_, e| e.ns != ns);
-        if let Some(old) = disk.namespaces.remove(ns) {
-            disk.total_bytes = disk.total_bytes.saturating_sub(old.size_bytes);
-        }
+        self.residency
+            .disk()
+            .remove_idle_tree(&self.ns_cache_dir(ns));
+        self.record_disk_usage(ns);
     }
 
     /// Returns a snapshot of currently tracked disk blocks `(path, size_bytes, tier)` for diagnostics & tests.
@@ -3809,27 +3956,6 @@ impl MemoryEvictor for NamespaceCacheManager {
             freed = freed.saturating_add(bytes);
         }
         freed
-    }
-}
-
-fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files_recursive(&path, out);
-        } else if let Ok(meta) = entry.metadata() {
-            // Atomic writes stage b_*.tmp.<ulid> beside the final b_*.bin.
-            // A concurrent namespace refresh must never charge a staging file.
-            let staged_lazy_block = (dir.ends_with(FT_BLOCKS_CACHE_DIR)
-                || dir.ends_with(lazy_docs::BLOCKS_DIR))
-                && path.extension().is_none_or(|ext| ext != "bin");
-            if meta.is_file() && !staged_lazy_block {
-                out.push((path, meta.len()));
-            }
-        }
     }
 }
 
@@ -4061,6 +4187,7 @@ mod generation_tests {
         assert_eq!(rows[0].namespace, ns);
 
         cache.retire_generation(&old);
+        cache.purge_retired(ns, old.generation.as_deref());
         assert!(!cache.del_cache_path(ns, "s", 1).exists());
         let (bitmap, warm) = cache.load_or_fetch_del_bitmap(&physical, "s", 1).await?;
         assert!(warm && bitmap.contains(2));

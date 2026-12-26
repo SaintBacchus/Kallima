@@ -33,7 +33,7 @@ use ulid::Ulid;
 use crate::cache::block_cache::{BlockCacheKey, SegmentedBlockCache};
 use crate::cache::delta::DeltaOverlay;
 use crate::cache::doc_store::MmapDocStore;
-use crate::cache::ActiveSegment;
+use crate::cache::{disk_budget::BlockWrite, ActiveSegment, LazyDiskTracker};
 use crate::error::{KallimaError, Result};
 use crate::index::spi::{vector_stage1_k, DocIdPredicate};
 use crate::index::vector::flat::{finalize_heap, push_top_k, HeapItem};
@@ -250,7 +250,7 @@ pub async fn ensure_krbq_coarse_header_for(
     seg_dir: &Path,
     space: Option<&str>,
 ) -> Result<(KrbqCoarseIndex, bool)> {
-    ensure_header_with_probe(storage, seg_key, vec_entry, seg_dir, space, None).await
+    ensure_header_with_probe(storage, seg_key, vec_entry, seg_dir, space, None, None).await
 }
 
 pub(super) async fn ensure_header_with_probe(
@@ -260,14 +260,23 @@ pub(super) async fn ensure_header_with_probe(
     seg_dir: &Path,
     space: Option<&str>,
     probe_hint: Option<u64>,
+    manager: Option<&super::NamespaceCacheManager>,
 ) -> Result<(KrbqCoarseIndex, bool)> {
     check_vec_entry(vec_entry)?;
     let header_path = seg_dir.join(vec_header_cache_file_for(space));
     if header_path.exists() {
         let bytes = fs::read(&header_path)?;
-        let coarse = KrbqCoarseIndex::from_prefix_bytes(&bytes)?;
-        coarse.header.id_bytes_len(vec_entry.raw_len)?;
-        return Ok((coarse, true));
+        let checked = KrbqCoarseIndex::from_prefix_bytes(&bytes).and_then(|coarse| {
+            coarse.header.id_bytes_len(vec_entry.raw_len)?;
+            Ok(coarse)
+        });
+        match (checked, manager) {
+            (Ok(coarse), _) => return Ok((coarse, true)),
+            (Err(KallimaError::CorruptArtifact(_)), Some(cache)) => {
+                cache.invalidate_disk(&header_path)?
+            }
+            (Err(err), _) => return Err(err),
+        }
     }
 
     // A fixed 512 KiB probe can transfer every partition of a small
@@ -284,6 +293,16 @@ pub(super) async fn ensure_header_with_probe(
     } else {
         (vec_entry.raw_len / 16).clamp(32 << 10, ceiling)
     };
+    // The speculative probe can be much longer than the actual header.
+    // Reserve the fixed prefix first, then the checked directory extent.
+    let mut disk = manager
+        .map(|m| {
+            m.reserve_disk(
+                &header_path,
+                crate::index::vector::ivf_rabitq::KRBQ_HEADER_SIZE as u64,
+            )
+        })
+        .transpose()?;
     let probe = storage
         .get_range(seg_key, vec_entry.offset..vec_entry.offset + probe_len)
         .await?
@@ -293,6 +312,9 @@ pub(super) async fn ensure_header_with_probe(
     let hdr = KrbqHeader::parse(&probe)?;
     // Validate the layout against the footer before issuing more ranges.
     hdr.validate_offsets(&probe, vec_entry.raw_len)?;
+    if let Some(permit) = &mut disk {
+        permit.grow_to(hdr.coarse_prefix_bytes() as u64)?;
+    }
     if vec_entry.raw_len <= 32 << 10 {
         // The legacy probe verified every ID offset on these tiny artifacts.
         // Retain that check without fetching unrelated partitions or ID strings.
@@ -327,7 +349,10 @@ pub(super) async fn ensure_header_with_probe(
     };
 
     let coarse = KrbqCoarseIndex::from_prefix_bytes(&full_prefix)?;
-    write_atomic_file(storage, &header_path, &full_prefix)?;
+    match disk {
+        Some(permit) => permit.write_atomic(storage, &full_prefix)?,
+        None => write_atomic_file(storage, &header_path, &full_prefix)?,
+    }
     Ok((coarse, false))
 }
 
@@ -368,6 +393,7 @@ pub struct LazyRabitqHandle {
     nprobe: usize,
     slots_map: OnceCell<(VecSlotsMapping, Option<MemoryReservation>)>,
     coarse_reservation: Option<MemoryReservation>,
+    disk: Option<LazyDiskTracker>,
 }
 
 impl super::NamespaceCacheManager {
@@ -393,6 +419,37 @@ impl super::NamespaceCacheManager {
 }
 
 impl LazyRabitqHandle {
+    fn disk_block(
+        &self,
+        key: BlockCacheKey,
+        bypass: bool,
+        path: &Path,
+        min: usize,
+        max: usize,
+    ) -> Result<Option<Bytes>> {
+        let lease = self.disk.as_ref().map(|d| d.lease_disk(path));
+        let bytes = SegmentedBlockCache::read_file(
+            self.block_cache.as_deref(),
+            key,
+            bypass,
+            path,
+            min,
+            max,
+        )?;
+        if bytes.is_some() && !bypass {
+            if let Some(disk) = &self.disk {
+                disk.touch(path);
+            }
+        } else if bytes.is_none() {
+            if let Some(lease) = lease.filter(|_| {
+                fs::metadata(path).is_ok_and(|m| !(min as u64..=max as u64).contains(&m.len()))
+            }) {
+                lease.discard(path);
+            }
+        }
+        Ok(bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_from_cached_header(
         seg_dir: PathBuf,
@@ -531,6 +588,7 @@ impl LazyRabitqHandle {
             nprobe,
             slots_map: OnceCell::new(),
             coarse_reservation,
+            disk: None,
         })
     }
 
@@ -595,13 +653,7 @@ impl LazyRabitqHandle {
                 let cache_path = self
                     .seg_dir
                     .join(docs_vec_slots_cache_file_for(self.space.as_deref()));
-                let cached = cache_path.exists();
                 let raw_len = (DOCS_VEC_HEADER_SIZE + self.doc_count * 4) as u64;
-                if cached && fs::metadata(&cache_path)?.len() != raw_len {
-                    return Err(KallimaError::CorruptArtifact(
-                        "invalid vector slots cache length".into(),
-                    ));
-                }
                 let retained = (self.doc_count as u64 + self.vector_count as u64) * 4;
                 let mut reservation = self
                     .block_cache
@@ -612,32 +664,47 @@ impl LazyRabitqHandle {
                             .try_reserve(MemoryPoolKind::HotReaders, retained + raw_len)
                     })
                     .transpose()?;
-                let raw = if cached {
-                    fs::read(&cache_path)?
+                let parse = |raw: &[u8]| {
+                    parse_vec_slots_mapping(raw, self.doc_count, self.vector_count, self.vector_dim)
+                };
+                let cached = {
+                    let lease = self.disk.as_ref().map(|d| d.lease_disk(&cache_path));
+                    let map = fs::metadata(&cache_path)
+                        .ok()
+                        .filter(|m| m.len() == raw_len)
+                        .and_then(|_| fs::read(&cache_path).ok())
+                        .and_then(|raw| parse(&raw).ok());
+                    if map.is_none() && cache_path.exists() {
+                        if let Some(lease) = lease {
+                            lease.discard(&cache_path);
+                        }
+                    }
+                    map
+                };
+                let map = if let Some(map) = cached {
+                    map
                 } else {
+                    let write = BlockWrite::prepare(
+                        self.disk.as_ref(),
+                        cache_path,
+                        raw_len,
+                        current_bypass_cache(),
+                    );
                     let bytes = self
                         .storage
                         .get_range(&self.seg_key, dv_entry.offset..dv_entry.offset + raw_len)
                         .await?
+                        .filter(|b| b.len() as u64 == raw_len)
                         .ok_or_else(|| {
                             KallimaError::CorruptArtifact(format!(
                                 "missing docs_vec.bin slots header in {}",
                                 self.seg_key
                             ))
                         })?;
-                    bytes.to_vec()
+                    let map = parse(&bytes)?;
+                    *wrote_cache |= write.is_some_and(|w| w.save(&self.storage, &bytes));
+                    map
                 };
-                let map = parse_vec_slots_mapping(
-                    &raw,
-                    self.doc_count,
-                    self.vector_count,
-                    self.vector_dim,
-                )?;
-                if !cached {
-                    write_atomic_file(&self.storage, &cache_path, &raw)?;
-                    *wrote_cache = true;
-                }
-                drop(raw);
                 if let Some(guard) = &mut reservation {
                     guard.shrink(raw_len);
                 }
@@ -758,14 +825,7 @@ impl LazyRabitqHandle {
             }
             let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
             let len = ge.l2_block_len as usize;
-            if let Some(bytes) = SegmentedBlockCache::read_file(
-                self.block_cache.as_deref(),
-                block_key,
-                bypass,
-                &l2_path,
-                len,
-                len,
-            )? {
+            if let Some(bytes) = self.disk_block(block_key, bypass, &l2_path, len, len)? {
                 raw_blocks[i] = Some(bytes);
                 continue;
             }
@@ -775,13 +835,20 @@ impl LazyRabitqHandle {
         }
 
         if !missing.is_empty() {
-            fs::create_dir_all(&parts_dir)?;
             let ranges: Vec<Range<u64>> = missing.iter().map(|(_, _, r)| r.clone()).collect();
+            let writes = missing
+                .iter()
+                .map(|(_, gid, range)| {
+                    let path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
+                    BlockWrite::prepare(self.disk.as_ref(), path, range.end - range.start, bypass)
+                })
+                .collect::<Vec<_>>();
             let spans = self
                 .storage
                 .get_ranges_coalesced(&self.seg_key, &ranges, current_io_priority())
                 .await?;
-            for (slot_i, gid, range) in missing {
+            check_current_interrupt_now()?;
+            for ((slot_i, gid, range), write) in missing.into_iter().zip(writes) {
                 let span = spans
                     .iter()
                     .find(|f| range.start >= f.span.start && range.end <= f.span.end)
@@ -805,9 +872,7 @@ impl LazyRabitqHandle {
                     )));
                 }
                 let slice = &buf[s..e];
-                let l2_path = parts_dir.join(format!("l2_g_{gid:04}.bin"));
-                write_atomic_file(&self.storage, &l2_path, slice)?;
-                *wrote_cache = true;
+                *wrote_cache |= write.is_some_and(|w| w.save(&self.storage, slice));
                 let shared = SegmentedBlockCache::copy_block(
                     self.block_cache.as_deref(),
                     make_block_key(gid),
@@ -1738,28 +1803,14 @@ impl LazyRabitqHandle {
                 }
             }
             let p_path = partition_cache_path(&parts_dir, pid);
-            if let Some(bytes) = SegmentedBlockCache::read_file(
-                self.block_cache.as_deref(),
-                block_key,
-                bypass,
-                &p_path,
-                full,
-                full,
-            )? {
+            if let Some(bytes) = self.disk_block(block_key, bypass, &p_path, full, full)? {
                 results[i] = Some(bytes);
                 cache_hits += 1;
                 continue;
             }
             if let Some(key) = disk_prefix {
                 let disk = p_path.with_extension("prefix");
-                if let Some(bytes) = SegmentedBlockCache::read_file(
-                    self.block_cache.as_deref(),
-                    key,
-                    bypass,
-                    &disk,
-                    1,
-                    full - 1,
-                )? {
+                if let Some(bytes) = self.disk_block(key, bypass, &disk, 1, full - 1)? {
                     if bytes.len() >= need {
                         results[i] = Some(bytes);
                         cache_hits += 1;
@@ -1779,7 +1830,6 @@ impl LazyRabitqHandle {
         }
 
         if !missing.is_empty() {
-            fs::create_dir_all(&parts_dir)?;
             let ranges: Vec<Range<u64>> = missing.iter().map(|(_, _, r)| r.clone()).collect();
             let plan = if lengths.is_none() && self.storage.coalesce_s3_ranges() {
                 ranges::plan(&self.storage, &ranges)
@@ -1787,6 +1837,18 @@ impl LazyRabitqHandle {
                 None
             };
             check_current_interrupt_now()?;
+            missing.sort_unstable_by_key(|(_, _, r)| r.start);
+            let writes = missing
+                .iter()
+                .map(|(slot, pid, range)| {
+                    let mut path = partition_cache_path(&parts_dir, *pid);
+                    let len = range.end - range.start;
+                    if len != u64::from(wave[*slot].dir.byte_len) {
+                        path.set_extension("prefix");
+                    }
+                    BlockWrite::prepare(self.disk.as_ref(), path, len, bypass)
+                })
+                .collect::<Vec<_>>();
             let spans = if let Some(ref plan) = plan {
                 self.storage
                     .get_ranges_exact(&self.seg_key, &plan.spans, current_io_priority())
@@ -1821,9 +1883,8 @@ impl LazyRabitqHandle {
             // Consume sorted spans once. Release each transport buffer as
             // soon as all of its leaves are installed instead of retaining
             // a second copy of the whole wave until the end of the batch.
-            missing.sort_unstable_by_key(|(_, _, r)| r.start);
             let mut spans = spans.into_iter().peekable();
-            for (slot_i, pid, range) in missing {
+            for ((slot_i, pid, range), write) in missing.into_iter().zip(writes) {
                 while spans.peek().is_some_and(|f| f.span.end <= range.start) {
                     spans.next();
                 }
@@ -1850,12 +1911,9 @@ impl LazyRabitqHandle {
                     )));
                 }
                 let slice = &buf[s..e];
-                let p_path = partition_cache_path(&parts_dir, pid);
                 let key = if slice.len() == wave[slot_i].dir.byte_len as usize {
-                    write_atomic_file(&self.storage, &p_path, slice)?;
                     make_block_key(pid)
                 } else {
-                    write_atomic_file(&self.storage, &p_path.with_extension("prefix"), slice)?;
                     make_prefix_key(pid)
                 };
                 let shared = SegmentedBlockCache::copy_block(
@@ -1864,7 +1922,7 @@ impl LazyRabitqHandle {
                     bypass,
                     slice,
                 )?;
-                *wrote_cache = true;
+                *wrote_cache |= write.is_some_and(|w| w.save(&self.storage, slice));
                 results[slot_i] = Some(shared);
             }
         }
@@ -2027,6 +2085,16 @@ impl LazyRabitqHandle {
         }
         drop(seen);
 
+        // Preserve the tiny Row plan on broad scans. At most 256 optional
+        // exact rows hold permits, in the same order as validated fills.
+        let writes = disk.filter(|d| !d.repeated).map(|d| {
+            plan.iter()
+                .filter_map(|row| match row {
+                    Row::Miss(_, Some(key)) => Some(d.prepare(self, key, row_bytes)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
         let spans = if missing.is_empty() {
             Vec::new()
         } else {
@@ -2101,11 +2169,13 @@ impl LazyRabitqHandle {
             let _io = timer.start(Rerank::Io);
             if disk.repeated {
                 for (key, row) in promote {
-                    *wrote |= disk.save(self, &key, &row);
+                    if let Some(write) = disk.prepare(self, &key, row.len()) {
+                        *wrote |= write.save(self, &row);
+                    }
                 }
-            } else {
-                for (key, row) in &fills {
-                    *wrote |= disk.save(self, key, row);
+            } else if let Some(writes) = writes {
+                for ((_, row), write) in fills.iter().zip(writes) {
+                    *wrote |= write.is_some_and(|w| w.save(self, row));
                 }
             }
         }

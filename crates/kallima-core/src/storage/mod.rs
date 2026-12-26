@@ -16,6 +16,7 @@ mod range_cost;
 pub mod root_chain;
 #[cfg(any(test, feature = "experimental-routing"))]
 pub mod routing;
+mod staged;
 #[cfg(any(test, feature = "experimental-routing"))]
 mod validation_tags;
 #[cfg(any(test, feature = "experimental-routing"))]

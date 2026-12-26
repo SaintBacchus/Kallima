@@ -474,7 +474,10 @@ impl Directory for RecordingDirectory {
     }
 
     fn open_write(&self, path: &Path) -> std::result::Result<WritePtr, OpenWriteError> {
-        self.inner.open_write(path)
+        Err(OpenWriteError::wrap_io_error(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            path.to_owned(),
+        ))
     }
 
     fn atomic_read(&self, path: &Path) -> std::result::Result<Vec<u8>, OpenReadError> {
@@ -484,8 +487,8 @@ impl Directory for RecordingDirectory {
         Ok(bytes)
     }
 
-    fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-        self.inner.atomic_write(path, data)
+    fn atomic_write(&self, _path: &Path, _data: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
     }
 
     fn sync_directory(&self) -> std::io::Result<()> {
@@ -733,9 +736,9 @@ fn decode_hotcache_blob(raw: &[u8]) -> Result<HotSliceMap> {
 
 /// Packs a Tantivy build directory into a `KSPL v2` (`tantivy-split-v2`) single file with
 /// streaming raw file concatenation, build-time-recorded zstd `Hotcache`, and 32B `KSP2` trailer.
-pub(super) fn pack_dir_split_v2_file(
+pub(super) fn pack_dir_split_v2_file<W: Write>(
     src_dir: &Path,
-    dst_file: &Path,
+    create: impl FnOnce() -> std::io::Result<W>,
     tokenizer_id: &str,
 ) -> Result<()> {
     let (open_ranges_map, probe_ranges_map, hints, live_files) = record_hotcache_ranges(src_dir)?;
@@ -751,7 +754,7 @@ pub(super) fn pack_dir_split_v2_file(
     }
     files.sort();
 
-    let mut w = BufWriter::with_capacity(64 * 1024, File::create(dst_file)?);
+    let mut w = BufWriter::with_capacity(64 * 1024, create()?);
     let mut entries = HashMap::new();
     let mut offset = 0u64;
     let mut hot_slices: Vec<(String, u64, Vec<u8>)> = Vec::new();

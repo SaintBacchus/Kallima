@@ -500,7 +500,9 @@ impl Default for StorageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheConfig {
     pub dir: PathBuf,
-    /// Local ephemeral disk LRU cap in bytes (2C2G default: 2 GiB).
+    /// Hard cap for managed cache files in logical bytes (default 2 GiB).
+    /// Staging can borrow up to a further min(cap / 4, 128 MiB). Excludes
+    /// filesystem overhead, unrelated files and external object storage.
     pub max_disk_bytes: u64,
     /// Max concurrently open hot namespace readers (2C2G default: 64).
     pub max_hot_namespaces: usize,

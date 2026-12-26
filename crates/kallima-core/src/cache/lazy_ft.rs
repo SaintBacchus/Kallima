@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "ft-tantivy")]
-use super::write_file_atomic;
+use super::{disk_budget::BlockWrite, write_file_atomic, DiskReservation};
 #[cfg(feature = "ft-tantivy")]
 use object_store::path::Path as ObjPath;
 
@@ -96,6 +96,20 @@ pub(super) struct JoinedProbe<'a> {
     pub bytes: bytes::Bytes,
     pub len: u64,
     pub hint: Option<&'a TailHint>,
+    pub disk: Option<DiskReservation>,
+}
+
+// Until the trailer is validated only its fixed size is known. Reserve it
+// even when a neighboring metadata read supplies the probe.
+#[cfg(feature = "ft-tantivy")]
+pub(super) fn reserve_probe(
+    manager: &super::NamespaceCacheManager,
+    dir: &Path,
+) -> Result<DiskReservation> {
+    manager.reserve_disk(
+        &dir.join(FT_HOTCACHE_FILE),
+        crate::index::fulltext::tantivy_hotcache::KSP2_TRAILER_LEN as u64,
+    )
 }
 
 /// A neighbouring KCOL metadata read can supply the exact initial probe.
@@ -106,8 +120,8 @@ pub(super) async fn hydrate_ksp2_hotcache(
     seg_key: &ObjPath,
     ft_entry: &KsegEntrySpec,
     seg_dir: &Path,
-    prefetched: Option<JoinedProbe<'_>>,
-    memory: Option<&Arc<crate::runtime::MemoryManager>>,
+    mut prefetched: Option<JoinedProbe<'_>>,
+    manager: Option<&super::NamespaceCacheManager>,
 ) -> Result<bool> {
     if ft_entry.encoding != EntryEncoding::Raw || ft_entry.compressed_len != ft_entry.raw_len {
         return Err(KallimaError::CorruptArtifact(
@@ -130,6 +144,10 @@ pub(super) async fn hydrate_ksp2_hotcache(
     );
     let hint = prefetched.as_ref().and_then(|joined| joined.hint);
     let probe_start = ft_end.saturating_sub(probe_len);
+    let mut disk = match prefetched.as_mut().and_then(|p| p.disk.take()) {
+        Some(permit) => Some(permit),
+        None => manager.map(|m| reserve_probe(m, seg_dir)).transpose()?,
+    };
     let probe = match prefetched {
         Some(joined) => joined.bytes,
         None => storage
@@ -162,8 +180,14 @@ pub(super) async fn hydrate_ksp2_hotcache(
         )));
     }
 
-    let mut scratch = memory
-        .map(|m| m.try_reserve(crate::runtime::MemoryPoolKind::HotReaders, bundle_len))
+    if let Some(permit) = &mut disk {
+        permit.grow_to(bundle_len)?;
+    }
+    let mut scratch = manager
+        .map(|m| {
+            m.memory
+                .try_reserve(crate::runtime::MemoryPoolKind::HotReaders, bundle_len)
+        })
         .transpose()?;
     let bundle_bytes: Vec<u8> = if bundle_len <= probe.len() as u64 {
         let start = probe.len() - bundle_len as usize;
@@ -186,7 +210,10 @@ pub(super) async fn hydrate_ksp2_hotcache(
 
     // Validate trailer CRC32 + zstd Hotcache integrity before persisting to local disk.
     let _ = Ksp2HotcacheBundle::from_budgeted_bundle(&bundle_bytes, scratch.as_mut())?;
-    write_file_atomic(storage, &hot_path, &bundle_bytes)?;
+    match disk {
+        Some(permit) => permit.write_atomic(storage, &bundle_bytes)?,
+        None => write_file_atomic(storage, &hot_path, &bundle_bytes)?,
+    }
     if let Some(hint) = hint {
         hint.0
             .store(bundle_len, std::sync::atomic::Ordering::Relaxed);
@@ -194,7 +221,7 @@ pub(super) async fn hydrate_ksp2_hotcache(
 
     // The first probe block may be partial. Keep only complete entry-relative
     // blocks with data preceding the bundle, including a short final block.
-    // The caller's post-hydration disk scan accounts for successful writes.
+    // These bytes came free with the mandatory probe. No additional reads.
     if !current_bypass_cache() {
         let start = ft_entry.raw_len - probe_len;
         let first = start.div_ceil(FT_RANGE_BLOCK_SIZE);
@@ -202,7 +229,15 @@ pub(super) async fn hydrate_ksp2_hotcache(
         for b in first..end {
             let offset = (b * FT_RANGE_BLOCK_SIZE - start) as usize;
             let limit = (offset + FT_RANGE_BLOCK_SIZE as usize).min(probe.len());
-            let _ = write_file_atomic(storage, &block_disk_path(seg_dir, b), &probe[offset..limit]);
+            let path = block_disk_path(seg_dir, b);
+            let bytes = &probe[offset..limit];
+            if let Some(manager) = manager {
+                if let Ok(permit) = manager.reserve_disk(&path, bytes.len() as u64) {
+                    let _ = permit.write_atomic(storage, bytes);
+                }
+            } else {
+                let _ = write_file_atomic(storage, &path, bytes);
+            }
         }
     }
     Ok(false)
@@ -298,6 +333,7 @@ impl KsegFtBlockFetcher {
             }
         }
         let disk_path = self.block_disk_path(block_idx);
+        let lease = self.disk.as_ref().map(|d| d.lease_disk(&disk_path));
         let block = SegmentedBlockCache::read_file(
             Some(&self.block_cache),
             key,
@@ -306,7 +342,13 @@ impl KsegFtBlockFetcher {
             expected,
             expected,
         )?;
-        if block.is_some() && !bypass_cache {
+        if block.is_none() {
+            if let Some(lease) =
+                lease.filter(|_| fs::metadata(&disk_path).is_ok_and(|m| m.len() != expected as u64))
+            {
+                lease.discard(&disk_path);
+            }
+        } else if !bypass_cache {
             if let Some(disk) = &self.disk {
                 disk.touch(&disk_path);
             }
@@ -381,6 +423,18 @@ impl KsegFtBlockFetcher {
                     ranges.push(start..start + self.block_len(b));
                 }
 
+                let writes = guard
+                    .claimed
+                    .iter()
+                    .map(|&(_, b, _)| {
+                        BlockWrite::prepare(
+                            self.disk.as_ref(),
+                            self.block_disk_path(b),
+                            self.block_len(b),
+                            bypass,
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let priority = current_io_priority();
                 let spans = if exact {
                     self.rt_handle.block_on(self.storage.get_ranges_exact(
@@ -400,7 +454,9 @@ impl KsegFtBlockFetcher {
                 // Both the claims and the returned spans are sorted. Advance only when
                 // the next block lies beyond the span (adjacent blocks share one GET).
                 let mut spans = spans.iter().peekable();
-                for (&(slot, b, ref notify), range) in guard.claimed.iter().zip(ranges) {
+                for ((&(slot, b, ref notify), range), write) in
+                    guard.claimed.iter().zip(ranges).zip(writes)
+                {
                     while spans.peek().is_some_and(|sp| sp.span.end <= range.start) {
                         spans.next();
                     }
@@ -428,11 +484,8 @@ impl KsegFtBlockFetcher {
                         )));
                     }
                     let blk_bytes = &data[s..e];
-                    let path = self.block_disk_path(b);
-                    if write_file_atomic(&self.storage, &path, blk_bytes).is_ok() {
-                        if let Some(disk) = &self.disk {
-                            disk.published(path);
-                        }
+                    if let Some(write) = write {
+                        write.save(&self.storage, blk_bytes);
                     }
                     let block = SegmentedBlockCache::copy_block(
                         Some(&self.block_cache),
@@ -954,8 +1007,24 @@ mod tests {
             assert_eq!(cache.metrics().warm_namespaces, 1);
 
             cache.pin_namespace("books")?;
-            fetcher.fetch_blocks(0, 0)?;
-            assert_eq!(cache.metrics().disk_cache_bytes, 4 + 2 * b + 7);
+            // Pins protect the existing files. A miss still serves the query
+            // without making a second full block fit in less than one block.
+            let denied = cache.metrics().disk_rejections;
+            assert_eq!(
+                fetcher.fetch_blocks(0, 0)?[0].as_ref(),
+                vec![3u8; b as usize]
+            );
+            assert_eq!(cache.metrics().disk_rejections, denied + 1);
+            assert!(!fetcher.block_disk_path(0).exists());
+            assert_eq!(cache.metrics().disk_cache_bytes, 4 + b + 7);
+
+            // Repair a short cached copy under the same pin and quota.
+            let bad = fetcher.block_disk_path(2);
+            fs::write(&bad, b"short")?;
+            fetcher.fetch_blocks(2, 2)?;
+            assert_eq!(fs::metadata(&bad)?.len(), b);
+            assert_eq!(cache.metrics().disk_reserved_bytes, 0);
+            assert!(cache.metrics().disk_peak_bytes <= 4 + 2 * b);
             assert!(cache.unpin_namespace("books"));
             cache.enforce_disk_budget(None);
             assert_eq!(cache.metrics().disk_cache_bytes, 4 + b + 7);

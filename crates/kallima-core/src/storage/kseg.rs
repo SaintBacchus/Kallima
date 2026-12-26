@@ -12,7 +12,9 @@ use crate::storage::kcol::KcolReader;
 use crate::types::{DistanceMetric, Document, NamedVectorSpaceMeta};
 
 mod doc_ranges;
+mod unpack;
 pub use doc_ranges::{DocsFrame, DocsRanges};
+pub use unpack::{extract_kseg_v2_entry_atomic, KsegUnpackPlan};
 
 pub const KSEG_SCHEMA_VERSION: u32 = 2;
 pub const KSEG_V2_MAGIC: &[u8; 4] = b"KSG2";
@@ -371,7 +373,7 @@ impl<W: Write> Write for CrcCountingWriter<W> {
 }
 
 fn append_v2_entry_bytes(
-    out: &mut BufWriter<File>,
+    out: &mut impl Write,
     cursor: &mut u64,
     name: &str,
     raw_len: u64,
@@ -420,7 +422,7 @@ pub fn docs_vec_row_byte_range(
 }
 
 fn append_v2_raw_file_streaming(
-    out: &mut BufWriter<File>,
+    out: &mut impl Write,
     cursor: &mut u64,
     name: &str,
     path: &Path,
@@ -455,7 +457,7 @@ fn append_v2_raw_file_streaming(
 /// Streams a single file or directory into `.kseg v2` using constant 64 KiB buffers
 /// (never reading large files or compressed tar archives fully into heap RAM).
 fn append_v2_path(
-    out: &mut BufWriter<File>,
+    out: &mut impl Write,
     cursor: &mut u64,
     name: &str,
     path: &Path,
@@ -580,6 +582,7 @@ pub fn pack_kseg_from_staged_files_extended(
         docs_vec_path,
         named_vec_artifacts,
         output_kseg,
+        |_| Ok(()),
     )?
     .size_bytes)
 }
@@ -599,23 +602,44 @@ pub(crate) fn pack_staged_segment(
     docs_vec_path: Option<&Path>,
     named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
     output_kseg: &Path,
+    extend: impl Fn(u64) -> Result<()>,
 ) -> Result<PackedSegment> {
-    if let Some(parent) = output_kseg.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    super::staged::write_file(output_kseg, 0, extend, |out| {
+        encode_segment(
+            meta,
+            kcol_path,
+            edges_kcol,
+            ft_artifact,
+            vec_artifact,
+            docs_vec_path,
+            named_vec_artifacts,
+            out,
+        )
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn encode_segment(
+    meta: &SegmentMeta,
+    kcol_path: &Path,
+    edges_kcol: Option<&Path>,
+    ft_artifact: Option<&Path>,
+    vec_artifact: Option<&Path>,
+    docs_vec_path: Option<&Path>,
+    named_vec_artifacts: &BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
+    out: &mut impl Write,
+) -> Result<PackedSegment> {
     let mut v2_meta = meta.clone();
     v2_meta.schema_version = KSEG_SCHEMA_VERSION;
     let meta_bytes = serde_json::to_vec_pretty(&v2_meta)
         .map_err(|e| KallimaError::Serialization(e.to_string()))?;
 
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_kseg)?);
     let mut cursor = 0u64;
     let mut entries = Vec::with_capacity(6 + named_vec_artifacts.len() * 2);
     let is_rabitq = v2_meta.vector_engine.starts_with("ivf-rabitq");
 
     append_v2_entry_bytes(
-        &mut out,
+        out,
         &mut cursor,
         SEG_META_FILE,
         meta_bytes.len() as u64,
@@ -635,12 +659,12 @@ pub(crate) fn pack_staged_segment(
     let mut docs_ranges = None;
     if !docs_last {
         docs_ranges =
-            doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries, plan.take())?;
+            doc_ranges::append_docs(out, &mut cursor, kcol_path, &mut entries, plan.take())?;
     }
     if let Some(edges_path) = edges_kcol {
         if edges_path.exists() {
             append_v2_path(
-                &mut out,
+                out,
                 &mut cursor,
                 EDGES_KCOL_FILE,
                 edges_path,
@@ -656,7 +680,7 @@ pub(crate) fn pack_staged_segment(
             3
         };
         append_v2_path(
-            &mut out,
+            out,
             &mut cursor,
             FT_ARTIFACT_FILE,
             ft_path,
@@ -667,7 +691,7 @@ pub(crate) fn pack_staged_segment(
     if let Some(vec_path) = vec_artifact {
         let vec_zstd = if is_rabitq { 0 } else { 3 };
         append_v2_path(
-            &mut out,
+            out,
             &mut cursor,
             VEC_ARTIFACT_FILE,
             vec_path,
@@ -684,7 +708,7 @@ pub(crate) fn pack_staged_segment(
                 1
             };
             append_v2_path(
-                &mut out,
+                out,
                 &mut cursor,
                 DOCS_VEC_FILE,
                 vec_bin_path,
@@ -702,7 +726,7 @@ pub(crate) fn pack_staged_segment(
                 let vec_zstd = if is_rabitq { 0 } else { 3 };
                 let entry_name = named_vec_artifact_file(space);
                 append_v2_path(
-                    &mut out,
+                    out,
                     &mut cursor,
                     &entry_name,
                     idx_path,
@@ -721,7 +745,7 @@ pub(crate) fn pack_staged_segment(
                 };
                 let entry_name = named_docs_vec_file(space);
                 append_v2_path(
-                    &mut out,
+                    out,
                     &mut cursor,
                     &entry_name,
                     bin_path,
@@ -733,8 +757,7 @@ pub(crate) fn pack_staged_segment(
     }
 
     if docs_last {
-        docs_ranges =
-            doc_ranges::append_docs(&mut out, &mut cursor, kcol_path, &mut entries, plan)?;
+        docs_ranges = doc_ranges::append_docs(out, &mut cursor, kcol_path, &mut entries, plan)?;
     }
     let footer = KsegV2Footer {
         schema_version: KSEG_SCHEMA_VERSION,
@@ -761,7 +784,6 @@ pub(crate) fn pack_staged_segment(
     out.write_all(&trailer)?;
     cursor = cursor.saturating_add(KSEG_V2_TRAILER_LEN as u64);
 
-    out.flush()?;
     let docs_tail_bytes = footer
         .docs_ranges
         .as_ref()
@@ -953,12 +975,14 @@ pub(crate) fn parse_kseg_v2_footer_parts(
             "kseg v2 footer CRC32 mismatch: expected {expected_crc32:#x}, got {actual_crc:#x}"
         )));
     }
-    if suffix.is_empty() {
+    let footer = if suffix.is_empty() {
         serde_json::from_slice(prefix)
     } else {
         serde_json::from_reader(prefix.chain(suffix))
     }
-    .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt kseg v2 footer JSON: {e}")))
+    .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt kseg v2 footer JSON: {e}")))?;
+    unpack::validate_entries(&footer, u64::MAX)?;
+    Ok(footer)
 }
 
 pub fn read_cached_kseg_v2_footer(seg_dir: &Path) -> Result<Option<KsegV2Footer>> {
@@ -969,6 +993,7 @@ pub fn read_cached_kseg_v2_footer(seg_dir: &Path) -> Result<Option<KsegV2Footer>
     let bytes = fs::read(&path)?;
     let footer: KsegV2Footer = serde_json::from_slice(&bytes)
         .map_err(|e| KallimaError::CorruptArtifact(format!("corrupt cached v2 footer: {e}")))?;
+    unpack::validate_entries(&footer, u64::MAX)?;
     Ok(Some(footer))
 }
 
@@ -1002,151 +1027,10 @@ pub fn write_cached_kseg_v2_footer_atomic(seg_dir: &Path, footer: &KsegV2Footer)
     Ok(())
 }
 
-/// Validates CRC32 and atomically extracts a single `.kseg v2` entry into `target_dir/{entry.name}`.
-pub fn extract_kseg_v2_entry_atomic(
-    entry: &KsegEntrySpec,
-    compressed_bytes: &[u8],
-    target_dir: &Path,
-) -> Result<()> {
-    if compressed_bytes.len() as u64 != entry.compressed_len {
-        return Err(KallimaError::CorruptArtifact(format!(
-            "kseg v2 entry '{}' length mismatch: expected {}, got {}",
-            entry.name,
-            entry.compressed_len,
-            compressed_bytes.len()
-        )));
-    }
-    let actual_crc = crc32fast::hash(compressed_bytes);
-    if actual_crc != entry.crc32 {
-        return Err(KallimaError::CorruptArtifact(format!(
-            "kseg v2 entry '{}' CRC32 mismatch: expected {:#x}, got {actual_crc:#x}",
-            entry.name, entry.crc32
-        )));
-    }
-    fs::create_dir_all(target_dir)?;
-    let final_path = target_dir.join(&entry.name);
-    if final_path.exists() {
-        return Ok(());
-    }
-
-    let tmp_path = target_dir.join(format!(".tmp_{}_{}", entry.name, Ulid::new()));
-    let res = (|| -> Result<()> {
-        match entry.encoding {
-            EntryEncoding::Raw => {
-                fs::write(&tmp_path, compressed_bytes)?;
-            }
-            EntryEncoding::Zstd => {
-                let mut dec = zstd::Decoder::new(Cursor::new(compressed_bytes))?;
-                let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
-                std::io::copy(&mut dec, &mut out)?;
-                out.flush()?;
-            }
-            EntryEncoding::TarZstd => {
-                fs::create_dir_all(&tmp_path)?;
-                let dec = zstd::Decoder::new(Cursor::new(compressed_bytes))?;
-                let mut archive = tar::Archive::new(dec);
-                archive.unpack(&tmp_path)?;
-            }
-        }
-        match fs::rename(&tmp_path, &final_path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if final_path.exists() {
-                    Ok(())
-                } else {
-                    Err(KallimaError::Io(e))
-                }
-            }
-        }
-    })();
-
-    if res.is_err() || tmp_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_dir_all(&tmp_path);
-    }
-    res
-}
-
-/// Unpacks a full `.kseg` (auto-detecting `.kseg v2` `KSG2` vs legacy `.kseg v1` `tar.zst`)
-/// atomically into `target_dir`.
+/// Atomically unpack a full KSEG. Cache callers with a quota should first
+/// create a [`KsegUnpackPlan`] and reserve its expanded length.
 pub fn unpack_kseg_atomic(kseg_bytes: &[u8], target_dir: &Path) -> Result<SegmentMeta> {
-    if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let tmp_name = format!(
-        ".tmp_{}_{}",
-        target_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("seg"),
-        Ulid::new()
-    );
-    let tmp_dir = target_dir.with_file_name(tmp_name);
-    fs::create_dir_all(&tmp_dir)?;
-
-    let res = (|| -> Result<SegmentMeta> {
-        let meta = if let Some((footer_offset, footer_len, footer_crc)) =
-            parse_kseg_v2_trailer(kseg_bytes)
-        {
-            let f_start = footer_offset as usize;
-            let f_end = f_start.saturating_add(footer_len as usize);
-            if f_end + KSEG_V2_TRAILER_LEN > kseg_bytes.len() {
-                return Err(KallimaError::CorruptArtifact(
-                    "kseg v2 footer out of bounds".into(),
-                ));
-            }
-            let footer = parse_kseg_v2_footer(&kseg_bytes[f_start..f_end], footer_crc)?;
-            for entry in &footer.entries {
-                let s = entry.offset as usize;
-                let e = entry.end() as usize;
-                if e > f_start {
-                    return Err(KallimaError::CorruptArtifact(format!(
-                        "kseg v2 entry '{}' out of bounds",
-                        entry.name
-                    )));
-                }
-                extract_kseg_v2_entry_atomic(entry, &kseg_bytes[s..e], &tmp_dir)?;
-            }
-            write_cached_kseg_v2_footer_atomic(&tmp_dir, &footer)?;
-            footer.meta
-        } else {
-            // Legacy `.kseg v1` (`tar.zst`) unpack path
-            let dec = zstd::Decoder::new(Cursor::new(kseg_bytes))?;
-            let mut archive = tar::Archive::new(dec);
-            archive.unpack(&tmp_dir)?;
-
-            let meta_path = tmp_dir.join(SEG_META_FILE);
-            let meta_bytes = fs::read(&meta_path).map_err(|e| {
-                KallimaError::CorruptArtifact(format!("missing {SEG_META_FILE} in .kseg: {e}"))
-            })?;
-            serde_json::from_slice(&meta_bytes).map_err(|e| {
-                KallimaError::CorruptArtifact(format!("corrupt {SEG_META_FILE} in .kseg: {e}"))
-            })?
-        };
-
-        if target_dir.exists() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Ok(meta);
-        }
-
-        match fs::rename(&tmp_dir, target_dir) {
-            Ok(()) => Ok(meta),
-            Err(e) => {
-                if target_dir.join(SEG_META_FILE).exists() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    Ok(meta)
-                } else {
-                    Err(KallimaError::Io(e))
-                }
-            }
-        }
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-    res
+    KsegUnpackPlan::new(Cursor::new(kseg_bytes), u64::MAX)?.unpack_atomic(target_dir)
 }
 
 struct CrcCountingReader<R> {
@@ -1191,175 +1075,9 @@ impl<R: Read> Read for CrcCountingReader<R> {
     }
 }
 
-fn extract_kseg_v2_entry_from_file_atomic(
-    file: &mut File,
-    entry: &KsegEntrySpec,
-    target_dir: &Path,
-) -> Result<()> {
-    fs::create_dir_all(target_dir)?;
-    let final_path = target_dir.join(&entry.name);
-    if final_path.exists() {
-        return Ok(());
-    }
-
-    file.seek(SeekFrom::Start(entry.offset))?;
-    let tmp_path = target_dir.join(format!(".tmp_{}_{}", entry.name, Ulid::new()));
-    let res = (|| -> Result<()> {
-        let mut crc_reader = CrcCountingReader::new(file.take(entry.compressed_len));
-        match entry.encoding {
-            EntryEncoding::Raw => {
-                let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = crc_reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                }
-                out.flush()?;
-            }
-            EntryEncoding::Zstd => {
-                {
-                    let mut dec = zstd::Decoder::new(&mut crc_reader)?;
-                    let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
-                    std::io::copy(&mut dec, &mut out)?;
-                    out.flush()?;
-                }
-                crc_reader.drain_remaining()?;
-            }
-            EntryEncoding::TarZstd => {
-                fs::create_dir_all(&tmp_path)?;
-                {
-                    let dec = zstd::Decoder::new(&mut crc_reader)?;
-                    let mut archive = tar::Archive::new(dec);
-                    archive.unpack(&tmp_path)?;
-                }
-                crc_reader.drain_remaining()?;
-            }
-        }
-        let (bytes_read, actual_crc) = crc_reader.finish();
-        if bytes_read != entry.compressed_len {
-            return Err(KallimaError::CorruptArtifact(format!(
-                "kseg v2 entry '{}' length mismatch: expected {}, got {bytes_read}",
-                entry.name, entry.compressed_len
-            )));
-        }
-        if actual_crc != entry.crc32 {
-            return Err(KallimaError::CorruptArtifact(format!(
-                "kseg v2 entry '{}' CRC32 mismatch: expected {:#x}, got {actual_crc:#x}",
-                entry.name, entry.crc32
-            )));
-        }
-        match fs::rename(&tmp_path, &final_path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if final_path.exists() {
-                    Ok(())
-                } else {
-                    Err(KallimaError::Io(e))
-                }
-            }
-        }
-    })();
-
-    if res.is_err() || tmp_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_dir_all(&tmp_path);
-    }
-    res
-}
-
-/// Streams a staged `.kseg` file directly from disk into `target_dir` using constant `64 KiB`
-/// buffers + CRC32 verification (zero full-`.kseg` RAM allocation).
+/// Stream a staged KSEG through the same validation as an in-memory object.
 pub fn unpack_kseg_file_atomic(kseg_path: &Path, target_dir: &Path) -> Result<SegmentMeta> {
-    if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let tmp_name = format!(
-        ".tmp_{}_{}",
-        target_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("seg"),
-        Ulid::new()
-    );
-    let tmp_dir = target_dir.with_file_name(tmp_name);
-    fs::create_dir_all(&tmp_dir)?;
-
-    let res = (|| -> Result<SegmentMeta> {
-        let mut file = File::open(kseg_path)?;
-        let file_len = file.metadata()?.len();
-
-        let v2_trailer = if file_len >= KSEG_V2_TRAILER_LEN as u64 {
-            file.seek(SeekFrom::End(-(KSEG_V2_TRAILER_LEN as i64)))?;
-            let mut tail = [0u8; KSEG_V2_TRAILER_LEN];
-            file.read_exact(&mut tail)?;
-            parse_kseg_v2_trailer(&tail)
-        } else {
-            None
-        };
-
-        let meta = if let Some((footer_offset, footer_len, footer_crc)) = v2_trailer {
-            let f_end = footer_offset.saturating_add(footer_len as u64);
-            if f_end.saturating_add(KSEG_V2_TRAILER_LEN as u64) > file_len {
-                return Err(KallimaError::CorruptArtifact(
-                    "kseg v2 footer out of bounds".into(),
-                ));
-            }
-            file.seek(SeekFrom::Start(footer_offset))?;
-            let mut footer_bytes = vec![0u8; footer_len as usize];
-            file.read_exact(&mut footer_bytes)?;
-            let footer = parse_kseg_v2_footer(&footer_bytes, footer_crc)?;
-            for entry in &footer.entries {
-                if entry.end() > footer_offset {
-                    return Err(KallimaError::CorruptArtifact(format!(
-                        "kseg v2 entry '{}' out of bounds",
-                        entry.name
-                    )));
-                }
-                extract_kseg_v2_entry_from_file_atomic(&mut file, entry, &tmp_dir)?;
-            }
-            write_cached_kseg_v2_footer_atomic(&tmp_dir, &footer)?;
-            footer.meta
-        } else {
-            file.seek(SeekFrom::Start(0))?;
-            let dec = zstd::Decoder::new(BufReader::with_capacity(64 * 1024, file))?;
-            let mut archive = tar::Archive::new(dec);
-            archive.unpack(&tmp_dir)?;
-
-            let meta_path = tmp_dir.join(SEG_META_FILE);
-            let meta_bytes = fs::read(&meta_path).map_err(|e| {
-                KallimaError::CorruptArtifact(format!("missing {SEG_META_FILE} in .kseg: {e}"))
-            })?;
-            serde_json::from_slice(&meta_bytes).map_err(|e| {
-                KallimaError::CorruptArtifact(format!("corrupt {SEG_META_FILE} in .kseg: {e}"))
-            })?
-        };
-
-        if target_dir.exists() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Ok(meta);
-        }
-
-        match fs::rename(&tmp_dir, target_dir) {
-            Ok(()) => Ok(meta),
-            Err(e) => {
-                if target_dir.join(SEG_META_FILE).exists() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    Ok(meta)
-                } else {
-                    Err(KallimaError::Io(e))
-                }
-            }
-        }
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-    res
+    KsegUnpackPlan::new(File::open(kseg_path)?, u64::MAX)?.unpack_atomic(target_dir)
 }
 
 pub fn read_segment_meta(seg_dir: &Path) -> Result<SegmentMeta> {

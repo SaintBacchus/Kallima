@@ -1,11 +1,16 @@
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
+use super::build_disk;
 use crate::error::{KallimaError, Result};
-use crate::index::spi::{BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend, VectorReader};
+use crate::index::build_disk::DiskMeter;
+use crate::index::spi::{
+    BuildBudget, BuildDiskBudget, DocIdPredicate, IndexArtifact, VectorBackend,
+    VectorFilterSummaryRecord, VectorReader,
+};
 use crate::types::{DistanceMetric, VectorHit, VectorRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,20 +45,15 @@ impl UsearchVectorBackend {
     pub fn new(quant: UsearchQuant) -> Self {
         Self { quant }
     }
-}
 
-impl VectorBackend for UsearchVectorBackend {
-    fn engine_id(&self) -> &'static str {
-        self.quant.engine_id()
-    }
-
-    fn build(
+    fn build_metered(
         &self,
         records: &[VectorRecord],
         dim: usize,
         metric: DistanceMetric,
         output_path: &Path,
         budget: &BuildBudget,
+        meter: Option<&DiskMeter>,
     ) -> Result<IndexArtifact> {
         fs::create_dir_all(output_path)?;
         let idx_file = output_path.join("index.usearch");
@@ -93,6 +93,11 @@ impl VectorBackend for UsearchVectorBackend {
                 })?;
         }
 
+        // The native serializer writes its exact, already known length
+        // directly to a path. Reserve before allowing it to create the file.
+        if let Some(meter) = meter {
+            meter.charge(index.serialized_length())?;
+        }
         index
             .save(
                 idx_file.to_str().ok_or_else(|| {
@@ -105,7 +110,7 @@ impl VectorBackend for UsearchVectorBackend {
             })?;
 
         // Write compact sidecar metadata + doc_ids.
-        let mut w = BufWriter::new(File::create(&meta_file)?);
+        let mut w = build_disk::writer(&meta_file, 8 * 1024, meter)?;
         w.write_all(&(dim as u32).to_le_bytes())?;
         w.write_all(&[metric_to_byte(metric)])?;
         w.write_all(&(records.len() as u32).to_le_bytes())?;
@@ -122,6 +127,45 @@ impl VectorBackend for UsearchVectorBackend {
             path: output_path.to_path_buf(),
             size_bytes,
             doc_count: records.len(),
+        })
+    }
+}
+
+impl VectorBackend for UsearchVectorBackend {
+    fn engine_id(&self) -> &'static str {
+        self.quant.engine_id()
+    }
+
+    fn build(
+        &self,
+        records: &[VectorRecord],
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+    ) -> Result<IndexArtifact> {
+        self.build_metered(records, dim, metric, output_path, budget, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_with_disk_budget<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        _summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        let mut records = Vec::with_capacity(total_hint);
+        for item in stream_factory()? {
+            records.push(item?);
+        }
+        build_disk::run(disk, |meter| {
+            self.build_metered(&records, dim, metric, output_path, budget, Some(meter))
         })
     }
 

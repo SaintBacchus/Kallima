@@ -357,9 +357,38 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
     // Simulate complete node wipe: destroy entire local cache directory!
     fs::remove_dir_all(&cache_dir).unwrap();
 
-    let mut cfg2 = test_config(&obj_dir, &cache_dir);
-    // Tiny disk budget (1 KiB) to also exercise Disk LRU eviction when multiple Warm namespaces accumulate
-    cfg2.cache.max_disk_bytes = 1024;
+    // A cap smaller than the mandatory local index used to be ignored.
+    // Fail cleanly without publishing a partial reader or leaking reservations.
+    {
+        let mut tight = test_config(&obj_dir, &cache_dir);
+        tight.cache.max_disk_bytes = 1024;
+        let storage = Arc::new(StorageClient::from_config(&tight.storage).unwrap());
+        let db =
+            KallimaEngine::open_with(tight, default_registry(), clock.clone(), storage).unwrap();
+        let result = db
+            .query(
+                "ns_recover",
+                QueryRequest {
+                    text: Some("memory".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(kallima_core::error::KallimaError::ResourceExhausted {
+                pool: "disk_cache",
+                ..
+            })
+        ));
+        let usage = db.metrics().cache;
+        assert!(usage.disk_cache_bytes <= 1024);
+        assert_eq!(usage.disk_reserved_bytes, 0);
+        assert_eq!(usage.hot_namespaces, 0);
+    }
+    // A separate empty root with space for the compulsory files must
+    // retain the cold -> hot -> warm and zero-redownload contract.
+    let cfg2 = test_config(&obj_dir, &tmp.path().join("cache_recovered"));
     let storage2 = Arc::new(StorageClient::from_config(&cfg2.storage).unwrap());
     let engine2 =
         KallimaEngine::open_with(cfg2, default_registry(), clock.clone(), storage2).unwrap();
@@ -393,7 +422,6 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
     assert_eq!(r_hot.cache_status, CacheStatus::Hot);
 
     // 3. Advance clock past idle_unload_secs (30s) -> unload Hot handle to Warm disk cache!
-    // Temporarily raise disk budget check: `ns_recover` was protected while Hot, so it stays Warm on disk.
     clock.advance_ms(35_000);
     assert_eq!(engine2.evict_idle_hot_namespaces(), 1);
     assert_eq!(engine2.metrics().cache.hot_namespaces, 0);
@@ -416,26 +444,61 @@ async fn test_stateless_cold_restart_warm_reopen_and_disk_lru() {
     // Only manifest (1 GET) + 1 uncompacted WAL (1 GET) read; `.kseg` was NOT downloaded!
     assert_eq!(engine2.metrics().storage.gets - gets_before, 2);
 
-    // 5. Create & compact a second namespace while `ns_recover` is demoted to Warm -> triggers Disk LRU eviction!
+    // 5. Charge the actual footprint of one recovered reader. Build the
+    // second namespace independently so its staging cost is not part of
+    // the read-only LRU exercise.
     clock.advance_ms(35_000);
     engine2.evict_idle_hot_namespaces();
-    engine2
+    let writer = KallimaEngine::open(test_config(&obj_dir, &tmp.path().join("writer"))).unwrap();
+    writer
         .upsert(
             "ns_second",
             vec![UpsertDoc {
                 id: "s1".into(),
-                text: Some("second namespace".into()),
-                vector: Some(vec![1.0, 0.0]),
-                attributes: BTreeMap::new(),
-                ttl_secs: None,
-                created_at_ms: None,
+                text: Some("compacted base memory".into()),
+                vector: Some(vec![1., 0., 0.]),
                 ..Default::default()
             }],
         )
         .await
         .unwrap();
-    engine2.compact("ns_second").await.unwrap();
-    assert!(engine2.metrics().cache.disk_evictions >= 1);
+    writer.compact("ns_second").await.unwrap();
+    // Footer CRCs and generated identifiers can differ in encoded length.
+    // Measure both cold footprints. Either must fit, never their sum.
+    let second =
+        KallimaEngine::open(test_config(&obj_dir, &tmp.path().join("measure_second"))).unwrap();
+    let result = second
+        .query(
+            "ns_second",
+            QueryRequest {
+                text: Some("memory".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.results.len(), 1);
+    let first_bytes = engine2.metrics().cache.disk_cache_bytes;
+    let second_bytes = second.metrics().cache.disk_cache_bytes;
+    let limit = first_bytes.max(second_bytes);
+    assert!(limit < first_bytes + second_bytes);
+    let mut cfg = test_config(&obj_dir, &tmp.path().join("lru"));
+    cfg.cache.max_disk_bytes = limit;
+    let backend = Arc::new(StorageClient::from_config(&cfg.storage).unwrap());
+    let lru = KallimaEngine::open_with(cfg, default_registry(), clock.clone(), backend).unwrap();
+    for ns in ["ns_recover", "ns_second", "ns_recover"] {
+        let request = QueryRequest {
+            text: Some("memory".into()),
+            ..Default::default()
+        };
+        let result = lru.query(ns, request).await.unwrap();
+        assert_eq!(result.results.len(), if ns == "ns_second" { 1 } else { 2 });
+        assert!(lru.metrics().cache.disk_cache_bytes <= limit);
+        assert_eq!(lru.metrics().cache.disk_reserved_bytes, 0);
+        clock.advance_ms(35_000);
+        lru.evict_idle_hot_namespaces();
+    }
+    assert!(lru.metrics().cache.disk_block_evictions >= 1);
 }
 
 #[tokio::test]

@@ -2827,6 +2827,10 @@ impl NativeEngine {
         cache.set_item("hot_namespaces", m.cache.hot_namespaces)?;
         cache.set_item("warm_namespaces", m.cache.warm_namespaces)?;
         cache.set_item("disk_cache_bytes", m.cache.disk_cache_bytes)?;
+        cache.set_item("disk_reserved_bytes", m.cache.disk_reserved_bytes)?;
+        cache.set_item("disk_peak_bytes", m.cache.disk_peak_bytes)?;
+        cache.set_item("disk_rejections", m.cache.disk_rejections)?;
+        cache.set_item("disk_recovered_temps", m.cache.disk_recovered_temps)?;
         cache.set_item("delta_heap_bytes", m.cache.delta_heap_bytes)?;
         cache.set_item("hits_hot", m.cache.hits_hot)?;
         cache.set_item("hits_warm", m.cache.hits_warm)?;

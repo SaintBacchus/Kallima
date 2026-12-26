@@ -12,7 +12,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjPath;
 
 use super::{
-    write_file_atomic, BlockCacheKey, LazyDiskTracker, NamespaceCacheManager, SegmentedBlockCache,
+    BlockCacheKey, DiskReservation, LazyDiskTracker, NamespaceCacheManager, SegmentedBlockCache,
 };
 use crate::error::{KallimaError, Result};
 use crate::runtime::{
@@ -187,26 +187,28 @@ impl<'a> MetadataRead<'a> {
     /// the first frame in the response and is returned without copying.
     pub(super) async fn fetch(
         &self,
-        storage: &StorageClient,
+        manager: &NamespaceCacheManager,
         key: &ObjPath,
         dir: &Path,
         joined: Option<Range<u64>>,
-        memory: &Arc<MemoryManager>,
     ) -> Result<bytes::Bytes> {
+        let storage = &manager.storage;
+        let memory = &manager.memory;
         let mut ranges = vec![joined.unwrap_or_else(|| self.first.range.clone())];
         if !self.missing.is_empty() {
             ranges.push(self.missing.clone());
         }
-        let spans = storage
-            .get_ranges_exact(key, &ranges, current_io_priority())
-            .await?;
-        check_current_interrupt_now()?;
         let len = self
             .first
             .raw_len
             .checked_add(self.last.raw_len)
             .and_then(|n| n.checked_add(4))
             .ok_or_else(|| KallimaError::CorruptArtifact("KCOL metadata length overflow".into()))?;
+        let disk = manager.reserve_disk(&dir.join(META_FILE), len)?;
+        let spans = storage
+            .get_ranges_exact(key, &ranges, current_io_priority())
+            .await?;
+        check_current_interrupt_now()?;
         let mut scratch = DecodedChunk::reader_metadata(memory, len)?;
         let data = &mut scratch.bytes;
         self.first
@@ -231,7 +233,7 @@ impl<'a> MetadataRead<'a> {
         }
         check_current_interrupt_now()?;
         data.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
-        write_file_atomic(storage, &dir.join(META_FILE), data)?;
+        disk.write_atomic(storage, data)?;
         // frame_bytes already checked that the first frame lies inside this
         // response, including the bytes up to its starting offset.
         let index_len = self.first.range.start - ranges[0].start;
@@ -342,16 +344,22 @@ impl LazyDocs {
         // Do not read an unbounded damaged file or turn admission failures
         // into cache misses. Pin both buffers only during outer decompression.
         let chunk = {
+            let lease = self.disk.lease_disk(&path);
             let Ok(mut file) = fs::File::open(&path) else {
                 return Ok(false);
             };
+            let corrupt = |file| {
+                drop(file);
+                lease.discard(&path);
+                Ok(false)
+            };
             if file.metadata().map(|m| m.len()).ok() != Some(len) {
-                return Ok(false);
+                return corrupt(file);
             }
             let mut wire = DecodedChunk::allocate(memory, len)?;
             wire.bytes.resize(len as usize, 0);
             if file.read_exact(&mut wire.bytes).is_err() {
-                return Ok(false);
+                return corrupt(file);
             }
             if KcolReader::needs_stream(frame.raw_len.saturating_add(1)) {
                 let result = frame.reader(&wire).and_then(|stream| {
@@ -370,7 +378,7 @@ impl LazyDocs {
             }
             match decode_frame(frame, &wire, memory) {
                 Ok(chunk) => chunk,
-                Err(KallimaError::CorruptArtifact(_)) => return Ok(false),
+                Err(KallimaError::CorruptArtifact(_)) => return corrupt(file),
                 Err(e) => return Err(e),
             }
         };
@@ -496,8 +504,29 @@ pub(super) struct TextRead<'a> {
 }
 
 impl TextRead<'_> {
-    fn decode(&self, response: RangeFetch, out: &mut [Option<String>]) -> Result<()> {
-        for (page, rows) in &self.pages {
+    fn reserve_pages(&self) -> Vec<Option<DiskReservation>> {
+        self.pages
+            .iter()
+            .map(|(page, _)| {
+                if current_bypass_cache() {
+                    return None;
+                }
+                let range = &self.source.frames[*page + 1].range;
+                self.source
+                    .disk
+                    .reserve_disk(&self.source.page_path(*page), range.end - range.start)
+                    .ok()
+            })
+            .collect()
+    }
+
+    fn decode(
+        &self,
+        response: RangeFetch,
+        out: &mut [Option<String>],
+        writes: Vec<Option<DiskReservation>>,
+    ) -> Result<()> {
+        for ((page, rows), write) in self.pages.iter().zip(writes) {
             check_current_interrupt_now()?;
             let frame = &self.source.frames[*page + 1];
             let wire = frame_bytes(std::slice::from_ref(&response), frame)?;
@@ -516,9 +545,8 @@ impl TextRead<'_> {
                 Some(chunk)
             };
             if !current_bypass_cache() {
-                let path = self.source.page_path(*page);
-                if write_file_atomic(&self.source.storage, &path, wire).is_ok() {
-                    self.source.disk.published(path);
+                if let Some(permit) = write {
+                    let _ = permit.write_atomic(&self.source.storage, wire);
                 }
                 if let Some(chunk) = chunk {
                     self.source
@@ -582,16 +610,17 @@ pub(super) async fn fetch_text_reads_async(
             let mut pending = futures::stream::iter(batch.iter().map(|read| async move {
                 check_current_interrupt_now()?;
                 let span = read.span.clone();
+                let writes = read.reserve_pages();
                 let data = read
                     .source
                     .storage
                     .get_range_in_batch(&read.source.key, span.clone(), priority, Some(batch_guard))
                     .await?;
-                Ok::<_, KallimaError>((read, RangeFetch { span, data }))
+                Ok::<_, KallimaError>((read, RangeFetch { span, data }, writes))
             }))
             .buffer_unordered(parallel);
-            while let Some((read, response)) = pending.try_next().await? {
-                read.decode(response, out)?;
+            while let Some((read, response, writes)) = pending.try_next().await? {
+                read.decode(response, out, writes)?;
             }
         }
         reads = rest;
@@ -605,6 +634,46 @@ mod tests {
     use crate::storage::coalesce_ranges;
 
     const FAST: Option<(u64, u64)> = Some((20_000, 100_000_000));
+
+    #[tokio::test]
+    async fn missing_metadata_reserves_expanded_bytes_before_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = NamespaceCacheManager::new(
+            crate::config::CacheConfig {
+                dir: dir.path().to_owned(),
+                max_disk_bytes: 203,
+                ..Default::default()
+            },
+            Arc::new(StorageClient::from_config(&crate::StorageConfig::Memory)?),
+            Arc::new(crate::index::default_registry()),
+            Arc::new(crate::clock::ManualClock::new(1)),
+        )?;
+        let frame = |range| DocsFrame {
+            range,
+            raw_len: 100,
+            crc32: 0,
+        };
+        let metadata = MetadataRead {
+            first: frame(3..9),
+            last: frame(10..16),
+            suffix: &[],
+            missing: 10..16,
+        };
+        let key = manager.storage.segment_key("docs", "test");
+        let path = manager.seg_cache_dir("docs", "test");
+        assert!(matches!(
+            metadata.fetch(&manager, &key, &path, None).await,
+            Err(KallimaError::ResourceExhausted {
+                pool: "disk_cache",
+                requested: 204,
+                ..
+            })
+        ));
+        assert_eq!(manager.storage.metrics().range_gets, 0);
+        assert_eq!(manager.metrics().disk_reserved_bytes, 0);
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn nested_decoding_pins_each_live_buffer_once() -> Result<()> {

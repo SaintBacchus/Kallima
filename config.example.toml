@@ -57,7 +57,7 @@ local_root = "./data/object_store"
 
 [cache]
 dir = "./data/cache"
-max_disk_bytes = 2147483648    # 2 GiB local disk LRU cap
+max_disk_bytes = 2147483648    # Managed logical bytes. Temporary builds may borrow min(cap / 4, 128 MiB) more.
 max_hot_namespaces = 64        # Max concurrently open hot namespace readers
 idle_unload_secs = 45          # Unload handles back to Warm state after 45s idle
 eventual_window_ms = 5000      # Eventual-consistency zero-RTT freshness window

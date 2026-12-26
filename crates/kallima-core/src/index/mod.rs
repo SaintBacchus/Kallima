@@ -1,3 +1,4 @@
+pub(crate) mod build_disk;
 pub mod fulltext;
 pub mod spi;
 pub mod vector;

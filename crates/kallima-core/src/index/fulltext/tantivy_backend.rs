@@ -1,3 +1,4 @@
+mod disk;
 mod postings;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -29,8 +30,9 @@ use tantivy::{
 use super::query_ranges::Batch;
 use super::tantivy_hotcache::{Ksp2BlockFetcher, RangeCachedDirectory};
 use crate::error::{KallimaError, Result};
+use crate::index::build_disk::{DiskMeter, Metered};
 use crate::index::spi::{
-    BuildBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
+    BuildBudget, BuildDiskBudget, DocFilterSet, FullTextBackend, FullTextReader, IndexArtifact,
 };
 use crate::types::{
     compile_cached_regex, damerau_levenshtein_bounded, tokenize_with, AttrValue, Document, Filter,
@@ -200,6 +202,7 @@ fn build_tantivy_dir<D, I>(
     work_dir: &Path,
     budget: &BuildBudget,
     tokenizer_id: &str,
+    meter: Option<&DiskMeter>,
 ) -> Result<usize>
 where
     D: std::borrow::Borrow<Document> + Sync,
@@ -207,7 +210,11 @@ where
 {
     fs::create_dir_all(work_dir)?;
     let (schema, fields) = build_schema();
-    let index = Index::create_in_dir(work_dir, schema).map_err(|e| KallimaError::Backend {
+    let index = match meter {
+        Some(meter) => disk::BuildDirectory::create_index(work_dir, schema, meter),
+        None => Index::create_in_dir(work_dir, schema),
+    }
+    .map_err(|e| KallimaError::Backend {
         engine: engine_id,
         message: e.to_string(),
     })?;
@@ -371,6 +378,9 @@ where
             message: e.to_string(),
         })?;
     // Persist tokenizer metadata alongside Tantivy files so standalone open() is self-describing.
+    if let Some(meter) = meter {
+        meter.charge(tokenizer_id.len())?;
+    }
     fs::write(work_dir.join(TOKENIZER_META_FILE), tokenizer_id.as_bytes())?;
     Ok(doc_count)
 }
@@ -409,6 +419,7 @@ impl TantivyBackend {
         output_path: &Path,
         budget: &BuildBudget,
         tokenizer_id: &str,
+        meter: Option<&DiskMeter>,
     ) -> Result<IndexArtifact>
     where
         D: std::borrow::Borrow<Document> + Sync,
@@ -419,7 +430,9 @@ impl TantivyBackend {
             fs::create_dir_all(parent)?;
         }
         let tmp_dir = output_path.with_extension("tantivy_build_tmp");
-        if tmp_dir.exists() {
+        if meter.is_some() {
+            fs::create_dir(&tmp_dir)?;
+        } else if tmp_dir.exists() {
             fs::remove_dir_all(&tmp_dir)?;
         }
 
@@ -432,23 +445,42 @@ impl TantivyBackend {
             }
         }
         let _dir = BuildDir(&tmp_dir);
-        let doc_count = build_tantivy_dir(self.engine_id(), docs, &tmp_dir, budget, tokenizer_id)?;
+        let doc_count = build_tantivy_dir(
+            self.engine_id(),
+            docs,
+            &tmp_dir,
+            budget,
+            tokenizer_id,
+            meter,
+        )?;
         crate::runtime::check_current_interrupt_now()?;
 
-        match self.packaging {
-            TantivyPackaging::TarZst => {
-                pack_dir_tar_zst(&tmp_dir, output_path)?;
-            }
-            TantivyPackaging::SingleFileSplit => {
-                pack_dir_split_file(&tmp_dir, output_path)?;
-            }
+        let mut staged = false;
+        let mut create = || -> std::io::Result<_> {
+            let inner = if meter.is_some() {
+                let file = File::create_new(output_path)?;
+                staged = true;
+                file
+            } else {
+                File::create(output_path)?
+            };
+            Ok(Metered {
+                inner,
+                meter: meter.cloned(),
+            })
+        };
+        let packed = match self.packaging {
+            TantivyPackaging::TarZst => pack_dir_tar_zst(&tmp_dir, create()?),
+            TantivyPackaging::SingleFileSplit => pack_dir_split_file(&tmp_dir, create()?),
             TantivyPackaging::SingleFileSplitV2 => {
-                super::tantivy_hotcache::pack_dir_split_v2_file(
-                    &tmp_dir,
-                    output_path,
-                    tokenizer_id,
-                )?;
+                super::tantivy_hotcache::pack_dir_split_v2_file(&tmp_dir, create, tokenizer_id)
             }
+        };
+        if let Err(err) = packed {
+            if staged {
+                let _ = fs::remove_file(output_path);
+            }
+            return Err(err);
         }
         let size_bytes = fs::metadata(output_path)?.len();
         Ok(IndexArtifact {
@@ -485,7 +517,7 @@ impl FullTextBackend for TantivyBackend {
         budget: &BuildBudget,
         tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
-        self.build_from_iter(docs.iter().map(Ok), output_path, budget, tokenizer_id)
+        self.build_from_iter(docs.iter().map(Ok), output_path, budget, tokenizer_id, None)
     }
 
     fn build_streaming_with_tokenizer(
@@ -496,7 +528,22 @@ impl FullTextBackend for TantivyBackend {
         budget: &BuildBudget,
         tokenizer_id: &str,
     ) -> Result<IndexArtifact> {
-        self.build_from_iter(docs_iter, output_path, budget, tokenizer_id)
+        self.build_from_iter(docs_iter, output_path, budget, tokenizer_id, None)
+    }
+
+    fn build_streaming_with_disk_budget(
+        &self,
+        _doc_count_hint: usize,
+        docs_iter: &mut dyn Iterator<Item = Result<Document>>,
+        output_path: &Path,
+        budget: &BuildBudget,
+        tokenizer_id: &str,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        let meter = DiskMeter::new(disk);
+        let result =
+            self.build_from_iter(docs_iter, output_path, budget, tokenizer_id, Some(&meter));
+        meter.finish(result)
     }
 
     fn open(&self, artifact_path: &Path) -> Result<Box<dyn FullTextReader>> {
@@ -1647,8 +1694,7 @@ fn range_query_json(
 // Packaging 1: tar.zst
 // ============================================================================
 
-fn pack_dir_tar_zst(src_dir: &Path, dst_file: &Path) -> Result<()> {
-    let out = File::create(dst_file)?;
+fn pack_dir_tar_zst(src_dir: &Path, out: impl Write) -> Result<()> {
     let enc = zstd::Encoder::new(BufWriter::new(out), 3)?;
     let mut tar_builder = tar::Builder::new(enc);
     for entry in fs::read_dir(src_dir)? {
@@ -1687,8 +1733,8 @@ struct SplitFooter {
     entries: HashMap<String, (u64, u64)>, // filename -> (offset, len)
 }
 
-fn pack_dir_split_file(src_dir: &Path, dst_file: &Path) -> Result<()> {
-    let mut w = BufWriter::with_capacity(64 * 1024, File::create(dst_file)?);
+fn pack_dir_split_file(src_dir: &Path, out: impl Write) -> Result<()> {
+    let mut w = BufWriter::with_capacity(64 * 1024, out);
     let mut entries = HashMap::new();
     let mut offset = 0u64;
 
@@ -1913,9 +1959,6 @@ impl Directory for SplitDirectory {
         Ok(tantivy::directory::DirectoryLock::from(Box::new(())))
     }
 }
-
-#[allow(dead_code)]
-struct _Unused(AntiCallToken, Box<dyn TerminatingWrite>);
 
 #[cfg(test)]
 mod tests {

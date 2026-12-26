@@ -1224,7 +1224,7 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
         assert_eq!(fs::metadata(full).unwrap().len(), docs_entry.raw_len);
     }
 
-    // Give a separate cold reader room for metadata only. Evict every lazy
+    // Give a separate cold reader room for metadata only. Bypass every lazy
     // block immediately while still returning all matching document IDs.
     {
         let tight_dir = tempdir().unwrap();
@@ -1242,16 +1242,20 @@ async fn test_tantivy_split_v2_hotcache_cold_bm25_parity_and_sub_5pct_egress() {
             r_v2_rare.results.iter().map(|h| &h.id).collect::<Vec<_>>()
         );
         let stats = tight.metrics().cache;
-        assert!(stats.disk_block_evictions > 0);
+        assert!(stats.disk_rejections > 0);
+        assert_eq!(stats.disk_reserved_bytes, 0);
+        assert!(stats.disk_peak_bytes <= base);
         assert_eq!(stats.disk_cache_bytes, base);
         let dir = tight_dir
             .path()
             .join("ns/ns_v2")
             .join(format!("seg_{}", seg2.seg_id));
         assert!(dir.join(FT_HOTCACHE_FILE).exists());
-        assert_eq!(file_bytes(&dir.join(FT_BLOCKS_CACHE_DIR)), 0);
-        if dir.join("docs_blocks").exists() {
-            assert_eq!(file_bytes(&dir.join("docs_blocks")), 0);
+        // Pre-admission may skip creation of the block directories entirely.
+        for path in [dir.join(FT_BLOCKS_CACHE_DIR), dir.join("docs_blocks")] {
+            if path.try_exists().unwrap() {
+                assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+            }
         }
     }
 

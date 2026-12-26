@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use ulid::Ulid;
 
 use crate::cache::doc_store::MmapDocStore;
-use crate::cache::{AccessFlushGuard, NamespaceCacheManager, SegmentNeeds};
+use crate::cache::{AccessFlushGuard, DiskLease, NamespaceCacheManager, SegmentNeeds};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{CompactionConfig, RuntimeConfig};
 use crate::error::{KallimaError, Result};
@@ -23,11 +23,13 @@ use crate::runtime::{
     with_exec_context, ExecutionContext, MemoryManager, MemoryPoolKind, RuntimeExecutor,
 };
 use crate::storage::del_bitmap::DeletionBitmap;
-use crate::storage::edges::{write_edges_kcol, EdgesKcolReader};
-use crate::storage::kcol::{write_kcol_with_catalog, KcolReader};
+use crate::storage::edges::{write_edges_kcol_metered, EdgesKcolReader};
+#[cfg(test)]
+use crate::storage::kcol::write_kcol_with_catalog;
+use crate::storage::kcol::{write_kcol_metered, KcolReader};
 use crate::storage::kseg::{
     edges_kcol_path, named_docs_vec_file, named_vec_artifact_file, pack_staged_segment,
-    read_cached_kseg_v2_footer, unpack_kseg_file_atomic, write_docs_vec_bin_streaming, SegmentMeta,
+    read_cached_kseg_v2_footer, write_docs_vec_bin_streaming, KsegUnpackPlan, SegmentMeta,
     StreamingDocsVecReader, DOCS_VEC_FILE, DOCS_VEC_HEADER_SIZE, DOCS_VEC_MAGIC, EDGES_KCOL_FILE,
     KSEG_SCHEMA_VERSION,
 };
@@ -64,7 +66,9 @@ fn maybe_trim_heap() {
 
 mod chunks;
 mod merge;
+mod scratch;
 use chunks::Limits;
+use scratch::ScopedBuildDir;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -121,6 +125,7 @@ struct WorkingSegment {
     orig_del: DeletionBitmap,
     working_del: DeletionBitmap,
     has_edges: bool,
+    lease: Option<DiskLease>,
 }
 
 /// Decouples document metadata merge from heavy `f32` vector payloads during streaming compaction
@@ -149,12 +154,13 @@ impl WalVectorSpill {
         })
     }
 
-    fn append(&mut self, vec: &[f32]) -> Result<VectorSource> {
+    fn append(&mut self, vec: &[f32], scratch: &ScopedBuildDir) -> Result<VectorSource> {
         let offset = self.written;
+        let bytes_len = (vec.len() as u64).saturating_mul(4);
+        scratch.extend(bytes_len)?;
         for &f in vec {
             self.writer.write_all(&f.to_le_bytes())?;
         }
-        let bytes_len = (vec.len() as u64).saturating_mul(4);
         self.written = self.written.saturating_add(bytes_len);
         Ok(VectorSource::SpillOffset {
             offset,
@@ -176,10 +182,15 @@ struct SegmentDocsVecFileReader {
     slots_end: u64,
     vec_slots: Vec<[u8; 4]>,
     _slots: crate::runtime::MemoryReservation,
+    _lease: Option<DiskLease>,
 }
 
 impl SegmentDocsVecFileReader {
-    fn open_path_if_exists(path: &Path, memory: &Arc<MemoryManager>) -> Result<Option<Self>> {
+    fn open_path_if_exists(
+        path: &Path,
+        memory: &Arc<MemoryManager>,
+        lease: Option<&DiskLease>,
+    ) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -220,6 +231,7 @@ impl SegmentDocsVecFileReader {
             slots_end,
             vec_slots,
             _slots: slots,
+            _lease: lease.cloned(),
         }))
     }
 
@@ -285,7 +297,7 @@ fn compaction_keeps_one_slot_table_until_file_reader_drop() -> Result<()> {
         &path
     )?);
     let memory = MemoryManager::new(1024);
-    let mut reader = SegmentDocsVecFileReader::open_path_if_exists(&path, &memory)?.unwrap();
+    let mut reader = SegmentDocsVecFileReader::open_path_if_exists(&path, &memory, None)?.unwrap();
     assert_eq!(memory.pool_bytes(MemoryPoolKind::CompactionSpill), 1024);
     assert!(!reader.has_vector(0));
     assert!(reader.has_vector(255));
@@ -293,7 +305,7 @@ fn compaction_keeps_one_slot_table_until_file_reader_drop() -> Result<()> {
     reader.read_raw_vector_bytes(255, &mut bytes)?;
     assert_eq!(bytes, value);
     assert!(matches!(
-        SegmentDocsVecFileReader::open_path_if_exists(&path, &memory),
+        SegmentDocsVecFileReader::open_path_if_exists(&path, &memory, None),
         Err(KallimaError::ResourceExhausted { .. })
     ));
     drop(reader);
@@ -522,10 +534,11 @@ impl Compactor {
         //    current DeletionBitmap for each existing segment. Untouched base tiers never download `docs_vec.bin`!
         let mut working_segs = Vec::with_capacity(segments_before);
         for seg_ref in &base_manifest.segments {
+            let seg_dir = self.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
+            let lease = self.cache.lease_disk(&seg_dir);
             self.cache
                 .materialize_segment_components(&physical, seg_ref, SegmentNeeds::DOCS_ONLY)
                 .await?;
-            let seg_dir = self.cache.seg_cache_dir(&physical, &seg_ref.seg_id);
             // Only body lookups here. Slot readers below own the selected vector inputs.
             let docs = MmapDocStore::open_for_compaction(&seg_dir, &self.memory)?;
             let (orig_del, _) = self
@@ -542,16 +555,14 @@ impl Compactor {
                 orig_del,
                 working_del,
                 has_edges,
+                lease: Some(lease),
             });
         }
 
         // 2. Replay incremental WALs in strict contiguous sequence order and verify commutative Setsum.
         //    Vectors from WAL upserts (both primary and named spaces) spill immediately off-heap inside
         //    `scratch_dir` so ZERO `Vec<f32>` accumulates in heap RAM during large WAL compactions.
-        let new_seg_id = Ulid::new().to_string();
-        let scratch_dir = Arc::new(ScopedBuildDir::create(
-            self.cache.tmp_build_dir(&format!("compact_{new_seg_id}")),
-        )?);
+        let scratch_dir = Arc::new(ScopedBuildDir::create(&self.cache)?);
         let mut wal_spill: Option<WalVectorSpill> = None;
         let mut wal_named_spills: BTreeMap<String, WalVectorSpill> = BTreeMap::new();
         let mut target_wal_seq = base_manifest.compacted_wal_seq;
@@ -611,7 +622,7 @@ impl Compactor {
                                 )?);
                             }
                             if let Some(ref mut spill) = wal_spill {
-                                let src = spill.append(&v)?;
+                                let src = spill.append(&v, &scratch_dir)?;
                                 wal_vec_sources.insert(document.id.clone(), src);
                             }
                         } else {
@@ -631,7 +642,7 @@ impl Compactor {
                                     wal_named_spills.insert(space.clone(), spill);
                                 }
                                 if let Some(spill) = wal_named_spills.get_mut(&space) {
-                                    let src = spill.append(&vec)?;
+                                    let src = spill.append(&vec, &scratch_dir)?;
                                     sp_srcs.insert(space, src);
                                 }
                             }
@@ -796,7 +807,7 @@ impl Compactor {
                                 )?);
                             }
                             if let Some(ref mut spill) = wal_spill {
-                                let src = spill.append(&v)?;
+                                let src = spill.append(&v, &scratch_dir)?;
                                 wal_vec_sources.insert(new_id.clone(), src);
                             }
                         } else {
@@ -816,7 +827,7 @@ impl Compactor {
                                     wal_named_spills.insert(space.clone(), spill);
                                 }
                                 if let Some(spill) = wal_named_spills.get_mut(&space) {
-                                    let src = spill.append(&vec)?;
+                                    let src = spill.append(&vec, &scratch_dir)?;
                                     sp_srcs.insert(space, src);
                                 }
                             }
@@ -1282,6 +1293,7 @@ impl Compactor {
             if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
                 &seg_dir.join(DOCS_VEC_FILE),
                 &self.memory,
+                working_segs[seg_idx].lease.as_ref(),
             )? {
                 if inferred_dim.is_none() && reader.dim() > 0 {
                     inferred_dim = Some(reader.dim());
@@ -1299,6 +1311,7 @@ impl Compactor {
                                 if let Some(reader) = SegmentDocsVecFileReader::open_path_if_exists(
                                     &entry.path(),
                                     &self.memory,
+                                    working_segs[seg_idx].lease.as_ref(),
                                 )? {
                                     if reader.dim() > 0 {
                                         inferred_named_dims
@@ -1326,8 +1339,8 @@ impl Compactor {
                 catalog: &base_manifest.column_catalog,
                 now: now_ms,
             };
-            for entry in merge::ordered(&working_segs, split_idx, &wal_upserts, &scratch_dir.path)?
-            {
+            let runs = ScopedBuildDir::create(&self.cache)?;
+            for entry in merge::ordered(&working_segs, split_idx, &wal_upserts, &runs)? {
                 let (key, slot) = entry?;
                 if let Some(doc) = source.live(&key, slot, None)? {
                     promotions.observe(&doc);
@@ -1428,6 +1441,9 @@ impl Compactor {
         // 7. Stream-build new suffix `.kseg` (skipped completely on pure-delete / pure-mask compactions
         //    with no live suffix docs and no graph edges/tombstones!).
         let metric = base_manifest.distance_metric;
+        // Bundles survive through upload and local warming. Keep their charge
+        // separate from the staging trees which are reusable between outputs.
+        let bundles = Arc::new(ScopedBuildDir::create(&self.cache)?);
         let (build_results, working_segs) = if live_rows == 0 && !has_new_edges {
             drop(seg_vec_readers);
             drop(seg_named_vec_readers);
@@ -1450,6 +1466,8 @@ impl Compactor {
             let catalog_for_pack = next_catalog.clone();
             let scalar_segment_pruning = self.scalar_segment_pruning;
             let scratch = scratch_dir.clone();
+            let build_cache = self.cache.clone();
+            let packed_dir = bundles.clone();
             let build_permit = permit.clone();
             let named_dims_for_pack = inferred_named_dims.clone();
             let writer_floor = if live_rows == 0 {
@@ -1478,7 +1496,8 @@ impl Compactor {
             let built = self.executor.spawn_bg_cpu(move || -> Result<_> {
                 let _permit = build_permit;
                 let mut spill_res = spill_res;
-                let scratch_path = scratch.path.clone();
+                let _wal_files = scratch;
+                let runs = ScopedBuildDir::create(&build_cache)?;
                 let mut outputs = Vec::new();
                 let source = chunks::Source {
                     segments: &working_segs,
@@ -1495,7 +1514,7 @@ impl Compactor {
                     spaces: &all_named_spaces,
                 };
                 let mut pages = chunks::MergePages::default();
-                let mut entries = merge::ordered(&working_segs, split_idx, &wal_upserts, &scratch_path)?;
+                let mut entries = merge::ordered(&working_segs, split_idx, &wal_upserts, &runs)?;
                 let mut pending = None;
                 let mut emitted = 0;
                 loop {
@@ -1531,14 +1550,18 @@ impl Compactor {
                     let doc_count = rows.len();
                     emitted += doc_count;
                     let seg_id_clone = Ulid::new().to_string();
-                    let scratch_path = scratch_path.join(&seg_id_clone);
-                    fs::create_dir(&scratch_path)?;
+                    let stage = Arc::new(ScopedBuildDir::create(&build_cache)?);
+                    let disk_budget=|fallback_bytes| {
+                        let stage=stage.clone();
+                        crate::index::spi::BuildDiskBudget {reserve:Arc::new(move |n|stage.extend(n)),fallback_bytes}
+                    };
+                    let scratch_path = &stage.path;
                     let kcol_out = scratch_path.join("docs.kcol");
                     let edges_out = scratch_path.join(EDGES_KCOL_FILE);
                     let docs_vec_out = scratch_path.join("docs_vec.bin");
                     let ft_out = scratch_path.join("ft_build.idx");
                     let vec_out = scratch_path.join("vec_build.idx");
-                    let kseg_out = scratch_path.join("bundle.kseg");
+                    let kseg_out = packed_dir.path.join(format!("{seg_id_clone}.kseg"));
 
                     // 7a. Stream primary `docs_vec.bin` AND each named space `docs_vec.{space}.bin`
                     //     (`256 KiB` buffer) directly from segment file readers & WAL spills, then drop immediately!
@@ -1555,6 +1578,7 @@ impl Compactor {
                     let vector_count = vec_slot_to_doc_idx.len();
                     let dim = inferred_dim.unwrap_or(0);
                     let has_vec_bin = if vector_count > 0 && dim > 0 {
+                        stage.kdvc(doc_count, vector_count, dim)?;
                         let row_bytes = dim.saturating_mul(4);
                         let mut wal_spill_file = match &wal_spill_path {
                             Some(p) => Some(File::open(p)?),
@@ -1631,6 +1655,7 @@ impl Compactor {
                         let sp_vec_count = sp_slot_to_doc.len();
                         let sp_dim = named_dims_for_pack.get(&space).copied().unwrap_or(0);
                         if sp_vec_count > 0 && sp_dim > 0 {
+                            stage.kdvc(doc_count, sp_vec_count, sp_dim)?;
                             let row_bytes = sp_dim.saturating_mul(4);
                             let sp_docs_vec_out = scratch_path.join(named_docs_vec_file(&space));
                             let sp_vec_idx_out = scratch_path.join(named_vec_artifact_file(&space));
@@ -1699,7 +1724,10 @@ impl Compactor {
                     // 7b. Write columnar `docs.kcol`, IMMEDIATELY drop `rows` + trim
                     //     heap, and open zero-heap `KcolReader::open_sequential(&kcol_out)` so
                     //     NEITHER `ft.idx` NOR `vec*.idx` overlaps with `Vec<Document>` in RAM!
-                    write_kcol_with_catalog(&rows, &kcol_out, Some(&catalog_for_pack))?;
+                    let ft_allowance = stage.ft_budget(&rows);
+                    let ids = rows.iter().map(|d| d.id.len() as u64).sum::<u64>();
+                    write_kcol_metered(&rows, &kcol_out, Some(&catalog_for_pack), |n| stage.extend(n))?;
+                    stage.checkpoint()?;
                     drop(rows);
                     // Only reverse slot maps and the next input survive into the writers.
                     let retained = staged_named.iter().map(|sp| sp.slot_to_doc_idx.capacity())
@@ -1717,14 +1745,16 @@ impl Compactor {
                     };
                     let ft_path_opt = if doc_count > 0 {
                         let mut ft_iter = kcol_seq.index_documents(doc_count, &catalog_for_pack)?;
-                        ft_backend.build_streaming_with_tokenizer(
+                        ft_backend.build_streaming_with_disk_budget(
                             doc_count,
                             &mut ft_iter,
                             &ft_out,
                             &budget,
                             &tok_id,
+                            disk_budget(ft_allowance),
                         )?;
                         drop(ft_iter);
+                        stage.checkpoint()?;
                         maybe_trim_heap();
                         Some(ft_out.as_path())
                     } else {
@@ -1748,7 +1778,8 @@ impl Compactor {
                                 )?))
                             };
                         let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
-                        vec_backend.build_streaming_with_summaries(
+                        let disk=disk_budget(ScopedBuildDir::vector_budget(docs_vec_ref,vector_count,ids)?);
+                        vec_backend.build_streaming_with_disk_budget(
                             vector_count,
                             dim,
                             metric,
@@ -1756,8 +1787,10 @@ impl Compactor {
                             &budget,
                             &stream_factory,
                             Some(&summary_for_slot),
+                            disk,
                         )?;
                         summaries.check()?;
+                        stage.checkpoint()?;
                         Some(vec_out.as_path())
                     } else {
                         None
@@ -1787,7 +1820,8 @@ impl Compactor {
                                 )?))
                             };
                         let summary_for_slot = |slot: usize| summaries.read(slot_to_doc_ref[slot]);
-                        vec_backend.build_streaming_with_summaries(
+                        let disk=disk_budget(ScopedBuildDir::vector_budget(dv_ref,sp.vector_count,ids)?);
+                        vec_backend.build_streaming_with_disk_budget(
                             sp.vector_count,
                             sp.dim,
                             metric,
@@ -1795,8 +1829,10 @@ impl Compactor {
                             &budget,
                             &stream_factory,
                             Some(&summary_for_slot),
+                            disk,
                         )?;
                         summaries.check()?;
+                        stage.checkpoint()?;
                         named_spaces_meta.insert(
                             sp.space.clone(),
                             NamedVectorSpaceMeta {
@@ -1823,7 +1859,10 @@ impl Compactor {
                         0
                     };
                     let edges_path_opt = if has_new_edges && final_output {
-                        write_edges_kcol(&merged_edges_vec, &merged_edge_tombstones_vec, &edges_out)?;
+                        write_edges_kcol_metered(
+                            &merged_edges_vec, &merged_edge_tombstones_vec, &edges_out,
+                            |n| stage.extend(n),
+                        )?;
                         Some(edges_out.as_path())
                     } else {
                         None
@@ -1846,6 +1885,7 @@ impl Compactor {
                     };
 
                     // 7e. Stream all staged files into `bundle.kseg` (`64 KiB` constant buffer).
+                    stage.checkpoint()?;
                     let packed = pack_staged_segment(
                         &meta,
                         &kcol_out,
@@ -1855,24 +1895,14 @@ impl Compactor {
                         has_vec_bin.then_some(docs_vec_out.as_path()),
                         &named_vec_artifacts,
                         &kseg_out,
+                        |n| packed_dir.extend(n),
                     )?;
 
-                    // Release staging files before building the next segment.
-                    let _ = fs::remove_file(&kcol_out);
-                    let _ = fs::remove_file(&edges_out);
-                    let _ = fs::remove_file(&ft_out);
-                    let _ = fs::remove_dir_all(&ft_out);
-                    let _ = fs::remove_file(&vec_out);
-                    let _ = fs::remove_dir_all(&vec_out);
-                    let _ = fs::remove_file(&docs_vec_out);
-                    for sp in staged_named {
-                        let _ = fs::remove_file(&sp.docs_vec_path);
-                        let _ = fs::remove_file(&sp.vec_idx_path);
-                        let _ = fs::remove_dir_all(&sp.vec_idx_path);
-                    }
+                    let allowance = ScopedBuildDir::finish_bundle(&kseg_out, packed.size_bytes)?;
+                    drop(stage);
                     maybe_trim_heap();
 
-                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist, summary));
+                    outputs.push((seg_id_clone, kseg_out, packed, doc_count, vector_nlist, summary, allowance));
                     if final_output {
                         break;
                     }
@@ -1889,6 +1919,8 @@ impl Compactor {
             pending_build.0 = None;
             built?
         };
+
+        drop(scratch_dir);
 
         struct WorkingSegPlan {
             seg_ref: SegmentRef,
@@ -1912,7 +1944,7 @@ impl Compactor {
         let mut written_bytes: u64 = 0;
         let mut updated_del_bitmaps: usize = 0;
 
-        let upload_res: Result<Vec<(SegmentRef, PathBuf)>> = async {
+        let upload_res: Result<Vec<(SegmentRef, PathBuf, u64)>> = async {
             for j in 0..split_idx {
                 let w = &seg_plans[j];
                 if rem_live[j] == 0 {
@@ -1991,7 +2023,7 @@ impl Compactor {
             }
 
             let mut staged = Vec::with_capacity(build_results.len());
-            for (new_seg_id, kseg_path, packed, count, vector_nlist, scalar_summary) in
+            for (new_seg_id, kseg_path, packed, count, vector_nlist, scalar_summary, allowance) in
                 build_results
             {
                 let seg_key = self.storage.segment_key(&physical, &new_seg_id);
@@ -2014,7 +2046,7 @@ impl Compactor {
                     deleted_count: 0,
                 };
                 next_segments.push(sref.clone());
-                staged.push((sref, kseg_path));
+                staged.push((sref, kseg_path, allowance));
             }
             Ok(staged)
         }
@@ -2119,19 +2151,35 @@ impl Compactor {
                 self.cache
                     .cache_del_bitmap_bytes(&physical, seg_id, *del_gen, del_bytes)?;
             }
-            for (sref, kseg_path) in &new_kseg_pairs {
+            for (sref, kseg_path, allowance) in &new_kseg_pairs {
                 let seg_dir = self.cache.seg_cache_dir(&physical, &sref.seg_id);
+                if seg_dir.try_exists()? {
+                    continue;
+                }
+                // A warm copy is optional. Never turn pressure after durable CAS
+                // into another mandatory copy of the newly published segment.
+                let fill = match self.cache.reserve_disk(&seg_dir, *allowance) {
+                    Ok(permit) => permit,
+                    Err(KallimaError::ResourceExhausted { .. }) => continue,
+                    Err(e) => return Err(e),
+                };
+                let storage = self.storage.clone();
                 let kp = kseg_path.clone();
+                let admitted = *allowance;
                 // The waiter can disappear after commit while the worker still needs the file.
-                let refresh_guards = (scratch_dir.clone(), permit.clone());
+                let refresh_guards = (bundles.clone(), permit.clone());
                 self.executor
                     .spawn_bg_cpu(move || {
                         let _guards = refresh_guards;
-                        unpack_kseg_file_atomic(&kp, &seg_dir)
+                        fill.install(&storage, |stage| {
+                            KsegUnpackPlan::new(File::open(&kp)?, admitted)?
+                                .unpack_atomic(stage)
+                                .map(drop)
+                        })
                     })
                     .await?;
             }
-            drop(scratch_dir);
+            drop(bundles);
 
             if let Some(handle) = self
                 .cache
@@ -2495,21 +2543,4 @@ pub(crate) async fn collect_pinned_protected_keys(
         }
     }
     Ok((protected, active_pins))
-}
-
-struct ScopedBuildDir {
-    path: std::path::PathBuf,
-}
-
-impl ScopedBuildDir {
-    fn create(path: std::path::PathBuf) -> Result<Self> {
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for ScopedBuildDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }

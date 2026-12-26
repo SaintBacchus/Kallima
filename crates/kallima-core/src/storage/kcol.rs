@@ -5,8 +5,8 @@ pub(crate) use decoded::DecodedChunk;
 pub use summary::ScalarSummary;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs::File;
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -393,14 +393,26 @@ pub fn write_kcol_with_catalog(
     path: &Path,
     catalog: Option<&ColumnCatalog>,
 ) -> Result<u64> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    write_kcol_metered(docs, path, catalog, |_| Ok(()))
+}
 
+pub(crate) fn write_kcol_metered(
+    docs: &[Document],
+    path: &Path,
+    catalog: Option<&ColumnCatalog>,
+    extend: impl Fn(u64) -> Result<()>,
+) -> Result<u64> {
+    super::staged::write_file(path, KCOL_HEADER_LEN as u64, extend, |out| {
+        encode_kcol(docs, catalog, out)
+    })
+}
+
+fn encode_kcol(
+    docs: &[Document],
+    catalog: Option<&ColumnCatalog>,
+    file: &mut (impl Write + Seek),
+) -> Result<u64> {
     let n = docs.len();
-    let mut file = BufWriter::with_capacity(64 * 1024, File::create(path)?);
-    // Write placeholder 32-byte header (patched at the end).
-    file.write_all(&[0u8; KCOL_HEADER_LEN])?;
     let mut cursor: u64 = KCOL_HEADER_LEN as u64;
 
     // 1. `ids` section: u32 offsets[N + 1] + packed UTF-8 bytes
@@ -1093,14 +1105,9 @@ pub fn write_kcol_with_catalog(
     let footer_crc32 = crc32fast::hash(&footer_bytes);
     file.write_all(&footer_bytes)?;
     cursor += footer_bytes.len() as u64;
-    file.flush()?;
 
-    // 6. Patch 32-byte header at offset 0
-    let mut inner = file
-        .into_inner()
-        .map_err(|e| KallimaError::Io(e.into_error()))?;
-    use std::io::{Seek, SeekFrom};
-    inner.seek(SeekFrom::Start(0))?;
+    // 6. Seeking flushes the body. Rewriting the preallocated header is free.
+    file.rewind()?;
     let mut hdr = [0u8; KCOL_HEADER_LEN];
     hdr[0..4].copy_from_slice(KCOL_MAGIC);
     hdr[4..8].copy_from_slice(&KCOL_VERSION.to_le_bytes());
@@ -1109,8 +1116,7 @@ pub fn write_kcol_with_catalog(
     hdr[16..24].copy_from_slice(&footer_offset.to_le_bytes());
     hdr[24..28].copy_from_slice(&footer_len.to_le_bytes());
     hdr[28..32].copy_from_slice(&footer_crc32.to_le_bytes());
-    inner.write_all(&hdr)?;
-    inner.flush()?;
+    file.write_all(&hdr)?;
 
     Ok(cursor)
 }
@@ -4246,6 +4252,7 @@ fn or_encoded_posting(entry: &[u8], out: &mut RowBitset) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     fn sample_docs(n: usize) -> Vec<Document> {

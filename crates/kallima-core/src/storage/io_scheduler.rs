@@ -124,7 +124,7 @@ pub fn is_transient_storage_error(err: &KallimaError) -> bool {
     if PERMANENT_MARKERS.iter().any(|m| lower.contains(m)) {
         return false;
     }
-    let statuses: Vec<&str> = status_tokens(&lower).collect();
+    let statuses: Vec<&str> = crate::error::http_status_tokens(&lower).collect();
     if statuses.iter().any(|t| PERMANENT_STATUS_CODES.contains(t)) {
         return false;
     }
@@ -132,11 +132,6 @@ pub fn is_transient_storage_error(err: &KallimaError) -> bool {
         return true;
     }
     TRANSIENT_PHRASES.iter().any(|p| lower.contains(p))
-}
-
-fn status_tokens(msg: &str) -> impl Iterator<Item = &str> {
-    msg.split(|c: char| !c.is_ascii_digit())
-        .filter(|t| !t.is_empty())
 }
 
 /// Merges `ranges` (sorted by start) whose gap is `<= max_gap` into minimal contiguous spans.
@@ -1290,6 +1285,26 @@ mod tests {
         follower.await.unwrap();
         drop(leader);
         assert_eq!(ctx.range_slots(1).available_permits(), 1);
+    }
+
+    #[test]
+    fn object_names_neither_trigger_nor_mask_transport_retries() {
+        for path in [
+            "ns/a/runs/A503B.krun",
+            "ns/429/runs/01K500XYZ.krun",
+            "ns/a/runs/id-502-v1.krun",
+        ] {
+            let failure = KallimaError::Storage(format!(
+                "injected failpoint run_put ({path}): partial upload"
+            ));
+            assert!(!is_transient_storage_error(&failure));
+            assert!(!failure.is_retriable());
+        }
+        for status in ["HTTP503", "HTTP/1.1 503", "status_code: 503", "429."] {
+            let err = KallimaError::Storage(format!("PUT ns/404/runs/X409Y.krun: {status}"));
+            assert!(is_transient_storage_error(&err));
+            assert!(err.is_retriable());
+        }
     }
 
     #[test]

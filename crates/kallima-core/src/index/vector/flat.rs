@@ -1,13 +1,18 @@
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use half::f16;
 use memmap2::Mmap;
 
+use super::build_disk;
 use crate::error::{KallimaError, Result};
-use crate::index::spi::{BuildBudget, DocIdPredicate, IndexArtifact, VectorBackend, VectorReader};
+use crate::index::build_disk::DiskMeter;
+use crate::index::spi::{
+    BuildBudget, BuildDiskBudget, DocIdPredicate, IndexArtifact, VectorBackend,
+    VectorFilterSummaryRecord, VectorReader,
+};
 use crate::types::{DistanceMetric, VectorHit, VectorRecord};
 
 const MAGIC: &[u8; 4] = b"KVEC";
@@ -78,20 +83,15 @@ impl FlatVectorBackend {
     pub fn new(quant: FlatQuant) -> Self {
         Self { quant }
     }
-}
 
-impl VectorBackend for FlatVectorBackend {
-    fn engine_id(&self) -> &'static str {
-        self.quant.engine_id()
-    }
-
-    fn build(
+    fn build_metered(
         &self,
         records: &[VectorRecord],
         dim: usize,
         metric: DistanceMetric,
         output_path: &Path,
         _budget: &BuildBudget,
+        meter: Option<&DiskMeter>,
     ) -> Result<IndexArtifact> {
         if dim == 0 {
             return Err(KallimaError::InvalidArgument(
@@ -122,8 +122,7 @@ impl VectorBackend for FlatVectorBackend {
         let vec_offset = (unaligned_vec_offset + 7) & !7; // 8-byte align
         let pad_len = vec_offset - unaligned_vec_offset;
 
-        let file = File::create(output_path)?;
-        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        let mut w = build_disk::writer(output_path, 64 * 1024, meter)?;
 
         // Header (32 bytes)
         w.write_all(MAGIC)?;
@@ -183,6 +182,45 @@ impl VectorBackend for FlatVectorBackend {
             path: output_path.to_path_buf(),
             size_bytes,
             doc_count: records.len(),
+        })
+    }
+}
+
+impl VectorBackend for FlatVectorBackend {
+    fn engine_id(&self) -> &'static str {
+        self.quant.engine_id()
+    }
+
+    fn build(
+        &self,
+        records: &[VectorRecord],
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+    ) -> Result<IndexArtifact> {
+        self.build_metered(records, dim, metric, output_path, budget, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_streaming_with_disk_budget<'a>(
+        &self,
+        total_hint: usize,
+        dim: usize,
+        metric: DistanceMetric,
+        output_path: &Path,
+        budget: &BuildBudget,
+        stream_factory: &(dyn Fn() -> Result<Box<dyn Iterator<Item = Result<VectorRecord>> + 'a>>
+              + 'a),
+        _summary_for_slot: Option<&(dyn Fn(usize) -> VectorFilterSummaryRecord + 'a)>,
+        disk: BuildDiskBudget,
+    ) -> Result<IndexArtifact> {
+        let mut records = Vec::with_capacity(total_hint);
+        for item in stream_factory()? {
+            records.push(item?);
+        }
+        build_disk::run(disk, |meter| {
+            self.build_metered(&records, dim, metric, output_path, budget, Some(meter))
         })
     }
 
